@@ -26,7 +26,7 @@ mod Division do
       [piece | rest] when depth == 0 and mark?(pieces) ->
         divided(rest, 0, [], [List.reverse([piece | part]) | done], mark?)
 
-      [piece | rest] -> divided(rest, depth + Piece.block_depth(piece), [piece | part], done, mark?)
+      [piece | rest] -> divided(rest, Int.max(0, depth + Piece.block_depth(piece)), [piece | part], done, mark?)
     end
   end
 end

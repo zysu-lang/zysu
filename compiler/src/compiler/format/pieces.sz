@@ -67,6 +67,7 @@ mod Pieces do
     end
   end
 
+  # A closing bracket that was opened before these pieces does not count.
   pub fn index(pieces: [Piece], test: ([Piece]) -> Bool) :: Int?, do: index(pieces, 0, 0, test)
 
   fn index(pieces: [Piece], at: Int, depth: Int, test: ([Piece]) -> Bool) :: Int? do
@@ -74,7 +75,11 @@ mod Pieces do
       [] -> nil
 
       [first | rest] ->
-        if (depth == 0 and test(pieces)), do: at, else: index(rest, at + 1, depth + Piece.depth(first), test)
+        if (depth == 0 and test(pieces)) do
+          at
+        else
+          index(rest, at + 1, Int.max(0, depth + Piece.depth(first)), test)
+        end
     end
   end
 
