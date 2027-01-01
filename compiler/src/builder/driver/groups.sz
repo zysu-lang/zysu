@@ -1,0 +1,25 @@
+# The code goes to LLVM in groups, because what LLVM reads is in memory twice while it works.
+mod Groups do
+  fn least() :: Int, do: 67108864
+
+  # `objects` are largest first. At the end of a group the processors wait for its last one, so each job gets several.
+  pub fn of(objects: [Object], jobs: Int) :: [[Object]] do
+    case objects do
+      [] -> []
+      _ when jobs <= 0 -> [objects]
+      [first | _] -> cut(objects, jobs, limit(first, jobs), 0, [])
+    end
+  end
+
+  fn limit(first: Object, jobs: Int) :: Int, do: Int.max(least(), size(first) * jobs * 4)
+
+  fn size(object: Object) :: Int, do: String.byte_size(object.text)
+
+  fn cut(objects: [Object], jobs: Int, most: Int, taken: Int, sink group: [Object]) :: [[Object]] do
+    case objects do
+      [] -> [List.reverse(group)]
+      [next | _] when taken >= most -> [List.reverse(group) | cut(objects, jobs, limit(next, jobs), 0, [])]
+      [next | rest] -> cut(rest, jobs, most, taken + size(next), [next | group])
+    end
+  end
+end

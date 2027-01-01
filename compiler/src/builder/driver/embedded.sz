@@ -73,10 +73,17 @@ mod Embedded do
     if (missing == []) do
       :ok
     else
-      with :ok <- Shell.run("mkdir -p " <> Shell.quoted(Object.folders(missing))),
-           :ok <- compiled(e, ll, List.map(missing, fn object -> unit(e, store, object) end)) do
-        Attempt.each(missing, fn object -> kept(store, object) end)
+      with :ok <- Shell.run("mkdir -p " <> Shell.quoted(Object.folders(missing))) do
+        Attempt.each(Groups.of(missing, Toolchain.jobs(e.plan.jobs)), fn group ->
+          group_compiled(e, store, group, ll)
+        end)
       end
+    end
+  end
+
+  fn group_compiled(e: Embedded, store: Cache, group: [Object], ll: String) :: Shell.Done do
+    with :ok <- compiled(e, ll, List.map(group, fn object -> unit(e, store, object) end)) do
+      Attempt.each(group, fn object -> kept(store, object) end)
     end
   end
 
