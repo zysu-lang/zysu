@@ -1170,7 +1170,7 @@ mod English do
           "build, run, fetch and tree take --locked (do not change zysu.lock), --offline (download nothing) and " <>
           "--quiet; search, add, remove and update take --offline and --quiet\n" <>
           "the registry is the one of ZYSU_REGISTRY, default https://github.com/zysu-lang/registry; publish asks " <>
-          "before sending, and --check only checks\n" <>
+          "before sending, --yes sends without asking when ZYSU_REGISTRY is set, and --check only checks\n" <>
           "the objects of each part live in the user cache, by content (ZYSU_CACHE_DIR, default ~/.cache/zysu or " <>
           "~/Library/Caches/zysu; ZYSU_CACHE_SIZE in MB, default 2048); clean --cache removes that cache\n" <>
           "when nothing has changed build and run do nothing again; --fresh builds all of it, with nothing kept\n" <>
@@ -1563,6 +1563,10 @@ mod English do
       :publish_not_sent -> "Nothing was sent. The commit and the tag v{1} stay here; zysu publish goes on from them"
 
       :publish_no_terminal -> "there is no terminal to ask; use zysu publish --yes to confirm"
+
+      :publish_default_registry ->
+        "--yes does not answer for the default registry, which is public; to send without a question, say " <>
+          "which one: ZYSU_REGISTRY={1} zysu publish --yes"
 
       :publish_push ->
         "git did not send the library: {1}\nnothing was sent; the commit and the tag v{2} stay here, and zysu " <>

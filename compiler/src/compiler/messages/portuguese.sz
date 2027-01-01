@@ -1164,7 +1164,7 @@ mod Portuguese do
           "build, run, fetch e tree aceitam --locked (nao muda o zysu.lock), --offline (nao baixa nada) e --quiet; " <>
           "search, add, remove e update aceitam --offline e --quiet\n" <>
           "o registro e o de ZYSU_REGISTRY, padrao https://github.com/zysu-lang/registry; publish pergunta antes de " <>
-          "enviar, e --check so confere\n" <>
+          "enviar, --yes envia sem perguntar quando ZYSU_REGISTRY esta definido, e --check so confere\n" <>
           "os objetos de cada parte ficam no cache do usuario, por conteudo (ZYSU_CACHE_DIR, padrao ~/.cache/zysu " <>
           "ou ~/Library/Caches/zysu; ZYSU_CACHE_SIZE em MB, padrao 2048); clean --cache apaga esse cache\n" <>
           "quando nada mudou, build e run nao fazem nada de novo; --fresh constroi tudo, sem nada guardado\n" <>
@@ -1556,6 +1556,10 @@ mod Portuguese do
       :publish_not_sent -> "Nada foi enviado. O commit e a tag v{1} ficaram aqui; zysu publish continua daqui"
 
       :publish_no_terminal -> "sem terminal para perguntar; use zysu publish --yes para confirmar"
+
+      :publish_default_registry ->
+        "--yes nao responde pelo registro padrao, que e publico; para enviar sem pergunta, diga qual e: " <>
+          "ZYSU_REGISTRY={1} zysu publish --yes"
 
       :publish_push ->
         "o git nao enviou a biblioteca: {1}\nnada foi enviado; o commit e a tag v{2} ficaram aqui, e zysu publish " <>

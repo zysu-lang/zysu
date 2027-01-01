@@ -19,6 +19,8 @@ mod Registry do
     end
   end
 
+  pub fn chosen?() :: Bool, do: Environment.value("ZYSU_REGISTRY") != nil
+
   pub fn repository?(address: String) :: Bool do
     let public = not List.any?(["@", "?", "#"], fn mark -> String.contains?(address, mark) end)
     let shown = Screen.line(address) == address

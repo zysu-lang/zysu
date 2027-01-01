@@ -29,7 +29,8 @@ mod Delivery do
         let d = %Delivery{publication: p, commit: commit, release: release, entry: entry, proposal: proposal}
 
         show(d)
-        if (sure or agreed?()), do: pushed(d), else: not_sent(d)
+        # The default registry is public, and what it accepts stays there, so `--yes` alone does not send to it.
+        if ((sure and Registry.chosen?()) or agreed?()), do: pushed(d), else: not_sent(d, sure)
       end
     end
   end
@@ -114,9 +115,13 @@ mod Delivery do
     end
   end
 
-  fn not_sent(d: Delivery) :: Compile.Result(:ok) do
+  fn not_sent(d: Delivery, sure: Bool) :: Compile.Result(:ok) do
     Console.error(Msg.text(:publish_not_sent, [Version.show(d.release.version)]))
-    if (on_terminal?()), do: {:ok, :ok}, else: {:error, Msg.text(:publish_no_terminal, [])}
+    cond do
+      on_terminal?() -> {:ok, :ok}
+      sure -> {:error, Msg.text(:publish_default_registry, [Registry.home()])}
+      true -> {:error, Msg.text(:publish_no_terminal, [])}
+    end
   end
 
   fn pushed(d: Delivery) :: Compile.Result(:ok) do

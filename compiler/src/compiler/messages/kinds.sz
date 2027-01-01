@@ -723,6 +723,7 @@ mod Kinds do
       :publish_question -> :none
       :publish_not_sent -> :none
       :publish_no_terminal -> :none
+      :publish_default_registry -> :none
       :publish_push -> :none
       :publish_elsewhere -> :none
       :publish_done -> :none
