@@ -83,7 +83,13 @@ mod Embedded do
   fn unit(e: Embedded, store: Cache, object: Object) :: Unit do
     let name = object.key <> ".ll"
 
-    %Unit{lto: lto(e, object.native), name: name, ir: Object.source(object), output: draft(store, object)}
+    %Unit{
+      lto: lto(e, object.native),
+      name: name,
+      head: Object.head(object),
+      ir: object.text,
+      output: draft(store, object)
+    }
   end
 
   fn draft(store: Cache, object: Object) :: String, do: "#{store.scratch}/#{object.key}.o"
@@ -99,7 +105,7 @@ mod Embedded do
 
     with {:error, said} <- Toolchain.compiled(e.tools, settings, units) do
       let explained = Assembly.explained(ll, said, fn block -> refusal(e, block) end)
-      let sources = List.map(units, fn unit -> {unit.name, unit.ir} end)
+      let sources = List.map(units, fn unit -> {unit.name, Unit.source(unit)} end)
 
       {:error, if (explained == said), do: RefusedCode.told(said, sources, e.plan.cache), else: explained}
     end

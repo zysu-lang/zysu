@@ -95,14 +95,15 @@ mod Native do
     end
   end
 
-  pub fn called(function: Int, request: String, room: Int) :: Answer do
-    let size = String.byte_size(request)
+  # The request comes in pieces: joined first, a large one would be in memory twice.
+  pub fn called(function: Int, request: [String], room: Int) :: Answer do
+    let size = List.fold(request, 0, fn piece, sum -> sum + String.byte_size(piece) end)
     let block = malloc(size + room)
 
     if (block == 0) do
       {:error, Msg.text(:out_of_memory, [])}
     else
-      copied(block, Binary.from_string(request))
+      written(block, request)
       let well = answered?(function, block, block + size)
       let said = text_at(block + size)
 
@@ -111,6 +112,16 @@ mod Native do
         nil -> {:error, Msg.text(:out_of_memory, [])}
         text -> if (well), do: {:ok, text}, else: {:error, text}
       end
+    end
+  end
+
+  fn written(at: Int, pieces: [String]) :: :ok do
+    case pieces do
+      [] -> :ok
+
+      [piece | rest] ->
+        copied(at, Binary.from_string(piece))
+        written(at + String.byte_size(piece), rest)
     end
   end
 

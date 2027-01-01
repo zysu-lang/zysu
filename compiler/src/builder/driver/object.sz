@@ -26,7 +26,9 @@ mod Object do
     String.join(List.filter(String.split(text, "\n"), fn line -> not String.starts_with?(line, ";") end), "\n")
   end
 
-  pub fn source(object: Object) :: String, do: "source_filename = \"#{object.key}\"\n" <> object.text
+  pub fn head(object: Object) :: String, do: "source_filename = \"#{object.key}\"\n"
+
+  pub fn source(object: Object) :: String, do: head(object) <> object.text
 
   pub fn paths(objects: [Object]) :: [String], do: List.map(objects, fn object -> object.path end)
 

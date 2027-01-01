@@ -2,8 +2,12 @@ mod Unit do
   pub struct
     lto: Profile.Lto,
     name: String,
+    # Apart from `ir`, so that `ir` shares the memory of the object's text.
+    head: String = "",
     ir: String,
     output: String = ""
+
+  pub fn source(unit: Unit) :: String, do: unit.head <> unit.ir
 
   pub fn form(lto: Profile.Lto) :: String do
     case lto do

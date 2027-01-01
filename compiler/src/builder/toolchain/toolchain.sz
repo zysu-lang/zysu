@@ -100,9 +100,12 @@ mod Toolchain do
   end
 
   pub fn compiled(t: Toolchain, settings: [String], units: [Unit]) :: Shell.Done do
-    let fields = List.flat_map(units, fn unit -> [Unit.form(unit.lto), unit.name, unit.ir, unit.output] end)
+    let first = ["compile"] ++ settings
+    let code = List.flat_map(units, fn unit ->
+      ended([Unit.form(unit.lto), unit.name]) ++ [unit.head | ended([unit.ir, unit.output])]
+    end)
 
-    done(asked(t.entry, ["compile"] ++ settings ++ fields))
+    done(requested(t.entry, List.length(first) + List.length(units) * 4, ended(first) ++ code))
   end
 
   pub fn linked(t: Toolchain, format: String, arguments: [String]) :: Shell.Done do
@@ -142,15 +145,24 @@ mod Toolchain do
     end
   end
 
-  # LLVM aborts the whole compiler when memory runs out, so check before the call.
   fn asked(entry: Int, fields: [String]) :: Native.Answer do
-    let room = 65536
+    requested(entry, List.length(fields), ended(fields))
+  end
+
+  fn ended(fields: [String]) :: [String] do
     let zero = String.from_byte(0)
+
+    List.flat_map(fields, fn field -> [field, zero] end)
+  end
+
+  # LLVM aborts the whole compiler when memory runs out, so check before the call.
+  fn requested(entry: Int, count: Int, pieces: [String]) :: Native.Answer do
+    let room = 65536
 
     if (jobs(1) == 0) do
       {:error, Msg.text(:out_of_memory, []) <> "\n"}
     else
-      Native.called(entry, String.join(["#{List.length(fields)}", "#{room}" | fields], zero) <> zero, room)
+      Native.called(entry, ended(["#{count}", "#{room}"]) ++ pieces, room)
     end
   end
 end
