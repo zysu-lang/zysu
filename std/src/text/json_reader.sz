@@ -660,22 +660,54 @@ mod JsonReader do
   pub fn nil_beside?(inout r: JsonReader(s)) :: Bool when s: ByteSource do
     let {fresh, depth} = {r.fresh, r.depth}
 
+    # `found` skips members, and a skip in the middle of this would look for "value" again.
+    r.merge = false
     r.mark = r.at
     let there = found(&r, "value")
 
     blank(&r)
     if (there == {:ok, true} and literal?(&r, "null")) do
-      r.merge = false
       r.apart = [r.depth | r.apart]
       r.mark = -1
       true
     else
+      r.merge = true
       r.at = r.mark
       r.mark = -1
       r.fresh = fresh
       r.depth = depth
       r.pending = false
       false
+    end
+  end
+
+  # As in `JsonDecoder`.
+  pub fn ready_for_map(inout r: JsonReader(s)) :: Result(:ok, DecodeError) when s: ByteSource do
+    let {fresh, depth} = {r.fresh, r.depth}
+
+    r.merge = false
+    r.mark = r.at
+    let there = found(&r, "value")
+
+    blank(&r)
+    if (there == {:ok, true} and byte(r) == 123) do
+      r.apart = [r.depth | r.apart]
+      r.mark = -1
+      {:ok, :ok}
+    else
+      let why = case there do
+        {:ok, true} -> expected(&r, "an object")
+        {:ok, false} -> data(r, "missing \"value\" of #{r.union}")
+        {:error, e} -> e
+      end
+
+      r.merge = true
+      r.at = r.mark
+      r.mark = -1
+      r.fresh = fresh
+      r.depth = depth
+      r.pending = false
+      {:error, why}
     end
   end
 
@@ -1354,13 +1386,21 @@ impl Decoder, for: JsonReader(s) when s: ByteSource do
   fn next_element(inout d), do: JsonReader.element(&d)
 
   fn begin_map(inout d) do
-    if (JsonReader.valued(&d) == 123) do
-      case JsonReader.opened(&d, false) do
-        {:error, e} -> {:error, e}
-        {:ok, _} -> {:ok, nil}
-      end
-    else
-      {:error, JsonReader.expected(&d, "an object")}
+    let ready = if (d.merge), do: JsonReader.ready_for_map(&d), else: {:ok, :ok}
+
+    case ready do
+      {:error, e} ->
+        {:error, e}
+
+      {:ok, _} ->
+        if (JsonReader.valued(&d) == 123) do
+          case JsonReader.opened(&d, false) do
+            {:error, e} -> {:error, e}
+            {:ok, _} -> {:ok, nil}
+          end
+        else
+          {:error, JsonReader.expected(&d, "an object")}
+        end
     end
   end
 
@@ -1385,7 +1425,10 @@ impl Decoder, for: JsonReader(s) when s: ByteSource do
     end
   end
 
-  fn next_field(inout d), do: JsonReader.member(&d)
+  fn next_field(inout d) do
+    d.merge = false
+    JsonReader.member(&d)
+  end
 
   fn key_length(d), do: if (d.escaped), do: d.scratch.size, else: d.key_size
 

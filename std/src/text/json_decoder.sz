@@ -591,6 +591,30 @@ mod JsonDecoder do
     :ok
   end
 
+  # Moves to "value" only for an object: a custom `impl` may try a map and then read the fields next to the tag.
+  pub fn ready_for_map(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    let {at, fresh, depth} = {d.at, d.fresh, d.depth}
+    let there = found(&d, "value")
+
+    blank(&d)
+    if (there == {:ok, true} and byte(d) == 123) do
+      d.merge = false
+      d.apart = [d.depth | d.apart]
+      {:ok, :ok}
+    else
+      let why = case there do
+        {:ok, true} -> expected(d, "an object")
+        {:ok, false} -> data(d, "missing \"value\" of #{d.union}")
+        {:error, e} -> e
+      end
+
+      d.at = at
+      d.fresh = fresh
+      d.depth = depth
+      {:error, why}
+    end
+  end
+
   # The object is already closed when the value was next to the tag.
   pub fn unboxed(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
     let absent = d.absent
@@ -831,14 +855,21 @@ impl Decoder, for: JsonDecoder do
   fn next_element(inout d), do: JsonDecoder.element(&d)
 
   fn begin_map(inout d) do
-    JsonDecoder.ready(&d)
-    if (JsonDecoder.byte(d) == 123) do
-      case JsonDecoder.opened(&d) do
-        {:error, e} -> {:error, e}
-        {:ok, _} -> {:ok, nil}
-      end
-    else
-      {:error, JsonDecoder.expected(d, "an object")}
+    let ready = if (d.merge), do: JsonDecoder.ready_for_map(&d), else: {:ok, :ok}
+
+    JsonDecoder.blank(&d)
+    case ready do
+      {:error, e} ->
+        {:error, e}
+
+      {:ok, _} when JsonDecoder.byte(d) == 123 ->
+        case JsonDecoder.opened(&d) do
+          {:error, e} -> {:error, e}
+          {:ok, _} -> {:ok, nil}
+        end
+
+      _ ->
+        {:error, JsonDecoder.expected(d, "an object")}
     end
   end
 
@@ -864,7 +895,10 @@ impl Decoder, for: JsonDecoder do
     end
   end
 
-  fn next_field(inout d), do: JsonDecoder.member(&d)
+  fn next_field(inout d) do
+    d.merge = false
+    JsonDecoder.member(&d)
+  end
 
   fn key_length(d), do: if (d.escaped), do: d.scratch.size, else: d.key_size
 
