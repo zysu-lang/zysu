@@ -6,14 +6,16 @@ from builder.project import { Attempt, GitName }
 from builder.system import { Cache, Shell, Target, Unique }
 
 mod LibraryStore do
-  pub type State = :missing | :same | {:older, String} | {:changed, String}
+  pub type State = :missing | :same | {:older, String} | {:changed, String, String}
 
   pub struct
     place: String,
     scratch: String,
     offline: Bool,
     quiet: Bool,
-    fresh: Bool
+    fresh: Bool,
+    # The hashes in the zysu.lock that is being replaced: a library that has one of them was not edited.
+    locked: [String] = []
 
   pub fn opened(offline: Bool, quiet: Bool, fresh: Bool) :: LibraryStore do
     let cache = Cache.opened("build/cache/store")
@@ -100,6 +102,7 @@ mod LibraryStore do
     if (File.write(path, text) == {:ok, :ok}), do: :ok, else: cannot_write(path)
   end
 
+  # `:older` has the hash of what is there, and `:changed` the first file that differs and that hash.
   pub fn state(store: LibraryStore, name: String, hash: String) :: State do
     let place = "lib/" <> name
     let listing = LibraryHash.listing(place)
@@ -110,14 +113,14 @@ mod LibraryStore do
 
       found == hash -> :same
 
-      has?(store, found) -> {:older, found}
+      has?(store, found) or List.member?(store.locked, found) -> {:older, found}
 
-      not has?(store, hash) -> {:changed, place}
+      not has?(store, hash) -> {:changed, place, found}
 
       true ->
         let path = LibraryHash.first_difference(listing, LibraryHash.listing(folder(store, hash)))
 
-        {:changed, "#{place}/#{path}"}
+        {:changed, "#{place}/#{path}", found}
     end
   end
 

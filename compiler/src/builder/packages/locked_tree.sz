@@ -69,10 +69,10 @@ mod LockedTree do
   end
 
   fn available(sink tree: LockedTree, entry: Lock) :: Compile.Result({String, LockedTree}) do
-    case LibraryStore.state(tree.store, entry.name, entry.hash) do
+    case LibFolder.state(tree.store, entry) do
       :same -> {:ok, {"lib/" <> entry.name, %LockedTree{tree | intact: [entry.name | tree.intact]}}}
 
-      {:changed, path} -> {:error, Msg.text(:library_changed, [path, entry.name])}
+      {:changed, path, _} -> {:error, Msg.text(:library_changed, [path, entry.name])}
 
       _ ->
         let place = LibraryStore.folder(tree.store, entry.hash)

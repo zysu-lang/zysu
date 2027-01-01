@@ -7,6 +7,16 @@ from builder.project import { Attempt, Project }
 mod LibFolder do
   pub type Changes = Compile.Result([Report.Change])
 
+  # A library equal to any version of the registry was not edited, even if neither zysu.lock nor the store has it.
+  pub fn state(store: LibraryStore, entry: Lock) :: LibraryStore.State do
+    case LibraryStore.state(store, entry.name, entry.hash) do
+      {:changed, path, hash} when entry.source == :registry ->
+        if (Registry.published?(store, entry.name, hash)), do: {:older, hash}, else: {:changed, path, hash}
+
+      found -> found
+    end
+  end
+
   pub fn filled(tree: LockedTree, old: [Lock]) :: Changes do
     Attempt.flat_map(tree.entries, fn entry -> placed(tree, entry, old) end)
   end
@@ -14,11 +24,11 @@ mod LibFolder do
   fn placed(tree: LockedTree, entry: Lock, old: [Lock]) :: Changes do
     let intact = List.member?(tree.intact, entry.name)
 
-    case if (intact), do: :same, else: LibraryStore.state(tree.store, entry.name, entry.hash) do
+    case if (intact), do: :same, else: state(tree.store, entry) do
       :same -> {:ok, []}
       :missing -> installed(tree.store, entry, nil)
       {:older, hash} -> installed(tree.store, entry, version_of(entry.name, hash, old))
-      {:changed, path} -> {:error, Msg.text(:library_changed, [path, entry.name])}
+      {:changed, path, _} -> {:error, Msg.text(:library_changed, [path, entry.name])}
     end
   end
 

@@ -177,6 +177,13 @@ mod Registry do
     end
   end
 
+  pub fn published?(store: LibraryStore, name: String, hash: String) :: Bool do
+    case entry(store, name) do
+      {:ok, entry} -> List.any?(entry.releases, fn release -> release.hash == hash end)
+      {:error, _} -> false
+    end
+  end
+
   fn absent(store: LibraryStore, name: String) :: String do
     case RegistryStamp.minutes(stamp(store)) do
       minutes when minutes < 1 -> Msg.text(:registry_unknown, [name])

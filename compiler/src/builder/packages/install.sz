@@ -89,7 +89,7 @@ mod Install do
       {
         :ok,
         %Install{
-          store: store,
+          store: %LibraryStore{store | locked: List.map(old, fn entry -> entry.hash end)},
           options: o,
           project: p.name,
           local: local,
