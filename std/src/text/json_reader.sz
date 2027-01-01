@@ -10,6 +10,8 @@ mod JsonReader do
     stop: Int
     offset: Int
     mark: Int
+    # Whether `mark` may be given up when what it keeps does not fit in the window.
+    loose: Bool = false
     key_pin: Bool
     key_at: Int
     key_size: Int
@@ -181,15 +183,23 @@ mod JsonReader do
     let wanted = if (doubled < required), do: required, else: doubled
     let size = if (wanted > r.options.window), do: r.options.window, else: wanted
 
-    if (size < required) do
-      r.full = true
-      false
-    else
-      let made = room(size)
+    cond do
+      size >= required ->
+        let made = room(size)
 
-      Memory.copy_bytes(made.bytes, r.buffer.bytes, r.stop)
-      r.buffer = made
-      true
+        Memory.copy_bytes(made.bytes, r.buffer.bytes, r.stop)
+        r.buffer = made
+        true
+
+      r.loose and r.mark >= 0 ->
+        let missing = required - r.stop
+
+        r.mark = -1
+        made_room(&r, missing)
+
+      true ->
+        r.full = true
+        false
     end
   end
 
@@ -681,33 +691,43 @@ mod JsonReader do
     end
   end
 
-  # As in `JsonDecoder`.
+  # As in `JsonDecoder`, but after more than a window of other members there is no way back.
   pub fn ready_for_map(inout r: JsonReader(s)) :: Result(:ok, DecodeError) when s: ByteSource do
     let {fresh, depth} = {r.fresh, r.depth}
 
     r.merge = false
     r.mark = r.at
+    r.loose = true
     let there = found(&r, "value")
 
     blank(&r)
-    if (there == {:ok, true} and byte(r) == 123) do
-      r.apart = [r.depth | r.apart]
-      r.mark = -1
-      {:ok, :ok}
-    else
-      let why = case there do
-        {:ok, true} -> expected(&r, "an object")
-        {:ok, false} -> data(r, "missing \"value\" of #{r.union}")
-        {:error, e} -> e
-      end
+    let map = there == {:ok, true} and byte(r) == 123
+    let why = case there do
+      _ when map -> nil
+      {:ok, true} -> expected(&r, "an object")
+      {:ok, false} -> data(r, "missing \"value\" of #{r.union}")
+      {:error, e} -> e
+    end
 
-      r.merge = true
-      r.at = r.mark
-      r.mark = -1
-      r.fresh = fresh
-      r.depth = depth
-      r.pending = false
-      {:error, why}
+    r.loose = false
+    cond do
+      why == nil ->
+        r.apart = [r.depth | r.apart]
+        r.mark = -1
+        {:ok, :ok}
+
+      r.mark < 0 ->
+        r.absent = why
+        {:error, why}
+
+      true ->
+        r.merge = true
+        r.at = r.mark
+        r.mark = -1
+        r.fresh = fresh
+        r.depth = depth
+        r.pending = false
+        {:error, why}
     end
   end
 
@@ -1146,6 +1166,7 @@ mod JsonReader do
     r.apart = []
     r.absent = nil
     r.mark = -1
+    r.loose = false
     r.key_pin = false
     let skipped = if (r.pending), do: skip(&r), else: {:ok, :ok}
 
