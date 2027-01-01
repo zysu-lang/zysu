@@ -91,8 +91,8 @@ money = "1.2"
 path = "../shop"
 ```
 
-The [registry](https://github.com/zysu-lang/registry) is still empty, so for now a library
-comes from a git repository or a folder.
+The [registry](https://github.com/zysu-lang/registry) is young and has only a few libraries:
+`zysu search TEXT` looks in it.
 
 `zysu build` downloads what is missing and writes the exact versions in
 `zysu.lock`. The other commands are `search`, `add`, `remove`, `update`,
