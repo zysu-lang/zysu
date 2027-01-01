@@ -3,8 +3,8 @@
 # zysu
 
 Zysu is an experimental, statically typed programming language with Elixir-style
-syntax. It compiles to native code through LLVM and has no garbage collector: the
-compiler frees each value at its last use.
+syntax. It compiles to native code through LLVM and has no tracing garbage collector:
+the compiler decides where each value is freed.
 
 It is a personal project, made for fun and entirely vibecoded: AI models wrote the
 code, and one person directed the work. The compiler and the standard library are
@@ -47,9 +47,10 @@ Save it as `counter.sz` and run it. It prints `total: 42`:
 - **Elixir-style syntax with static types.** Modules, pipes, atoms and pattern
   matching, with unions, generics and records checked at compile time. A `case` must
   cover every possibility, and a value that may be missing has the type `T?`.
-- **Memory management without a collector.** Every value has one owner. By default the
-  compiler decides when to copy, move and free; `var`, `copy`, `sink` and `inout` give
-  explicit control.
+- **Mutable value semantics**, after the model of [Hylo](https://www.hylo-lang.org). Every
+  value has one owner and is freed at its last use. Copies of immutable data share memory
+  through a reference count. By default the compiler decides when to copy and move; `var`,
+  `copy`, `sink` and `inout` give explicit control.
 - **Lightweight processes.** `spawn`, `send` and `receive` with typed messages, plus
   links, monitors, supervisors and `GenServer`.
 - **A broad standard library.** Files, JSON, TOML, regular expressions, dates and time
