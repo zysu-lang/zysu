@@ -1,7 +1,7 @@
 CLANG   ?= clang
 PREFIX  ?= $(HOME)/.local
 # The zysu that builds this one, and the native libraries, come from this release.
-RELEASE ?= 0.5.5
+RELEASE ?= 0.5.6
 RELEASE_URL ?= https://github.com/zysu-lang/zysu/releases/download/v$(RELEASE)
 RELEASE_TARGETS = aarch64-macos x86_64-linux-gnu aarch64-linux-gnu
 
