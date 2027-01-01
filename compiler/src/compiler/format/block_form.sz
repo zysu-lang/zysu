@@ -51,8 +51,10 @@ mod BlockForm do
       start ->
         let {head, answers} = List.split_at(pieces, start + 1 + group_size(List.drop(pieces, start + 1)))
 
-        # In a step of a `with`, the `do` would be read as the one of the `with`.
-        if (joined != nil or Pieces.outside?(head, :fn) or Pieces.outside?(head, :with)) do
+        # In a step of a `with`, the `do` would be read as the one of the `with`. The key of a map ends at its arrow.
+        let key = Pieces.index(answers, fn rest -> Pieces.starts?(rest, :fat_arrow) end) != nil
+
+        if (joined != nil or key or Pieces.outside?(head, :fn) or Pieces.outside?(head, :with)) do
           nil
         else
           opened(head, List.drop(answers, 2), indent)
