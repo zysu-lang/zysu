@@ -1,3 +1,4 @@
+from std.io import { File }
 from compiler.syntax import { Ast }
 from std.text.Json import { Value }
 from compiler.messages import { Msg }
@@ -17,6 +18,12 @@ mod State do
     waiting: [String] = [],
     due: Int = 0,
     debounce: Bool = false,
+    # Set while only notices of files ask for the check: when the first one came, in ms.
+    noticed: Int? = nil,
+    # Projects with a notice since their last check began.
+    moved: [String] = [],
+    # How many checks in a row gave the same errors. The next ones after a notice wait longer.
+    calm: Int = 0,
     # The project being checked, and whether it changed since the check began.
     running: String? = nil,
     stale: Bool = false,
@@ -156,9 +163,14 @@ mod Server do
         let uri = Map.get_or(state.targets, project, "")
         let kept = Map.get_or(state.kept, project, Kept.none())
         let pid = Mailbox.pid(box)
-        let _ = spawn fn -> checked_elsewhere(pid, project, {docs, uri}, kept) end
+        let noticed = List.member?(state.moved, project)
+        let _ = spawn fn -> checked_elsewhere(pid, project, {docs, uri, noticed}, kept) end
 
-        %State{state | running: project, stale: false, waiting: others}
+        let first = if (others == []), do: nil, else: state.noticed
+
+        let moved = List.filter(state.moved, fn other -> other != project end)
+
+        %State{state | running: project, stale: false, waiting: others, noticed: first, moved: moved}
 
       _ -> state
     end
@@ -177,9 +189,11 @@ mod Server do
     List.flat_map(Map.values(state.told), fn found -> List.map(found, fn pair -> pair_uri(pair) end) end)
   end
 
-  fn checked_elsewhere(pid: Pid(State.Event), project: String, asked: {Docs, String}, kept: Kept) :: :ok do
-    let {docs, uri} = asked
-    let {found, next} = case DeepStack.run(fn -> Workspace.check(docs, uri, kept) end) do
+  fn checked_elsewhere(pid: Pid(State.Event), project: String, asked: {Docs, String, Bool}, kept: Kept) :: :ok do
+    let {docs, uri, noticed} = asked
+    let {found, next} = case DeepStack.run(fn ->
+      if (noticed), do: Workspace.check_again(docs, uri, kept), else: Workspace.check(docs, uri, kept)
+    end) do
       {:ok, checked} -> checked
       {:error, _} -> {[], kept}
     end
@@ -201,9 +215,15 @@ mod Server do
         :ok
 
       {:wire, body} ->
-        let waiting = deferred(state)
+        let heard = Messages.read(body)
 
-        case Messages.read(body) do
+        # Notices of files may come all the time, and must not delay a check that somebody waits for.
+        let waiting = case heard do
+          {:incoming, {:didChangeWatchedFiles, _}} -> state
+          _ -> deferred(state)
+        end
+
+        case heard do
           :ignore ->
             loop(box, waiting)
 
@@ -216,10 +236,15 @@ mod Server do
         end
 
       {:checked, project, found, kept} ->
-        let idle = %State{state | running: nil, kept: Map.put(copy state.kept, project, kept)}
+        let same = Map.get(state.told, project) == found
+        let calm = if (same), do: state.calm + 1, else: 0
+        let free = %State{state | running: nil, calm: calm, kept: Map.put(copy state.kept, project, kept)}
+        let uri = Map.get_or(state.targets, project, "")
+        let idle = if (kept.news and Map.has?(state.docs, uri)), do: reported(free, uri), else: free
+        let shown = same and kept.same
 
         # If the project changed meanwhile, these errors are stale; it is already waiting again.
-        if (state.stale or state.old), do: loop(box, idle), else: loop(box, published(idle, project, found))
+        if (state.stale or state.old or shown), do: loop(box, idle), else: loop(box, published(idle, project, found))
     end
   end
 
@@ -241,7 +266,7 @@ mod Server do
   fn notification(state: State, message: Messages.Incoming) :: State? do
     case message do
       :initialized -> watching(state)
-      {:didChangeWatchedFiles, _} -> moved(state)
+      {:didChangeWatchedFiles, m} -> moved(state, List.map(m.params.changes, fn file -> file.uri end))
       :exit -> Process.exit(0)
       {:didOpen, m} -> opened(state, m.params.textDocument.uri, m.params.textDocument.text)
       {:didChange, m} -> changed(state, m.params.textDocument.uri, m.params.contentChanges)
@@ -259,24 +284,68 @@ mod Server do
     state
   end
 
-  # Any project may depend on the changed file through a path dependency.
-  fn moved(state: State) :: State do
-    let known = List.uniq(Map.keys(state.told) ++ List.map(Map.keys(state.docs), &Workspace.project_of/1))
+  # Any project may depend on any file, through a path dependency or a link. Only reading the project again can tell,
+  # and the check stops there when nothing is new.
+  fn moved(state: State, uris: [String]) :: State do
+    let projects = List.uniq(Map.keys(state.told) ++ List.map(Map.keys(state.docs), &Workspace.project_of/1))
 
-    List.fold(known, state, fn project, all ->
-      let next = retargeted(all, project, quiet_ms())
-      let uri = Map.get_or(next.targets, project, "")
+    List.fold(projects, state, fn project, all ->
+      let news = List.map(uris, fn uri -> news(state, project, uri) end)
 
-      if (Map.has?(next.docs, uri)), do: reported(next, uri), else: next
+      cond do
+        List.member?(news, :changed) -> waited(%State{all | calm: 0}, project, true)
+        List.member?(news, :unknown) or state.running == project -> waited(all, project, false)
+        true -> all
+      end
     end)
   end
 
+  # What a notice says of a file: for the last check it was the same, it was another, or nobody knows.
+  fn news(state: State, project: String, uri: String) :: :same | :changed | :unknown do
+    let path = Workspace.path_of(uri)
+    let read = Map.get_or(state.kept, project, Kept.none()).read
+    let before = if (path == nil), do: nil, else: Map.get(read, path)
+
+    cond do
+      before == nil or path == nil -> :unknown
+      Map.has?(state.docs, uri) -> :same
+      File.read(path) == {:ok, before} -> :same
+      true -> :changed
+    end
+  end
+
+  # Asks for a check after a notice. More notices delay it, but not for long, and never one that typing asked for.
+  fn waited(state: State, project: String, stale: Bool) :: State do
+    let now = now_ms()
+    let first = if (state.noticed == nil or state.waiting == []), do: now, else: state.noticed
+    let typed = state.waiting != [] and state.noticed == nil
+    let wait = patience(state.calm / Int.max(1, Map.size(state.kept)))
+    let moved = if (List.member?(state.moved, project)), do: state.moved, else: [project | state.moved]
+    let next = %State{retargeted(state, project, wait, stale) | moved: moved}
+
+    if (typed) do
+      %State{next | due: state.due, debounce: state.debounce}
+    else
+      %State{next | due: Int.min(now + wait, first + wait + 2000), debounce: false, noticed: first, calm: state.calm}
+    end
+  end
+
+  fn patience(calm: Int) :: Int do
+    case calm do
+      0 -> quiet_ms()
+      1 -> quiet_ms()
+      2 -> 700
+      3 -> 1500
+      _ -> 5000
+    end
+  end
+
   # Marks the running check as stale. With no file left to check, the errors are cleared.
-  fn retargeted(state: State, project: String, delay: Int) :: State do
+  fn retargeted(state: State, project: String, delay: Int, stale: Bool) :: State do
     let target = Workspace.aimed(state.docs, Map.get_or(state.targets, project, ""))
 
     if (target != nil) do
-      changed_in(state, project, target, delay)
+      changed_in(state, project, target, delay, stale)
     else
       published(
         %State{
@@ -290,10 +359,10 @@ mod Server do
     end
   end
 
-  fn changed_in(state: State, project: String, uri: String, delay: Int) :: State do
+  fn changed_in(state: State, project: String, uri: String, delay: Int, stale: Bool) :: State do
     let next = asked_for(state, project, uri, delay)
 
-    %State{next | stale: state.stale or state.running == project}
+    %State{next | stale: state.stale or (stale and state.running == project)}
   end
 
   fn asked_for(state: State, project: String, uri: String, delay: Int) :: State do
@@ -301,7 +370,9 @@ mod Server do
       state | targets: Map.put(copy state.targets, project, uri),
       waiting: [project | List.filter(state.waiting, fn other -> other != project end)],
       due: now_ms() + delay,
-      debounce: delay > 0
+      debounce: delay > 0,
+      noticed: nil,
+      calm: 0
     }
   end
 
@@ -556,7 +627,7 @@ mod Server do
   fn reset(state: State, uri: String, src: String, delay: Int) :: State do
     let next = %State{state | docs: Map.put(copy state.docs, uri, src)}
 
-    reported(changed_in(next, Workspace.project_of(uri), uri, delay), uri)
+    reported(changed_in(next, Workspace.project_of(uri), uri, delay, true), uri)
   end
 
   fn saved(state: State, uri: String, text: String?) :: State do
@@ -572,7 +643,7 @@ mod Server do
       _ ->
         let given = if (text == nil), do: "", else: text
 
-        changed_in(%State{state | docs: Map.put(copy state.docs, uri, given)}, project, uri, 0)
+        changed_in(%State{state | docs: Map.put(copy state.docs, uri, given)}, project, uri, 0, true)
     end
   end
 
@@ -588,7 +659,7 @@ mod Server do
 
     if (shown), do: publish(uri, [])
     # Other files now see this one as it is on disk.
-    if (state.old), do: next, else: retargeted(next, project, 0)
+    if (state.old), do: next, else: retargeted(next, project, 0, true)
   end
 
   fn publish(uri: String, found: [Diagnostic]) :: :ok do

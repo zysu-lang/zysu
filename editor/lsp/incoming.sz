@@ -130,8 +130,13 @@ pub struct InitializeMessage do
   derive Decode
 end
 
+pub struct WatchedParams do
+  changes: [TextDocumentIdentifier]
+  derive Decode
+end
+
 pub struct WatchedMessage do
-  jsonrpc: String = ""
+  params: WatchedParams
   derive Decode
 end
 

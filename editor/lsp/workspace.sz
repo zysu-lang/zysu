@@ -228,11 +228,52 @@ mod Workspace do
     case untold(uri) do
       nil ->
         case loaded(docs, uri, true) do
-          nil -> {[], kept}
-          loaded -> checked(loaded, kept)
+          nil -> {[], Kept.unread(kept)}
+          loaded -> checked_once(loaded, kept)
         end
 
-      found -> {[found], kept}
+      found -> {[found], Kept.unread(kept)}
+    end
+  end
+
+  # As `check`, after a notice of a file. Most are of files that have nothing to do with the project, so it first looks
+  # for anything new in all that could be read, which is much faster than parsing it.
+  pub fn check_again(docs: %{String => String}, uri: String, kept: Kept) :: {Faults, Kept} do
+    let files = if (untold(uri) == nil), do: around(uri), else: []
+    let hash = if (files == []), do: "", else: Around.hash(files ++ Map.pairs(docs))
+
+    if (hash != "" and hash == kept.around) do
+      {kept.faults, %Kept{kept | same: true, news: false}}
+    else
+      let {faults, next} = check(docs, uri, kept)
+
+      {faults, %Kept{next | news: true, around: if (Around.agrees?(files, next, docs)), do: hash, else: ""}}
+    end
+  end
+
+  fn around(uri: String) :: [Compile.Source] do
+    let path = path_of(uri)
+    let project = if (path == nil), do: nil, else: project_dir(parent(path))
+
+    if (path == nil), do: [], else: Around.files(path, source_roots(project, parent(path), path), std_root(project))
+  end
+
+  # The errors only depend on what was read, so reading the same again needs no check.
+  fn checked_once(loaded: Loaded, kept: Kept) :: {Faults, Kept} do
+    let inputs: Kept.Inputs = {
+      loaded.path,
+      loaded.given,
+      loaded.library,
+      [loaded.library_root | loaded.roots],
+      loaded.problems
+    }
+
+    if (kept.inputs == inputs) do
+      {kept.faults, %Kept{kept | same: true, news: false}}
+    else
+      let {faults, next} = checked(loaded, kept)
+
+      {faults, %Kept{next | inputs: inputs, faults: faults, same: false, news: false, around: "", read: texts(loaded)}}
     end
   end
 
@@ -536,7 +577,7 @@ mod Workspace do
     if (String.starts_with?(path, "/")), do: path, else: root <> "/" <> path
   end
 
-  fn project_dir(dir: String) :: String? do
+  pub fn project_dir(dir: String) :: String? do
     if (dir == "" or dir == "/") do
       nil
     else
@@ -604,7 +645,7 @@ mod Workspace do
     end
   end
 
-  fn path_of(uri: String) :: String? do
+  pub fn path_of(uri: String) :: String? do
     if (String.starts_with?(uri, "file:///")), do: String.concat(List.reverse(decoded(uri, 7, []))), else: nil
   end
 

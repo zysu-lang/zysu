@@ -356,11 +356,12 @@ mod Protocol do
   pub fn watched_files() :: String do
     let method = "workspace/didChangeWatchedFiles"
     let sources = %FileWatcher{globPattern: "**/*.sz"}
-    let project = %FileWatcher{globPattern: "**/zysu.toml"}
+    let projects = %FileWatcher{globPattern: "**/zysu.toml"}
+    let locks = %FileWatcher{globPattern: "**/zysu.lock"}
     let registration = %Registration{
       id: "zysu-files",
       method: method,
-      registerOptions: %WatchOptions{watchers: [sources, project]}
+      registerOptions: %WatchOptions{watchers: [sources, projects, locks]}
     }
 
     encoded(

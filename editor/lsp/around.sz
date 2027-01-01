@@ -1,0 +1,46 @@
+from std.io import { File }
+from builder.system import { Blake3 }
+from builder.project import { Discover }
+from compiler.pipeline import { Compile }
+
+# All that a check of a project could read, without parsing any of it.
+mod Around do
+  # The files in `roots` and in `std`, with each zysu.toml and the folders that decide which packages exist. The check
+  # starts at `path`. [] when something is unreadable.
+  pub fn files(path: String, roots: [String], std: String) :: [Compile.Source] do
+    case Discover.every_file(roots ++ [std]) do
+      {:error, _} -> []
+      {:ok, {files, folders}} -> [{path, String.join(folders, "\n")} | List.flat_map(roots, &manifest/1)] ++ files
+    end
+  end
+
+  fn manifest(root: String) :: [Compile.Source] do
+    let project = Workspace.project_dir(root)
+    let file = if (project == nil), do: "", else: project <> "/zysu.toml"
+
+    case File.read(file) do
+      {:ok, text} -> [{file, text}]
+      {:error, _} -> []
+    end
+  end
+
+  # Whether a check read the same texts. A file may change between the two readings.
+  pub fn agrees?(files: [Compile.Source], kept: Kept, docs: %{String => String}) :: Bool do
+    let on_disk = Map.from_pairs(files)
+    let open = List.map(Map.keys(docs), &Workspace.path_of/1)
+
+    kept.inputs != nil and List.all?(Map.pairs(kept.read), fn file ->
+      let {path, text} = file
+
+      List.member?(open, path) or Map.get(on_disk, path) == text
+    end)
+  end
+
+  pub fn hash(files: [Compile.Source]) :: String do
+    Blake3.hex(String.concat(List.map(files, fn file ->
+      let {path, text} = file
+
+      "#{String.byte_size(path)} #{String.byte_size(text)} #{path}#{text}"
+    end)))
+  end
+end

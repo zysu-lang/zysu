@@ -9,9 +9,25 @@ mod Kept do
     # If any library file changes, everything here is dropped.
     libraries: [Compile.Source] = [],
     # Types that the libraries accepted, by a hash of what they saw.
-    right: %{String => Bool}
+    right: %{String => Bool},
+    # All that the last check read, its errors, and whether it read the same as the one before.
+    inputs: Inputs? = nil,
+    faults: Workspace.Faults = [],
+    same: Bool = false,
+    # A hash of all the files that could be read then, or "" when nobody knows.
+    around: String = "",
+    # Whether `Workspace.check_again` found anything new around the project, even in a file that no check reads.
+    news: Bool = false,
+    # The text of each file in `inputs`.
+    read: %{String => String}
 
-  pub fn none() :: Kept, do: %Kept{right: Map.new()}
+  # The file where the check started, the sources, those of std, the folders of both, and the faults in reading.
+  pub type Inputs = {String, [Compile.Source], [Compile.Source], [String], [Compile.Problem]}
+
+  pub fn none() :: Kept, do: %Kept{right: Map.new(), read: Map.new()}
+
+  # After a check that could not read the project.
+  pub fn unread(kept: Kept) :: Kept, do: %Kept{kept | inputs: nil, same: false, news: false, around: ""}
 
   pub fn with_libraries(kept: Kept, libraries: [Compile.Source]) :: Kept do
     if (kept.libraries == libraries), do: kept, else: %Kept{none() | libraries: libraries}
