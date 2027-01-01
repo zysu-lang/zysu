@@ -1,3 +1,4 @@
+from compiler.text import { Text }
 from compiler.messages import { Msg }
 from builder.reporting import { Report }
 from compiler.pipeline import { Compile }
@@ -11,7 +12,11 @@ mod LibFolder do
   pub fn state(store: LibraryStore, entry: Lock) :: LibraryStore.State do
     case LibraryStore.state(store, entry.name, entry.hash) do
       {:changed, path, hash} when entry.source == :registry ->
-        if (Registry.published?(store, entry.name, hash)), do: {:older, hash}, else: {:changed, path, hash}
+        case Registry.published?(store, entry.name, hash) do
+          {:ok, true} -> {:older, hash}
+          {:ok, false} -> {:changed, path, hash}
+          {:error, why} -> {:unsure, path, why}
+        end
 
       found -> found
     end
@@ -19,6 +24,10 @@ mod LibFolder do
 
   pub fn filled(tree: LockedTree, old: [Lock]) :: Changes do
     Attempt.flat_map(tree.entries, fn entry -> placed(tree, entry, old) end)
+  end
+
+  pub fn refused(entry: Lock, path: String, why: String) :: String do
+    Msg.text(:library_unsure, [path, entry.name, Text.or_empty(List.first(String.split(why, "\n")))])
   end
 
   fn placed(tree: LockedTree, entry: Lock, old: [Lock]) :: Changes do
@@ -29,6 +38,7 @@ mod LibFolder do
       :missing -> installed(tree.store, entry, nil)
       {:older, hash} -> installed(tree.store, entry, version_of(entry.name, hash, old))
       {:changed, path, _} -> {:error, Msg.text(:library_changed, [path, entry.name])}
+      {:unsure, path, why} -> {:error, refused(entry, path, why)}
     end
   end
 

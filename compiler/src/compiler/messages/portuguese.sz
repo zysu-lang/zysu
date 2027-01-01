@@ -1442,6 +1442,10 @@ mod Portuguese do
         "{1} foi alterado; as bibliotecas em lib/ nao sao editadas. Para mexer em {2}, aponte path no zysu.toml " <>
           "para uma copia; para desfazer, apague lib/{2}"
 
+      :library_unsure ->
+        "{1} nao e o do zysu.lock, e so o registro sabe se e de outra versao ou se alguem editou: {3}\nnada foi " <>
+          "tocado em lib/; tente de novo quando o registro responder, ou apague lib/{2} se ninguem editou"
+
       :library_offline -> "a biblioteca {1} ({2}) precisa ser baixada, e --offline proibe"
 
       :store_damaged -> "a copia da biblioteca {1} no cache estava danificada e foi apagada; rode o comando de novo"
@@ -1558,8 +1562,8 @@ mod Portuguese do
       :publish_no_terminal -> "sem terminal para perguntar; use zysu publish --yes para confirmar"
 
       :publish_default_registry ->
-        "--yes nao responde pelo registro padrao, que e publico; para enviar sem pergunta, diga qual e: " <>
-          "ZYSU_REGISTRY={1} zysu publish --yes"
+        "sem terminal para perguntar, e --yes nao responde pelo registro padrao, que e publico; para enviar sem " <>
+          "pergunta, diga qual e: ZYSU_REGISTRY={1} zysu publish --yes"
 
       :publish_push ->
         "o git nao enviou a biblioteca: {1}\nnada foi enviado; o commit e a tag v{2} ficaram aqui, e zysu publish " <>
@@ -1594,6 +1598,8 @@ mod Portuguese do
       :registry_offline -> "ainda nao ha copia do registro {1}, e --offline proibe baixar"
 
       :registry_unread -> "o git nao conseguiu ler o registro {1}: {2}"
+
+      :registry_not_asked -> "--offline proibe perguntar ao registro {1}"
 
       :registry_old -> "aviso: usando a copia do registro de {1} minutos atras: {2}"
 

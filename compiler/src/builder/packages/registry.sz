@@ -179,10 +179,67 @@ mod Registry do
     end
   end
 
-  pub fn published?(store: LibraryStore, name: String, hash: String) :: Bool do
+  # Whether the registry has this hash, in any version. A copy without it may be out of date, so a new one is fetched
+  # before the answer is no. An error when there is no way to know.
+  pub fn published?(store: LibraryStore, name: String, hash: String) :: Compile.Result(Bool) do
     case entry(store, name) do
-      {:ok, entry} -> List.any?(entry.releases, fn release -> release.hash == hash end)
-      {:error, _} -> false
+      {:ok, entry} when has?(entry, hash) ->
+        {:ok, true}
+
+      {:error, why} when not File.exists?(commit_path(store)) ->
+        {:error, why}
+
+      _ ->
+        with {:ok, commit} <- renewed(store),
+             {:ok, texts} <- GitFiles.texts(place(store), commit, [RegistryEntry.file(name)], store.scratch) do
+          case List.map(texts, &Text.or_empty/1) do
+            [text] when text != "" ->
+              with {:ok, entry} <- RegistryEntry.parsed(name, text) do
+                {:ok, has?(entry, hash)}
+              end
+
+            _ -> {:ok, false}
+          end
+        end
+    end
+  end
+
+  fn has?(entry: RegistryEntry, hash: String) :: Bool do
+    List.any?(entry.releases, fn release -> release.hash == hash end)
+  end
+
+  # The newest commit, fetched once in each command. The rest of the command goes on with the one it began with.
+  fn renewed(store: LibraryStore) :: Compile.Result(String) do
+    let known = store.scratch <> "/registry-renewed"
+
+    case File.read(known) do
+      {:ok, commit} ->
+        {:ok, commit}
+
+      {:error, _} when store.offline ->
+        {:error, Msg.text(:registry_not_asked, [Screen.line(home())])}
+
+      {:error, _} ->
+        with {:ok, turn} <- Turn.taken(place(store) <> ".lock", :alone, store.quiet) do
+          let result = fetched(store)
+
+          case result do
+            {:ok, commit} ->
+              let _ = File.write(known, commit)
+
+              RegistryStamp.write(stamp_path(store), commit)
+
+            {:error, _} -> :ok
+          end
+          FileLock.released(turn)
+          unread(result)
+        end
+    end
+  end
+
+  fn unread(result: Compile.Result(String)) :: Compile.Result(String) do
+    with {:error, why} <- result do
+      {:error, Msg.text(:registry_unread, [Screen.line(home()), why])}
     end
   end
 

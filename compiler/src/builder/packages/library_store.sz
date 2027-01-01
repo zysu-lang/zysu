@@ -6,7 +6,7 @@ from builder.project import { Attempt, GitName }
 from builder.system import { Cache, Shell, Target, Unique }
 
 mod LibraryStore do
-  pub type State = :missing | :same | {:older, String} | {:changed, String, String}
+  pub type State = :missing | :same | {:older, String} | {:changed, String, String} | {:unsure, String, String}
 
   pub struct
     place: String,
@@ -102,7 +102,8 @@ mod LibraryStore do
     if (File.write(path, text) == {:ok, :ok}), do: :ok, else: cannot_write(path)
   end
 
-  # `:older` has the hash of what is there, and `:changed` the first file that differs and that hash.
+  # `:older` has the hash of what is there, `:changed` the first file that differs and that hash, and `:unsure` that
+  # file and why nobody knows if it was edited.
   pub fn state(store: LibraryStore, name: String, hash: String) :: State do
     let place = "lib/" <> name
     let listing = LibraryHash.listing(place)

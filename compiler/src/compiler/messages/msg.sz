@@ -105,26 +105,26 @@ mod Msg do
     | :dependency_local_in_git | :dependency_no_toml | :dependency_entry_outside | :dependency_tag_moved
     | :dependency_rev_missing | :dependency_hash | :dependency_link | :dependency_path_bad | :dependency_path_case
     | :library_turn | :lock_unsupported | :library_waiting | :git_missing | :git_failed | :lock_damaged | :lock_stale
-    | :lock_missing | :library_changed | :library_offline | :store_damaged | :output_folder | :cannot_write_file
-    | :versions_too_hard | :versions_conflict | :versions_and | :versions_project_needs | :versions_file_needs
-    | :versions_library_needs | :versions_none | :versions_only | :one_library | :many_libraries | :libraries_resolved
-    | :libraries_prepared | :libraries_installed | :libraries_audited | :project_absent | :checked_alone
-    | :registry_skipped | :publish_commit | :registry_unknown_old | :argument_one | :project_changed | :add_form
-    | :add_itself | :add_other_origin | :add_no_version | :add_password | :address_offline | :address_no_version
-    | :remove_absent | :remove_stays | :search_text | :search_nothing | :publish_step | :publish_name | :publish_field
-    | :publish_repository | :publish_origin | :publish_repository_here | :publish_dirty | :publish_taken
-    | :publish_not_higher | :publish_waiting | :publish_tag_exists | :publish_git | :publish_shown | :publish_question
-    | :publish_not_sent | :publish_no_terminal | :publish_default_registry | :publish_push | :publish_elsewhere
-    | :publish_done | :publish_registry_refused | :from_registry | :downloading | :hint | :hint_or | :hint_raise
-    | :hint_use | :versions_withdrawn | :version_newer | :registry_address | :registry_offline | :registry_unread
-    | :registry_old | :registry_unknown | :registry_entry | :registry_changed | :registry_hash | :registry_differs
-    | :library_withdrawn | :library_not_locked | :edit_failed | :dependency_outside_name | :dependency_name_taken
-    | :dependency_undeclared | :cpu_unknown | :project_name_form | :dependency_reaches_out | :target_unknown
-    | :target_runtime_missing | :target_needs_libc | :target_without_libc | :target_needs_sdk | :target_needs_lld
-    | :emit_unknown | :profile_unknown | :jobs_invalid | :project_a_number | :emit_stdout_ll | :sanitizer_unknown
-    | :sanitizer_needs_libc | :sanitizer_runtime_missing | :toolchain_unknown | :toolchain_missing
-    | :toolchain_not_loaded | :toolchain_other_version | :toolchain_target | :toolchain_startup | :toolchain_sdk
-    | :toolchain_sysroot | :toolchain_link | :toolchain_refused | :option_unknown | :option_needs_value
+    | :lock_missing | :library_changed | :library_unsure | :library_offline | :store_damaged | :output_folder
+    | :cannot_write_file | :versions_too_hard | :versions_conflict | :versions_and | :versions_project_needs
+    | :versions_file_needs | :versions_library_needs | :versions_none | :versions_only | :one_library | :many_libraries
+    | :libraries_resolved | :libraries_prepared | :libraries_installed | :libraries_audited | :project_absent
+    | :checked_alone | :registry_skipped | :publish_commit | :registry_unknown_old | :argument_one | :project_changed
+    | :add_form | :add_itself | :add_other_origin | :add_no_version | :add_password | :address_offline
+    | :address_no_version | :remove_absent | :remove_stays | :search_text | :search_nothing | :publish_step
+    | :publish_name | :publish_field | :publish_repository | :publish_origin | :publish_repository_here | :publish_dirty
+    | :publish_taken | :publish_not_higher | :publish_waiting | :publish_tag_exists | :publish_git | :publish_shown
+    | :publish_question | :publish_not_sent | :publish_no_terminal | :publish_default_registry | :publish_push
+    | :publish_elsewhere | :publish_done | :publish_registry_refused | :from_registry | :downloading | :hint | :hint_or
+    | :hint_raise | :hint_use | :versions_withdrawn | :version_newer | :registry_address | :registry_offline
+    | :registry_unread | :registry_not_asked | :registry_old | :registry_unknown | :registry_entry | :registry_changed
+    | :registry_hash | :registry_differs | :library_withdrawn | :library_not_locked | :edit_failed
+    | :dependency_outside_name | :dependency_name_taken | :dependency_undeclared | :cpu_unknown | :project_name_form
+    | :dependency_reaches_out | :target_unknown | :target_runtime_missing | :target_needs_libc | :target_without_libc
+    | :target_needs_sdk | :target_needs_lld | :emit_unknown | :profile_unknown | :jobs_invalid | :project_a_number
+    | :emit_stdout_ll | :sanitizer_unknown | :sanitizer_needs_libc | :sanitizer_runtime_missing | :toolchain_unknown
+    | :toolchain_missing | :toolchain_not_loaded | :toolchain_other_version | :toolchain_target | :toolchain_startup
+    | :toolchain_sdk | :toolchain_sysroot | :toolchain_link | :toolchain_refused | :option_unknown | :option_needs_value
     | :argument_loose | :file_not_source | :format_needed | :format_unsafe | :notice_long_function
     | :notice_many_parameters | :notice_deep_case | :notice_late_name | :notice_long_file | :notice_long_line
     | :notices_counted | :system_replaced | :optional_twice | :case_not_covered | :pattern_not_covered | :error_ignored

@@ -74,6 +74,8 @@ mod LockedTree do
 
       {:changed, path, _} -> {:error, Msg.text(:library_changed, [path, entry.name])}
 
+      {:unsure, path, why} -> {:error, LibFolder.refused(entry, path, why)}
+
       _ ->
         let place = LibraryStore.folder(tree.store, entry.hash)
 

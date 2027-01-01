@@ -1446,6 +1446,10 @@ mod English do
         "{1} was changed; the libraries in lib/ are not edited. To work on {2}, point path in zysu.toml to a copy; " <>
           "to undo the change, delete lib/{2}"
 
+      :library_unsure ->
+        "{1} is not the one of zysu.lock, and only the registry can say if it is from another version or an edit: " <>
+          "{3}\nnothing in lib/ was touched; try again when the registry answers, or delete lib/{2} if nobody edited it"
+
       :library_offline -> "library {1} ({2}) has to be downloaded, and --offline forbids it"
 
       :store_damaged -> "the copy of library {1} in the store was damaged and was removed; run the command again"
@@ -1565,8 +1569,8 @@ mod English do
       :publish_no_terminal -> "there is no terminal to ask; use zysu publish --yes to confirm"
 
       :publish_default_registry ->
-        "--yes does not answer for the default registry, which is public; to send without a question, say " <>
-          "which one: ZYSU_REGISTRY={1} zysu publish --yes"
+        "there is no terminal to ask, and --yes does not answer for the default registry, which is public; to send " <>
+          "without a question, say which one: ZYSU_REGISTRY={1} zysu publish --yes"
 
       :publish_push ->
         "git did not send the library: {1}\nnothing was sent; the commit and the tag v{2} stay here, and zysu " <>
@@ -1602,6 +1606,8 @@ mod English do
       :registry_offline -> "there is no copy of the registry {1} yet, and --offline forbids downloading it"
 
       :registry_unread -> "git could not read the registry {1}: {2}"
+
+      :registry_not_asked -> "--offline forbids asking the registry {1}"
 
       :registry_old -> "warning: using the copy of the registry from {1} minutes ago: {2}"
 

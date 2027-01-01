@@ -671,6 +671,7 @@ mod Kinds do
       :lock_stale -> :none
       :lock_missing -> :none
       :library_changed -> :none
+      :library_unsure -> :none
       :library_offline -> :none
       :store_damaged -> :none
       :output_folder -> :none
@@ -739,6 +740,7 @@ mod Kinds do
       :registry_address -> :none
       :registry_offline -> :none
       :registry_unread -> :none
+      :registry_not_asked -> :none
       :registry_old -> :none
       :registry_unknown -> :none
       :registry_entry -> :none
