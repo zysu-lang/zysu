@@ -8,7 +8,7 @@ mod Version do
     suffix: String = ""
 
   # Keep equal to the version in zysu.toml.
-  pub fn of_zysu() :: String, do: "0.5.5"
+  pub fn of_zysu() :: String, do: "0.5.6"
 
   pub fn full(text: String) :: Version? do
     let {numbers, suffix} = halves(text)
