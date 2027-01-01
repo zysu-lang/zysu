@@ -11,5 +11,5 @@ languages = ["Zysu"]
 
 [grammars.zysu]
 repository = "https://github.com/zysu-lang/zysu"
-rev = "a770d8f7159bf86b4f44effbcfb218f0c640e93b"
+rev = "4c7ef264a39ce02d577ad0ba78ca02cf029820b6"
 path = "editor/tree-sitter"
