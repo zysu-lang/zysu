@@ -1,0 +1,16 @@
+from compiler.syntax import { Ast, Children }
+
+mod DeepCases do
+  fn most() :: Int, do: 2
+
+  pub fn of(e: Ast.Expr) :: [Int], do: below(e, 0)
+
+  fn below(e: Ast.Expr, around: Int) :: [Int] do
+    case e do
+      {:case, at, _, _} ->
+        if (around == most()), do: [at], else: List.flat_map(Children.of(e), fn child -> below(child, around + 1) end)
+
+      _ -> List.flat_map(Children.of(e), fn child -> below(child, around) end)
+    end
+  end
+end

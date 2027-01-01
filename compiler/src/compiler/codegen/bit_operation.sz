@@ -1,0 +1,28 @@
+from compiler.syntax import { Ast }
+from compiler.llvm import { Code, Flow, Value }
+
+mod BitOperation do
+  pub fn value(inout code: Code, op: Ast.Op, a: Value, b: Value) :: Value do
+    case op do
+      :band -> Arithmetic.plain(&code, "and", a, b)
+      :bor -> Arithmetic.plain(&code, "or", a, b)
+      :bxor -> Arithmetic.plain(&code, "xor", a, b)
+      :wadd -> Arithmetic.plain(&code, "add", a, b)
+      :wsub -> Arithmetic.plain(&code, "sub", a, b)
+      _ -> Arithmetic.plain(&code, "mul", a, b)
+    end
+  end
+
+  pub fn shifted(context: Context, inout code: Code, instruction: String, value: Value, count: Value) :: Value do
+    let bits = NumberConversion.bits(value.kind)
+    let inside = Code.set(&code, "icmp ult #{Value.show(count)}, #{bits}")
+    let outside = Code.set(&code, "xor i1 #{inside}, true")
+
+    Flow.fail_if(&code, outside, Context.failure(context, "out_of_bounds"))
+    if (value.kind == count.kind) do
+      Arithmetic.plain(&code, instruction, value, count)
+    else
+      Arithmetic.plain(&code, instruction, value, NumberConversion.cast(&code, "trunc", count, value.kind))
+    end
+  end
+end

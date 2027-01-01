@@ -1,0 +1,87 @@
+from compiler.types import { Type }
+
+# The local names in scope. Recent ones are in a short list and older ones in tables, so that functions with thousands
+# of names stay fast. Tables of the same size are merged, so there are few.
+mod Locals do
+  pub type T = {[Local], Int, [Table]}
+
+  pub type Local = {String, Int, Type.T}
+
+  pub type Table = {Int, %{String => Local}}
+
+  fn most() :: Int, do: 32
+
+  pub fn added(locals: T, one: Local) :: T do
+    let {last, count, tables} = locals
+
+    if (count < most()) do
+      {[one | last], count + 1, tables}
+    else
+      let table = Map.from_pairs(List.map(List.reverse(last), fn local ->
+        let {name, _, _} = local
+
+        {name, local}
+      end))
+
+      {[one], 1, joined({count, table}, tables)}
+    end
+  end
+
+  fn joined(newest: Table, tables: [Table]) :: [Table] do
+    let {size, names} = newest
+
+    case tables do
+      [{before, older} | rest] when before <= size -> joined({size + before, Map.merge(older, names)}, rest)
+      _ -> [newest | tables]
+    end
+  end
+
+  pub fn find(locals: T, name: String) :: Local? do
+    let {last, _, tables} = locals
+
+    case listed(last, name) do
+      nil -> tabled(tables, name)
+      found -> found
+    end
+  end
+
+  fn listed(locals: [Local], name: String) :: Local? do
+    case locals do
+      [] -> nil
+      [{found, id, t} | rest] -> if (found == name), do: {found, id, t}, else: listed(rest, name)
+    end
+  end
+
+  fn tabled(tables: [Table], name: String) :: Local? do
+    case tables do
+      [] ->
+        nil
+
+      [{_, names} | rest] ->
+        case Map.get(names, name) do
+          nil -> tabled(rest, name)
+          found -> found
+        end
+    end
+  end
+
+  pub fn mapped(locals: T, change: (Local) -> Local) :: T do
+    let {last, count, tables} = locals
+
+    {List.map(last, change), count, List.map(tables, fn table ->
+      let {size, names} = table
+
+      {size, Map.map_values(names, change)}
+    end)}
+  end
+
+  pub fn all(locals: T) :: [Local] do
+    let {last, _, tables} = locals
+
+    last ++ List.flat_map(tables, fn table ->
+      let {_, names} = table
+
+      Map.values(names)
+    end)
+  end
+end

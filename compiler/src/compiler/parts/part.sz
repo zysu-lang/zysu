@@ -1,0 +1,6 @@
+mod Part do
+  pub struct
+    key: String,
+    text: String,
+    native: Bool
+end

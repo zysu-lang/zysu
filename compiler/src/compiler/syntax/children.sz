@@ -1,0 +1,114 @@
+mod Children do
+  pub fn of(e: Ast.Expr) :: [Ast.Expr], do: values(e) ++ List.flatten(bodies(e))
+
+  pub fn bodies(e: Ast.Expr) :: [[Ast.Expr]] do
+    case e do
+      {:block, _, items} -> [items]
+      {:case, _, _, clauses} -> List.map(clauses, &body/1)
+      {:cond, _, tests} -> List.map(tests, &answer/1)
+      {:with, _, _, _, otherwise} -> List.map(or_none(otherwise), &body/1)
+      {:receive, _, clauses, nil} -> List.map(clauses, &body/1)
+      {:receive, _, clauses, {:timeout, _, late}} -> List.map(clauses, &body/1) ++ [late]
+      _ -> []
+    end
+  end
+
+  fn values(e: Ast.Expr) :: [Ast.Expr] do
+    case e do
+      {:string, _, parts} -> parts
+      {:tuple, _, items} -> items
+      {:list, _, items, rest} -> items ++ present(rest)
+      {:record, _, _, base, fields} -> present(base) ++ List.map(fields, &field/1)
+      {:map, _, pairs} -> Ast.in_pairs(pairs)
+      {:unary, _, _, value} -> [value]
+      {:binary, _, _, left, right} -> [left, right]
+      {:call, _, target, args} -> [target | args]
+      {:remote, _, _, _, args} -> args
+      {:field, _, value, _} -> [value]
+      {:copy, _, value} -> [value]
+      {:index, _, value, position} -> [value, position]
+      {:assign, _, target, value} -> [target, value]
+      {:typed, _, value, _} -> [value]
+      {:piped, _, value} -> [value]
+      _ -> of_control(e)
+    end
+  end
+
+  fn of_control(e: Ast.Expr) :: [Ast.Expr] do
+    case e do
+      {:lambda, _, _, body} -> [body]
+
+      {:case, _, subject, clauses} -> [subject | List.flat_map(clauses, &guard/1)]
+
+      {:if, _, test, yes, no} -> [test, yes | present(no)]
+
+      {:cond, _, tests} -> List.map(tests, &condition/1)
+
+      {:with, _, steps, body, otherwise} ->
+        List.map(steps, &step/1) ++ [body | List.flat_map(or_none(otherwise), &guard/1)]
+
+      {:receive, _, clauses, nil} -> List.flat_map(clauses, &guard/1)
+
+      {:receive, _, clauses, {:timeout, wait, _}} -> List.flat_map(clauses, &guard/1) ++ [wait]
+
+      {:bind, _, _, _, value} -> [value]
+
+      {:while, _, test, body} -> [test, body]
+
+      {:for, _, _, source, body} -> [source, body]
+
+      _ -> []
+    end
+  end
+
+  fn body(clause: Ast.Clause) :: [Ast.Expr] do
+    let {:clause, _, _, _, items} = clause
+
+    items
+  end
+
+  fn guard(clause: Ast.Clause) :: [Ast.Expr] do
+    let {:clause, _, _, found, _} = clause
+
+    present(found)
+  end
+
+  fn answer(test: Ast.Test) :: [Ast.Expr] do
+    let {:test, _, items} = test
+
+    items
+  end
+
+  fn condition(test: Ast.Test) :: Ast.Expr do
+    let {:test, found, _} = test
+
+    found
+  end
+
+  fn step(step: Ast.Step) :: Ast.Expr do
+    case step do
+      {:match, _, _, value} -> value
+      {:let, _, value} -> value
+    end
+  end
+
+  fn field(field: Ast.Field) :: Ast.Expr do
+    let {_, value} = field
+
+    value
+  end
+
+  fn or_none(clauses: [Ast.Clause]?) :: [Ast.Clause] do
+    case clauses do
+      nil -> []
+      found -> found
+    end
+  end
+
+  fn present(e: Ast.Expr?) :: [Ast.Expr] do
+    case e do
+      nil -> []
+      found -> [found]
+    end
+  end
+end

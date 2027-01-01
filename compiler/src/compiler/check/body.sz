@@ -1,0 +1,12 @@
+from compiler.program import { Fun }
+
+mod Body do
+  pub struct
+    fun: Fun,
+    params: [Int],
+    code: Typed.E,
+    notes: [{Int, String}] = [],
+    calls: [{Int, String}] = [],
+    reads: [String] = [],
+    places: [{Int, Int}] = []
+end

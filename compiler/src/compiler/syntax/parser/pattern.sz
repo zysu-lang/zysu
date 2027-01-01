@@ -1,0 +1,112 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod Pattern do
+  pub fn of(e: Ast.Expr) :: Parsed.Checked(Ast.Pat) do
+    case e do
+      {:name, at, name} -> {:ok, {:p_name, at, name}}
+
+      {:int, at, negative, digits} -> {:ok, {:p_int, at, negative, digits}}
+
+      {:atom, at, name} -> {:ok, {:p_atom, at, name}}
+
+      {:bool, at, value} -> {:ok, {:p_bool, at, value}}
+
+      {:nothing, at} -> {:ok, {:p_nothing, at}}
+
+      {:string, at, []} -> {:ok, {:p_text, at, ""}}
+
+      {:string, at, [{:text, _, text}]} -> {:ok, {:p_text, at, text}}
+
+      {:string, _, parts} -> {:error, value_at(parts), Msg.of(:pattern_string_interpolation, [])}
+
+      {:binary, _, :scat, _, _} -> TextPattern.of(e)
+
+      {:tuple, at, items} -> tuple(at, items)
+
+      {:list, at, items, rest} -> list(at, items, rest)
+
+      {:record, at, name, base, fields} -> record(at, name, base, fields)
+
+      {:call, at, {:name, _, "exception line"}, [reason, detail]} ->
+        tuple(at, [{:atom, at, "exception line"}, reason, detail])
+
+      _ -> {:error, Ast.at(e), Msg.of(refusal(e), [])}
+    end
+  end
+
+  fn refusal(e: Ast.Expr) :: Msg.Key do
+    case e do
+      {:call, _, _, _} -> :call_in_pattern
+      {:remote, _, _, _, _} -> :call_in_pattern
+      {:binary, _, _, _, _} -> :operator_in_pattern
+      {:unary, _, _, _} -> :operator_in_pattern
+      {:float, _, _} -> :float_in_pattern
+      {:map, _, _} -> :map_in_pattern
+      _ -> :not_a_pattern
+    end
+  end
+
+  fn value_at(parts: [Ast.Expr]) :: Int do
+    case parts do
+      [{:text, _, _} | rest] -> value_at(rest)
+      [value | _] -> Ast.at(value)
+      [] -> 0
+    end
+  end
+
+  fn tuple(at: Int, items: [Ast.Expr]) :: Parsed.Checked(Ast.Pat) do
+    with {:ok, patterns} <- all(items, &of/1, []) do
+      {:ok, {:p_tuple, at, patterns}}
+    end
+  end
+
+  fn list(at: Int, items: [Ast.Expr], rest: Ast.Expr?) :: Parsed.Checked(Ast.Pat) do
+    with {:ok, tail} <- list_tail(rest), {:ok, patterns} <- all(items, &of/1, []) do
+      {:ok, {:p_list, at, patterns, tail}}
+    end
+  end
+
+  fn list_tail(rest: Ast.Expr?) :: Parsed.Checked(Ast.Pat?) do
+    case rest do
+      nil -> {:ok, nil}
+
+      found ->
+        with {:ok, tail} <- of(found) do
+          {:ok, tail}
+        end
+    end
+  end
+
+  fn record(at: Int, name: String, base: Ast.Expr?, fields: [Ast.Field]) :: Parsed.Checked(Ast.Pat) do
+    case base do
+      nil ->
+        with {:ok, patterns} <- all(fields, &field/1, []) do
+          {:ok, {:p_record, at, name, patterns}}
+        end
+
+      updated ->
+        {:error, Ast.at(updated), Msg.of(:record_pattern_bar, [])}
+    end
+  end
+
+  fn field(written: Ast.Field) :: Parsed.Checked(Ast.PatField) do
+    let {name, value} = written
+
+    with {:ok, pattern} <- of(value) do
+      {:ok, {name, pattern}}
+    end
+  end
+
+  fn all(items: [a], read: (a) -> Parsed.Checked(b), found: [b]) :: Parsed.Checked([b]) do
+    case items do
+      [] ->
+        {:ok, List.reverse(found)}
+
+      [first | rest] ->
+        with {:ok, one} <- read(first) do
+          all(rest, read, [one | found])
+        end
+    end
+  end
+end

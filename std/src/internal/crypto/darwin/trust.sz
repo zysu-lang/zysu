@@ -1,0 +1,128 @@
+from std.internal.os import { OsMemory }
+
+mod Trust do
+  extern "C", library: "security" do
+    fn data_create(allocator: Pointer(UInt8), bytes: Pointer(UInt8), size: Int) :: Pointer(UInt8) as "CFDataCreate"
+    fn certificate_create(
+      allocator: Pointer(UInt8),
+      data: Pointer(UInt8)
+    ) :: Pointer(UInt8) as "SecCertificateCreateWithData"
+    fn array_create(
+      allocator: Pointer(UInt8),
+      values: Pointer(Int),
+      count: Int,
+      callbacks: Pointer(UInt8)
+    ) :: Pointer(UInt8) as "CFArrayCreate"
+    fn string_create(
+      allocator: Pointer(UInt8),
+      bytes: Pointer(UInt8),
+      size: Int,
+      encoding: UInt32,
+      external: UInt8
+    ) :: Pointer(UInt8) as "CFStringCreateWithBytes"
+    fn policy_ssl(server: UInt8, host: Pointer(UInt8)) :: Pointer(UInt8) as "SecPolicyCreateSSL"
+    fn trust_create(
+      certificates: Pointer(UInt8),
+      policies: Pointer(UInt8),
+      out: Pointer(Int)
+    ) :: Int32 as "SecTrustCreateWithCertificates"
+    fn trust_evaluate(trust: Pointer(UInt8), error: Pointer(Int)) :: Bool as "SecTrustEvaluateWithError"
+    fn error_code(error: Pointer(UInt8)) :: Int as "CFErrorGetCode"
+    fn release(object: Pointer(UInt8)) :: :ok as "CFRelease"
+  end
+
+  pub fn platform?() :: Bool, do: true
+
+  pub fn roots_paths() :: [String], do: []
+
+  pub fn evaluate(chain: [Binary], host: String) :: Int do
+    let count = length(chain, 0)
+
+    if (count == 0) do
+      -67843
+    else
+      let block = OsMemory.allocate(count * 8 + 16)
+      let slots: Pointer(Int) = block
+      let made = filled(slots, chain, 0)
+      let certificates = array_create(nil, slots, made, nil)
+      let name = string_create(nil, host.bytes, host.size, UInt32.wrap(134217984), UInt8.wrap(0))
+      let policy = policy_ssl(UInt8.wrap(1), name)
+      let out: Pointer(Int) = block + count * 8
+
+      out[0] = 0
+      out[1] = 0
+      let created = trust_create(certificates, policy, out)
+      let code = if (created != 0 or made != count), do: -67843, else: evaluated(out)
+
+      if (out[0] != 0), do: release(at(out[0])), else: :ok
+      release(policy)
+      release(name)
+      release(certificates)
+      released(slots, made)
+      OsMemory.release(block)
+      code
+    end
+  end
+
+  fn evaluated(out: Pointer(Int)) :: Int do
+    let trusted = trust_evaluate(at(out[0]), out + 1)
+
+    if (trusted) do
+      0
+    else
+      let failure = out[1]
+
+      if (failure == 0) do
+        -67843
+      else
+        let code = error_code(at(failure))
+
+        release(at(failure))
+        code
+      end
+    end
+  end
+
+  fn filled(slots: Pointer(Int), chain: [Binary], made: Int) :: Int do
+    case chain do
+      [] ->
+        made
+
+      [der | rest] ->
+        let data = data_create(nil, der.bytes, der.size)
+        let certificate = certificate_create(nil, data)
+
+        release(data)
+        let place: Int = certificate
+
+        if (place == 0) do
+          made
+        else
+          slots[made] = place
+          filled(slots, rest, made + 1)
+        end
+    end
+  end
+
+  fn released(slots: Pointer(Int), count: Int) :: :ok do
+    if (count <= 0) do
+      :ok
+    else
+      release(at(slots[count - 1]))
+      released(slots, count - 1)
+    end
+  end
+
+  fn length(chain: [Binary], n: Int) :: Int do
+    case chain do
+      [] -> n
+      [_ | rest] -> length(rest, n + 1)
+    end
+  end
+
+  fn at(raw: Int) :: Pointer(UInt8) do
+    let place: Pointer(UInt8) = address_pointer(raw)
+
+    place
+  end
+end

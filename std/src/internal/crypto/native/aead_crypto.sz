@@ -1,0 +1,18 @@
+from std.internal.runtime import { Runtime }
+
+# There is no BoringSSL without a C library. No key can be made, so nothing else here is called.
+mod AeadCrypto do
+  pub fn available?() :: Bool, do: false
+
+  pub fn key(_algorithm: Int, _octets: Binary?, _size: Int, _nonce_size: Int, _tag_size: Int) :: Int do
+    Runtime.no_match()
+  end
+
+  pub fn key_released(_key: Int) :: :ok, do: :ok
+
+  pub fn octets_of(_key: Int, _size: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn sealed(_key: Int, _nonce: Binary, _data: Binary, _context: Binary?) :: Binary, do: Runtime.no_match()
+
+  pub fn opened(_key: Int, _nonce: Binary, _sealed: Binary, _context: Binary?) :: Binary?, do: nil
+end

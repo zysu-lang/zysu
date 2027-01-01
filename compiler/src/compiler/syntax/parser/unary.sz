@@ -1,0 +1,86 @@
+from compiler.syntax import { Ast, Token }
+
+mod Unary do
+  pub fn parse(tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:sym, at, :minus}, {:int, _, digits} | rest] when not taken?(rest) -> {:ok, {:int, at, true, digits}, rest}
+
+      [{:sym, at, :minus} | rest] -> negative(at, rest)
+
+      [{:sym, at, :bnot} | rest] -> marked(at, :bnot, rest)
+
+      [{:kw, at, :not} | rest] -> marked(at, :not, rest)
+
+      [{:name, at, "copy"}, next | _] when opens_operand?(next, at + 4) -> copied(at, Tokens.drop(tokens))
+
+      _ ->
+        with {:ok, e, rest} <- Primary.parse(tokens) do
+          Postfix.parse(e, rest)
+        end
+    end
+  end
+
+  # Operators that bind tighter than the minus, as in `-2 ** 2`.
+  fn taken?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:sym, _, symbol} | _] -> symbol == :power or symbol == :dot or symbol == :lparen or symbol == :lbracket
+      _ -> false
+    end
+  end
+
+  fn negative(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, operand, rest} <- parse(tokens), {:ok, raised, rest} <- Expression.raised(operand, rest) do
+      case raised do
+        {:int, _, false, digits} -> {:ok, {:int, at, true, digits}, rest}
+        _ -> {:ok, {:unary, at, :neg, raised}, rest}
+      end
+    end
+  end
+
+  fn marked(at: Int, op: Ast.Op, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, operand, rest} <- parse(tokens) do
+      {:ok, {:unary, at, op, operand}, rest}
+    end
+  end
+
+  fn copied(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, operand, rest} <- parse(tokens) do
+      {:ok, {:copy, at, operand}, rest}
+    end
+  end
+
+  # `glued` is where the name before ends: a parenthesis or bracket right there belongs to that name.
+  pub fn opens_operand?(t: Token.T, glued: Int) :: Bool do
+    case t do
+      {:name, _, _} -> true
+      {:module, _, _} -> true
+      {:int, _, _} -> true
+      {:float, _, _} -> true
+      {:atom, _, _} -> true
+      {:str_start, _} -> true
+      {:sym, at, :lparen} -> at != glued
+      {:sym, at, :lbracket} -> at != glued
+      {:sym, _, s} -> s == :lbrace or s == :percent or s == :amp or s == :bnot
+      {:kw, _, word} -> opens_operand?(word)
+      _ -> false
+    end
+  end
+
+  fn opens_operand?(word: Token.Keyword) :: Bool do
+    case word do
+      :not -> true
+      :kw_true -> true
+      :kw_false -> true
+      :kw_nil -> true
+      :fn -> true
+      :case -> true
+      :if -> true
+      :cond -> true
+      :while -> true
+      :for -> true
+      :with -> true
+      :receive -> true
+      _ -> false
+    end
+  end
+end

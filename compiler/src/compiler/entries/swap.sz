@@ -1,0 +1,83 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program.collect import { Problem }
+from compiler.program import { Mod, Named, Program, Types }
+from compiler.check import { AnnotationUse, AnnotationWord, FunctionAnswer }
+
+# `{Database.pool, Memory.pool}` in a test. Both must have the same lifetime and type.
+mod Swap do
+  pub struct
+    old: String,
+    old_at: Int,
+    new: String,
+    new_at: Int
+
+  pub fn all(use: AnnotationUse) :: [Swap] do
+    let written = case AnnotationWord.swaps(use.annotation) do
+      nil -> nil
+      option -> Named.find(use.fields, option)
+    end
+
+    case written do
+      {:list, _, items, _} -> List.flat_map(items, fn item -> pair(use.annotation.scope, item) end)
+      _ -> []
+    end
+  end
+
+  fn pair(library: String, item: Ast.Expr) :: [Swap] do
+    case item do
+      {:tuple, _, [first, second]} ->
+        case ParameterSource.named_function(first, library) ++ ParameterSource.named_function(second, library) do
+          [{old, old_at}, {new, new_at}] -> [%Swap{old: old, old_at: old_at, new: new, new_at: new_at}]
+          _ -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  pub fn problems(swaps: [Swap], m: Mod, graph: ProviderGraph, asked: [String]) :: [Problem] do
+    let faults = List.flat_map(swaps, fn one -> fault(graph, one, asked) end)
+
+    if (faults == []) do
+      if (swaps == []), do: [], else: ProviderGraph.cycles(ProviderGraph.swapped(graph, swaps))
+    else
+      Problem.all(m.file, faults)
+    end
+  end
+
+  fn fault(graph: ProviderGraph, one: Swap, asked: [String]) :: [Msg.Fault] do
+    case ProviderGraph.named(graph, [one.old, one.new]) do
+      [old, new] when one.old != one.new ->
+        cond do
+          not List.member?(asked, one.old) -> Msg.faults(one.old_at, Msg.of(:swap_not_asked, [Provider.shown(old)]))
+
+          old.lasts != new.lasts ->
+            let shown = [Provider.shown(new), new.word, Provider.shown(old), old.word]
+
+            Msg.faults(one.new_at, Msg.of(:swap_life, shown))
+
+          given(graph.program, old) != given(graph.program, new) ->
+            let shown = [Provider.shown(new), type_of(new), Provider.shown(old), type_of(old)]
+
+            Msg.faults(one.new_at, Msg.of(:swap_type, shown))
+
+          true -> []
+        end
+
+      [only] when one.old != one.new ->
+        let {name, at} = if (only.key == one.old), do: {one.new, one.new_at}, else: {one.old, one.old_at}
+
+        Msg.faults(at, Msg.of(:asked_without_keeps, [Provider.function(name), "@" <> ProviderGraph.keeper(only)]))
+
+      [] -> Msg.faults(one.old_at, Msg.of(:asked_without_keeps, [Provider.function(one.old), "keeps:"]))
+
+      _ -> Msg.faults(one.new_at, Msg.of(:swap_same, [Provider.function(one.new)]))
+    end
+  end
+
+  fn given(p: Program, one: Provider) :: Type.T, do: Types.canonical(p, FunctionAnswer.value(one.answer))
+
+  fn type_of(one: Provider) :: String, do: Type.show(FunctionAnswer.value(one.answer))
+end

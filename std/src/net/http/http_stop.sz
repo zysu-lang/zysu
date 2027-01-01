@@ -1,0 +1,218 @@
+from std.os import { Processes }
+from std.os.Clock import { monotonic_ms }
+
+# Graceful shutdown: running requests get some time, and the rest is cut. Servers can share one.
+mod HttpStop do
+  pub type Message =
+    | {:enter, Reply(Int)}
+    | {:left, Int}
+    | {:lost, Int}
+    | {:closing, () -> :ok}
+    | {:stop, Int, Reply(Int)}
+    | {:last, Bool, Reply(Int)}
+    | {:time, Reply(Int)}
+
+  # `goodbye` and `cut` are idle processes whose end is the signal. Connections monitor them, so nobody lists
+  # connections.
+  pub struct
+    keeper: Pid(Message),
+    goodbye: Pid(Bool),
+    cut: Pid(Bool)
+
+  # `ends_at` is 0 until the end is asked for. `parting`: the time is over.
+  struct Kept do
+    stop: HttpStop
+    open: Int = 0
+    lost: Int = 0
+    ends_at: Int = 0
+    parting: Bool = false
+    closers: [() -> :ok] = []
+    asked: [Reply(Int)] = []
+    last: [{Bool, Reply(Int)}] = []
+  end
+
+  # Lives until it is used, or until its caller ends.
+  pub fn new() :: HttpStop do
+    let goodbye: Pid(Bool) = spawn fn -> idle() end
+    let cut: Pid(Bool) = spawn fn -> idle() end
+    let keeper: Pid(Message) = spawn fn -> started(goodbye, cut) end
+    let owner = self()
+
+    Processes.tie(keeper, owner)
+    Processes.tie(goodbye, keeper)
+    Processes.tie(cut, keeper)
+    %HttpStop{keeper: keeper, goodbye: goodbye, cut: cut}
+  end
+
+  fn idle() :: :ok receives Bool do
+    receive do
+      _ -> idle()
+    end
+  end
+
+  # Ends the servers and returns when their last connection closes, with the number of requests cut after `within_ms`.
+  # `Http.serve` returns at the same time: if `main` then ends, the program may end before the caller of `now`
+  # continues.
+  pub fn now(stop: HttpStop, within_ms: Int = 10000) :: Int, do: answer(stop, fn r -> {:stop, within_ms, r} end)
+
+  fn answer(stop: HttpStop, ask: (Reply(Int)) -> Message) :: Int do
+    case try_call(stop.keeper, ask, timeout: -1) do
+      {:ok, count} -> count
+      {:error, _} -> 0
+    end
+  end
+
+  pub fn asked?(stop: HttpStop?) :: Bool do
+    case stop do
+      nil -> false
+      one -> Processes.exit_reason(one.goodbye) != nil
+    end
+  end
+
+  pub fn closing(stop: HttpStop, close: () -> :ok) :: :ok do
+    if (Processes.exit_reason(stop.keeper) != nil) do
+      close()
+    else
+      send stop.keeper, {:closing, close}
+      :ok
+    end
+  end
+
+  # Time until everything is cut; 0 if the end was not asked for.
+  pub fn left_ms(stop: HttpStop) :: Int, do: answer(stop, fn r -> {:time, r} end)
+
+  # Whether a new connection may be served. Then call `left` when it closes, with the number of requests cut.
+  pub fn entered?(stop: HttpStop) :: Bool do
+    answer(stop, fn r -> {:enter, r} end) == 1
+  end
+
+  pub fn left(stop: HttpStop, cut: Int) :: :ok do
+    send stop.keeper, {:left, cut}
+    :ok
+  end
+
+  # Runs `tell` at goodbye, if the caller still lives. Nothing is kept per request.
+  pub fn told(stop: HttpStop, tell: () -> :ok) :: :ok, do: Processes.on_exit(stop.goodbye, tell)
+
+  pub fn heard(stop: HttpStop, me: Pid(m), goodbye: m) :: :ok do
+    Processes.monitor(stop.goodbye, me, fn _, _ -> goodbye end)
+  end
+
+  pub fn unwatched(stop: HttpStop) :: :ok, do: Processes.demonitor(stop.goodbye)
+
+  pub fn cutting(stop: HttpStop, tell: () -> :ok) :: :ok, do: Processes.on_exit(stop.cut, tell)
+
+  pub fn cut?(stop: HttpStop?) :: Bool do
+    case stop do
+      nil -> false
+      one -> Processes.exit_reason(one.cut) != nil
+    end
+  end
+
+  pub fn lost(stop: HttpStop, cut: Int) :: :ok do
+    send stop.keeper, {:lost, cut}
+    :ok
+  end
+
+  pub fn last_closed(stop: HttpStop, after_goodbye: Bool) :: :ok do
+    let _ = answer(stop, fn r -> {:last, after_goodbye, r} end)
+
+    :ok
+  end
+
+  fn started(goodbye: Pid(Bool), cut: Pid(Bool)) :: :ok receives Message do
+    keeping(%Kept{stop: %HttpStop{keeper: self(), goodbye: goodbye, cut: cut}})
+  end
+
+  fn keeping(sink k: Kept) :: :ok receives Message do
+    if (k.ends_at != 0 and k.open <= 0), do: done(k), else: waiting(k)
+  end
+
+  fn waiting(sink k: Kept) :: :ok receives Message do
+    let wait = if (k.ends_at == 0), do: 3600000, else: Int.max(0, k.ends_at - monotonic_ms())
+
+    receive do
+      {:enter, r} ->
+        let may = k.ends_at == 0
+
+        reply r, if (may), do: 1, else: 0
+        keeping(%Kept{k | open: k.open + (if (may), do: 1, else: 0)})
+
+      {:left, cut} ->
+        keeping(emptied(%Kept{k | open: k.open - 1, lost: k.lost + cut}))
+
+      {:lost, cut} ->
+        keeping(%Kept{k | lost: k.lost + cut})
+
+      {:closing, close} ->
+        if (k.ends_at != 0), do: close()
+        keeping(%Kept{k | closers: [close | k.closers]})
+
+      {:stop, ms, r} ->
+        keeping(stopping(%Kept{k | asked: [r | k.asked]}, ms))
+
+      {:last, after_goodbye, r} ->
+        keeping(emptied(%Kept{k | last: [{after_goodbye, r} | k.last]}))
+
+      {:time, r} ->
+        reply r, if (k.ends_at == 0 or k.parting), do: 0, else: Int.max(0, k.ends_at - monotonic_ms())
+        keeping(k)
+    after
+      wait -> late(k)
+    end
+  end
+
+  fn stopping(sink k: Kept, ms: Int) :: Kept do
+    if (k.ends_at != 0) do
+      k
+    else
+      List.each(k.closers, fn close -> close() end)
+      Processes.exit_signal(k.stop.goodbye, :cancelled)
+      %Kept{k | ends_at: monotonic_ms() + Int.max(1, ms)}
+    end
+  end
+
+  fn emptied(sink k: Kept) :: Kept do
+    if (k.open > 0) do
+      k
+    else
+      let {waiting, ready} = List.partition(k.last, fn one -> first(one) end)
+
+      List.each(ready, fn one -> told(one) end)
+      %Kept{k | last: waiting}
+    end
+  end
+
+  fn first(one: {Bool, Reply(Int)}) :: Bool do
+    let {after_goodbye, _} = one
+
+    after_goodbye
+  end
+
+  fn told(one: {Bool, Reply(Int)}) :: :ok do
+    let {_, r} = one
+
+    reply r, 0
+  end
+
+  # Time is over: everything is told to cut. A process that never waits cannot be cut, and is left behind.
+  fn late(sink k: Kept) :: :ok receives Message do
+    cond do
+      k.ends_at == 0 ->
+        keeping(k)
+
+      k.parting ->
+        done(%Kept{k | lost: k.lost + k.open})
+
+      true ->
+        Processes.exit_signal(k.stop.cut, :cancelled)
+        keeping(%Kept{k | parting: true, ends_at: monotonic_ms() + 2000})
+    end
+  end
+
+  fn done(sink k: Kept) :: :ok do
+    Processes.exit_signal(k.stop.cut, :cancelled)
+    List.each(k.last, fn one -> told(one) end)
+    List.each(k.asked, fn r -> reply r, k.lost end)
+  end
+end

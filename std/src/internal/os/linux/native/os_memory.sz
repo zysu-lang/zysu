@@ -1,0 +1,121 @@
+from std.internal.runtime import { HeapSync }
+
+mod OsMemory do
+  pub fn page_size() :: Int, do: 4096
+
+  pub fn map(size: Int) :: Pointer(UInt8) do
+    let found = map_once(size)
+    let at: Int = found
+
+    if (at != -1), do: found, else: asked_again(size)
+  end
+
+  fn asked_again(size: Int) :: Pointer(UInt8) do
+    HeapSync.maps_locked()
+    HeapSync.maps_unlocked(map_once(size))
+  end
+
+  # The caller holds the maps lock.
+  pub fn map_once(size: Int) :: Pointer(UInt8) do
+    let found = Syscalls.map(nil, size, 3, 34, -1, 0)
+
+    if (Syscalls.mapped?(found)), do: found, else: failed()
+  end
+
+  # MAP_NORESERVE: fails only for lack of addresses.
+  pub fn map_lazily(size: Int) :: Pointer(UInt8) do
+    let found = Syscalls.map(nil, size, 3, 16418, -1, 0)
+
+    if (Syscalls.mapped?(found)), do: found, else: failed()
+  end
+
+  # For stacks and sparse tables. Tries again under the maps lock, because the heap briefly maps more than it keeps.
+  pub fn map_stack(size: Int) :: Pointer(UInt8) do
+    let found = map_lazily(size)
+    let at: Int = found
+
+    if (at != -1), do: found, else: stack_asked_again(size)
+  end
+
+  fn stack_asked_again(size: Int) :: Pointer(UInt8) do
+    HeapSync.maps_locked()
+    HeapSync.maps_unlocked(map_lazily(size))
+  end
+
+  pub fn unmap(address: Pointer(UInt8), size: Int) :: Int32 do
+    let result: Int32 = Syscalls.unmap(address, size)
+
+    result
+  end
+
+  pub fn release_pages(address: Pointer(UInt8), size: Int) :: Int32 do
+    let result: Int32 = Syscalls.advise(address, size, 4)
+
+    result
+  end
+
+  # Guard pages that do not split the mapping (MADV_GUARD_INSTALL). Nonzero when not supported.
+  pub fn guard(address: Pointer(UInt8), size: Int) :: Int, do: Syscalls.advise(address, size, 102)
+
+  pub fn protect(address: Pointer(UInt8), size: Int, open: Bool) :: Int do
+    Syscalls.protect(address, size, if (open), do: 3, else: 0)
+  end
+
+  # MADV_NOHUGEPAGE, where a 2 MB page would be mostly wasted.
+  pub fn small_pages(address: Pointer(UInt8), size: Int) :: :ok do
+    let _ = Syscalls.advise(address, size, 15)
+
+    :ok
+  end
+
+  # Discards pages that will be reused much later. Call `wanted_again` before reusing them.
+  pub fn put_away(address: Pointer(UInt8), size: Int) :: :ok do
+    let _ = release_pages(address, size)
+
+    :ok
+  end
+
+  pub fn wanted_again(_address: Pointer(UInt8), _size: Int) :: :ok, do: :ok
+
+  pub fn remap(address: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    Syscalls.remap(address, old_size, new_size)
+  end
+
+  pub fn allocate(size: Int) :: Pointer(UInt8) do
+    let total = size + 16
+    let block = map(total)
+
+    if (Syscalls.mapped?(block)) do
+      let head: Pointer(Int) = block
+
+      head[0] = total
+      block + 16
+    else
+      nil
+    end
+  end
+
+  pub fn release(block: Pointer(UInt8)) :: :ok do
+    let address: Int = block
+
+    if (address != 0) do
+      let start = block - 16
+      let head: Pointer(Int) = start
+
+      Syscalls.unmap(start, head[0])
+    end
+    :ok
+  end
+
+  pub fn allocate_apart(size: Int) :: Pointer(UInt8), do: allocate(size)
+
+  pub fn release_apart(block: Pointer(UInt8)) :: :ok, do: release(block)
+
+  pub fn env(name: Pointer(UInt8)) :: Pointer(UInt8), do: Environment.get(name)
+
+  fn failed() :: Pointer(UInt8) do
+    let none: Pointer(UInt8) = nil
+
+    none - 1
+  end
+end

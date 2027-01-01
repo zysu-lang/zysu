@@ -1,0 +1,21 @@
+from compiler.syntax import { Decl }
+from compiler.program import { Mod, StandardLibrary }
+
+mod FunctionSymbol do
+  pub fn global_symbol(module: String, name: String) :: String, do: "zy.g." <> module <> "." <> name
+
+  pub fn of(m: Mod, d: Decl, index: Int) :: String do
+    let own = "zy_f_" <> path(m.name) <> "." <> escaped(d.name) <> ".#{index}"
+
+    case d.link do
+      nil -> own
+      link -> if (StandardLibrary.in_std?(m.package)), do: link, else: own
+    end
+  end
+
+  # `net.tls` and `net_tls` are different packages. No name contains `-`.
+  fn path(module: String) :: String, do: String.replace(String.replace(module, "_", "-"), ".", "_")
+
+  # `a?` and `a_q` become equal; function numbering keeps their symbols apart.
+  pub fn escaped(name: String) :: String, do: String.replace(String.replace(name, "?", "_q"), "!", "_x")
+end

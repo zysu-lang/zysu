@@ -1,0 +1,87 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Try }
+from compiler.messages import { Msg }
+
+mod LocalConstant do
+  pub fn bound(context: Context, scope: Scope, name: {Int, String}, right: Ast.Expr) :: Scope.Value do
+    let {at, text} = name
+    let inside = %Context{context | constant: true}
+
+    with {:ok, value, next} <- Expression.check(inside, scope, right, nil),
+         :ok <- with_type(context, name, right, value),
+         :ok <- only_constants(scope, next, text),
+         {:ok, found} <- known(context, {scope, next}, name, value),
+         {:ok, id, added} <- NewName.added(context, Scope.sourced(next, scope), name, Typed.type_of(value)) do
+      let t = Typed.type_of(value)
+      let code = case found do
+        nil -> value
+        {_, written} -> written
+      end
+
+      {:ok, Typed.new(t, {:let, id, code}), Scope.placed(Scope.constant(added, id, found), id, at)}
+    end
+  end
+
+  fn with_type(context: Context, name: {Int, String}, right: Ast.Expr, value: Typed.E) :: Scope.Passed do
+    let {at, text} = name
+
+    case right do
+      {:typed, _, _, _} -> :ok
+      _ -> {:error, at, ConstantRun.untyped(context.program, text, Typed.type_of(value))}
+    end
+  end
+
+  # The value may only use consts. Reads are the negative keys of `places`.
+  fn only_constants(before: Scope, after_value: Scope, text: String) :: Scope.Passed do
+    let read = List.take(after_value.places, List.length(after_value.places) - List.length(before.places))
+    let unknown = List.filter(read, fn place ->
+      let {key, _} = place
+      let id = -1 - key
+
+      id >= 0 and id < before.next and not Scope.constant?(before, id)
+    end)
+
+    case List.last(unknown) do
+      nil -> :ok
+      {_, at} -> {:error, at, Msg.of(:constant_reads_name, [text])}
+    end
+  end
+
+  # Skipped in generic code, whose types are unknown, and in functions already running at compile time, where a
+  # recursive one would never end.
+  fn known(
+    context: Context,
+    scopes: {Scope, Scope},
+    name: {Int, String},
+    value: Typed.E
+  ) :: Try.T({Value.T, Typed.E}?) do
+    let {before, next} = scopes
+    let {at, text} = name
+
+    if (context.running or context.function.generic) do
+      {:ok, nil}
+    else
+      let needs = List.take(next.needs, List.length(next.needs) - List.length(before.needs))
+
+      case CallGraph.of_value(context.program, value, needs) do
+        {:error, chain, reason} ->
+          {:error, at, Msg.of(:constant_unknown, [text, ConstantRun.steps([text | chain], reason)])}
+
+        {:ok, graph} ->
+          case ConstantRun.evaluated(context.program, graph, text, value, bindings(before)) do
+            {:ok, found, code} -> {:ok, {found, code}}
+            {:error, why} -> {:error, at, why}
+          end
+      end
+    end
+  end
+
+  fn bindings(scope: Scope) :: Value.Bindings do
+    List.flat_map(scope.constants, fn known ->
+      case known do
+        {_, nil} -> []
+        {id, {value, _}} -> [{id, value}]
+      end
+    end)
+  end
+end

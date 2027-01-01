@@ -1,0 +1,20 @@
+mod H2Request do
+  pub struct
+    method: String,
+    scheme: String,
+    authority: String,
+    path: String,
+    fields: [{String, String}],
+    body: Binary
+end
+
+# `declared`: Content-Length, or -1. `extended`: `:protocol` of an extended CONNECT (RFC 8441, RFC 9220), or "".
+mod H2Asked do
+  pub struct
+    method: String,
+    extended: String,
+    path: String,
+    authority: String,
+    fields: [{String, String}],
+    declared: Int
+end

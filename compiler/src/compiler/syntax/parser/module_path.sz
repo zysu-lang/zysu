@@ -1,0 +1,22 @@
+mod ModulePath do
+  pub fn parse(tokens: Tokens) :: Parsed(String) do
+    case tokens do
+      [{:module, _, first} | rest] -> longer(first, rest)
+      _ -> Parsed.unexpected(tokens, :expected_module_name)
+    end
+  end
+
+  pub fn qualified(tokens: Tokens) :: Parsed(String) do
+    case tokens do
+      [{:name, _, first}, {:sym, _, :dot}, {:module, _, _} | _] -> longer(first, Tokens.drop(tokens))
+      _ -> parse(tokens)
+    end
+  end
+
+  fn longer(path: String, tokens: Tokens) :: Parsed(String) do
+    case tokens do
+      [{:sym, _, :dot}, {:module, _, part} | rest] -> longer(path <> "." <> part, rest)
+      _ -> {:ok, path, tokens}
+    end
+  end
+end

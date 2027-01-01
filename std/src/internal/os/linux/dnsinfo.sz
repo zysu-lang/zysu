@@ -1,0 +1,26 @@
+from std.internal.runtime import { Descriptor }
+
+mod DnsInfoResolver do
+  pub struct
+    domain: String,
+    nameservers: [{Int, Binary, Int, Int}],
+    port: Int,
+    search: [String],
+    options: String,
+    timeout: Int,
+    order: Int,
+    if_index: Int,
+    flags: Int
+end
+
+mod Dnsinfo do
+  pub fn supplemental() :: Int, do: 16384
+
+  pub fn resolvers() :: [DnsInfoResolver]?, do: nil
+
+  pub fn domain_files?() :: Bool, do: false
+
+  pub fn watch() :: Descriptor?, do: nil
+
+  pub fn changed?(_watch: Descriptor?) :: Bool, do: false
+end

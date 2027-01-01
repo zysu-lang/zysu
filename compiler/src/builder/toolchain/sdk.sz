@@ -1,0 +1,36 @@
+from std.os import { Process }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.system import { Environment, Target }
+
+mod Sdk do
+  pub struct
+    path: String = "",
+    version: String = "",
+    minimum: String = ""
+
+  pub fn of(target: Target) :: Compile.Result(Sdk) do
+    if (target.system == :macos), do: installed(), else: {:ok, %Sdk{path: ""}}
+  end
+
+  fn installed() :: Compile.Result(Sdk) do
+    let path = "/usr/bin/xcrun --show-sdk-path 2>/dev/null"
+    let version = "/usr/bin/xcrun --show-sdk-version 2>/dev/null"
+    let {code, said} = Process.capture("#{path} && #{version} && /usr/bin/sw_vers -productVersion")
+
+    case String.split(String.trim(said), "\n") do
+      [path, version, system] when code == 0 ->
+        {:ok, %Sdk{path: path, version: version, minimum: minimum(version, system)}}
+
+      _ ->
+        {:error, Msg.text(:toolchain_sdk, [])}
+    end
+  end
+
+  fn minimum(sdk: String, system: String) :: String do
+    case Environment.value("MACOSX_DEPLOYMENT_TARGET") do
+      nil -> if (Linker.major(sdk) < Linker.major(system)), do: sdk, else: "#{Linker.major(system)}.0"
+      asked -> asked
+    end
+  end
+end

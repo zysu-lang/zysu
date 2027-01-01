@@ -1,0 +1,10 @@
+mod SharedText do
+  pub struct
+    symbol: String,
+    text: String,
+    uses: [String]
+
+  pub fn of(symbol: String, text: String) :: SharedText do
+    %SharedText{symbol: symbol, text: text, uses: Symbols.all(text)}
+  end
+end

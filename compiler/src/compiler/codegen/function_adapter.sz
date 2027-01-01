@@ -1,0 +1,57 @@
+from compiler.types import { Type }
+from compiler.llvm import { Code, Frame, Value }
+
+mod FunctionAdapter do
+  pub fn adapted(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let name = Closures.named(&code, "adapt")
+    let env = %ClosureEnvironment{name: name, layout: layout(), fields: [%Place{at: "", holds: source, kind: "%zy.fn"}]}
+    let outer = Code.entered(&code, Frame.new())
+
+    called(context, &code, Closures.shape(context, source), Closures.shape(context, target))
+    let wanted = Closures.shape(context, target)
+    let header = Closures.header(name, Context.held(context, wanted.ret), Closures.parameters(context, wanted))
+
+    Code.define(&code, "#{header} {\nentry:\n#{Frame.text(code.frame)}}\n\n")
+    code.frame = outer
+    ClosureEnvironment.helpers(context, &code, env)
+    let box = Code.temp(&code)
+    let inside = Code.temp(&code)
+
+    Code.set(&code, box, HeapBlock.allocation(context, "#{bytes()}"))
+    ClosureEnvironment.header(&code, env, box, :drop)
+    Code.set(&code, inside, "getelementptr #{layout()}, ptr #{box}, i32 0, i32 #{ClosureEnvironment.field_index(0)}")
+    Code.store(&code, value, inside)
+    Code.built(&code, "%zy.fn", [Value.pointer("@\"#{name}\""), Value.pointer(box)])
+  end
+
+  fn layout() :: String, do: "{ ptr, ptr, ptr, %zy.fn }"
+
+  fn bytes() :: Int, do: 40
+
+  fn called(context: Context, inout code: Code, source: Closures, target: Closures) :: :ok do
+    let original = %Value{kind: "%zy.fn", ref: Code.temp(&code)}
+    let function = Code.temp(&code)
+    let env = Code.temp(&code)
+    let inside = Code.field(&code, layout(), "%env", ClosureEnvironment.field_index(0))
+
+    Code.set(&code, original.ref, "load %zy.fn, ptr #{inside}")
+    Code.set(&code, function, "extractvalue #{Value.show(original)}, 0")
+    Code.set(&code, env, "extractvalue #{Value.show(original)}, 1")
+    let given = Closures.parameters(context, target)
+    let passed = Conversion.converted(context, &code, given, target.params, source.params)
+    let kind = Context.held(context, source.ret)
+    let text = "#{function}(#{Value.show([Value.pointer(env) | passed])})"
+    let result = if (kind == "{}") do
+      Code.line(&code, "call void #{text}")
+      Value.unit()
+    else
+      Code.value(&code, kind, "call #{kind} #{text}")
+    end
+
+    if (Context.held(context, target.ret) == "{}") do
+      Code.finish(&code, "ret void")
+    else
+      Closures.finished(context, &code, result, source.ret, target.ret)
+    end
+  end
+end

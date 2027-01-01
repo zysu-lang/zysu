@@ -1,0 +1,92 @@
+from compiler.work import { Parallel }
+from compiler.syntax import { Decl, Lines }
+from compiler.ownership import { LastCalls }
+from compiler.llvm import { Code, WrittenLine }
+from compiler.program import { Fun, Mod, Program, StandardLibrary }
+
+# Source positions for stack traces. They are written in comments, so that moving a function does not recompile it.
+
+mod FunctionPlace do
+  pub type Sources = %{String => Lines}
+
+  pub fn sources(files: [{String, String}], wanted: Bool) :: Sources do
+    if (wanted) do
+      Map.from_pairs(Parallel.map(files, 32, fn file ->
+        let {path, text} = file
+
+        {path, Lines.new(text)}
+      end))
+    else
+      Map.new()
+    end
+  end
+
+  pub fn entered(context: Context, inout code: Code, f: Fun) :: :ok do
+    code.written = case source(context, f) do
+      nil -> %WrittenLine{}
+      lines -> %WrittenLine{source: lines, first: Lines.line_at(lines, Decl.place(f.decl))}
+    end
+    :ok
+  end
+
+  pub fn note(context: Context, f: Fun) :: String do
+    case source(context, f) do
+      nil -> ""
+      _ when LastCalls.raises?(f) -> ""
+      lines -> "; zysu.at #{f.symbol}\t#{shown(context, f)}\t#{Lines.line_at(lines, Decl.place(f.decl))}\n"
+    end
+  end
+
+  fn shown(context: Context, f: Fun) :: String do
+    case Program.get(context.program, f.module) do
+      nil -> "#{f.name}\t"
+      m -> "#{name(m, f)}\t#{file(m)}"
+    end
+  end
+
+  pub fn anonymous_note(context: Context) :: String do
+    let named = context.symbol != "" and context.placed
+
+    if (named), do: "; zysu.fn #{context.symbol}\n", else: ""
+  end
+
+  pub fn member(context: Context, f: Fun) :: String do
+    if (source(context, f) == nil), do: "", else: "  ;@in #{f.symbol}\n"
+  end
+
+  pub fn known?(context: Context, f: Fun) :: Bool, do: source(context, f) != nil
+
+  # Nil for the runtime, whose failures use the caller's line, and for generated code, whose names have an `@`.
+  fn source(context: Context, f: Fun) :: Lines? do
+    case Program.get(context.program, f.module) do
+      nil ->
+        nil
+
+      m ->
+        let unwritten = StandardLibrary.internal?(m.name) or f.decl == nil or String.contains?(f.name, "@")
+
+        if (unwritten), do: nil, else: Map.get(context.sources, m.file)
+    end
+  end
+
+  fn name(m: Mod, f: Fun) :: String do
+    case String.split_once(f.name, ".l") do
+      nil -> "#{m.short}.#{f.name}"
+      {name, _} -> "#{m.short}.#{name}, anonymous fn"
+    end
+  end
+
+  # Library files show the module path. No path reveals where the project is on disk.
+  fn file(m: Mod) :: String do
+    let name = case String.last_index_of(m.file, "/") do
+      nil -> m.file
+      cut -> String.slice(m.file, cut + 1, String.byte_size(m.file) - cut - 1)
+    end
+
+    cond do
+      not StandardLibrary.in_std?(m.package) and not String.starts_with?(m.file, "/") -> m.file
+      m.package == "" -> name
+      true -> "#{String.replace(m.package, ".", "/")}/#{name}"
+    end
+  end
+end

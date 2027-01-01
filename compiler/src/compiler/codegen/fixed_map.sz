@@ -1,0 +1,109 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { Tree, Typed }
+from compiler.llvm import { Code, Constants, Value }
+
+# A const map as static data. It must match the layout, hash, size and probing of std `Map`. The value block is always
+# written: otherwise the first read would try to create it.
+mod FixedMap do
+  type Entry = {String, Typed.E}
+
+  type Placed = %{String => Entry}
+
+  pub fn of(context: Context, inout code: Code, pairs: Typed.E, t: Type.T) :: Value do
+    let entries = entries(pairs)
+    let room = room(List.length(entries), 8)
+    let placed = List.reduce(entries, Map.new(), fn entry, done -> with_slot(done, entry, room) end)
+    let slots = List.map(List.range(0, room), fn slot -> Map.get(placed, "#{slot}") end)
+    let item = item(context, t)
+    let used = List.map(slots, fn found -> if (found == nil), do: "i8 0", else: "i8 1" end)
+    let info = %Value{kind: "[3 x i64]", ref: "[i64 #{List.length(entries)}, i64 #{room}, i64 1]"}
+    let marks = %Value{kind: "[#{room} x i8]", ref: "[#{String.join(used, ", ")}]"}
+    let keys = keys(&code, slots)
+    let values = values(context, &code, slots, item)
+    var blocks: [String] = []
+
+    for (part in [info, marks, keys, values]) do
+      blocks = ["ptr #{FixedList.block(&code, part).ref}" | blocks]
+    end
+    FixedList.block(&code, %Value{kind: "[4 x ptr]", ref: "[#{String.join(List.reverse(blocks), ", ")}]"})
+  end
+
+  fn item(context: Context, t: Type.T) :: Type.T do
+    case Types.resolve(context.program, t) do
+      {:map, item} -> item
+      _ -> :never
+    end
+  end
+
+  fn entries(pairs: Typed.E) :: [Entry] do
+    List.flat_map(Tree.parts(pairs), fn pair ->
+      case Tree.parts(pair) do
+        [{_, _, {:text, key}}, value] -> [{key, value}]
+        _ -> []
+      end
+    end)
+  end
+
+  # At most half of the slots are used, as in `Map`.
+  fn room(count: Int, slots: Int) :: Int, do: if (count * 2 > slots), do: room(count, slots * 2), else: slots
+
+  fn with_slot(sink done: Placed, entry: Entry, room: Int) :: Placed do
+    let {key, _} = entry
+    let slot = free(done, hash(key, 0, 1939669891) &&& (room - 1), room)
+
+    Map.put(done, "#{slot}", entry)
+  end
+
+  fn free(done: Placed, slot: Int, room: Int) :: Int do
+    if (Map.has?(done, "#{slot}")), do: free(done, (slot + 1) &&& (room - 1), room), else: slot
+  end
+
+  fn hash(key: String, i: Int, h: Int) :: Int do
+    if (i >= String.byte_size(key)) do
+      h
+    else
+      hash(key, i + 1, ((h ^^^ String.byte_at(key, i)) * 435) &&& 2147483647)
+    end
+  end
+
+  fn keys(inout code: Code, slots: [Entry?]) :: Value do
+    var found: [String] = []
+
+    for (slot in slots) do
+      let key = case slot do
+        nil -> "zeroinitializer"
+        {text, _} -> Constants.text(&code, text).ref
+      end
+
+      found = ["%zy.text #{key}" | found]
+    end
+    %Value{kind: "[#{List.length(slots)} x %zy.text]", ref: "[#{String.join(List.reverse(found), ", ")}]"}
+  end
+
+  # A struct and not an array: values have the same size but their LLVM types may differ.
+  fn values(context: Context, inout code: Code, slots: [Entry?], item: Type.T) :: Value do
+    var found: [Value] = []
+
+    for (slot in slots) do
+      let made = case slot do
+        nil -> Code.zero(Context.held(context, item))
+        {_, written} -> held(context, &code, written, item)
+      end
+
+      found = [made | found]
+    end
+    let kinds = List.map(List.reverse(found), fn one -> one.kind end)
+
+    %Value{kind: "{ #{String.join(kinds, ", ")} }", ref: "{ #{Value.show(List.reverse(found))} }"}
+  end
+
+  fn held(context: Context, inout code: Code, written: Typed.E, item: Type.T) :: Value do
+    case FixedList.image(context, &code, written, item) do
+      # A bug: `ConstantCode` already rejects these types.
+      nil -> raise(:const_not_data, Type.show(item))
+
+      found -> FixedList.inside(context, &code, found, item)
+    end
+  end
+end

@@ -1,0 +1,82 @@
+# The callers of each body, and its height: the distance to bodies that call nothing. Bodies are list indexes.
+
+mod CallGraph do
+  pub struct
+    places: %{String => Int},
+    callers: Array([Int]),
+    heights: Array(Int)
+
+  pub fn of(callers: [Caller]) :: CallGraph do
+    let places = Map.from_pairs(List.map_with_index(callers, fn caller, place -> {Caller.symbol(caller), place} end))
+    let calls = Array.from_list(List.map(callers, fn caller -> known(places, caller.callees) end))
+
+    %CallGraph{places: places, callers: turned(calls), heights: measured(calls)}
+  end
+
+  # Heights only decide the order of work, so a new body does not need an exact one.
+  pub fn add(inout graph: CallGraph, symbol: String) :: :ok do
+    graph.places = Map.put(graph.places, symbol, Array.length(graph.heights))
+    graph.callers = Array.push(graph.callers, [])
+    graph.heights = Array.push(graph.heights, 0)
+    :ok
+  end
+
+  pub fn calls(inout graph: CallGraph, place: Int, symbols: [String]) :: :ok do
+    for (callee in known(graph.places, symbols)) do
+      let before = Array.at(graph.callers, callee)
+
+      if (not List.member?(before, place)) do
+        graph.callers = Array.set(graph.callers, callee, [place | before])
+      end
+    end
+    :ok
+  end
+
+  fn known(places: %{String => Int}, symbols: [String]) :: [Int] do
+    case symbols do
+      [] -> []
+
+      [symbol | rest] ->
+        case Map.get(places, symbol) do
+          nil -> known(places, rest)
+          place -> [place | known(places, rest)]
+        end
+    end
+  end
+
+  fn turned(calls: Array([Int])) :: Array([Int]) do
+    var callers: Array([Int]) = Array.fill(Array.length(calls), [])
+
+    for (place in 0..(Array.length(calls) - 1)) do
+      for (callee in Array.at(calls, place)) do
+        let known = Array.at(callers, callee)
+
+        callers = Array.set(callers, callee, [place | known])
+      end
+    end
+    callers
+  end
+
+  fn measured(calls: Array([Int])) :: Array(Int) do
+    var heights = Array.fill(Array.length(calls), -1)
+
+    for (place in 0..(Array.length(calls) - 1)) do
+      height(&heights, calls, place)
+    end
+    heights
+  end
+
+  # A call that closes a cycle counts as height 0.
+  fn height(inout heights: Array(Int), calls: Array([Int]), place: Int) :: Int do
+    if (Array.at(heights, place) < 0) do
+      heights = Array.set(heights, place, 0)
+      var tallest = 0
+
+      for (callee in Array.at(calls, place)) do
+        tallest = Int.max(tallest, height(&heights, calls, callee) + 1)
+      end
+      heights = Array.set(heights, place, tallest)
+    end
+    Array.at(heights, place)
+  end
+end

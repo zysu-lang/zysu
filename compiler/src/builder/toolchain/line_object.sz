@@ -1,0 +1,45 @@
+from builder.system import { Shell }
+from compiler.pipeline import { Compile }
+
+# The object with the line table. It is in the last link with its final size, so nothing moves when the function
+# addresses are written in it afterwards.
+mod LineObject do
+  # `kept` is a linked program with the functions that survive, or "" when there was no first link.
+  pub struct
+    triple: String,
+    functions: String,
+    kept: String,
+    object: String
+
+  pub fn wanted?(l: Linker) :: Bool, do: l.places != []
+
+  pub fn made(l: Linker, t: Toolchain, files: [String], kept: String) :: Compile.Result([String]) do
+    if (wanted?(l)) do
+      let functions = l.scratch <> "/functions"
+      let object = object(l)
+
+      with :ok <- Shell.written(functions, String.join(l.places, "\n")),
+           :ok <- Toolchain.with_lines(
+             t,
+             %LineObject{triple: l.triple, functions: functions, kept: kept, object: object},
+             files
+           ) do
+        {:ok, [object]}
+      end
+    else
+      {:ok, []}
+    end
+  end
+
+  pub fn placed(l: Linker, t: Toolchain) :: Compile.Result([{Int, Int}]) do
+    if (wanted?(l)) do
+      with {:ok, changed} <- Toolchain.placed(t, l.out, object(l) <> ".names") do
+        {:ok, [changed]}
+      end
+    else
+      {:ok, []}
+    end
+  end
+
+  fn object(l: Linker) :: String, do: l.scratch <> "/lines.o"
+end

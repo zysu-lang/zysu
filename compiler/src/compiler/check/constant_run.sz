@@ -1,0 +1,118 @@
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Assignable, Fun, Program }
+
+mod ConstantRun do
+  pub type Known = {:ok, Value.T, Typed.E} | {:error, Msg.T}
+
+  # Functions of the same project only need to be able to run. Those of libraries must be marked `compile`: their author
+  # cannot see who depends on that.
+  pub fn allowed(context: Context, at: Int, f: Fun) :: Scope.Passed do
+    if (not context.constant or marked?(f)) do
+      :ok
+    else
+      let shown = CallGraph.shown(context.program, f)
+
+      case {own?(context, f), refusal(context.program, f)} do
+        {true, nil} -> :ok
+        {true, {_, why}} -> {:error, at, Msg.of(:constant_calls_outside, [shown, why])}
+        {false, {true, why}} -> {:error, at, Msg.of(:constant_calls_outside, [shown, why])}
+        _ -> {:error, at, Msg.of(:constant_calls_plain, [shown])}
+      end
+    end
+  end
+
+  fn marked?(f: Fun) :: Bool do
+    case f.decl do
+      nil -> false
+      decl -> decl.compile
+    end
+  end
+
+  fn own?(context: Context, f: Fun) :: Bool do
+    case Program.get(context.program, f.module) do
+      nil -> false
+      m -> Program.together?(context.program, m.package, context.module.package)
+    end
+  end
+
+  # Why it cannot run, and whether the cause is its result type, which `compile` would not fix.
+  fn refusal(program: Program, f: Fun) :: {Bool, String}? do
+    # The body of a generic function is only known with its types.
+    let found = if (f.generic), do: outside(program, f), else: CallGraph.reach(program, f)
+
+    case found do
+      {:ok, _} -> nil
+      {:error, chain, reason} -> {of_a_run?(reason), steps(chain, reason)}
+    end
+  end
+
+  fn outside(program: Program, f: Fun) :: CallGraph.Found do
+    case CompiledBody.outside(program, f) do
+      nil -> {:ok, CallGraph.empty()}
+      reason -> {:error, [CallGraph.shown(program, f)], reason}
+    end
+  end
+
+  fn of_a_run?(reason: Msg.T) :: Bool do
+    let {key, _, _} = reason
+
+    List.any?(
+      [
+        :compile_reason_clock,
+        :compile_reason_chance,
+        :compile_reason_environment,
+        :compile_reason_io,
+        :compile_reason_process
+      ],
+      fn one -> one == key end
+    )
+  end
+
+  pub fn steps(chain: [String], reason: Msg.T) :: String, do: String.join(chain, " -> ") <> " " <> Msg.text(reason)
+
+  pub fn evaluated(program: Program, graph: CallGraph, name: String, code: Typed.E, known: Value.Bindings) :: Known do
+    case ConstantCode.refused(program, Typed.type_of(code)) do
+      nil -> computed(program, graph, name, code, known)
+      part -> {:error, Msg.of(:constant_type_held, [name, Type.show(part)])}
+    end
+  end
+
+  fn computed(program: Program, graph: CallGraph, name: String, code: Typed.E, known: Value.Bindings) :: Known do
+    var budget = %Budget{}
+
+    case Evaluator.evaluate(%Evaluator{program: program, graph: graph}, &budget, code, known) do
+      {:ok, value} ->
+        case ConstantCode.undecided(program, value, Typed.type_of(code)) do
+          nil -> {:ok, value, ConstantCode.of(program, value, Typed.type_of(code))}
+          t -> {:error, Msg.of(:constant_stopped, [name, Msg.text(ValueCast.undecided(t))])}
+        end
+
+      {:stop, why} -> {:error, Msg.of(:constant_stopped, [name, Msg.text(why)])}
+    end
+  end
+
+  pub fn untyped(program: Program, name: String, t: Type.T?) :: Msg.T do
+    case t do
+      nil -> Msg.of(:constant_type_unknown, [name])
+      :unit -> Msg.of(:constant_type_unknown, [name])
+      :nothing -> Msg.of(:constant_type_unknown, [name])
+      found when Assignable.unsaid?(found) -> Msg.of(:constant_type_unknown, [name])
+      found -> Msg.of(:constant_needs_type, [name, Type.show(short(program, found))])
+    end
+  end
+
+  fn short(program: Program, t: Type.T) :: Type.T do
+    case t do
+      {:record, name, args} ->
+        let own = case Program.get(program, name) do
+          nil -> name
+          m -> m.short
+        end
+
+        {:record, own, List.map(args, fn arg -> short(program, arg) end)}
+
+      _ -> TypeParts.mapped(t, fn part -> short(program, part) end)
+    end
+  end
+end

@@ -1,0 +1,24 @@
+from compiler.syntax import { Ast }
+from compiler.check import { Comptime }
+from compiler.entries import { ProgramCheck }
+
+mod Request do
+  pub struct
+    roots: [String],
+    outside: [String],
+    # Reads the project files that this program does not include.
+    elsewhere: (() -> [Ast.Item])? = nil,
+    judged: ProgramCheck.Known? = nil,
+    # Cache of types that libraries accepted, for the editor.
+    checked: Comptime.Known? = nil,
+    entry: String,
+    function: String,
+    output: Compile.Output,
+    whole: Bool,
+    lines: Bool = false,
+    address_limit: Int = 64,
+    frame_limit: Int = 16384,
+    registers: {Int, Int} = {3, 2},
+    sanitizer: String = "",
+    library_root: String = ""
+end

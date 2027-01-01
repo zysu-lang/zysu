@@ -1,0 +1,221 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Try }
+from compiler.syntax.show import { TypeText }
+from compiler.program.collect import { SimilarName, TypeOwner, TypeReference }
+
+mod TypeArguments do
+  pub type Place = {Int, String}
+
+  # A type written inside a function. In an instance its type variables are bound.
+  pub fn written(context: Context, t: Ast.Type) :: Try.T(Type.T) do
+    let {p, m} = {context.program, context.module}
+
+    with {:ok, plain} <- if (context.open), do: TypeReference.open(p, m, t), else: TypeReference.type_of(p, m, [], t) do
+      {:ok, if (context.env == []), do: plain, else: Unify.subst(plain, context.env)}
+    end
+  end
+
+  # A module without a type is allowed where only its name matters: `Cli.run(Main, args)`.
+  fn argument(context: Context, t: Ast.Type) :: Try.T(Type.T) do
+    case {written(context, t), t} do
+      {{:error, at, message}, {:t_named, _, name, []}} ->
+        case TypeOwner.module_type(context.program, context.module, at, name) do
+          {:ok, found} -> {:ok, found}
+          _ -> {:error, at, message}
+        end
+
+      {found, _} -> found
+    end
+  end
+
+  pub fn spread(context: Context, scope: Scope, f: Fun, value: Ast.Expr, rest: [Ast.Expr]) :: [Ast.Expr] do
+    let places = Fun.type_places(f)
+    let total = List.length(rest) + 1
+
+    case List.find(List.range(0, total), fn index -> not at?(places, index) end) do
+      nil -> []
+
+      index ->
+        let given = List.insert_at(rest, index, value)
+
+        if (places != [] and fits?(context, scope, places, given)), do: given, else: []
+    end
+  end
+
+  pub fn fits?(context: Context, scope: Scope, places: [Place], args: [Ast.Expr]) :: Bool do
+    List.all?(places, fn place -> readable?(context, scope, place, args) end) and
+      first_type(without(args, places)) == nil
+  end
+
+  fn readable?(context: Context, scope: Scope, place: Place, args: [Ast.Expr]) :: Bool do
+    let {index, _} = place
+
+    case List.at(args, index) do
+      nil -> false
+      arg -> reading(context, scope, arg) != nil
+    end
+  end
+
+  pub fn first_type(args: [Ast.Expr]) :: {Int, Ast.Type}? do
+    case args do
+      [] -> nil
+      [{:type_arg, at, t} | _] -> {at, t}
+      [_ | rest] -> first_type(rest)
+    end
+  end
+
+  pub fn without(args: [Ast.Expr], places: [Place]) :: [Ast.Expr] do
+    let kept = List.filter(List.with_index(args), fn item ->
+      let {_, index} = item
+
+      not at?(places, index)
+    end)
+    let {found, _} = List.unzip(kept)
+
+    found
+  end
+
+  fn at?(places: [Place], index: Int) :: Bool, do: List.member?(indexes(places), index)
+
+  pub fn indexes(places: [Place]) :: [Int] do
+    let {found, _} = List.unzip(places)
+
+    found
+  end
+
+  fn reading(context: Context, scope: Scope, e: Ast.Expr) :: Ast.Type? do
+    case e do
+      {:type_arg, _, t} -> t
+
+      {:name, at, name} ->
+        let taken = Scope.find(scope, name) != nil or GlobalVariable.exists?(context, name)
+
+        if (taken), do: nil, else: variable(at, name)
+
+      {:list, at, [item], nil} ->
+        case reading(context, scope, item) do
+          nil -> nil
+          t -> {:t_named, at, "List", [t]}
+        end
+
+      {:tuple, at, items} ->
+        let types = List.flat_map(items, fn item -> readings(context, scope, item) end)
+
+        if (List.length(types) == List.length(items)), do: {:t_tuple, at, types}, else: nil
+
+      _ -> nil
+    end
+  end
+
+  fn readings(context: Context, scope: Scope, e: Ast.Expr) :: [Ast.Type] do
+    case reading(context, scope, e) do
+      nil -> []
+      t -> [t]
+    end
+  end
+
+  fn variable(at: Int, name: String) :: Ast.Type do
+    if (name != "?" and String.ends_with?(name, "?")) do
+      {:t_opt, at, {:t_var, at, String.slice(name, 0, String.byte_size(name) - 1)}}
+    else
+      {:t_var, at, name}
+    end
+  end
+
+  pub fn env(context: Context, scope: Scope, places: [Place], args: [Ast.Expr]) :: Try.T(Unify.Env) do
+    case places do
+      [] -> {:ok, []}
+
+      [{index, name} | rest] ->
+        let arg = at(args, index)
+
+        case reading(context, scope, arg) do
+          nil -> {:error, Ast.at(arg), Msg.of(:type_arg_where, [shown(arg)])}
+
+          found ->
+            with {:ok, t} <- argument(context, found), {:ok, others} <- env(context, scope, rest, args) do
+              {:ok, [{name, t} | others]}
+            end
+        end
+    end
+  end
+
+  fn at(args: [Ast.Expr], index: Int) :: Ast.Expr do
+    case List.at(args, index) do
+      nil -> {:nothing, 0}
+      arg -> arg
+    end
+  end
+
+  pub fn refused(
+    context: Context,
+    scope: Scope,
+    invocation: Invocation,
+    args: [Ast.Expr],
+    written: {Int, Ast.Type}?
+  ) :: Scope.Value do
+    let given = List.length(args)
+    let callee = Invocation.callee(invocation)
+    let typed = List.find(invocation.candidates, fn f -> Fun.type_places(f) != [] and total(f) == given end)
+
+    case typed do
+      nil ->
+        case written do
+          nil -> {:error, invocation.at, wrong_count(invocation.candidates, given)}
+          {at, t} -> {:error, at, Msg.of(:type_arg_type, [callee, TypeText.short(t)])}
+        end
+
+      f ->
+        let places = Fun.type_places(f)
+        let index = case List.find(places, fn place -> not readable?(context, scope, place, args) end) do
+          nil -> last_index(places)
+          {found, _} -> found
+        end
+        let arg = at(args, index)
+        let shown = shown(arg)
+        let parts = [callee, ordinal(index), shown, SimilarName.capitalized(shown), "#{index + 1}"]
+
+        {:error, Ast.at(arg), Msg.of(:type_arg_value, parts)}
+    end
+  end
+
+  fn wrong_count(candidates: [Fun], given: Int) :: Msg.T do
+    let {arity, takes} = case candidates do
+      [] -> {0, ""}
+      [f | _] -> {Fun.arity(f), Signature.whole(f)}
+    end
+
+    Msg.of(:argument_count, ["#{arity}", "#{given}", takes])
+  end
+
+  fn total(f: Fun) :: Int, do: List.length(Fun.type_places(f)) + List.length(Fun.positional(f))
+
+  fn last_index(places: [Place]) :: Int do
+    case List.last(places) do
+      nil -> 0
+      {index, _} -> index
+    end
+  end
+
+  fn shown(arg: Ast.Expr) :: String do
+    case arg do
+      {:name, _, name} -> name
+      {:atom, _, name} -> ":" <> name
+      {:int, _, negative, digits} -> if (negative), do: "-" <> digits, else: digits
+      {:type_arg, _, t} -> TypeText.short(t)
+      _ -> "value"
+    end
+  end
+
+  fn ordinal(index: Int) :: String do
+    case index do
+      0 -> "first"
+      1 -> "second"
+      2 -> "third"
+      3 -> "fourth"
+      _ -> "#{index + 1}th"
+    end
+  end
+end

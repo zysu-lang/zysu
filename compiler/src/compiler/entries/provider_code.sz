@@ -1,0 +1,132 @@
+from compiler.types import { Type }
+from compiler.program import { Program }
+from compiler.syntax import { Ast, Decl }
+from compiler.check import { FunctionAnswer }
+
+# One generated function makes the value; the other passes it to the library with the continuation.
+mod ProviderCode do
+  # These depend on the answers to reasons, so they are written once for each function that answers.
+  pub fn answering(one: Provider, p: Program, graph: ProviderGraph) :: [Decl] do
+    let asked = ProviderGraph.named(graph, Provider.asked(one.sources))
+
+    [made(one, p, asked, graph.answers), given(one, p, asked)] ++ EntryTypes.answering(one, p, graph)
+  end
+
+  pub fn name(one: Provider, what: String) :: String do
+    let suffix = if (List.member?(["info", "reads"], what)), do: "", else: one.suffix
+
+    one.decl.name <> "@" <> String.replace(one.use.annotation.name, ".", "_") <> "@" <> what <> suffix
+  end
+
+  pub fn param(one: Provider, at: Int) :: Ast.Param do
+    let t = KnownType.written(at, FunctionAnswer.value(one.answer))
+
+    {:param, at, Provider.value_name(one.key), :borrow, t}
+  end
+
+  pub fn value(one: Provider, at: Int) :: Ast.Expr, do: {:name, at, Provider.value_name(one.key)}
+
+  fn request(one: Provider) :: [Ast.Param] do
+    let t = KnownType.written(one.at, one.library.request)
+
+    if (one.lasts == :run), do: [{:param, one.at, "request", :borrow, t}], else: []
+  end
+
+  # A run stops with a library answer, and start-up with a text.
+  fn stop(one: Provider) :: Type.T, do: if (one.lasts == :run), do: one.library.response, else: :string
+
+  fn made(one: Provider, p: Program, asked: [Provider], answers: [ReasonAnswer]) :: Decl do
+    let at = one.at
+    let {early, late} = ParameterCode.turns(one.sources)
+    let code = %ParameterCode{program: p, library: one.library.module.name, stops: :error}
+    let types = [FunctionAnswer.value(one.answer), stop(one)]
+    let ret = {:t_named, at, "Result", List.map(types, fn t -> KnownType.written(at, t) end)}
+
+    %Decl{
+      at: at,
+      name: name(one, "make"),
+      params: request(one) ++ List.map(asked, fn other -> param(other, at) end),
+      ret: ret,
+      body: WrittenCode.block(at, ParameterCode.read(code, early ++ late, answer(one, p, answers))),
+      private: true
+    }
+  end
+
+  fn answer(one: Provider, p: Program, answers: [ReasonAnswer]) :: Ast.Expr do
+    let at = one.at
+    let called = ParameterCode.called(one.decl, at, one.sources)
+    let value = {:name, at, "value"}
+
+    case one.answer do
+      {:value, _} -> {:tuple, at, [{:atom, at, "ok"}, called]}
+
+      {:result, good, bad} ->
+        let why = cond do
+          one.lasts == :program -> {:string, at, [value]}
+          ProviderLibrary.answers?(one.library, p, bad) -> value
+          true -> ReasonAnswer.refused(answers, one.library.module.name, at, value)
+        end
+        let refused = {:tuple, at, [{:atom, at, "error"}, why]}
+        let done = if (good == nil), do: {:atom, at, "ok"}, else: value
+        let pattern = if (good == nil), do: {:p_atom, at, "ok"}, else: WrittenCode.tagged(at, "ok", "value")
+
+        {
+          :case,
+          at,
+          called,
+          [
+            WrittenCode.clause(at, pattern, {:tuple, at, [{:atom, at, "ok"}, done]}),
+            WrittenCode.clause(at, WrittenCode.tagged(at, "error", "value"), refused)
+          ]
+        }
+    end
+  end
+
+  fn given(one: Provider, p: Program, asked: [Provider]) :: Decl do
+    let at = one.at
+    let {ret, function} = if (one.lasts == :run), do: {one.library.response, "uses"}, else: {one.library.opened, "kept"}
+    let t = KnownType.written(at, FunctionAnswer.value(one.answer))
+    let rest = {:param, at, "rest", :borrow, {:t_fn, at, [{false, t}], KnownType.written(at, ret)}}
+    let taken = if (one.lasts == :run), do: [{:param, at, "request", :borrow, nil}], else: []
+    let made = {
+      :call,
+      at,
+      {:name, at, name(one, "make")},
+      request_value(one, at) ++ List.map(asked, fn other -> value(other, at) end)
+    }
+    let make = {:lambda, at, taken, made}
+    let note = KnownType.noted(one.use, at)
+    let first = if (one.lasts == :run) do
+      request_value(one, at) ++ [FunctionInfo.of(p, {one.module, one.decl, at}, one.sources), note]
+    else
+      [note, WrittenCode.text(at, Provider.shown(one))]
+    end
+    let library = Program.reference(one.library.module.name)
+
+    %Decl{
+      at: at,
+      name: name(one, "give"),
+      params: request(one) ++ List.map(asked, fn other -> param(other, at) end) ++ [rest],
+      ret: KnownType.written(at, ret),
+      body: WrittenCode.block(at, {:remote, at, library, function, first ++ [make, {:name, at, "rest"}]})
+    }
+  end
+
+  fn request_value(one: Provider, at: Int) :: [Ast.Expr] do
+    if (one.lasts == :run), do: [{:name, at, "request"}], else: []
+  end
+
+  pub fn asked(one: Provider, at: Int, rest: Ast.Expr) :: Ast.Expr do
+    let values: [Ast.Expr] = List.map(Provider.asked(one.sources), fn key -> {:name, at, Provider.value_name(key)} end)
+    let inside = {:lambda, at, [{:param, at, Provider.value_name(one.key), :borrow, nil}], rest}
+
+    {:remote, at, Program.reference(one.module.name), name(one, "give"), request_value(one, at) ++ values ++ [inside]}
+  end
+
+  pub fn all_asked(providers: [Provider], at: Int, rest: Ast.Expr) :: Ast.Expr do
+    case providers do
+      [] -> rest
+      [one | others] -> asked(one, at, all_asked(others, at, rest))
+    end
+  end
+end

@@ -1,0 +1,171 @@
+from std.internal.os import { MapLimit, OsMemory }
+
+# Allocates usual stacks in large chunks, because Linux limits mappings (vm.max_map_count, 65530 by default) and single
+# stacks would take one or two each. The first page of a chunk lists its free places. Write it before any other page:
+# Linux only merges mappings with different past permissions if they were already one with pages in it.
+mod StackChunks do
+  var lock: Int = 0
+  var first: Pointer(Int) = nil
+
+  extern "C", library: "asan" do
+    fn unpoisoned(address: Pointer(UInt8), size: Int) :: :ok as "__asan_unpoison_memory_region"
+  end
+
+  fn chunk_bytes() :: Int, do: 134217728
+
+  fn most_places() :: Int, do: 127
+
+  # Words of the first page: next and previous chunk with room, free count, free places.
+  fn free_count() :: Int, do: 2
+
+  fn free_first() :: Int, do: 8
+
+  fn places(size: Int) :: Int do
+    let fit = (chunk_bytes() - OsMemory.page_size()) / size
+
+    if (fit > most_places()), do: most_places(), else: fit
+  end
+
+  # Not where address space is scarce, nor on macOS, which has no limit of mappings.
+  fn used?() :: Bool, do: MapLimit.any?() and not StackSize.limited?()
+
+  pub fn taken(size: Int) :: Pointer(UInt8) do
+    if (not used?()) do
+      OsMemory.map_stack(size)
+    else
+      HeapSync.word_locked(static_word_address(lock))
+      let chunk = if (none?(first)), do: made(size), else: first
+      let place = if (none?(chunk)), do: address_pointer(-1), else: place_taken(chunk, size)
+
+      HeapSync.word_unlocked(static_word_address(lock))
+      place
+    end
+  end
+
+  fn place_taken(chunk: Pointer(Int), size: Int) :: Pointer(UInt8) do
+    let left = chunk[free_count()] - 1
+    let start: Pointer(UInt8) = chunk
+
+    chunk[free_count()] = left
+    if (left == 0) do
+      unlinked(chunk)
+    end
+    start + OsMemory.page_size() + chunk[free_first() + left] * size
+  end
+
+  pub fn given(base: Pointer(UInt8), size: Int) :: :ok do
+    if (used?()) do
+      let guard = OsMemory.page_size()
+
+      if (sanitizing_address?()), do: unpoisoned(base, size)
+      StackGuards.left(base, guard)
+      let _ = OsMemory.release_pages(base + guard, size - guard)
+
+      :ok
+    else
+      StackGuards.released()
+    end
+    back(base, size)
+  end
+
+  pub fn back(base: Pointer(UInt8), size: Int) :: :ok do
+    if (used?()) do
+      let at: Int = base
+      let first_page: Pointer(UInt8) = address_pointer(at &&& ~~~(chunk_bytes() - 1))
+      let chunk: Pointer(Int) = first_page
+      let start: Int = chunk
+
+      HeapSync.word_locked(static_word_address(lock))
+      let free = place_given(chunk, (at - start - OsMemory.page_size()) / size)
+      let empty = free == places(size) and not alone?(chunk)
+
+      if (empty) do
+        unlinked(chunk)
+      end
+      HeapSync.word_unlocked(static_word_address(lock))
+      if (empty), do: KeptMaps.unmapped(first_page, chunk_bytes()), else: :ok
+    else
+      KeptMaps.unmapped(base, size)
+    end
+  end
+
+  fn place_given(chunk: Pointer(Int), place: Int) :: Int do
+    let free = chunk[free_count()]
+
+    chunk[free_first() + free] = place
+    chunk[free_count()] = free + 1
+    if (free == 0) do
+      linked(chunk)
+    end
+    free + 1
+  end
+
+  # Maps twice the size to keep the aligned part.
+  fn made(size: Int) :: Pointer(Int) do
+    let raw = OsMemory.map_stack(2 * chunk_bytes())
+    let at: Int = raw
+
+    if (at == -1) do
+      nil
+    else
+      let lead = (chunk_bytes() - (at &&& (chunk_bytes() - 1))) &&& (chunk_bytes() - 1)
+      let start = raw + lead
+      let chunk: Pointer(Int) = start
+
+      if (lead > 0) do
+        KeptMaps.unmapped(raw, lead)
+      end
+      KeptMaps.unmapped(start + chunk_bytes(), chunk_bytes() - lead)
+      OsMemory.small_pages(start, chunk_bytes())
+      numbered(chunk, places(size), 0)
+      chunk[free_count()] = places(size)
+      linked(chunk)
+      chunk
+    end
+  end
+
+  fn numbered(chunk: Pointer(Int), count: Int, i: Int) :: :ok do
+    if (i < count) do
+      chunk[free_first() + i] = i
+      numbered(chunk, count, i + 1)
+    end
+    :ok
+  end
+
+  fn linked(chunk: Pointer(Int)) :: :ok do
+    let at: Int = chunk
+    let next = first
+    let behind: Int = next
+
+    chunk[0] = behind
+    chunk[1] = 0
+    if (behind != 0) do
+      next[1] = at
+    end
+    first = chunk
+    :ok
+  end
+
+  fn unlinked(chunk: Pointer(Int)) :: :ok do
+    let next: Pointer(Int) = address_pointer(chunk[0])
+    let before: Pointer(Int) = address_pointer(chunk[1])
+
+    if (chunk[0] != 0) do
+      next[1] = chunk[1]
+    end
+    if (chunk[1] != 0) do
+      before[0] = chunk[0]
+    else
+      first = next
+    end
+    :ok
+  end
+
+  fn alone?(chunk: Pointer(Int)) :: Bool, do: chunk[0] == 0 and chunk[1] == 0
+
+  fn none?(chunk: Pointer(Int)) :: Bool do
+    let at: Int = chunk
+
+    at == 0
+  end
+end

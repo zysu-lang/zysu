@@ -1,0 +1,79 @@
+from std.internal.runtime import { Memory }
+
+# File operations relative to a folder. Errors are negative errnos.
+mod OsFolders do
+  pub fn outside() :: Int, do: -18
+
+  pub fn too_many_links() :: Int, do: -40
+
+  # O_PATH: needs no permission to list the folder.
+  pub fn folder(path: Pointer(UInt8)) :: Int, do: opened(-100, path, 2097152 ||| OpenFlags.folder())
+
+  pub fn folder_in(parent: Int, name: Pointer(UInt8)) :: Int do
+    opened(parent, name, 2097152 ||| OpenFlags.folder() ||| OpenFlags.no_link())
+  end
+
+  pub fn file_in(parent: Int, name: Pointer(UInt8)) :: Int, do: opened(parent, name, reading() ||| OpenFlags.no_link())
+
+  # openat2 with RESOLVE_BENEATH and RESOLVE_NO_MAGICLINKS. ENOSYS (-38) before Linux 5.6.
+  pub fn beneath(root: Int, path: Pointer(UInt8)) :: Int do
+    let room = Memory.zeroed(24)
+    let how: Pointer(Int) = room
+
+    how[0] = reading() ||| 524288
+    how[2] = 8 ||| 2
+    let found = Syscalls.invoke_kernel(:open_beneath, root, address(path), address(room), 24, 0)
+
+    Memory.release(room, 24)
+    if (found == -4), do: beneath(root, path), else: found
+  end
+
+  pub fn link_text(parent: Int, name: Pointer(UInt8), text: Pointer(UInt8), room: Int) :: Int do
+    Syscalls.invoke_kernel(:link_text, parent, address(name), address(text), room, 0)
+  end
+
+  pub fn close(file: Int) :: Int, do: Syscalls.invoke_kernel(:close, file, 0, 0, 0, 0)
+
+  pub fn read_at(file: Int, into: Pointer(UInt8), count: Int, offset: Int) :: Int do
+    Syscalls.invoke_kernel(:read_at, file, address(into), count, offset, 0)
+  end
+
+  # `answer`: kind (0 file, 1 folder, 2 other), size, and modification time in ns.
+  pub fn told(file: Int, answer: Pointer(Int)) :: Int, do: asked(file, "".bytes, 4096, answer)
+
+  pub fn told_path(path: Pointer(UInt8), answer: Pointer(Int)) :: Int, do: asked(-100, path, 0, answer)
+
+  fn asked(folder: Int, path: Pointer(UInt8), flags: Int, answer: Pointer(Int)) :: Int do
+    let buffer = Memory.zeroed(256)
+    let result = Syscalls.invoke_kernel(:statx, folder, address(path), flags, 577, address(buffer))
+    let mode: Pointer(UInt16) = buffer + 28
+    let words: Pointer(Int) = buffer
+    let nanoseconds: Pointer(UInt32) = buffer + 120
+
+    answer[0] = case mode[0] &&& 61440 do
+      32768 -> 0
+      16384 -> 1
+      _ -> 2
+    end
+    answer[1] = words[5]
+    answer[2] = words[14] * 1000000000 + UInt32.to_int(nanoseconds[0])
+    answer[3] = UInt16.to_int(mode[0]) &&& 4095
+    Memory.release(buffer, 256)
+    result
+  end
+
+  # O_NONBLOCK and O_NOCTTY: opening a pipe does not block, and a terminal does not become the controlling one.
+  fn reading() :: Int, do: 2048 ||| 256
+
+  fn opened(parent: Int, path: Pointer(UInt8), flags: Int) :: Int do
+    let file = Syscalls.invoke_kernel(:open_at, parent, address(path), flags ||| 524288, 0, 0)
+
+    if (file == -4), do: opened(parent, path, flags), else: file
+  end
+
+  fn address(at: Pointer(UInt8)) :: Int do
+    let number: Int = at
+
+    number
+  end
+end

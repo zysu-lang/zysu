@@ -1,0 +1,54 @@
+from compiler.syntax import { Ast, Decl, Lines }
+
+mod Protocol do
+  type Contract = {[Decl], [Ast.Place]}
+
+  pub fn parse(lines: Lines, at: Int, tokens: Tokens) :: Parsed(Ast.Item) do
+    with {:ok, name, rest} <- Parsed.ended(ModulePath.parse(tokens), :do, :expected_do),
+         {:ok, {decls, slots}, rest} <- items(rest, {[], []}),
+         :ok <- Duplicate.none(lines, decls, :same_arity) do
+      {:ok, {:protocol, at, name, decls, slots}, rest}
+    end
+  end
+
+  fn items(tokens: Tokens, found: Contract) :: Parsed(Contract) do
+    let {decls, slots} = found
+
+    case Tokens.skip_lines(tokens) do
+      [{:kw, _, :end} | rest] ->
+        {:ok, {List.reverse(decls), slots}, rest}
+
+      [{:name, _, "annotations"}, {:name, at, name} | rest] ->
+        with {:ok, more, rest} <- slot_names([{at, name}], rest) do
+          items(rest, {decls, slots ++ more})
+        end
+
+      [{:name, _, "compile"}, {:kw, _, :fn} | rest] ->
+        with {:ok, d, rest} <- Signature.parse(rest, false) do
+          items(rest, {[%Decl{d | compile: true} | decls], slots})
+        end
+
+      other ->
+        with {:ok, rest} <- Parsed.expect(other, :fn, :expected_fn), {:ok, d, rest} <- Signature.parse(rest, false) do
+          items(rest, {[d | decls], slots})
+        end
+    end
+  end
+
+  fn slot_names(found: [Ast.Place], tokens: Tokens) :: Parsed([Ast.Place]) do
+    if (Tokens.at?(tokens, :comma)) do
+      with {:ok, at, name, rest} <- slot_name(Tokens.skip_lines(Tokens.drop(tokens))) do
+        slot_names([{at, name} | found], rest)
+      end
+    else
+      {:ok, List.reverse(found), tokens}
+    end
+  end
+
+  fn slot_name(tokens: Tokens) :: Parsed.Name do
+    case tokens do
+      [{:name, at, name} | rest] -> {:ok, at, name, rest}
+      _ -> Parsed.unexpected(tokens, :expected_slot)
+    end
+  end
+end

@@ -1,0 +1,226 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+from compiler.check import { Body, Tree, Typed }
+
+mod Recursion do
+  pub type Family =
+    | :cons
+    | {:frame, Type.T, Int, Type.T?}
+    | {:int, Ast.Op}
+    | {:sized, Ast.Op, Int, Bool}
+    | {:bits, Ast.Op, Int, Bool}
+    | {:text, Bool}
+
+  pub type Part = {:item, Typed.E} | {:items, Typed.E}
+
+  pub struct
+    family: Family,
+    before: [Part],
+    later: [Typed.E],
+    args: [Typed.E]
+
+  pub fn families(p: Program, b: Body, tails: [Typed.E], sink acc: [Family]) :: [Family]? do
+    case tails do
+      [] ->
+        acc
+
+      [{_, _, {:with, _, _, _, _}} | _] ->
+        nil
+
+      [e | rest] ->
+        case site(b.fun.symbol, e) do
+          nil ->
+            families(p, b, rest, acc)
+
+          found ->
+            let same = Types.resolve(p, Typed.type_of(e)) == Types.resolve(p, b.fun.ret)
+            let ordered = checked?(found.family) or List.all?(found.later, fn part -> movable?(part) end)
+
+            if (same and ordered), do: families(p, b, rest, [found.family | acc]), else: nil
+        end
+    end
+  end
+
+  pub fn checked?(family: Family) :: Bool do
+    case family do
+      {:int, _} -> true
+      {:sized, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn holes_fit?(symbol: String, tail: Typed.E) :: Bool do
+    case site(symbol, tail) do
+      nil -> true
+      found -> found.family != :cons or List.all?(found.before, fn part -> single?(part) end)
+    end
+  end
+
+  pub fn shape(symbol: String, tails: [Typed.E]) :: Typed.E? do
+    case tails do
+      [] ->
+        nil
+
+      [e | rest] ->
+        let {cast, built} = uncast(e)
+
+        if (frame_site(symbol, built, cast) == nil), do: shape(symbol, rest), else: built
+    end
+  end
+
+  pub fn site(symbol: String, e: Typed.E) :: Recursion? do
+    let {_, _, x} = e
+
+    case x do
+      {:list, [], _} -> nil
+
+      {:list, items, tail} ->
+        let parts = List.map(items, fn item -> {:item, item} end)
+
+        if (List.any?(items, fn item -> mentions?(symbol, item) end)), do: nil, else: cons_site(symbol, parts, tail)
+
+      {:list_concat, a, b} -> if (mentions?(symbol, a)), do: nil, else: cons_site(symbol, [{:items, a}], b)
+
+      {:int_op, op, a, b} ->
+        if (op == :add or op == :mul), do: either_side(symbol, {:int, op}, {:int, op}, a, b), else: nil
+
+      {:sized_op, op, bits, signed, a, b} ->
+        let family = {:sized, op, bits, signed}
+
+        if (op == :add or op == :mul), do: either_side(symbol, family, family, a, b), else: nil
+
+      {:bit_op, op, bits, signed, a, b} ->
+        let family = {:bits, op, bits, signed}
+
+        if (op == :band or op == :bor or op == :bxor), do: either_side(symbol, family, family, a, b), else: nil
+
+      {:concat, a, b} -> either_side(symbol, {:text, true}, {:text, false}, a, b)
+
+      _ ->
+        let {cast, built} = uncast(e)
+
+        frame_site(symbol, built, cast)
+    end
+  end
+
+  pub fn placed_of(built: Typed.E) :: [Typed.Placed] do
+    let {_, _, x} = built
+
+    case x do
+      {:tuple, _, placed} -> placed
+      {:record, _, _, _, placed} -> placed
+      _ -> []
+    end
+  end
+
+  fn single?(part: Part) :: Bool do
+    case part do
+      {:item, _} -> true
+      {:items, _} -> false
+    end
+  end
+
+  fn uncast(e: Typed.E) :: {Type.T?, Typed.E} do
+    case e do
+      {_, t, {:cast, inner}} -> {t, inner}
+      _ -> {nil, e}
+    end
+  end
+
+  fn cons_site(symbol: String, before: [Part], tail: Typed.E?) :: Recursion? do
+    case tail do
+      nil -> nil
+      found -> around(:cons, inner_site(symbol, :cons, found), before, [])
+    end
+  end
+
+  fn either_side(symbol: String, right: Family, left: Family, a: Typed.E, b: Typed.E) :: Recursion? do
+    case {mentions?(symbol, a), mentions?(symbol, b)} do
+      {false, true} -> around(right, inner_site(symbol, right, b), [{:item, a}], [])
+      {true, false} -> around(left, inner_site(symbol, left, a), [], [b])
+      _ -> nil
+    end
+  end
+
+  fn inner_site(symbol: String, family: Family, e: Typed.E) :: Recursion? do
+    case self_args(symbol, e) do
+      nil -> site(symbol, e)
+      args -> %Recursion{family: family, before: [], later: [], args: args}
+    end
+  end
+
+  fn around(family: Family, inner: Recursion?, before: [Part], behind: [Typed.E]) :: Recursion? do
+    case inner do
+      nil ->
+        nil
+
+      found ->
+        let wider = %Recursion{found | before: before ++ found.before, later: found.later ++ behind}
+
+        if (found.family == family), do: wider, else: nil
+    end
+  end
+
+  fn frame_site(symbol: String, built: Typed.E, cast: Type.T?) :: Recursion? do
+    let fields = Tree.values(placed_of(built))
+
+    case List.find_index(fields, fn field -> mentions?(symbol, field) end) do
+      nil ->
+        nil
+
+      hole ->
+        let later = List.drop(fields, hole + 1)
+        let alone = List.length(fields) > 1 and not List.any?(later, fn field -> mentions?(symbol, field) end)
+
+        case self_args(symbol, Tree.nth(fields, hole)) do
+          nil ->
+            nil
+
+          args ->
+            let before = List.map(List.take(fields, hole), fn field -> {:item, field} end)
+            let family = {:frame, Typed.type_of(built), hole, cast}
+
+            if (alone), do: %Recursion{family: family, before: before, later: later, args: args}, else: nil
+        end
+    end
+  end
+
+  fn self_args(symbol: String, e: Typed.E) :: [Typed.E]? do
+    case e do
+      {_, _, {:call, found, args}} -> if (found == symbol), do: args, else: nil
+      _ -> nil
+    end
+  end
+
+  fn mentions?(symbol: String, e: Typed.E) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:call, found, _} -> found == symbol
+      {:again, _} -> true
+      {:lambda, _, _, code} -> mentions?(symbol, code)
+      {:lambda_lent, _, _, code} -> mentions?(symbol, code)
+      _ -> false
+    end
+
+    here or Tree.fold_children(x, false, fn child, seen -> seen or mentions?(symbol, child) end)
+  end
+
+  fn movable?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:var, _} -> true
+      {:int, _, _} -> true
+      {:bool, _} -> true
+      {:atom, _} -> true
+      {:text, _} -> true
+      {:field, inner, _} -> movable?(inner)
+      {:item, inner, _} -> movable?(inner)
+      {:not, inner} -> movable?(inner)
+      {:same, _, a, b} -> movable?(a) and movable?(b)
+      {:int_cmp, _, a, b} -> movable?(a) and movable?(b)
+      _ -> false
+    end
+  end
+end

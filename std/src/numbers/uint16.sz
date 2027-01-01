@@ -1,0 +1,19 @@
+mod UInt16 do
+  pub fn from_int(number: Int) :: UInt16? do
+    let small: UInt16? = number
+
+    small
+  end
+
+  pub fn wrap(number: Int) :: UInt16 do
+    let cut: UInt16 = number
+
+    cut
+  end
+
+  pub fn to_int(number: UInt16) :: Int do
+    let wide: Int = number
+
+    wide
+  end
+end

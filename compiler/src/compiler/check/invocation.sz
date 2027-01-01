@@ -1,0 +1,18 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Fun, Mod }
+
+mod Invocation do
+  pub struct
+    at: Int,
+    module: Mod,
+    remote: Bool,
+    name: String,
+    written: [Ast.Expr],
+    candidates: [Fun] = [],
+    env: Unify.Env = [],
+    strict: Bool = false
+
+  pub fn callee(invocation: Invocation) :: String do
+    Mod.short_of(invocation.module.name) <> "." <> invocation.name
+  end
+end

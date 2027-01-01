@@ -1,0 +1,1041 @@
+from std.internal.runtime import { Intrinsics, ProcessIo, SchedulerCore }
+
+mod Sockets do
+  pub fn tcp() :: Int, do: quiet(Syscalls.invoke_kernel(:socket, 2, 524289, 0, 0, 0))
+
+  pub fn udp() :: Int, do: quiet(Syscalls.invoke_kernel(:socket, 2, 524290, 0, 0, 0))
+
+  fn quiet(fd: Int) :: Int do
+    if (fd >= 0) do
+      let _ = flagged(fd, 65535, 4130)
+      let flags = Syscalls.invoke_kernel(:fcntl, fd, 3, 0, 0, 0)
+
+      if (flags >= 0) do
+        let _ = Syscalls.invoke_kernel(:fcntl, fd, 4, flags ||| 4, 0, 0)
+      end
+    end
+    fd
+  end
+
+  pub fn nonblocking?() :: Bool, do: true
+
+  pub fn buffer_sizes(fd: Int, incoming: Int, outgoing: Int) :: Int do
+    let first = if (incoming > 0), do: int_option(fd, 65535, 4098, incoming), else: 0
+
+    if (first < 0 or outgoing <= 0), do: first, else: int_option(fd, 65535, 4097, outgoing)
+  end
+
+  pub fn ready_now?(fd: Int, writing: Bool) :: Bool do
+    let cell = OsMemory.allocate(8)
+
+    if (empty?(cell)) do
+      false
+    else
+      let word: Pointer(Int) = cell
+
+      word[0] = fd ||| ((if (writing), do: 4, else: 1) <<< 32)
+      let found = Syscalls.fd_ready(cell)
+      let revents = (word[0] >>> 48) &&& 65535
+
+      OsMemory.release(cell)
+      found > 0 and revents != 0
+    end
+  end
+
+  fn flagged(fd: Int, level: Int, option: Int) :: Int do
+    let cell = OsMemory.allocate(8)
+
+    if (empty?(cell)) do
+      -1
+    else
+      let value: Pointer(Int) = cell
+
+      value[0] = 1
+      let at: Int = cell
+      let outcome = Syscalls.invoke_kernel(:setsockopt_raw, fd, level, option, at, 4)
+
+      OsMemory.release(cell)
+      outcome
+    end
+  end
+
+  pub fn reuse(fd: Int) :: Int do
+    let cell = OsMemory.allocate(8)
+
+    if (empty?(cell)) do
+      -1
+    else
+      let value: Pointer(Int) = cell
+
+      value[0] = 1
+      let at: Int = cell
+      let outcome = Syscalls.invoke_kernel(:setsockopt, fd, 1, 2, at, 4)
+
+      OsMemory.release(cell)
+      outcome
+    end
+  end
+
+  pub fn no_delay(fd: Int) :: Int do
+    let _ = flagged(fd, 65535, 4130)
+
+    flagged(fd, 6, 1)
+  end
+
+  pub fn address_of(a: Int, b: Int, c: Int, d: Int, port: Int) :: Pointer(UInt8) do
+    let record = OsMemory.allocate(16)
+
+    if (empty?(record)) do
+      nil
+    else
+      Intrinsics.fill(record, 0, 16)
+      record[0] = 16
+      record[1] = 2
+      let high: UInt8 = UInt8.wrap(port >>> 8)
+      let low: UInt8 = UInt8.wrap(port &&& 255)
+
+      record[2] = high
+      record[3] = low
+      record[4] = octet(a)
+      record[5] = octet(b)
+      record[6] = octet(c)
+      record[7] = octet(d)
+      record
+    end
+  end
+
+  pub fn unix() :: Int, do: quiet(Syscalls.invoke_kernel(:socket, 1, 524289, 0, 0, 0))
+
+  pub fn longest_path() :: Int, do: 104
+
+  pub fn unix_address(path: String) :: Pointer(UInt8) do
+    let record = OsMemory.allocate(unix_address_size())
+
+    if (empty?(record)) do
+      nil
+    else
+      Intrinsics.fill(record, 0, unix_address_size())
+      record[0] = UInt8.wrap(unix_address_size())
+      record[1] = 1
+      Intrinsics.copy(record + 2, path.bytes, path.size)
+      record
+    end
+  end
+
+  pub fn unix_address_size() :: Int, do: longest_path() + 2
+
+  pub fn release_address(record: Pointer(UInt8)) :: :ok do
+    OsMemory.release(record)
+  end
+
+  pub fn release_message(message: Pointer(UInt8)) :: :ok do
+    OsMemory.release(message)
+  end
+
+  pub fn datagram(a: Int, b: Int, c: Int, d: Int, port: Int, text: Pointer(UInt8), count: Int) :: Pointer(UInt8) do
+    let buffer = OsMemory.allocate(88)
+
+    if (empty?(buffer)) do
+      nil
+    else
+      Intrinsics.fill(buffer, 0, 88)
+      let words: Pointer(Int) = buffer
+      let name_at: Int = buffer + 72
+
+      words[0] = name_at
+      let length: Pointer(UInt32) = buffer + 8
+
+      length[0] = 16
+      let vector_at: Int = buffer + 56
+
+      words[2] = vector_at
+      words[3] = 1
+      let vector: Pointer(Int) = buffer + 56
+      let data_at: Int = text
+
+      vector[0] = data_at
+      vector[1] = count
+      let record: Pointer(UInt8) = buffer + 72
+
+      record[0] = 16
+      record[1] = 2
+      record[2] = UInt8.wrap(port >>> 8)
+      record[3] = UInt8.wrap(port &&& 255)
+      record[4] = octet(a)
+      record[5] = octet(b)
+      record[6] = octet(c)
+      record[7] = octet(d)
+      buffer
+    end
+  end
+
+  pub fn receive_message(buffer: Pointer(UInt8), count: Int) :: Pointer(UInt8) do
+    let message = OsMemory.allocate(88)
+
+    if (empty?(message)) do
+      nil
+    else
+      Intrinsics.fill(message, 0, 88)
+      let words: Pointer(Int) = message
+      let name_at: Int = message + 72
+
+      words[0] = name_at
+      let length: Pointer(UInt32) = message + 8
+
+      length[0] = 16
+      let vector_at: Int = message + 56
+
+      words[2] = vector_at
+      words[3] = 1
+      let vector: Pointer(Int) = message + 56
+      let data_at: Int = buffer
+
+      vector[0] = data_at
+      vector[1] = count
+      message
+    end
+  end
+
+  pub fn bind_v4(fd: Int, a: Int, b: Int, c: Int, d: Int, port: Int) :: Int do
+    let record = address_of(a, b, c, d, port)
+
+    if (empty?(record)) do
+      -1
+    else
+      let at: Int = record
+      let outcome = Syscalls.invoke_kernel(:bind, fd, at, 16, 0, 0)
+
+      OsMemory.release(record)
+      outcome
+    end
+  end
+
+  pub fn listen(fd: Int, backlog: Int) :: Int do
+    Syscalls.invoke_kernel(:listen, fd, backlog, 0, 0, 0)
+  end
+
+  pub fn local_port(fd: Int) :: Int do
+    let record = OsMemory.allocate(32)
+
+    if (empty?(record)) do
+      -1
+    else
+      Intrinsics.fill(record, 0, 32)
+      let length: Pointer(Int) = record + 16
+
+      length[0] = 16
+      let at: Int = record
+      let length_at: Int = record + 16
+      let outcome = Syscalls.invoke_kernel(:getsockname, fd, at, length_at, 0, 0)
+      let chosen = if (outcome < 0) do -1 else ((port_byte(record, 2) <<< 8) ||| port_byte(record, 3)) end
+
+      OsMemory.release(record)
+      chosen
+    end
+  end
+
+  pub fn close(fd: Int) :: Int do
+    SchedulerCore.fd_closed(fd)
+    Syscalls.invoke_kernel(:close, fd, 0, 0, 0, 0)
+  end
+
+  # Do not use MSG_DONTWAIT: with it macOS also returns EAGAIN when another thread is using the socket, even if there is
+  # data, and the caller would sleep forever. Sockets are O_NONBLOCK instead.
+  pub fn send_now() :: Int, do: 0
+
+  pub fn send_wait() :: Int, do: 0
+
+  pub fn no_wait() :: Int, do: 0
+
+  pub fn again() :: Int, do: -35
+
+  pub fn timed_out() :: Int, do: -60
+
+  pub fn accept_parks() :: Bool, do: true
+
+  pub fn accept_ready?(fd: Int) :: Bool do
+    let cell = OsMemory.allocate(8)
+
+    if (empty?(cell)) do
+      false
+    else
+      let word: Pointer(Int) = cell
+
+      word[0] = fd ||| (1 <<< 32)
+      let found = Syscalls.fd_ready(cell)
+      let revents = (word[0] >>> 48) &&& 65535
+
+      OsMemory.release(cell)
+      found > 0 and revents != 0
+    end
+  end
+
+  fn port_byte(record: Pointer(UInt8), index: Int) :: Int do
+    let byte: Int = record[index]
+
+    byte
+  end
+
+  fn octet(value: Int) :: UInt8 do
+    UInt8.wrap(value &&& 255)
+  end
+
+  fn empty?(given: Pointer(UInt8)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+
+  pub fn shutdown(fd: Int) :: Int, do: Syscalls.invoke_kernel(:shutdown, fd, 2, 0, 0, 0)
+
+  pub fn shutdown_read(fd: Int) :: Int, do: Syscalls.invoke_kernel(:shutdown, fd, 0, 0, 0, 0)
+
+  pub fn shutdown_write(fd: Int) :: Int, do: Syscalls.invoke_kernel(:shutdown, fd, 1, 0, 0, 0)
+
+  # POLLHUP.
+  pub fn end_events() :: Int, do: 16
+
+  # Whether the peer closed its side, even with unread data. The first byte of TCP_CONNECTION_INFO is the state.
+  pub fn left?(fd: Int) :: Bool do
+    let cell = OsMemory.allocate(16)
+
+    if (empty?(cell)) do
+      false
+    else
+      let words: Pointer(Int) = cell
+
+      words[0] = 0
+      words[1] = 1
+      let at: Int = cell
+      let read = Syscalls.invoke_kernel(:getsockopt, fd, 6, 262, at, at + 8)
+      let state: Int = cell[0]
+
+      OsMemory.release(cell)
+      read < 0 or state != 4
+    end
+  end
+
+  pub fn abort(fd: Int) :: Int do
+    let cell = OsMemory.allocate(8)
+
+    if (empty?(cell)) do
+      -1
+    else
+      let words: Pointer(UInt32) = cell
+
+      words[0] = 1
+      words[1] = 0
+      let at: Int = cell
+      let outcome = Syscalls.invoke_kernel(:setsockopt_raw, fd, 65535, 128, at, 8)
+
+      OsMemory.release(cell)
+      if (outcome < 0), do: outcome, else: 0
+    end
+  end
+
+  pub fn reset_now(fd: Int) :: Int, do: shutdown_read(fd)
+
+  pub fn timeouts(fd: Int, read_ms: Int, write_ms: Int) :: Int do
+    let first = timed(fd, 4102, read_ms)
+
+    if (first < 0), do: first, else: timed(fd, 4101, write_ms)
+  end
+
+  fn timed(fd: Int, option: Int, ms: Int) :: Int do
+    let cell = OsMemory.allocate(16)
+
+    if (empty?(cell)) do
+      -1
+    else
+      Intrinsics.fill(cell, 0, 16)
+      let words: Pointer(Int) = cell
+      let wanted = if (ms < 0), do: 0, else: ms
+
+      words[0] = wanted / 1000
+      let micro: Pointer(Int32) = cell + 8
+
+      micro[0] = int32_of((wanted - wanted / 1000 * 1000) * 1000)
+      let at: Int = cell
+      let outcome = Syscalls.invoke_kernel(:setsockopt_raw, fd, 65535, option, at, 16)
+
+      OsMemory.release(cell)
+      outcome
+    end
+  end
+
+  fn int32_of(value: Int) :: Int32 do
+    let narrowed: Int32? = value
+
+    case narrowed do
+      nil -> 0
+      fitted -> fitted
+    end
+  end
+
+  pub fn failure(code: Int) :: Int do
+    cond do
+      code == -9 or code == -57 -> 1
+      code == -35 or code == -60 or code == -89 or code == -36 -> 2
+      code == -54 -> 3
+      code == -32 -> 4
+      code == -61 -> 5
+      code == -48 -> 6
+      code == -51 or code == -65 -> 7
+      code == -12 -> 8
+      code == -102 or code == -45 or code == -42 -> 9
+      true -> 0
+    end
+  end
+
+  pub fn tcp6() :: Int, do: quiet(Syscalls.invoke_kernel(:socket, 30, 524288 + 1, 0, 0, 0))
+
+  pub fn udp6() :: Int, do: quiet(Syscalls.invoke_kernel(:socket, 30, 524288 + 2, 0, 0, 0))
+
+  pub fn address6_size() :: Int, do: 28
+
+  pub fn address6_of(bytes: Pointer(UInt8), port: Int, scope: Int) :: Pointer(UInt8) do
+    let record = OsMemory.allocate(28)
+
+    if (empty?(record)) do
+      nil
+    else
+      filled6(record, bytes, port, scope)
+      record
+    end
+  end
+
+  fn filled6(record: Pointer(UInt8), bytes: Pointer(UInt8), port: Int, scope: Int) :: :ok do
+    Intrinsics.fill(record, 0, 28)
+    record[0] = 28
+    record[1] = 30
+    record[2] = UInt8.wrap(port >>> 8)
+    record[3] = UInt8.wrap(port &&& 255)
+    copied16(record + 8, bytes, 0)
+    record[24] = octet(scope)
+    record[25] = octet(scope >>> 8)
+    record[26] = octet(scope >>> 16)
+    record[27] = octet(scope >>> 24)
+    :ok
+  end
+
+  fn copied16(target: Pointer(UInt8), source: Pointer(UInt8), i: Int) :: :ok do
+    if (i < 16) do
+      target[i] = source[i]
+      copied16(target, source, i + 1)
+    else
+      :ok
+    end
+  end
+
+  pub fn v6_only(fd: Int) :: Int, do: flagged(fd, 41, 27)
+
+  pub fn v6_both(fd: Int) :: Int, do: int_option(fd, 41, 27, 0)
+
+  pub fn bind_v6(fd: Int, bytes: Pointer(UInt8), port: Int, scope: Int) :: Int do
+    let record = address6_of(bytes, port, scope)
+
+    if (empty?(record)) do
+      -12
+    else
+      let at: Int = record
+      let outcome = Syscalls.invoke_kernel(:bind, fd, at, 28, 0, 0)
+
+      OsMemory.release(record)
+      outcome
+    end
+  end
+
+  pub fn connect_starts?() :: Bool, do: true
+
+  pub fn in_progress() :: Int, do: -36
+
+  pub fn connected_already() :: Int, do: -56
+
+  pub fn connecting_already() :: Int, do: -37
+
+  pub fn nonblocking(fd: Int) :: Int do
+    let flags = Syscalls.invoke_kernel(:fcntl, fd, 3, 0, 0, 0)
+
+    if (flags < 0) do
+      flags
+    else
+      let set = Syscalls.invoke_kernel(:fcntl, fd, 4, flags ||| 4, 0, 0)
+
+      if (set < 0), do: set, else: flags
+    end
+  end
+
+  pub fn flags_restored(fd: Int, flags: Int) :: Int, do: Syscalls.invoke_kernel(:fcntl, fd, 4, flags, 0, 0)
+
+  pub fn connect_error(fd: Int) :: Int do
+    let cell = OsMemory.allocate(16)
+
+    if (empty?(cell)) do
+      -12
+    else
+      let words: Pointer(Int) = cell
+
+      words[0] = 0
+      words[1] = 4
+      let at: Int = cell
+      let read = Syscalls.invoke_kernel(:getsockopt, fd, 65535, 4103, at, at + 8)
+      let value: Pointer(Int32) = cell
+      let code: Int = value[0]
+
+      OsMemory.release(cell)
+      if (read < 0), do: read, else: 0 - code
+    end
+  end
+
+  pub fn connect_now(fd: Int, record: Pointer(UInt8), size: Int) :: Int do
+    let at: Int = record
+
+    Syscalls.invoke_kernel(:connect, fd, at, size, 0, 0)
+  end
+
+  pub fn datagram6(bytes: Pointer(UInt8), port: Int, scope: Int, text: Pointer(UInt8), count: Int) :: Pointer(UInt8) do
+    let buffer = message6(text, count)
+
+    if (not empty?(buffer)) do
+      filled6(buffer + 72, bytes, port, scope)
+    end
+    buffer
+  end
+
+  pub fn receive_message6(buffer: Pointer(UInt8), count: Int) :: Pointer(UInt8), do: message6(buffer, count)
+
+  fn message6(data: Pointer(UInt8), count: Int) :: Pointer(UInt8) do
+    let buffer = OsMemory.allocate(104)
+
+    if (empty?(buffer)) do
+      nil
+    else
+      message6_at(buffer, data, count)
+    end
+  end
+
+  pub fn message6_bytes() :: Int, do: 104
+
+  pub fn message6_at(buffer: Pointer(UInt8), data: Pointer(UInt8), count: Int) :: Pointer(UInt8) do
+    Intrinsics.fill(buffer, 0, 104)
+    let words: Pointer(Int) = buffer
+    let name_at: Int = buffer + 72
+
+    words[0] = name_at
+    let length: Pointer(UInt32) = buffer + 8
+
+    length[0] = 28
+    let vector_at: Int = buffer + 56
+
+    words[2] = vector_at
+    words[3] = 1
+    let vector: Pointer(Int) = buffer + 56
+    let data_at: Int = data
+
+    vector[0] = data_at
+    vector[1] = count
+    buffer
+  end
+
+  pub fn release_message6(message: Pointer(UInt8)) :: :ok, do: OsMemory.release(message)
+
+  pub fn message_family(message: Pointer(UInt8)) :: Int do
+    let name = message + 72
+    let family: Int = name[1]
+
+    if (family == 30), do: 6, else: if (family == 2), do: 4, else: 0
+  end
+
+  # `record` has 136 bytes. Returns the family: 4, 6, or 0 without a peer.
+  pub fn peer(fd: Int, record: Pointer(UInt8)) :: Int do
+    let length: Pointer(Int) = record + 128
+
+    length[0] = 128
+    let at: Int = record
+    let outcome = Syscalls.invoke_kernel(:getpeername, fd, at, at + 128, 0, 0)
+
+    if (outcome < 0), do: 0, else: family_at(record)
+  end
+
+  pub fn family(fd: Int) :: Int do
+    let record = OsMemory.allocate(160)
+
+    if (empty?(record)) do
+      0
+    else
+      Intrinsics.fill(record, 0, 160)
+      let length: Pointer(Int) = record + 128
+
+      length[0] = 128
+      let at: Int = record
+      let length_at: Int = record + 128
+      let outcome = Syscalls.invoke_kernel(:getsockname, fd, at, length_at, 0, 0)
+      let found = if (outcome < 0), do: 0, else: family_at(record)
+
+      OsMemory.release(record)
+      found
+    end
+  end
+
+  pub fn family_at(record: Pointer(UInt8)) :: Int do
+    let family: Int = record[1]
+
+    if (family == 30), do: 6, else: if (family == 2), do: 4, else: 0
+  end
+
+  pub fn multicast_flag() :: Int, do: 32768
+
+  fn int_option(fd: Int, level: Int, option: Int, value: Int) :: Int do
+    let cell = OsMemory.allocate(8)
+
+    if (empty?(cell)) do
+      -12
+    else
+      let v: Pointer(Int32) = cell
+
+      v[0] = Int32.wrap(value)
+      let at: Int = cell
+      let outcome = Syscalls.invoke_kernel(:setsockopt_raw, fd, level, option, at, 4)
+
+      OsMemory.release(cell)
+      outcome
+    end
+  end
+
+  fn bytes_option(fd: Int, level: Int, option: Int, record: Pointer(UInt8), size: Int) :: Int do
+    let at: Int = record
+
+    Syscalls.invoke_kernel(:setsockopt_raw, fd, level, option, at, size)
+  end
+
+  pub fn multicast_if4(fd: Int, a: Int, b: Int, c: Int, d: Int) :: Int do
+    let cell = OsMemory.allocate(8)
+
+    Intrinsics.fill(cell, 0, 8)
+    cell[0] = octet(a)
+    cell[1] = octet(b)
+    cell[2] = octet(c)
+    cell[3] = octet(d)
+    let outcome = bytes_option(fd, 0, 9, cell, 4)
+
+    OsMemory.release(cell)
+    outcome
+  end
+
+  pub fn multicast_if6(fd: Int, index: Int) :: Int, do: int_option(fd, 41, 9, index)
+
+  pub fn multicast_hops4(fd: Int, hops: Int) :: Int, do: byte_or_int_ttl(fd, hops)
+
+  pub fn multicast_hops6(fd: Int, hops: Int) :: Int, do: int_option(fd, 41, 10, hops)
+
+  pub fn multicast_loop4(fd: Int, on: Bool) :: Int, do: byte_or_int_loop(fd, if (on), do: 1, else: 0)
+
+  pub fn multicast_loop6(fd: Int, on: Bool) :: Int, do: int_option(fd, 41, 11, if (on), do: 1, else: 0)
+
+  pub fn join4(fd: Int, group: Pointer(UInt8), local: Pointer(UInt8)) :: Int do
+    let cell = OsMemory.allocate(8)
+
+    copied_n(cell, group, 4, 0)
+    copied_n(cell + 4, local, 4, 0)
+    let outcome = bytes_option(fd, 0, 12, cell, 8)
+
+    OsMemory.release(cell)
+    outcome
+  end
+
+  pub fn join6(fd: Int, group: Pointer(UInt8), index: Int) :: Int do
+    let cell = OsMemory.allocate(24)
+
+    Intrinsics.fill(cell, 0, 24)
+    copied_n(cell, group, 16, 0)
+    let idx: Pointer(UInt32) = cell + 16
+
+    idx[0] = UInt32.wrap(index)
+    let outcome = bytes_option(fd, 41, 12, cell, 20)
+
+    OsMemory.release(cell)
+    outcome
+  end
+
+  fn copied_n(target: Pointer(UInt8), source: Pointer(UInt8), count: Int, i: Int) :: :ok do
+    if (i < count) do
+      target[i] = source[i]
+      copied_n(target, source, count, i + 1)
+    else
+      :ok
+    end
+  end
+
+  pub fn receive_waiting(fd: Int, message: Pointer(UInt8), ms: Int) :: Int do
+    ProcessIo.io_recv_message_until(fd, message, ProcessIo.io_limit(ms))
+  end
+
+  fn byte_or_int_ttl(fd: Int, hops: Int) :: Int, do: int_option(fd, 0, 10, hops)
+
+  fn byte_or_int_loop(fd: Int, value: Int) :: Int, do: int_option(fd, 0, 11, value)
+
+  pub fn reuse_port(fd: Int) :: Int, do: int_option(fd, 65535, 512, 1)
+
+  pub fn dont_fragment(fd: Int, v6: Bool, on: Bool) :: Int do
+    let value = if (on), do: 1, else: 0
+
+    if (v6), do: int_option(fd, 41, 62, value), else: int_option(fd, 0, 28, value)
+  end
+
+  pub fn receive_meta(fd: Int, v6: Bool, on: Bool) :: Int do
+    let value = if (on), do: 1, else: 0
+    let first = if (v6), do: int_option(fd, 41, 61, value), else: int_option(fd, 0, 26, value)
+
+    if (first < 0), do: first, else: if (v6), do: int_option(fd, 41, 35, value), else: int_option(fd, 0, 27, value)
+  end
+
+  pub fn gro(_fd: Int, _on: Bool) :: Int, do: -102
+
+  pub fn meta_bytes() :: Int, do: 104 + control_bytes()
+
+  fn control_bytes() :: Int, do: 128
+
+  pub fn meta_at(buffer: Pointer(UInt8), data: Pointer(UInt8), count: Int) :: Pointer(UInt8) do
+    let message = message6_at(buffer, data, count)
+
+    Intrinsics.fill(buffer + 104, 0, control_bytes())
+    let words: Pointer(Int) = buffer
+    let control_at: Int = buffer + 104
+
+    words[4] = control_at
+    control_length_set(buffer, control_bytes())
+    message
+  end
+
+  pub fn meta_read(message: Pointer(UInt8), out: Pointer(Int)) :: :ok, do: meta_read_at(message, message + 104, out)
+
+  pub fn meta_read_at(message: Pointer(UInt8), control: Pointer(UInt8), out: Pointer(Int)) :: :ok do
+    out[0] = 0
+    out[1] = 0
+    out[2] = 0
+    out[3] = 0
+    walked(control, control_length(message), 0, out)
+  end
+
+  fn walked(control: Pointer(UInt8), total: Int, at: Int, out: Pointer(Int)) :: :ok do
+    if (at + header_bytes() > total) do
+      :ok
+    else
+      let length = cmsg_length(control + at)
+      let levels: Pointer(Int32) = control + at + length_bytes()
+      let level: Int = levels[0]
+      let kind: Int = levels[1]
+      let data = control + at + header_bytes()
+
+      noted(level, kind, data, out)
+      if (length < header_bytes()), do: :ok, else: walked(control, total, at + aligned(length), out)
+    end
+  end
+
+  fn copied_in(target: Pointer(UInt8), source: Pointer(UInt8), count: Int, i: Int) :: :ok do
+    if (i < count) do
+      target[i] = source[i]
+      copied_in(target, source, count, i + 1)
+    end
+    :ok
+  end
+
+  fn int_at(data: Pointer(UInt8)) :: Int do
+    let words: Pointer(Int32) = data
+    let v: Int = words[0]
+
+    v
+  end
+
+  fn byte_at(data: Pointer(UInt8)) :: Int do
+    let v: Int = data[0]
+
+    v
+  end
+
+  pub fn meta_send_at(
+    buffer: Pointer(UInt8),
+    data: Pointer(UInt8),
+    count: Int,
+    v6: Bool,
+    from_family: Int,
+    origin: Pointer(UInt8),
+    interface: Int,
+    tos: Int
+  ) :: :ok do
+    let _ = meta_at(buffer, data, count)
+
+    controls_placed(buffer, buffer + 104, v6, from_family, origin, interface, tos, 0)
+  end
+
+  pub fn controls_placed(
+    message: Pointer(UInt8),
+    control: Pointer(UInt8),
+    v6: Bool,
+    from_family: Int,
+    origin: Pointer(UInt8),
+    interface: Int,
+    tos: Int,
+    segment: Int
+  ) :: :ok do
+    let first = if (from_family == 0), do: 0, else: info_placed(control, v6, origin, interface)
+    let second = first + tos_placed(control + first, v6, tos)
+    let third = second + segment_placed(control + second, segment)
+    let words: Pointer(Int) = message
+
+    if (third == 0) do
+      words[4] = 0
+    else
+      let at: Int = control
+
+      words[4] = at
+    end
+    control_length_set(message, third)
+  end
+
+  fn info_placed(control: Pointer(UInt8), v6: Bool, origin: Pointer(UInt8), interface: Int) :: Int do
+    let size = if (v6), do: 20, else: 12
+
+    header_placed(control, if (v6), do: 41, else: 0, if (v6), do: info6_kind(), else: info4_kind(), size)
+    let data = control + header_bytes()
+
+    Intrinsics.fill(data, 0, size)
+    if (v6) do
+      copied_in(data, origin, 16, 0)
+      let index: Pointer(UInt32) = data + 16
+
+      index[0] = UInt32.wrap(interface)
+    else
+      copied_in(data + 4, origin, 4, 0)
+      copied_in(data + 8, origin, 4, 0)
+    end
+    aligned(header_bytes() + size)
+  end
+
+  fn tos_placed(control: Pointer(UInt8), v6: Bool, tos: Int) :: Int do
+    if (tos == 0) do
+      0
+    else
+      header_placed(control, if (v6), do: 41, else: 0, if (v6), do: tclass_kind(), else: tos_send_kind(), 4)
+      let value: Pointer(Int32) = control + header_bytes()
+
+      value[0] = Int32.wrap(tos)
+      aligned(header_bytes() + 4)
+    end
+  end
+
+  fn header_placed(control: Pointer(UInt8), level: Int, kind: Int, size: Int) :: :ok do
+    cmsg_length_set(control, header_bytes() + size)
+    let levels: Pointer(Int32) = control + length_bytes()
+
+    levels[0] = Int32.wrap(level)
+    levels[1] = Int32.wrap(kind)
+    :ok
+  end
+
+  fn header_bytes() :: Int, do: 12
+
+  fn length_bytes() :: Int, do: 4
+
+  fn aligned(n: Int) :: Int, do: (n + 3) / 4 * 4
+
+  fn cmsg_length(at: Pointer(UInt8)) :: Int do
+    let words: Pointer(UInt32) = at
+    let n: Int = words[0]
+
+    n
+  end
+
+  fn cmsg_length_set(at: Pointer(UInt8), n: Int) :: :ok do
+    let words: Pointer(UInt32) = at
+
+    words[0] = UInt32.wrap(n)
+    :ok
+  end
+
+  fn control_length(message: Pointer(UInt8)) :: Int do
+    let words: Pointer(UInt32) = message + 40
+    let n: Int = words[0]
+
+    n
+  end
+
+  fn control_length_set(message: Pointer(UInt8), n: Int) :: :ok do
+    let words: Pointer(UInt32) = message + 40
+
+    words[0] = UInt32.wrap(n)
+    :ok
+  end
+
+  fn info4_kind() :: Int, do: 26
+
+  fn info6_kind() :: Int, do: 46
+
+  fn tclass_kind() :: Int, do: 36
+
+  fn tos_send_kind() :: Int, do: 3
+
+  fn noted(level: Int, kind: Int, data: Pointer(UInt8), out: Pointer(Int)) :: :ok do
+    let place: Pointer(UInt8) = out + 4
+
+    cond do
+      level == 0 and kind == 26 ->
+        out[0] = 4
+        out[1] = int_at(data)
+        copied_in(place, data + 8, 4, 0)
+
+      level == 41 and kind == 46 ->
+        out[0] = 6
+        let index: Pointer(UInt32) = data + 16
+        let i: Int = index[0]
+
+        out[1] = i
+        copied_in(place, data, 16, 0)
+
+      level == 0 and kind == 27 -> out[2] = byte_at(data)
+
+      level == 41 and kind == 36 -> out[2] = int_at(data) &&& 255
+
+      true -> :ok
+    end
+    :ok
+  end
+
+  pub fn named4(message: Pointer(UInt8), a: Int, b: Int, c: Int, d: Int, port: Int) :: :ok do
+    named4_at(message, message + 72, a, b, c, d, port)
+  end
+
+  pub fn named4_at(message: Pointer(UInt8), record: Pointer(UInt8), a: Int, b: Int, c: Int, d: Int, port: Int) :: :ok do
+    Intrinsics.fill(record, 0, 28)
+    record[0] = 16
+    record[1] = 2
+    record[2] = UInt8.wrap(port >>> 8)
+    record[3] = UInt8.wrap(port &&& 255)
+    record[4] = UInt8.wrap(a)
+    record[5] = UInt8.wrap(b)
+    record[6] = UInt8.wrap(c)
+    record[7] = UInt8.wrap(d)
+    let length: Pointer(UInt32) = message + 8
+
+    length[0] = UInt32.wrap(16)
+    :ok
+  end
+
+  pub fn named6(message: Pointer(UInt8), bytes: Pointer(UInt8), port: Int, scope: Int) :: :ok do
+    named6_at(message, message + 72, bytes, port, scope)
+  end
+
+  pub fn named6_at(
+    message: Pointer(UInt8),
+    record: Pointer(UInt8),
+    bytes: Pointer(UInt8),
+    port: Int,
+    scope: Int
+  ) :: :ok do
+    filled6(record, bytes, port, scope)
+    let length: Pointer(UInt32) = message + 8
+
+    length[0] = UInt32.wrap(28)
+    :ok
+  end
+
+  pub fn name_family(name: Pointer(UInt8)) :: Int do
+    let family: Int = name[1]
+
+    if (family == 30), do: 6, else: if (family == 2), do: 4, else: 0
+  end
+
+  fn segment_placed(_control: Pointer(UInt8), _segment: Int) :: Int, do: 0
+
+  pub fn segments?() :: Bool, do: false
+
+  pub fn send_many(fd: Int, headers: Pointer(UInt8), count: Int, _wait: Bool) :: Int do
+    each_message(true, fd, headers, count, 0)
+  end
+
+  pub fn recv_many(fd: Int, headers: Pointer(UInt8), count: Int, _wait: Bool) :: Int do
+    each_message(false, fd, headers, count, 0)
+  end
+
+  fn each_message(sending: Bool, fd: Int, headers: Pointer(UInt8), count: Int, i: Int) :: Int do
+    if (i >= count) do
+      i
+    else
+      let header = headers + i * 64
+      let at: Int = header
+      let r = if (sending) do
+        Syscalls.invoke_kernel(:send_message, fd, at, no_wait(), 0, 0)
+      else
+        Syscalls.invoke_kernel(:recv_message, fd, at, no_wait(), 0, 0)
+      end
+
+      if (r < 0) do
+        if (i > 0), do: i, else: r
+      else
+        let length: Pointer(UInt32) = header + 56
+
+        length[0] = UInt32.wrap(r)
+        each_message(sending, fd, headers, count, i + 1)
+      end
+    end
+  end
+
+  pub fn slot_body_bytes(max: Int) :: Int, do: 144 + (max + 7) / 8 * 8
+
+  pub fn slot_set(header: Pointer(UInt8), body: Pointer(UInt8), count: Int, control: Int) :: :ok do
+    Intrinsics.fill(header, 0, 64)
+    let words: Pointer(Int) = header
+    let name_at: Int = body + 16
+
+    words[0] = name_at
+    let length: Pointer(UInt32) = header + 8
+
+    length[0] = UInt32.wrap(28)
+    let vector_at: Int = body
+
+    words[2] = vector_at
+    words[3] = 1
+    let vector: Pointer(Int) = body
+    let data_at: Int = body + 144
+
+    vector[0] = data_at
+    vector[1] = count
+    if (control > 0) do
+      let control_at: Int = body + 48
+
+      words[4] = control_at
+      control_length_set(header, control)
+    end
+    :ok
+  end
+
+  pub fn ring_slot_set(_header: Pointer(UInt8), _body: Pointer(UInt8), _max: Int) :: :ok, do: :ok
+
+  pub fn slot_body(header: Pointer(UInt8), own: Pointer(UInt8)) :: Pointer(UInt8) do
+    let words: Pointer(Int) = header
+    let name = words[0]
+
+    if (name == 0), do: own, else: address_pointer(name - 16)
+  end
+
+  pub fn slot_resized(header: Pointer(UInt8), size: Int) :: :ok do
+    let length: Pointer(UInt32) = header + 56
+
+    length[0] = UInt32.wrap(size)
+    let words: Pointer(Int) = header
+
+    if (words[2] != 0) do
+      let vector: Pointer(Int) = address_pointer(words[2])
+
+      vector[1] = size
+    end
+    :ok
+  end
+
+  pub fn slot_length(header: Pointer(UInt8)) :: Int do
+    let length: Pointer(UInt32) = header + 56
+    let n: Int = length[0]
+
+    n
+  end
+end

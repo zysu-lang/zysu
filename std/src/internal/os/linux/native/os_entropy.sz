@@ -1,0 +1,12 @@
+mod OsEntropy do
+  pub fn bytes(count: Int) :: Binary? do
+    if (count < 0 or count > 256) do
+      nil
+    else
+      case LinuxKernel.random_bytes(count) do
+        {:ok, data} -> data
+        {:error, _} -> nil
+      end
+    end
+  end
+end

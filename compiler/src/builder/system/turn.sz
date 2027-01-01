@@ -1,0 +1,35 @@
+from std.io import { Console }
+from std.os import { Process }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+
+mod Turn do
+  pub fn taken(place: String, kind: FileLock.Kind, quiet: Bool) :: Compile.Result(FileLock) do
+    waited(place, kind, 0, quiet)
+  end
+
+  fn waited(place: String, kind: FileLock.Kind, tries: Int, quiet: Bool) :: Compile.Result(FileLock) do
+    with :ok <- Shell.made_folder(place) do
+      case FileLock.tried(place, kind) do
+        {:ok, lock} -> {:ok, lock}
+
+        :refused when tries > tries_in_silence() -> {:error, Msg.text(:cannot_write_file, [place])}
+
+        :busy when tries == 0 and not FileLock.supported?(place) -> {:error, Msg.text(:lock_unsupported, [place])}
+
+        :busy when tries > most_tries() -> {:error, Msg.text(:library_turn, [place])}
+
+        _ ->
+          if (tries == tries_in_silence() and not quiet) do
+            Console.error(Msg.text(:library_waiting, []))
+          end
+          Process.run("sleep 0.05")
+          waited(place, kind, tries + 1, quiet)
+      end
+    end
+  end
+
+  fn most_tries() :: Int, do: 12000
+
+  fn tries_in_silence() :: Int, do: 20
+end

@@ -1,0 +1,164 @@
+from compiler.messages import { Msg }
+from compiler.program.collect import { Collect }
+from compiler.program import { Lookup, Mod, Program }
+from compiler.syntax import { Ast, Bound, Children, Decl }
+
+# A new name equal to a visible const is an error: in a pattern it would match anything.
+mod HiddenConstants do
+  struct
+    known: [String],
+    found: [Msg.Fault] = []
+
+  pub fn found(p: Program, files: Collect.Files) :: [Compile.Problem] do
+    List.flat_map(files, fn file ->
+      let {path, package, items} = file
+      let hidden = in_modules(items, fn name -> imported(p, Program.get(p, Mod.full(package, name))) end)
+
+      List.map(hidden, fn fault -> {path, fault} end)
+    end)
+  end
+
+  fn imported(p: Program, m: Mod?) :: [String] do
+    case m do
+      nil -> []
+
+      own ->
+        List.flat_map(own.picks, fn pick ->
+          let {local, module, original} = pick
+
+          case Program.get(p, module) do
+            nil -> []
+            other -> if (Lookup.consts(other, original) == []), do: [], else: [local]
+          end
+        end)
+    end
+  end
+
+  fn names(items: [Ast.Item]) :: [String] do
+    List.map(Ast.consts(items), fn c -> c.name end)
+  end
+
+  fn in_modules(items: [Ast.Item], imported: (String) -> [String]) :: [Msg.Fault] do
+    List.flat_map(items, fn item ->
+      case item do
+        {:module, _, name, inner, _} ->
+          let start = %HiddenConstants{known: names(inner) ++ imported(name)}
+
+          let functions = List.flat_map(Ast.functions(inner), fn d -> List.reverse(of_function(start, d).found) end)
+
+          functions ++ List.flat_map(Ast.consts(inner), fn c -> List.reverse(walk(start, c.value).found) end)
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn of_function(start: HiddenConstants, d: Decl) :: HiddenConstants do
+    case d.body do
+      nil -> start
+      body -> walk(taken(start, params(d.params), :constant_hidden), body)
+    end
+  end
+
+  fn params(params: [Ast.Param]) :: [Bound.Named] do
+    List.map(params, fn param ->
+      let {:param, at, name, _, _} = param
+
+      {at, name}
+    end)
+  end
+
+  fn taken(walk: HiddenConstants, names: [Bound.Named], key: Msg.Key) :: HiddenConstants do
+    List.reduce(names, walk, fn named, all ->
+      let {at, name} = named
+
+      if (List.member?(all.known, name)) do
+        %HiddenConstants{
+          known: List.filter(all.known, fn other -> other != name end),
+          found: [{at, key, [name]} | all.found]
+        }
+      else
+        all
+      end
+    end)
+  end
+
+  fn left(outside: HiddenConstants, inside: HiddenConstants) :: HiddenConstants do
+    %HiddenConstants{outside | found: inside.found}
+  end
+
+  fn walk(start: HiddenConstants, e: Ast.Expr) :: HiddenConstants do
+    let done = case e do
+      {:block, _, items} -> sequence(start, items)
+
+      {:lambda, _, given, body} -> walk(taken(start, params(given), :constant_hidden), body)
+
+      {:for, at, name, source, body} -> walk(taken(walk(start, source), [{at, name}], :constant_hidden), body)
+
+      {:case, _, subject, clauses} -> in_clauses(walk(start, subject), clauses)
+
+      {:receive, _, clauses, nil} -> in_clauses(start, clauses)
+
+      {:receive, _, clauses, {:timeout, wait, late}} -> sequence(walk(in_clauses(start, clauses), wait), late)
+
+      {:cond, _, tests} ->
+        List.reduce(tests, start, fn test, all ->
+          let {:test, condition, body} = test
+
+          left(all, sequence(walk(all, condition), body))
+        end)
+
+      {:with, _, steps, body, otherwise} ->
+        let inside = left(start, walk(in_steps(start, steps), body))
+
+        in_clauses(inside, if (otherwise == nil), do: [], else: otherwise)
+
+      _ -> List.reduce(Children.of(e), start, fn child, all -> walk(all, child) end)
+    end
+
+    left(start, done)
+  end
+
+  fn sequence(start: HiddenConstants, items: [Ast.Expr]) :: HiddenConstants do
+    List.reduce(items, start, fn item, all ->
+      let read = walk(all, item)
+
+      case item do
+        # `limit = 3` already is an error.
+        {:bind, _, :plain, {:p_name, _, _}, _} -> read
+
+        {:bind, _, :const, {:p_name, at, name}, _} ->
+          let next = taken(read, [{at, name}], :constant_hidden)
+
+          %HiddenConstants{next | known: [name | next.known]}
+
+        {:bind, _, _, pattern, _} -> taken(read, Bound.names(pattern), :constant_hidden)
+
+        _ -> read
+      end
+    end)
+  end
+
+  fn in_clauses(start: HiddenConstants, clauses: [Ast.Clause]) :: HiddenConstants do
+    List.reduce(clauses, start, fn clause, all ->
+      let {:clause, _, pattern, guard, body} = clause
+      let inside = taken(all, Bound.names(pattern), :constant_in_pattern)
+      let guarded = if (guard == nil), do: inside, else: walk(inside, guard)
+
+      left(all, sequence(guarded, body))
+    end)
+  end
+
+  fn in_steps(start: HiddenConstants, steps: [Ast.Step]) :: HiddenConstants do
+    List.reduce(steps, start, fn step, all ->
+      case step do
+        {:match, pattern, guard, value} ->
+          let inside = taken(walk(all, value), Bound.names(pattern), :constant_in_pattern)
+
+          if (guard == nil), do: inside, else: walk(inside, guard)
+
+        {:let, pattern, value} -> taken(walk(all, value), Bound.names(pattern), :constant_hidden)
+      end
+    end)
+  end
+end

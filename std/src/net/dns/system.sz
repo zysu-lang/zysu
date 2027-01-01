@@ -1,0 +1,122 @@
+from std.net import { Ip }
+from std.io import { File, IoError }
+from std.internal.runtime import { Descriptor }
+from std.internal.os import { DnsInfoResolver, Dnsinfo }
+
+mod DnsSystem do
+  pub fn config() :: DnsConfig do
+    case Dnsinfo.resolvers() do
+      nil -> from_files()
+      [] -> from_files()
+      found -> from_info(found)
+    end
+  end
+
+  pub fn watch() :: Descriptor?, do: Dnsinfo.watch()
+
+  pub fn changed?(watch: Descriptor?) :: Bool, do: Dnsinfo.changed?(watch)
+
+  fn from_info(resolvers: [DnsInfoResolver]) :: DnsConfig do
+    let first = case resolvers do
+      [r | _] -> r
+      [] -> nil
+    end
+    let primary = case List.find(resolvers, fn r ->
+      r.domain == "" and (r.flags &&& Dnsinfo.supplemental()) == 0 and r.nameservers != []
+    end) do
+      nil -> List.find(resolvers, fn r -> r.domain == "" and r.nameservers != [] end)
+      found -> found
+    end
+    let base = DnsConfig.defaults()
+    let searched = case first do
+      nil -> base
+      f -> %DnsConfig{base | search: f.search}
+    end
+    let served = case primary do
+      nil -> searched
+
+      p ->
+        DnsConfig.with_options(
+          %DnsConfig{
+            searched | nameservers: servers_of(p),
+            timeout_ms: if (p.timeout > 0), do: p.timeout * 1000, else: searched.timeout_ms
+          },
+          p.options
+        )
+    end
+    let routes = List.map(List.filter(resolvers, fn r -> r.domain != "" end), fn r -> route_of(r) end)
+    let named = if (served.nameservers == []), do: %DnsConfig{served | nameservers: ["127.0.0.1"]}, else: served
+
+    %DnsConfig{named | routes: routes}
+  end
+
+  fn route_of(r: DnsInfoResolver) :: DnsRoute do
+    %DnsRoute{
+      domain: r.domain,
+      nameservers: servers_of(r),
+      mdns: String.contains?(r.options, "mdns"),
+      timeout_ms: if (r.timeout > 0), do: r.timeout * 1000, else: 5000
+    }
+  end
+
+  fn servers_of(r: DnsInfoResolver) :: [String] do
+    List.map(r.nameservers, fn n -> server_text(n, r.port) end)
+  end
+
+  fn server_text(n: {Int, Binary, Int, Int}, resolver_port: Int) :: String do
+    let {family, raw, own_port, scope} = n
+    let port = if (resolver_port > 0), do: resolver_port, else: if (own_port > 0), do: own_port, else: 53
+    let address = if (family == 6) do
+      Ip.text({:v6, raw, scope})
+    else
+      let a: Int = binary_byte(raw, 0)
+
+      "#{a}.#{binary_byte(raw, 1)}.#{binary_byte(raw, 2)}.#{binary_byte(raw, 3)}"
+    end
+
+    cond do
+      port == 53 -> address
+      family == 6 -> "[#{address}]:#{port}"
+      true -> "#{address}##{port}"
+    end
+  end
+
+  fn binary_byte(raw: Binary, i: Int) :: Int do
+    let b: Int = raw.bytes[i]
+
+    b
+  end
+
+  # Temporary errors: ENOMEM, ENFILE and EMFILE.
+  pub fn passes?(why: IoError) :: Bool do
+    case why do
+      {:os_error, code} -> code == 12 or code == 23 or code == 24
+      _ -> false
+    end
+  end
+
+  fn from_files() :: DnsConfig do
+    let base = case File.read("/etc/resolv.conf") do
+      {:ok, text} -> DnsConfig.parsed(text)
+      {:error, why} -> %DnsConfig{DnsConfig.parsed("") | unread: passes?(why)}
+    end
+    let names = if (Dnsinfo.domain_files?()) do
+      case File.ls("/etc/resolver") do
+        {:ok, entries} -> entries
+        {:error, _} -> []
+      end
+    else
+      []
+    end
+    let routes = List.map(names, fn domain -> file_route(domain) end)
+
+    %DnsConfig{base | routes: routes}
+  end
+
+  fn file_route(domain: String) :: DnsRoute do
+    case File.read("/etc/resolver/" <> domain) do
+      {:ok, text} -> DnsConfig.route_file(domain, text)
+      {:error, _} -> %DnsRoute{domain: domain, nameservers: [], mdns: false, timeout_ms: 5000}
+    end
+  end
+end

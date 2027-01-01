@@ -1,0 +1,27 @@
+from std.internal.crypto import { CipherCrypto }
+from std.internal.runtime import { Descriptors }
+
+# Standard AES-256-GCM (NIST SP 800-38D, RFC 5116), with a 12-byte nonce and a 16-byte tag, to exchange data with other
+# systems. For data that only zysu programs read, use `Cipher`.
+#
+# Seal at most 2^32 messages with one key, over all programs that have it: nothing here counts them. Beyond that a
+# random nonce may repeat, which reveals data and allows forgeries. `Cipher` has no such limit.
+mod AesGcm do
+  # Returns a random nonce, and the data followed by the tag. Raises on more than 2^36 - 32 bytes.
+  pub fn seal(key: AesGcmKey, data: Binary, context: Binary? = nil) :: {Binary, Binary} do
+    CipherCrypto.plain_sealed(Descriptors.value(key.held), data, context)
+  end
+
+  # `sealed` ends with the tag. Every failure gives the same error.
+  pub fn open(
+    key: AesGcmKey,
+    nonce: Binary,
+    sealed: Binary,
+    context: Binary? = nil
+  ) :: {:ok, Binary} | {:error, :refused} do
+    case CipherCrypto.plain_opened(Descriptors.value(key.held), nonce, sealed, context) do
+      nil -> {:error, :refused}
+      data -> {:ok, data}
+    end
+  end
+end

@@ -1,0 +1,30 @@
+from std.internal.runtime import { Runtime }
+
+# There is no BoringSSL without a C library. No key can be made, so nothing here is called.
+mod StreamCrypto do
+  pub fn header_size() :: Int, do: 40
+
+  pub fn good_segment?(size: Int) :: Bool, do: size > 56 and size <= 2147483647
+
+  pub fn most_segments() :: Int, do: 4294967295
+
+  pub fn sealing(_key: Int, _segment: Int, _context: Binary) :: Int, do: Runtime.no_match()
+
+  pub fn sealing_released(_sealing: Int) :: :ok, do: :ok
+
+  pub fn written(_sealing: Int, _data: Binary) :: Binary, do: Runtime.no_match()
+
+  pub fn finished(_sealing: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn stream_context(_key: Int, _header: Pointer(UInt8), _context: Binary) :: Int, do: Runtime.no_match()
+
+  pub fn segment_opened(
+    _context: Int,
+    _header: Binary,
+    _position: {Int, Bool},
+    _sealed: Binary,
+    _start: Int
+  ) :: Binary? do
+    nil
+  end
+end

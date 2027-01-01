@@ -1,0 +1,22 @@
+from compiler.llvm import { Variable }
+mod Variable do
+  pub struct
+    kind: String,
+    place: String
+
+  pub fn own?(variable: Variable) :: Bool do
+    String.starts_with?(variable.place, "%s") or String.starts_with?(variable.place, "%f")
+  end
+
+  pub fn lent?(variable: Variable) :: Bool, do: String.starts_with?(variable.place, "%p")
+
+  pub fn home(variable: Variable) :: String, do: variable.place <> ".at"
+
+  pub fn flag(variable: Variable) :: String, do: variable.place <> ".f"
+
+  pub fn null_when_empty?(variable: Variable) :: Bool, do: null_when_empty?(variable.kind)
+
+  pub fn null_when_empty?(kind: String) :: Bool do
+    kind == "ptr" or kind == "%zy.text" or kind == "%zy.array" or kind == "%zy.fn"
+  end
+end

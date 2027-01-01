@@ -1,0 +1,12 @@
+from compiler.types import { Type }
+from compiler.syntax import { ConstDecl }
+
+mod Const do
+  pub struct
+    module: String,
+    name: String,
+    holds: Type.T,
+    symbol: String,
+    private: Bool,
+    decl: ConstDecl
+end

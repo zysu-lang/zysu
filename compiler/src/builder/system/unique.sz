@@ -1,0 +1,11 @@
+from std.os import { Clock, Process, Random }
+
+mod Unique do
+  # The process id is not enough: containers that share a folder can have the same one.
+  pub fn name() :: String do
+    case Random.below_bytes(7) do
+      nil -> "#{Process.pid()}-#{Clock.monotonic_ns()}"
+      number -> "#{Process.pid()}-#{number}"
+    end
+  end
+end

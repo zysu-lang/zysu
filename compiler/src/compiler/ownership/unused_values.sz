@@ -1,0 +1,94 @@
+from compiler.check import { Tree, Typed }
+
+# Otherwise an unused branch ending in `r.field = v` would copy the whole record and release it.
+mod UnusedValues do
+  pub fn removed(e: Typed.E) :: Typed.E do
+    let {made, _} = walked(e)
+
+    made
+  end
+
+  fn walked(e: Typed.E) :: {Typed.E, Bool} do
+    let {at, t, x} = e
+
+    case x do
+      {:lambda, ids, captured, code} ->
+        let {made, changed} = walked(code)
+
+        if (changed), do: {{at, t, {:lambda, ids, captured, made}}, true}, else: {e, false}
+
+      _ ->
+        let {kids, below} = each(Tree.children(x), [], false)
+        let inside = if (below), do: Tree.rebuilt(x, kids), else: x
+
+        case inside do
+          {:block, items} ->
+            let {made, here} = statements(items, [], false)
+
+            if (here or below), do: {{at, t, {:block, made}}, true}, else: {e, false}
+
+          _ -> if (below), do: {{at, t, inside}, true}, else: {e, false}
+        end
+    end
+  end
+
+  fn each(items: [Typed.E], sink acc: [Typed.E], changed: Bool) :: {[Typed.E], Bool} do
+    case items do
+      [] ->
+        {List.reverse(acc), changed}
+
+      [item | rest] ->
+        let {made, here} = walked(item)
+
+        each(rest, [made | acc], changed or here)
+    end
+  end
+
+  fn statements(items: [Typed.E], sink acc: [Typed.E], changed: Bool) :: {[Typed.E], Bool} do
+    case items do
+      [] ->
+        {List.reverse(acc), changed}
+
+      [last] ->
+        {List.reverse([last | acc]), changed}
+
+      [item | rest] ->
+        let chooses = chooses?(item)
+
+        statements(rest, [if (chooses), do: emptied(item), else: item | acc], changed or chooses)
+    end
+  end
+
+  fn chooses?(item: Typed.E) :: Bool do
+    let {_, t, x} = item
+
+    t != :unit and t != :never and Tree.branching?(x)
+  end
+
+  fn emptied(e: Typed.E) :: Typed.E do
+    let {at, t, x} = e
+
+    cond do
+      t == :unit or t == :never -> e
+      Tree.branching?(x) -> {at, :unit, Tree.with_results(x, List.map(Tree.results(x), fn item -> emptied(item) end))}
+      reads?(e) -> Tree.unit()
+      true -> Tree.block(:unit, [e, Tree.unit()])
+    end
+  end
+
+  fn reads?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:var, _} -> true
+      {:field, inner, _} -> reads?(inner)
+      {:cast, inner} -> reads?(inner)
+      {:atom, _} -> true
+      {:nothing} -> true
+      {:int, _, _} -> true
+      {:bool, _} -> true
+      {:text, _} -> true
+      _ -> false
+    end
+  end
+end

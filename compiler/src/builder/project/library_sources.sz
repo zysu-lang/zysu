@@ -1,0 +1,53 @@
+from std.io import { File }
+from compiler.messages import { Msg }
+from builder.system import { Folder, Shell }
+
+# A library may only have the package with its own name, and the program none with the name of a library.
+mod LibrarySources do
+  pub fn checked(libraries: [Library], roots: [String]) :: Shell.Done do
+    Attempt.each(libraries, fn library ->
+      with :ok <- only_own(library.file, library.name, library.root) do
+        not_taken(library, roots)
+      end
+    end)
+  end
+
+  pub fn only_own(file: String, name: String, root: String) :: Shell.Done do
+    case first_source(root, [], except: name) do
+      nil -> :ok
+      path -> {:error, Msg.text(:dependency_outside_name, [file, name, path])}
+    end
+  end
+
+  fn not_taken(library: Library, roots: [String]) :: Shell.Done do
+    case first_in(List.map(roots, fn root -> "#{root}/#{library.name}" end), []) do
+      nil -> :ok
+      path -> {:error, Msg.text(:dependency_name_taken, [path, library.name, library.asked])}
+    end
+  end
+
+  fn first_in(places: [String], around: [String]) :: String? do
+    case places do
+      [] ->
+        nil
+
+      [place | rest] ->
+        case first_source(place, around) do
+          _ when Discover.source?(place) -> place
+          nil -> first_in(rest, around)
+          path -> path
+        end
+    end
+  end
+
+  fn first_source(folder: String, around: [String], except: String = "") :: String? do
+    case {Folder.entered(around, folder), File.ls(folder)} do
+      {inside, {:ok, names}} when inside != nil ->
+        let visible = List.filter(names, fn name -> name != except and not String.starts_with?(name, ".") end)
+
+        first_in(List.map(visible, fn name -> "#{folder}/#{name}" end), inside)
+
+      _ -> nil
+    end
+  end
+end

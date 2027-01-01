@@ -1,0 +1,100 @@
+from compiler.syntax import { Ast, Decl }
+
+mod ItemText do
+  pub fn spaced(items: [Ast.Item]) :: String, do: Show.spaced(items, &item/1)
+
+  fn item(item: Ast.Item) :: String, do: "(" <> inside(item) <> ")"
+
+  fn inside(item: Ast.Item) :: String do
+    case item do
+      {:type, _, private, name, variables, t, notes} ->
+        visibility(private, notes) <> "type " <> name <> type_variables(variables) <> " = " <> TypeText.noted(t, notes)
+
+      {:struct, _, private, fields, defaults, notes} ->
+        visibility(private, notes) <> "struct" <> FieldText.all(fields, defaults, notes)
+
+      {:named_struct, _, private, name, variables, fields, defaults, notes, derives} ->
+        visibility(private, notes) <> "struct " <> name <> type_variables(variables) <>
+          FieldText.all(fields, defaults, notes) <> spaced(derives)
+
+      {:annotation, _, private, name, variables, key, places, words, fields, defaults} ->
+        visibility(private, Ast.none()) <> "annotation " <> name <> type_variables(variables) <>
+          Show.prefixed(", key: :", key) <> ", on: " <> AnnotationText.places(places) <> AnnotationText.words(words) <>
+          FieldText.all(fields, defaults, Ast.none())
+
+      {:derive, _, names} -> "derive" <> Show.spaced(names, &AnnotationText.place_name/1)
+
+      {:global, _, name, t, value, thread} ->
+        (if (thread), do: "thread var ", else: "var ") <> name <> ": " <> TypeText.short(t) <> " = " <>
+          ExpressionText.show(value)
+
+      {:const, c} ->
+        AnnotationText.all(c.notes) <> DeclarationText.signature(c) <> " = " <> ExpressionText.show(c.value)
+
+      {:load, _, package, module, renamed} -> "import " <> origin(package, module) <> Show.prefixed(" ", renamed)
+
+      {:pick, _, package, module, picks} -> "from " <> origin(package, module) <> Show.spaced(picks, &pick/1)
+
+      {:module, _, name, items, notes} -> AnnotationText.all(notes) <> "module " <> name <> spaced(items)
+
+      _ -> of_functions(item)
+    end
+  end
+
+  fn of_functions(item: Ast.Item) :: String do
+    case item do
+      {:function, d} -> DeclarationText.inside(d)
+
+      {:asm_function, d, block} -> DeclarationText.inside(d, block)
+
+      {:unsupported, d, why} -> "unsupported " <> DeclarationText.show(d) <> " " <> why
+
+      {:extern, _, language, library, decls} ->
+        let from_library = if (library == ""), do: "", else: " library \"" <> library <> "\""
+
+        "extern \"" <> language <> "\"" <> from_library <> functions(decls)
+
+      {:protocol, _, name, decls, slots} ->
+        "protocol " <> name <> slots_text(Show.joined(slots, ", ", &AnnotationText.place_name/1)) <> functions(decls)
+
+      {:impl, _, name, target, held, decls, fills, structs} ->
+        "impl " <> name <> " for " <> TypeText.short(target) <> DeclarationText.constraints(held) <>
+          slots_text(Show.joined(fills, ", ", &fill/1)) <> spaced(structs) <> functions(decls)
+
+      _ -> ""
+    end
+  end
+
+  fn functions(decls: [Decl]) :: String, do: Show.spaced(decls, &DeclarationText.show/1)
+
+  fn visibility(private: Bool, notes: Ast.Notes) :: String do
+    let {own, _, _} = notes
+
+    AnnotationText.all(own) <> if (private), do: "", else: "pub "
+  end
+
+  fn type_variables(names: [String]) :: String do
+    if (names == []), do: "", else: "(" <> String.join(names, ", ") <> ")"
+  end
+
+  fn slots_text(inside: String) :: String, do: if (inside == ""), do: "", else: " (annotations " <> inside <> ")"
+
+  fn fill(fill: Ast.Fill) :: String do
+    let {_, name, t} = fill
+
+    name <> ": " <> TypeText.short(t)
+  end
+
+  fn origin(package: String, module: String?) :: String do
+    case module do
+      nil -> package
+      name -> if (package == ""), do: name, else: package <> "." <> name
+    end
+  end
+
+  fn pick(pick: Ast.Pick) :: String do
+    let {_, name, local} = pick
+
+    if (name == local), do: name, else: "(" <> name <> " as " <> local <> ")"
+  end
+end

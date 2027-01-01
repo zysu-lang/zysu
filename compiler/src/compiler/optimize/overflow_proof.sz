@@ -1,0 +1,183 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.check import { Body, Tree, Typed }
+from compiler.program import { Program, StandardLibrary, Types }
+
+mod OverflowProof do
+  pub type Sign = :positive | :nonnegative | :nonpositive
+
+  pub fn allowed?(p: Program, b: Body, family: Recursion.Family) :: Bool do
+    case family do
+      :cons -> list_type?(p, b.fun.ret) and reversing?(p)
+
+      {:int, op} -> Types.resolve(p, b.fun.ret) == :int and result_proven?(b, op, starting(p, b))
+
+      {:sized, op, bits, signed} ->
+        Types.resolve(p, b.fun.ret) == {:sized, bits, signed} and (signed or bits < 64) and
+          result_proven?(b, op, starting(p, b))
+
+      _ -> true
+    end
+  end
+
+  fn reversing?(p: Program) :: Bool do
+    case Program.get(p, StandardLibrary.std_full(p, "List")) do
+      nil -> false
+      m -> List.any?(m.funs, fn f -> f.name == "reverse_onto" end)
+    end
+  end
+
+  fn list_type?(p: Program, t: Type.T) :: Bool do
+    case Types.resolve(p, t) do
+      {:list, _} -> true
+      _ -> false
+    end
+  end
+
+  fn starting(p: Program, b: Body) :: Facts.T do
+    List.map(List.zip(b.params, b.fun.params), fn pair ->
+      let {id, t} = pair
+
+      {id, type_limits(p, t)}
+    end)
+  end
+
+  fn type_limits(p: Program, t: Type.T) :: Interval.T do
+    case Types.resolve(p, t) do
+      {:sized, bits, signed} -> Interval.of_bits(bits, signed)
+      _ -> Interval.whole()
+    end
+  end
+
+  fn result_proven?(b: Body, op: Ast.Op, facts: Facts.T) :: Bool do
+    if (op == :mul) do
+      proven?(b.fun.symbol, :positive, b.code, facts)
+    else
+      proven?(b.fun.symbol, :nonnegative, b.code, facts) or proven?(b.fun.symbol, :nonpositive, b.code, facts)
+    end
+  end
+
+  fn signed_as?(e: Typed.E, sign: Sign, facts: Facts.T) :: Bool do
+    let {low, high} = Facts.interval(e, facts)
+
+    case sign do
+      :positive -> low >= 1
+      :nonnegative -> low >= 0
+      :nonpositive -> high <= 0
+    end
+  end
+
+  fn proven?(symbol: String, op: Sign, e: Typed.E, facts: Facts.T) :: Bool do
+    let {at, t, x} = e
+
+    case x do
+      {:block, items} ->
+        block_proven?(symbol, op, items, facts)
+
+      {:if, test, yes, no} ->
+        pure?(test, facts) and proven?(symbol, op, yes, Facts.learned(test, true, facts)) and
+          proven?(symbol, op, Tree.or_unit(no), Facts.learned(test, false, facts))
+
+      {:cond, []} ->
+        true
+
+      {:cond, [{test, body} | rest]} ->
+        proven?(symbol, op, {at, t, {:if, test, body, {at, t, {:cond, rest}}}}, facts)
+
+      {:case, subject, arms} ->
+        pure?(subject, facts) and List.all?(arms, fn arm -> arm_proven?(symbol, op, arm, facts) end)
+
+      {:again, args} ->
+        all_pure?(args, facts)
+
+      _ ->
+        case Recursion.site(symbol, e) do
+          nil ->
+            pure?(e, facts) and signed_as?(e, op, facts)
+
+          found ->
+            let parts = Worker.values(found.before) ++ found.later
+
+            all_pure?(found.args ++ parts, facts) and List.all?(parts, fn part -> signed_as?(part, op, facts) end)
+        end
+    end
+  end
+
+  fn block_proven?(symbol: String, op: Sign, items: [Typed.E], facts: Facts.T) :: Bool do
+    case items do
+      [] ->
+        false
+
+      [last] ->
+        proven?(symbol, op, last, facts)
+
+      [item | rest] ->
+        pure?(item, facts) and block_proven?(symbol, op, rest, bound_fact(item, facts))
+    end
+  end
+
+  fn bound_fact(item: Typed.E, facts: Facts.T) :: Facts.T do
+    let {_, _, x} = item
+
+    case x do
+      {:let, id, value} -> [{id, Facts.interval(value, facts)} | facts]
+      _ -> facts
+    end
+  end
+
+  fn arm_proven?(symbol: String, op: Sign, arm: Typed.Arm, facts: Facts.T) :: Bool do
+    let {_, guard, body} = arm
+
+    case guard do
+      nil -> proven?(symbol, op, body, facts)
+      test -> pure?(test, facts) and proven?(symbol, op, body, Facts.learned(test, true, facts))
+    end
+  end
+
+  fn pure?(e: Typed.E, facts: Facts.T) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:both, a, b} -> pure?(a, facts) and pure?(b, Facts.learned(a, true, facts))
+
+      {:either, a, b} -> pure?(a, facts) and pure?(b, Facts.learned(a, false, facts))
+
+      {:int_op, op, a, b} -> all_pure?([a, b], facts) and fits?(op, a, b, Interval.whole(), facts)
+
+      {:sized_op, op, bits, signed, a, b} ->
+        all_pure?([a, b], facts) and fits?(op, a, b, Interval.of_bits(bits, signed), facts)
+
+      _ -> plain?(x) and all_pure?(Tree.children(x), facts)
+    end
+  end
+
+  fn all_pure?(items: [Typed.E], facts: Facts.T) :: Bool, do: List.all?(items, fn item -> pure?(item, facts) end)
+
+  fn fits?(op: Ast.Op, a: Typed.E, b: Typed.E, limits: Interval.T, facts: Facts.T) :: Bool do
+    case Interval.operated(op, Facts.interval(a, facts), Facts.interval(b, facts)) do
+      nil -> false
+      found -> Interval.inside?(found, limits)
+    end
+  end
+
+  fn plain?(x: Typed.X) :: Bool do
+    case x do
+      {:var, _} -> true
+      {:int, _, _} -> true
+      {:bool, _} -> true
+      {:atom, _} -> true
+      {:text, _} -> true
+      {:int_cmp, _, _, _} -> true
+      {:sized_cmp, _, _, _, _, _} -> true
+      {:same, _, _, _} -> true
+      {:not, _} -> true
+      {:let, _, _} -> true
+      {:field, _, _} -> true
+      {:item, _, _} -> true
+      {:cast, _} -> true
+      {:tuple, _, _} -> true
+      {:list, _, nil} -> true
+      _ -> false
+    end
+  end
+end

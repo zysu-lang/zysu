@@ -1,0 +1,182 @@
+# Finds matches one after another and chooses the search: the backtracker when the text fits, the tables when not, and
+# the simulation if the tables lack memory or keep filling up. A literal prefix is searched first.
+mod Finder do
+  # `limit`: bytes for the tables. `jumps`: go from literal to literal; `wasted` counts bytes read there for nothing.
+  pub struct
+    code: StepCode,
+    text: String,
+    slots: Int,
+    limit: Int,
+    pace: Pace,
+    short: Backtracker?,
+    jumps: Bool,
+    wasted: Int = 0,
+    ends: MatchEnds? = nil,
+    starts: MatchStarts? = nil
+
+  pub fn new(code: StepCode, text: String, slots: Int, limit: Int) :: Finder do
+    let size = String.byte_size(text)
+    let short = if (Backtracker.fits?(code, 0, size)), do: Backtracker.new(code, 0, size), else: nil
+
+    let jumps = code.literal.text != "" and not code.anchored
+
+    %Finder{code: code, text: text, slots: slots, limit: limit, pace: %Pace{}, short: short, jumps: jumps}
+  end
+
+  pub fn next(inout finder: Finder, at: Int) :: Array(Int)? do
+    if (finder.code.anchored and at > 0), do: nil, else: found(&finder, span(finder, at, :first))
+  end
+
+  pub fn any?(inout finder: Finder) :: Bool, do: found(&finder, span(finder, 0, :any)) != nil
+
+  pub fn whole?(inout finder: Finder) :: Bool, do: found(&finder, span(finder, 0, :whole)) != nil
+
+  # A finder has one aim, as its tables depend on it.
+  fn span(finder: Finder, at: Int, aim: Span.Aim) :: Span do
+    %Span{
+      code: finder.code,
+      text: finder.text,
+      start: at,
+      stop: String.byte_size(finder.text),
+      aim: aim,
+      fixed: finder.code.anchored or aim == :whole
+    }
+  end
+
+  fn found(inout finder: Finder, span: Span) :: Array(Int)? do
+    if (finder.jumps and span.aim != :whole), do: jumped(&finder, span), else: here(&finder, span)
+  end
+
+  fn here(inout finder: Finder, span: Span) :: Array(Int)? do
+    if (finder.short == nil and finder.limit > 0), do: in_tables(&finder, span), else: stepped(&finder, span)
+  end
+
+  # Once failed tries have read over a quarter of the text, it scans every position instead, to stay linear.
+  fn jumped(inout finder: Finder, span: Span) :: Array(Int)? do
+    let literal = finder.code.literal
+    let size = String.byte_size(literal.text)
+    var found: Array(Int)? = nil
+    var at = place(&finder, span.start)
+
+    while (found == nil and at >= 0) do
+      if (literal.all) do
+        finder.pace.far = at + size
+        found = Slots.of(finder.slots, at, at + size)
+        :ok
+      else
+        found = here(&finder, %Span{span | start: at, fixed: true})
+        finder.wasted = finder.wasted + if (found == nil and finder.short == nil), do: finder.pace.far - at, else: 0
+        cond do
+          found != nil ->
+            :ok
+
+          finder.wasted > span.stop / 4 ->
+            finder.jumps = false
+            finder.ends = nil
+            found = here(&finder, %Span{span | start: at + 1})
+            at = -1
+            :ok
+
+          true ->
+            at = place(&finder, at + 1)
+            :ok
+        end
+      end
+    end
+    found
+  end
+
+  fn place(inout finder: Finder, start: Int) :: Int do
+    var pace = finder.pace
+    let at = Literal.next(finder.code.literal, finder.text, start, &pace)
+
+    finder.pace = pace
+    at
+  end
+
+  fn stepped(inout finder: Finder, span: Span) :: Array(Int)? do
+    var pace = finder.pace
+    let slots = case finder.short do
+      nil ->
+        Simulation.find(span, finder.slots, &pace)
+
+      kept ->
+        var short = kept
+        let found = Backtracker.find(span, finder.slots, &short, &pace)
+
+        finder.short = short
+        found
+    end
+
+    finder.pace = pace
+    slots
+  end
+
+  # Finds the end, then the start, and then the groups only between them.
+  fn in_tables(inout finder: Finder, span: Span) :: Array(Int)? do
+    let stop = stop(&finder, span)
+    let start = if (stop < 0 or span.fixed or span.aim == :any), do: span.start, else: start(&finder, span, stop)
+
+    cond do
+      stop == -1 ->
+        nil
+
+      stop < 0 or start < 0 ->
+        finder.limit = 0
+        stepped(&finder, span)
+
+      finder.slots > 2 ->
+        grouped(&finder, %Span{span | start: start, stop: stop, fixed: true})
+
+      true ->
+        Slots.of(2, start, stop)
+    end
+  end
+
+  fn stop(inout finder: Finder, span: Span) :: Int do
+    var pace = finder.pace
+    var ends = case finder.ends do
+      nil -> MatchEnds.new(span, ByteKinds.of(finder.code, &pace), finder.limit / 2)
+      kept -> kept
+    end
+
+    finder.ends = nil
+    let stop = MatchEnds.stop(span, &ends, &pace)
+
+    finder.ends = ends
+    finder.pace = pace
+    stop
+  end
+
+  fn start(inout finder: Finder, span: Span, stop: Int) :: Int do
+    var pace = finder.pace
+    var starts = case finder.starts do
+      nil -> MatchStarts.new(finder.code, ByteKinds.of(finder.code, &pace), finder.limit / 2, &pace)
+      kept -> kept
+    end
+
+    finder.starts = nil
+    let start = MatchStarts.start(%Span{span | stop: stop}, &starts, &pace)
+
+    finder.starts = starts
+    finder.pace = pace
+    start
+  end
+
+  # Reads no further than the end of the match, so groups cost one more pass at most.
+  fn grouped(inout finder: Finder, span: Span) :: Array(Int)? do
+    var pace = finder.pace
+    let far = pace.far
+    let found = if (Backtracker.fits?(span.code, span.start, span.stop)) do
+      var short = Backtracker.new(span.code, span.start, span.stop)
+
+      Backtracker.find(span, finder.slots, &short, &pace)
+    else
+      Simulation.find(span, finder.slots, &pace)
+    end
+
+    pace.far = far
+    finder.pace = pace
+    found
+  end
+end

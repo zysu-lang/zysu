@@ -1,0 +1,26 @@
+from compiler.types import { Type }
+
+mod Destination do
+  pub struct
+    at: String,
+    holds: Type.T,
+    contract: Contract?
+
+  pub fn place(context: Context, to: Destination) :: Place do
+    %Place{at: to.at, holds: to.holds, kind: Context.held(context, to.holds)}
+  end
+
+  pub fn whole?(to: Destination) :: Bool do
+    case to.contract do
+      nil -> false
+      contract -> contract.field == nil
+    end
+  end
+
+  pub fn kept(to: Destination) :: Int? do
+    case to.contract do
+      nil -> nil
+      contract -> contract.field
+    end
+  end
+end

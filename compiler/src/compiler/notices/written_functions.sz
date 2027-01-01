@@ -1,0 +1,20 @@
+from compiler.syntax import { Ast, Decl }
+
+mod WrittenFunctions do
+  # Who chose the parameters: this file, or the protocol that it implements.
+  pub type Chosen = :here | :protocol
+  pub type Found = {Chosen, Decl}
+
+  pub fn of(items: [Ast.Item]) :: [Found], do: List.flat_map(items, &in_item/1)
+
+  fn in_item(item: Ast.Item) :: [Found] do
+    case item do
+      {:function, d} -> [{:here, d}]
+      {:protocol, _, _, decls, _} -> List.map(decls, fn d -> {:here, d} end)
+      {:impl, _, _, _, _, decls, _, items} -> List.map(decls, fn d -> {:protocol, d} end) ++ of(items)
+      {:module, _, _, items, _} -> of(items)
+      {:named_struct, _, _, _, _, _, _, _, items} -> of(items)
+      _ -> []
+    end
+  end
+end

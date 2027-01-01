@@ -1,0 +1,72 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Layout, Overlap }
+
+mod TupleValue do
+  pub fn tuple(context: Context, scope: Scope, items: [Ast.Expr]) :: Scope.Value do
+    with {:ok, values, next} <- elements(context, scope, List.zip(items, wants(context, items)), []) do
+      let types = List.map(values, &Typed.type_of/1)
+      let {places, bytes} = Layout.tuple(context.program, types)
+
+      {:ok, Typed.new({:tuple, types}, {:tuple, bytes, List.zip(places, values)}), next}
+    end
+  end
+
+  fn elements(
+    context: Context,
+    scope: Scope,
+    items: [{Ast.Expr, Type.T?}],
+    sink done: [Typed.E]
+  ) :: Scope.Out([Typed.E]) do
+    case items do
+      [] -> {:ok, List.reverse(done), scope}
+
+      [{item, want} | rest] ->
+        with {:ok, value, next} <- Expression.check(context, scope, item, want) do
+          if (Typed.type_of(value) == :unit) do
+            {:error, Ast.at(item), Msg.of(:item_without_value, [])}
+          else
+            elements(context, next, rest, [Conversion.settled(context, value, want) | done])
+          end
+        end
+    end
+  end
+
+  fn wants(context: Context, items: [Ast.Expr]) :: [Type.T?] do
+    let shapes = case context.want do
+      nil -> []
+      t -> shapes(context, t, items)
+    end
+
+    case shapes do
+      [types] -> List.map(types, fn t -> maybe(t) end)
+      _ -> List.map(items, fn _ -> maybe(nil) end)
+    end
+  end
+
+  fn maybe(t: Type.T?) :: Type.T?, do: t
+
+  fn shapes(context: Context, t: Type.T, items: [Ast.Expr]) :: [[Type.T]] do
+    case Narrowing.plain(context.program, t) do
+      {:union, alternatives} ->
+        List.flat_map(alternatives, fn alternative -> shapes(context, alternative, items) end)
+
+      {:tuple, types} ->
+        let fits = List.length(types) == List.length(items) and tagged?(context, List.zip(items, types))
+
+        if (fits), do: [types], else: []
+
+      _ -> []
+    end
+  end
+
+  fn tagged?(context: Context, items: [{Ast.Expr, Type.T}]) :: Bool do
+    List.all?(items, fn item ->
+      case item do
+        {{:atom, _, name}, t} -> Overlap.overlaps?(context.program, {:atom, name}, t)
+        _ -> true
+      end
+    end)
+  end
+end

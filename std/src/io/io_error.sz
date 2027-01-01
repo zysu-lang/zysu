@@ -1,0 +1,15 @@
+from std.internal.os import { OsFiles }
+
+mod IoError do
+  pub type IoError = {:os_error, Int} | :invalid_path | :invalid_argument | :closed_file | :outside_folder
+
+  pub fn show(e: IoError) :: String do
+    case e do
+      {:os_error, code} -> OsFiles.error_text(code)
+      :invalid_path -> "invalid path"
+      :invalid_argument -> "invalid argument"
+      :closed_file -> "the file is closed"
+      :outside_folder -> "the path leads out of the folder"
+    end
+  end
+end

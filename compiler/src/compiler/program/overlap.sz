@@ -1,0 +1,123 @@
+from compiler.types import { Type, TypeParts }
+
+mod Overlap do
+  type Frame = :top | {:frame, [String], [Type.T], Frame}
+
+  # A type with the arguments of the generic types around it, which are substituted only when needed.
+  type Framed = {Type.T, Frame}
+
+  pub fn overlaps?(p: Program, a: Type.T, b: Type.T) :: Bool, do: meets?(p, {a, :top}, {b, :top}, 0)
+
+  fn meets?(p: Program, first: Framed, second: Framed, depth: Int) :: Bool do
+    let {a, a_frame} = opened(p, first, 0)
+    let {b, b_frame} = opened(p, second, 0)
+
+    cond do
+      TypeParts.too_deep?(depth) -> true
+      empty?(a) or empty?(b) -> false
+      true -> opened_meet?(p, {a, a_frame}, {b, b_frame}, depth + 1)
+    end
+  end
+
+  fn empty?(t: Type.T) :: Bool, do: t == :unit or t == :never
+
+  fn opened_meet?(p: Program, first: Framed, second: Framed, depth: Int) :: Bool do
+    let {a, a_frame} = first
+    let {b, b_frame} = second
+
+    case {a, b} do
+      {{:var, _}, _} -> true
+      {{:union, alts}, _} -> any_meets?(p, {alts, a_frame}, second, depth)
+      {_, {:var, _}} -> true
+      {_, {:union, alts}} -> any_meets?(p, {alts, b_frame}, first, depth)
+      {:nothing, {:opt, _}} -> true
+      {{:opt, _}, {:opt, _}} -> true
+      {_, {:opt, inner}} -> meets?(p, first, {inner, b_frame}, depth)
+      {{:opt, _}, :nothing} -> true
+      {{:opt, inner}, _} -> meets?(p, {inner, a_frame}, second, depth)
+      {{:tuple, xs}, {:tuple, ys}} -> all_meet?(p, {xs, a_frame}, {ys, b_frame}, depth)
+      _ -> same?(first, second)
+    end
+  end
+
+  fn any_meets?(p: Program, alternatives: {[Type.T], Frame}, other: Framed, depth: Int) :: Bool do
+    let {alts, frame} = alternatives
+
+    List.any?(alts, fn alt -> meets?(p, {alt, frame}, other, depth) end)
+  end
+
+  fn all_meet?(p: Program, first: {[Type.T], Frame}, second: {[Type.T], Frame}, depth: Int) :: Bool do
+    let {xs, x_frame} = first
+    let {ys, y_frame} = second
+
+    case {xs, ys} do
+      {[], []} -> true
+
+      {[x | more], [y | others]} ->
+        meets?(p, {x, x_frame}, {y, y_frame}, depth) and all_meet?(p, {more, x_frame}, {others, y_frame}, depth)
+
+      _ -> false
+    end
+  end
+
+  fn same?(first: Framed, second: Framed) :: Bool do
+    let {a, _} = first
+    let {b, _} = second
+
+    case {a, b} do
+      {{:list, _}, {:list, _}} -> true
+      {{:array, _}, {:array, _}} -> true
+      {{:map, _}, {:map, _}} -> true
+      {{:pointer, _}, {:pointer, _}} -> true
+      {{:fn, _, _}, {:fn, _, _}} -> true
+      {{:named, _, _, _}, _} -> materialized(first) == materialized(second)
+      {{:record, _, _}, _} -> materialized(first) == materialized(second)
+      _ -> a == b
+    end
+  end
+
+  fn opened(p: Program, framed: Framed, names: Int) :: Framed do
+    let {t, frame} = framed
+
+    case t do
+      _ when names > 64 -> framed
+
+      {:named, module, name, args} ->
+        case Types.definition(p, module, name) do
+          nil -> framed
+          d -> opened(p, {d.body, if (d.vars == []), do: :top, else: {:frame, d.vars, args, frame}}, names + 1)
+        end
+
+      {:var, name} ->
+        case bound(frame, name) do
+          nil -> framed
+          found -> opened(p, found, names + 1)
+        end
+
+      _ -> framed
+    end
+  end
+
+  fn bound(frame: Frame, name: String) :: Framed? do
+    case frame do
+      :top -> nil
+
+      {:frame, vars, args, outer} ->
+        case Substitution.argument(name, vars, args) do
+          nil -> nil
+          arg -> {arg, outer}
+        end
+    end
+  end
+
+  fn materialized(framed: Framed) :: Type.T do
+    let {t, frame} = framed
+
+    case frame do
+      :top -> t
+
+      {:frame, vars, args, outer} ->
+        Substitution.replace(t, vars, List.map(args, fn arg -> materialized({arg, outer}) end))
+    end
+  end
+end

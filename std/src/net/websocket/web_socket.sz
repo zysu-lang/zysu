@@ -1,0 +1,434 @@
+from std.os import { Processes }
+from std.net.http import { Http, HttpExchange, HttpStop, HttpWire }
+
+# WebSocket (RFC 6455), server and client. Events go to an owner process, and the connection ends with it.
+mod WebSocket do
+  # Messages are always whole. `:closed` is the last event, with 1006 if the peer did not say goodbye.
+  pub type Event = {:text, String} | {:binary, Binary} | {:closed, Int, String}
+
+  # `:full`: the peer does not read, and too much is already waiting.
+  pub type SendError = :closed | :full
+
+  # `:refused`: status and fields of an answer other than 101. `:wrong_answer`: a 101 that is not a valid WebSocket one.
+  # `:timeout`: `open_ms` passed. The rest are errors of `Http`.
+  pub type OpenError =
+    | {:refused, Int, [{String, String}]}
+    | {:wrong_answer, String}
+    | :timeout
+    | :no_random
+    | {:failed, Http.Error}
+
+  # As `OpenError`, and `:refused` also has the start of the body, where servers often explain.
+  pub type Refusal =
+    | {:refused, Int, [{String, String}], Binary}
+    | {:wrong_answer, String}
+    | :timeout
+    | :no_random
+    | {:failed, Http.Error}
+
+  pub struct
+    link: Pid(WebSocketLink.Signal),
+    subprotocol: String
+
+  # Asked twice, to open and then to start, so that no event comes before the caller knows that it is open.
+  type Step = {:step, Reply(Result(WebSocket?, Refusal))}
+
+  type Greeting = {:ok, String, [{String, String}]} | {:refused, Int, [{String, String}], String}
+
+  # Answers a WebSocket request and returns when the connection is over. `owner` returns the process that gets
+  # `notice(event)`. Invalid requests and those from other sites are refused, and then `owner` is not called.
+  pub fn accept(
+    ex: HttpExchange,
+    owner: (WebSocket) -> Pid(m),
+    notice: (Event) -> m,
+    config: WebSocketConfig? = nil
+  ) :: HttpExchange do
+    accept_with(ex, owner, fn _, pid, event -> Processes.post(pid, notice(event)) end, config: config)
+  end
+
+  # As `accept`, for libraries: `hear` runs for each event in the socket process, and may forward to the owner (`give`).
+  pub fn accept_with(
+    ex: HttpExchange,
+    owner: (WebSocket) -> Pid(m),
+    hear: (WebSocket, Pid(m), Event) -> :ok,
+    config: WebSocketConfig? = nil
+  ) :: HttpExchange do
+    let settled = case config do
+      nil -> %WebSocketConfig{}
+      given -> given
+    end
+    let %Opened{ex: begun, line: line, subprotocol: subprotocol} = opened(ex, settled)
+
+    case line do
+      nil -> begun
+
+      open ->
+        kept(open, HttpWire.stop(begun.body.wire), settled, fn link ->
+          owned(%WebSocket{link: link, subprotocol: subprotocol}, owner, hear, open.first)
+        end)
+        closed(begun)
+    end
+  end
+
+  # As `accept_with`, but the socket starts after the handler returns this exchange, so the handler stack is free while
+  # it is open. `over` runs once in the request process: when the socket ends, or right here if none was opened.
+  pub fn accept_later(
+    ex: HttpExchange,
+    owner: (WebSocket) -> Pid(m),
+    hear: (WebSocket, Pid(m), Event) -> :ok,
+    config: WebSocketConfig? = nil,
+    over: (() -> :ok)? = nil
+  ) :: HttpExchange do
+    let settled = case config do
+      nil -> %WebSocketConfig{}
+      given -> given
+    end
+    let %Opened{ex: begun, line: line, subprotocol: subprotocol} = opened(ex, settled)
+
+    case line do
+      nil ->
+        told(over)
+        begun
+
+      open ->
+        let stop = HttpWire.stop(begun.body.wire)
+        let run = fn ->
+          kept(open, stop, settled, fn link ->
+            owned(%WebSocket{link: link, subprotocol: subprotocol}, owner, hear, open.first)
+          end)
+          ended(open.finish, over)
+        end
+
+        %HttpExchange{begun | response: 5, upgraded: true, keep: false, later: [run]}
+    end
+  end
+
+  fn ended(finish: (() -> :ok)?, over: (() -> :ok)?) :: :ok do
+    told(finish)
+    told(over)
+  end
+
+  fn told(it: (() -> :ok)?) :: :ok do
+    case it do
+      nil -> :ok
+      tell -> tell()
+    end
+  end
+
+  fn light(ex: HttpExchange) :: HttpExchange do
+    %HttpExchange{ex | fields: [], target: "", path: "", raw_path: "", query: "", host: ""}
+  end
+
+  struct Opened do
+    ex: HttpExchange
+    line: WebSocketWire.Line?
+    subprotocol: String
+  end
+
+  # The request process waits for as long as the socket is open, so this work is kept off its stack.
+  fn opened(ex: HttpExchange, config: WebSocketConfig) :: Opened do
+    cold()
+
+    case greeted(ex, config) do
+      {:refused, status, fields, why} ->
+        let all = fields ++ Http.own_fields(HttpWire.config(ex.body.wire))
+
+        %Opened{ex: Http.respond_text(ex, status, all, why), line: nil, subprotocol: ""}
+
+      {:ok, subprotocol, fields} ->
+        if (ex.h2 == nil and ex.h3 == nil) do
+          let {begun, first} = Http.handed_over(ex, 101, fields)
+
+          %Opened{ex: begun, line: in_connection(begun, first), subprotocol: subprotocol}
+        else
+          let begun = Http.start(ex, 200, fields)
+
+          if (begun.failed) do
+            %Opened{ex: Http.finish(begun), line: nil, subprotocol: ""}
+          else
+            %Opened{ex: begun, line: in_stream(begun), subprotocol: subprotocol}
+          end
+        end
+    end
+  end
+
+  fn in_connection(ex: HttpExchange, first: Binary) :: WebSocketWire.Line? do
+    if (ex.failed) do
+      nil
+    else
+      WebSocketWire.over_tcp(ex.body.wire, first, HttpWire.write_ms(ex.body.wire))
+    end
+  end
+
+  fn in_stream(ex: HttpExchange) :: WebSocketWire.Line? do
+    case {ex.h2, ex.h3} do
+      {port, _} when port != nil -> WebSocketWire.over_http2(port)
+      {_, port} when port != nil -> WebSocketWire.over_http3(light(ex), port)
+      _ -> nil
+    end
+  end
+
+  fn closed(ex: HttpExchange) :: HttpExchange do
+    cold()
+    if (ex.h2 != nil or ex.h3 != nil), do: Http.finish(ex), else: Http.handed_back(ex)
+  end
+
+  fn kept(
+    line: WebSocketWire.Line,
+    stop: HttpStop?,
+    config: WebSocketConfig,
+    own: (Pid(WebSocketLink.Signal)) -> WebSocketLink.Tell
+  ) :: :ok do
+    let link = linked(line, stop, config, false)
+
+    pumped(line, link, own(link))
+  end
+
+  fn linked(
+    line: WebSocketWire.Line,
+    stop: HttpStop?,
+    config: WebSocketConfig,
+    client: Bool
+  ) :: Pid(WebSocketLink.Signal) do
+    let %WebSocketWire.Line{wire: wire, watch: watch} = line
+    let link = spawn fn -> WebSocketLink.started(wire(self()), config, stop, client) end
+
+    watch(link)
+    link
+  end
+
+  fn pumped(line: WebSocketWire.Line, link: Pid(WebSocketLink.Signal), tell: WebSocketLink.Tell) :: :ok do
+    let pump = line.pump
+
+    case pump(link) do
+      :normal -> :ok
+      _ -> tell({:closed, WebSocketFrames.abnormal_closure(), ""})
+    end
+  end
+
+  # Connects to a ws:// or wss:// URL and waits until it is open. Then it works as in `accept`.
+  pub fn connect(
+    url: String,
+    owner: Pid(m),
+    notice: (Event) -> m,
+    config: WebSocketClientConfig? = nil
+  ) :: Result(WebSocket, OpenError) do
+    connect_with(url, owner, fn _, pid, event -> Processes.post(pid, notice(event)) end, config: config)
+  end
+
+  # As `connect`, and a refusal includes up to `body_bytes` of its body, or what came within 2 s.
+  pub fn open(
+    url: String,
+    owner: Pid(m),
+    notice: (Event) -> m,
+    config: WebSocketClientConfig? = nil,
+    body_bytes: Int = 65536
+  ) :: Result(WebSocket, Refusal) do
+    begun(url, owner, fn _, pid, event -> Processes.post(pid, notice(event)) end, config, body_bytes)
+  end
+
+  # As `connect`, with the `hear` of `accept_with`.
+  pub fn connect_with(
+    url: String,
+    owner: Pid(m),
+    hear: (WebSocket, Pid(m), Event) -> :ok,
+    config: WebSocketClientConfig? = nil
+  ) :: Result(WebSocket, OpenError) do
+    case begun(url, owner, hear, config, 0) do
+      {:ok, socket} -> {:ok, socket}
+      {:error, {:refused, status, fields, _}} -> {:error, {:refused, status, fields}}
+      {:error, {:wrong_answer, what}} -> {:error, {:wrong_answer, what}}
+      {:error, :timeout} -> {:error, :timeout}
+      {:error, :no_random} -> {:error, :no_random}
+      {:error, {:failed, why}} -> {:error, {:failed, why}}
+    end
+  end
+
+  fn begun(
+    url: String,
+    owner: Pid(m),
+    hear: (WebSocket, Pid(m), Event) -> :ok,
+    config: WebSocketClientConfig?,
+    body_bytes: Int
+  ) :: Result(WebSocket, Refusal) do
+    let settled = case config do
+      nil -> %WebSocketClientConfig{}
+      given -> given
+    end
+    let caller = self()
+    let line: Pid(Step) = spawn fn ->
+      Processes.on_exit(caller, killing(self()))
+      dialing(fn -> WebSocketDial.opened(url, settled, body_bytes) end, settled, fn socket, first ->
+        Processes.demonitor(caller)
+        owned(socket, fn _ -> owner end, hear, first)
+      end)
+    end
+    let most = if (settled.open_ms > 0), do: settled.open_ms, else: -1
+
+    with {:ok, _} <- stepped(line, most), {:ok, socket} <- stepped(line, -1) do
+      case socket do
+        nil -> {:error, {:failed, {:io, :closed}}}
+        open -> {:ok, open}
+      end
+    end
+  end
+
+  fn killing(line: Pid(Step)) :: () -> :ok, do: fn -> Processes.kill(line) end
+
+  # On an error the connection is always gone, even if it opened just as the time ran out.
+  fn stepped(line: Pid(Step), most: Int) :: Result(WebSocket?, Refusal) do
+    case try_call(line, fn r -> {:step, r} end, timeout: most) do
+      {:ok, answer} ->
+        answer
+
+      {:error, why} ->
+        Processes.kill(line)
+        {:error, if (why == :timeout), do: :timeout, else: {:failed, {:io, :closed}}}
+    end
+  end
+
+  fn dialing(
+    dial: () -> Result(WebSocketDial, Refusal),
+    config: WebSocketClientConfig,
+    own: (WebSocket, Binary) -> WebSocketLink.Tell
+  ) :: :ok receives Step do
+    receive do
+      {:step, answer} ->
+        case dial() do
+          {:error, why} -> reply answer, {:error, why}
+
+          {:ok, dialed} ->
+            reply answer, {:ok, nil}
+            speaking(dialed, WebSocketDial.shared(config), own)
+        end
+    end
+  end
+
+  fn speaking(
+    dial: WebSocketDial,
+    config: WebSocketConfig,
+    own: (WebSocket, Binary) -> WebSocketLink.Tell
+  ) :: :ok receives Step do
+    let %WebSocketDial{line: line, subprotocol: subprotocol, close: close} = dial
+
+    receive do
+      {:step, answer} ->
+        let link = linked(line, nil, config, true)
+        let socket = %WebSocket{link: link, subprotocol: subprotocol}
+        let tell = own(socket, line.first)
+
+        reply answer, {:ok, socket}
+        pumped(line, link, tell)
+        close()
+    end
+  end
+
+  # Asks for the next message. The first one comes without asking.
+  pub fn next(socket: WebSocket) :: :ok, do: Processes.post(socket.link, :next)
+
+  # Posts `words`, and asks for the next message once the owner takes it: a slow owner has at most one waiting.
+  pub fn give(socket: WebSocket, to: Pid(m), words: m) :: :ok do
+    let more: WebSocketLink.Signal = :next
+
+    Processes.post_noted(to, words, socket.link, more)
+  end
+
+  # Does not block. Any process may send.
+  pub fn send_text(socket: WebSocket, text: String) :: Result(:ok, SendError) do
+    sent(socket, WebSocketFrames.text(), Binary.from_string(text))
+  end
+
+  pub fn send_binary(socket: WebSocket, data: Binary) :: Result(:ok, SendError) do
+    sent(socket, WebSocketFrames.binary(), data)
+  end
+
+  fn sent(socket: WebSocket, kind: Int, data: Binary) :: Result(:ok, SendError) do
+    case try_call(socket.link, fn r -> {:out, kind, data, r} end) do
+      {:ok, answer} -> answer
+      {:error, _} -> {:error, :closed}
+    end
+  end
+
+  # Closes after what was already sent. Codes not allowed (RFC 6455 7.4) become 1000. Programs may use 4000 to 4999.
+  pub fn close(socket: WebSocket, code: Int = 1000, reason: String = "") :: :ok do
+    let said = if (WebSocketFrames.sendable?(code)), do: code, else: WebSocketFrames.normal_closure()
+
+    Processes.post(socket.link, {:close, said, reason})
+  end
+
+  fn owned(
+    socket: WebSocket,
+    owner: (WebSocket) -> Pid(m),
+    hear: (WebSocket, Pid(m), Event) -> :ok,
+    first: Binary
+  ) :: WebSocketLink.Tell do
+    let link = socket.link
+
+    Processes.tie(link, self())
+    let pid = owner(socket)
+    let tell: WebSocketLink.Tell = fn event -> hear(socket, pid, event) end
+
+    Processes.monitor(pid, link, fn _, why -> {:left, why} end)
+    Processes.post(link, {:begin, pid, tell, first})
+    tell
+  end
+
+  # Server handshake (RFC 6455 4.2). HTTP/2 and HTTP/3 use an extended CONNECT without a key (RFC 8441 5, RFC 9220).
+  fn greeted(ex: HttpExchange, config: WebSocketConfig) :: Greeting do
+    let key = case Http.field(ex, "sec-websocket-key") do
+      nil -> ""
+      text -> text
+    end
+    let connects = ex.version >= 20 and ex.method == "CONNECT" and ex.extended == "websocket"
+
+    cond do
+      ex.version >= 20 and not connects -> {:refused, 400, [], "a WebSocket was expected"}
+
+      not connects and not asks?(ex) ->
+        {:refused, 426, [{"Upgrade", "websocket"}, {"Connection", "Upgrade"}], "a WebSocket was expected"}
+
+      Http.field(ex, "sec-websocket-version") != "13" ->
+        {:refused, 426, [{"Upgrade", "websocket"}, {"Sec-WebSocket-Version", "13"}], "version 13 was expected"}
+
+      not connects and not WebSocketKey.valid?(key) ->
+        {:refused, 400, [], "a Sec-WebSocket-Key of 16 bytes was expected"}
+
+      not from_here?(ex, config.origins) -> {:refused, 403, [], "this page may not open a socket here"}
+
+      true ->
+        let {subprotocol, chosen} = agreed(ex, config.subprotocols)
+        let upgraded = [{"Upgrade", "websocket"}, {"Sec-WebSocket-Accept", WebSocketKey.accepted(key)} | chosen]
+
+        {:ok, subprotocol, if (connects), do: chosen, else: upgraded}
+    end
+  end
+
+  fn asks?(ex: HttpExchange) :: Bool do
+    ex.method == "GET" and ex.version == 11 and Http.has_token?(ex.fields, "connection", "upgrade") and
+      Http.has_token?(ex.fields, "upgrade", "websocket")
+  end
+
+  # Cross-site check: a page of any site can open a socket, and the browser sends the cookies of the user.
+  fn from_here?(ex: HttpExchange, origins: [String]) :: Bool do
+    case Http.field(ex, "origin") do
+      nil -> true
+
+      origin ->
+        let site = String.lower(origin)
+
+        List.any?(origins, fn one -> one == "*" or String.lower(one) == site end) or
+          List.last(String.split(site, "://")) == String.lower(ex.host)
+    end
+  end
+
+  fn agreed(ex: HttpExchange, spoken: [String]) :: {String, [{String, String}]} do
+    let offered = List.flat_map(Http.values_named(ex.fields, "sec-websocket-protocol", []), fn value ->
+      List.map(String.split(value, ","), fn one -> String.trim(one) end)
+    end)
+
+    case List.find(spoken, fn one -> List.member?(offered, one) end) do
+      nil -> {"", []}
+      one -> {one, [{"Sec-WebSocket-Protocol", one}]}
+    end
+  end
+end

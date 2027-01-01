@@ -1,0 +1,46 @@
+from std.io import { Console }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from compiler.pipeline import { Compile }
+from terminal.libraries import { Manifest }
+from builder.packages import { Install, LibraryStore }
+from builder.project import { Dependencies, Edit, Options, Project }
+
+mod Remove do
+  pub fn run(args: [String]) :: Shell.Done do
+    Command.changed_by(args, "remove", false, fn store, o, name -> removed(store, o, name) end)
+  end
+
+  fn removed(store: LibraryStore, o: Options, name: String) :: Compile.Result(:ok) do
+    with {:ok, before} <- Manifest.read(),
+         :ok <- declared(before.project, name),
+         {:ok, text} <- Edit.without_dependency(before.text, before.project, name),
+         {:ok, next} <- Manifest.parsed(text),
+         {:ok, left} <- Install.within(next.project, store, o, :keep) do
+      if (not o.quiet) do
+        tell_who_asks(left, name)
+      end
+      Manifest.saved(before.text, text)
+    end
+  end
+
+  fn declared(project: Project, name: String) :: Shell.Done do
+    let found = Project.dependency(project, name)
+
+    if (found == nil), do: {:error, Msg.text(:remove_absent, [Screen.line(name)])}, else: :ok
+  end
+
+  fn tell_who_asks(left: Dependencies, name: String) :: :ok do
+    let asking = List.filter(left.libraries, fn library ->
+      List.any?(library.asks, fn one -> one.name == name end)
+    end)
+
+    if (asking != []) do
+      let names = String.join(List.map(asking, fn library -> library.name end), ", ")
+
+      Console.error(Msg.text(:remove_stays, [name, names]))
+    end
+    :ok
+  end
+end

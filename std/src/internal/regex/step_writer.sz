@@ -1,0 +1,186 @@
+# Compiles a tree to steps (Thompson's construction). A node uses the step numbers from `at`, as many as its size, and
+# starts at the first. A node without steps starts at what follows it.
+mod StepWriter do
+  # `:split` has the preferred step first.
+  pub type Step = {:take, [{Int, Int}]} | {:split, Int, Int} | {:keep, Int, Int} | {:look, RegexTree.Look, Int} | :match
+
+  # Pending work, in step order: a step, or nodes with their first number and what follows them.
+  type Work =
+    | {:step, Step}
+    | {:put, RegexTree, Int, Int}
+    | {:all, [RegexTree], Int, Int}
+    | {:any, [RegexTree], Int, Int}
+    | {:repeat, Body, {Int, Int}, Int, Int}
+
+  type Body = {RegexTree, Bool}
+
+  # In reverse; the last step is the match. Repeats the body of `put` by hand, for speed.
+  pub fn of(tree: RegexTree, inout pace: Pace) :: [Step] do
+    var left: [Work] = [{:put, tree, 0, tree.size}]
+    var done: [Step] = []
+
+    while (left != []) do
+      Pace.spent(&pace, 1)
+      left = case left do
+        [] ->
+          []
+
+        [{:step, step} | rest] ->
+          done = [step | done]
+          rest
+
+        [{:put, tree, at, next} | rest] ->
+          case tree.part do
+            {:set, set} ->
+              done = List.reduce(ByteSet.numbered(set, at, next), done, fn row, all -> [{:take, row} | all] end)
+              rest
+
+            _ -> part(tree, at, next, rest)
+          end
+
+        [{:all, items, at, next} | rest] -> all(items, at, next, rest)
+
+        [{:any, items, at, next} | rest] -> any(items, at, next, rest)
+
+        [{:repeat, body, counts, at, next} | rest] -> repeat(body, counts, at, next, rest)
+      end
+    end
+    [:match | done]
+  end
+
+  pub fn of(tree: RegexTree) :: [Step] do
+    var left: [Work] = [{:put, tree, 0, tree.size}]
+    var done: [Step] = []
+
+    while (left != []) do
+      left = put(left, &done)
+    end
+    [:match | done]
+  end
+
+  fn put(sink left: [Work], inout done: [Step]) :: [Work] do
+    case left do
+      [] ->
+        []
+
+      [{:step, step} | rest] ->
+        done = [step | done]
+        rest
+
+      [{:put, tree, at, next} | rest] ->
+        case tree.part do
+          {:set, set} ->
+            done = List.reduce(ByteSet.numbered(set, at, next), done, fn row, all -> [{:take, row} | all] end)
+            rest
+
+          _ -> part(tree, at, next, rest)
+        end
+
+      [{:all, items, at, next} | rest] -> all(items, at, next, rest)
+
+      [{:any, items, at, next} | rest] -> any(items, at, next, rest)
+
+      [{:repeat, body, counts, at, next} | rest] -> repeat(body, counts, at, next, rest)
+    end
+  end
+
+  fn start(tree: RegexTree, at: Int, next: Int) :: Int, do: if (RegexTree.empty?(tree)), do: next, else: at
+
+  fn part(tree: RegexTree, at: Int, next: Int, rest: [Work]) :: [Work] do
+    case tree.part do
+      :empty ->
+        rest
+
+      {:set, _} ->
+        rest
+
+      {:look, look} ->
+        [{:step, {:look, look, next}} | rest]
+
+      {:all, items} ->
+        [{:all, items, at, next} | rest]
+
+      {:any, items} ->
+        [{:any, items, at, next} | rest]
+
+      {:group, index, item} ->
+        let last = at + 1 + item.size
+        let open = {:keep, index * 2, start(item, at + 1, last)}
+
+        [{:step, open}, {:put, item, at + 1, last}, {:step, {:keep, index * 2 + 1, next}} | rest]
+
+      {:repeat, item, least, most, greedy} ->
+        [{:repeat, {item, greedy}, {least, most}, at, next} | rest]
+    end
+  end
+
+  fn all(items: [RegexTree], at: Int, next: Int, rest: [Work]) :: [Work] do
+    case items do
+      [] -> rest
+      [only] -> [{:put, only, at, next} | rest]
+      [first | others] -> [{:put, first, at, at + first.size}, {:all, others, at + first.size, next} | rest]
+    end
+  end
+
+  fn any(items: [RegexTree], at: Int, next: Int, rest: [Work]) :: [Work] do
+    case items do
+      [] ->
+        rest
+
+      [only] ->
+        [{:put, only, at, next} | rest]
+
+      [first | others] ->
+        let other = at + 1 + first.size
+        let last = case others do
+          [only] -> start(only, other, next)
+          _ -> other
+        end
+        let split = {:split, start(first, at + 1, next), last}
+
+        [{:step, split}, {:put, first, at + 1, next}, {:any, others, other, next} | rest]
+    end
+  end
+
+  fn split(body: Body, inside: Int, next: Int) :: Work do
+    let {_, greedy} = body
+
+    {:step, if (greedy), do: {:split, inside, next}, else: {:split, next, inside}}
+  end
+
+  # The required copies, then a loop or nested optional copies.
+  fn repeat(body: Body, counts: {Int, Int}, at: Int, next: Int, rest: [Work]) :: [Work] do
+    let {item, _} = body
+    let {least, most} = counts
+
+    cond do
+      most == 0 ->
+        rest
+
+      most < 0 and least == 1 ->
+        [{:put, item, at, at + item.size}, split(body, at, next) | rest]
+
+      most < 0 and least == 0 and item.nullable ->
+        [split(body, at + 1, next), {:repeat, body, {1, -1}, at + 1, next} | rest]
+
+      most < 0 and least == 0 ->
+        [split(body, at + 1, next), {:put, item, at + 1, at} | rest]
+
+      least > 0 ->
+        let left = {least - 1, if (most < 0), do: -1, else: most - 1}
+        let after_copy = if (left == {0, 0}), do: next, else: at + item.size
+
+        [{:put, item, at, after_copy}, {:repeat, body, left, at + item.size, next} | rest]
+
+      true ->
+        let other = at + 1 + item.size
+        let after_copy = if (most == 1), do: next, else: other
+
+        [
+          split(body, at + 1, next),
+          {:put, item, at + 1, after_copy},
+          {:repeat, body, {0, most - 1}, other, next} | rest
+        ]
+    end
+  end
+end

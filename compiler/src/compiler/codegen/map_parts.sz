@@ -1,0 +1,68 @@
+from compiler.llvm import { Code, Value }
+
+mod MapParts do
+  pub struct
+    header: String,
+    info: String,
+    used: String,
+    keys: String,
+    values: String,
+    room: String,
+    has_values: String
+
+  pub fn header_bytes() :: Int, do: 32
+
+  pub fn info_bytes() :: Int, do: 24
+
+  pub fn key_bytes() :: Int, do: 24
+
+  pub fn of(inout code: Code, header: String) :: MapParts do
+    let info = word(&code, "ptr", header, 0)
+    let used = word(&code, "ptr", header, 1)
+    let keys = word(&code, "ptr", header, 2)
+    let values = word(&code, "ptr", header, 3)
+    let room = word(&code, "i64", info, 1)
+    let flag = word(&code, "i64", info, 2)
+
+    %MapParts{
+      header: header,
+      info: info,
+      used: used,
+      keys: keys,
+      values: values,
+      room: room,
+      has_values: Code.set(&code, "icmp eq i64 #{flag}, 1")
+    }
+  end
+
+  pub fn emptied(context: Context, inout code: Code, map: MapParts, kind: String) :: MapParts do
+    let header = HeapBlock.allocated(context, &code, "#{header_bytes()}")
+    let info = HeapBlock.allocated(context, &code, "#{info_bytes()}")
+    let used = HeapBlock.allocated(context, &code, map.room)
+    let keys = HeapBlock.allocated(context, &code, Code.set(&code, "mul i64 #{map.room}, #{key_bytes()}"))
+    let stride = Code.size_of(&code, kind)
+    let values = HeapBlock.allocated(context, &code, Code.set(&code, "mul i64 #{stride}, #{map.room}"))
+
+    Address.copied_bytes(&code, info, map.info, "#{info_bytes()}")
+    Address.copied_bytes(&code, used, map.used, map.room)
+    Code.store(&code, Value.int("1"), Code.item(&code, "i64", info, "2"))
+    for (pair in List.with_index([info, used, keys, values])) do
+      let {part, index} = pair
+
+      Code.store(&code, Value.pointer(part), Code.item(&code, "ptr", header, "#{index}"))
+    end
+    %MapParts{
+      header: header,
+      info: info,
+      used: used,
+      keys: keys,
+      values: values,
+      room: copy map.room,
+      has_values: "true"
+    }
+  end
+
+  fn word(inout code: Code, kind: String, at: String, index: Int) :: String do
+    Code.load(&code, kind, Code.item(&code, kind, at, "#{index}"))
+  end
+end

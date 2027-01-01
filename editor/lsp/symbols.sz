@@ -1,0 +1,357 @@
+import std.collections.Slice as slices
+from compiler.syntax import { Ast, Decl }
+from compiler.syntax.lexer import { Lexer }
+from compiler.program import { Mod, Program }
+
+mod Symbols do
+  pub type Site = {String, String, Int, Int}
+
+  pub type Kind = :name | {:annotation, Annotations.Use} | {:option, Annotations.Use}
+
+  pub type Word = {Kind, String, String, Int, Int}
+
+  pub fn at(toks: Lexer.Tokens, offset: Int) :: Word? do
+    case touching(toks, offset) do
+      nil -> if (offset > 0), do: touching(toks, offset - 1), else: nil
+      found -> found
+    end
+  end
+
+  fn touching(toks: Lexer.Tokens, offset: Int) :: Word? do
+    let i = Place.token_index(toks, offset + 1, 0, slices.length(toks)) - 1
+
+    if (i < 0) do
+      nil
+    else
+      case slices.at(toks, i) do
+        {:name, at, name} -> word(toks, i, at, name, offset)
+        {:module, at, name} -> word(toks, i, at, name, offset)
+        {:key, at, name} -> option(toks, i, at, name)
+        _ -> nil
+      end
+    end
+  end
+
+  fn option(toks: Lexer.Tokens, i: Int, at: Int, name: String) :: Word? do
+    case Annotations.around(toks, i) do
+      nil -> nil
+      use -> {{:option, use}, "", name, at, String.byte_size(name)}
+    end
+  end
+
+  fn word(toks: Lexer.Tokens, i: Int, at: Int, name: String, offset: Int) :: Word? do
+    let size = String.byte_size(name)
+
+    if (offset > at + size) do
+      nil
+    else
+      case path(toks, i, "") do
+        nil -> nil
+
+        owner ->
+          case Annotations.named(toks, i, owner) do
+            nil -> {:name, owner, name, at, size}
+            use -> {{:annotation, use}, owner, name, at, size}
+          end
+      end
+    end
+  end
+
+  fn path(toks: Lexer.Tokens, i: Int, acc: String) :: String? do
+    if (i < 1) do
+      acc
+    else
+      case slices.at(toks, i - 1) do
+        {:sym, _, :dot} ->
+          if (i < 2) do
+            nil
+          else
+            case slices.at(toks, i - 2) do
+              {:name, _, part} -> path(toks, i - 2, joined(part, acc))
+              {:module, _, part} -> path(toks, i - 2, joined(part, acc))
+              _ -> nil
+            end
+          end
+
+        _ -> acc
+      end
+    end
+  end
+
+  fn joined(owner: String, name: String) :: String do
+    if (owner == "" or name == ""), do: owner <> name, else: owner <> "." <> name
+  end
+
+  pub fn sites(docs: %{String => String}, uri: String, items: [Ast.Item], found: Word) :: [Site] do
+    let {kind, owner, name, at, _} = found
+
+    case Workspace.view(docs, uri, items, at) do
+      nil -> []
+
+      {p, source, texts} ->
+        case kind do
+          {:annotation, use} ->
+            List.flat_map(Annotations.declared(p, source, use), fn m -> module_site(m, texts) end)
+
+          {:option, use} ->
+            List.flat_map(Annotations.declared(p, source, use), fn m -> option_site(m, texts, name) end)
+
+          :name when capital?(name) ->
+            capitals(p, source, texts, owner, name)
+
+          :name ->
+            functions(p, source, texts, owner, name)
+        end
+    end
+  end
+
+  fn option_site(m: Mod, texts: %{String => String}, name: String) :: [Site] do
+    case Map.get(texts, m.file) do
+      nil -> []
+
+      text ->
+        case Annotations.option(m, text, name) do
+          nil -> []
+          at -> [{Workspace.uri_of(m.file), text, at, String.byte_size(name)}]
+        end
+    end
+  end
+
+  fn capital?(name: String) :: Bool do
+    let b = String.byte_at(name, 0)
+
+    b >= 65 and b <= 90
+  end
+
+  fn module_for(p: Program, source: Mod, name: String) :: Mod? do
+    case Program.find(p, source, name) do
+      nil -> Program.get(p, name)
+      found -> found
+    end
+  end
+
+  fn capitals(p: Program, source: Mod, texts: %{String => String}, owner: String, name: String) :: [Site] do
+    let own = if (owner == ""), do: type_site(source, texts, name), else: []
+
+    if (own != []) do
+      own
+    else
+      case module_for(p, source, joined(owner, name)) do
+        nil ->
+          if (owner == "") do
+            first_type(brought(p, source, name), texts)
+          else
+            case module_for(p, source, owner) do
+              nil -> []
+              m -> type_site(m, texts, name)
+            end
+          end
+
+        m -> module_site(m, texts)
+      end
+    end
+  end
+
+  fn first_type(found: [{Mod, String}], texts: %{String => String}) :: [Site] do
+    case found do
+      [] -> []
+      [{m, ""} | rest] -> kept(module_site(m, texts), rest, texts)
+      [{m, name} | rest] -> kept(type_site(m, texts, name), rest, texts)
+    end
+  end
+
+  fn kept(sites: [Site], rest: [{Mod, String}], texts: %{String => String}) :: [Site] do
+    if (sites == []), do: first_type(rest, texts), else: sites
+  end
+
+  fn functions(p: Program, source: Mod, texts: %{String => String}, owner: String, name: String) :: [Site] do
+    if (owner == "") do
+      let own = decl_sites(source, texts, name, true)
+
+      if (own != []) do
+        own
+      else
+        List.flat_map(brought(p, source, name), fn pair -> brought_functions(pair, texts) end)
+      end
+    else
+      case module_for(p, source, owner) do
+        nil -> []
+        m -> decl_sites(m, texts, name, m.name == source.name)
+      end
+    end
+  end
+
+  fn brought_functions(pair: {Mod, String}, texts: %{String => String}) :: [Site] do
+    let {m, name} = pair
+
+    if (name == ""), do: module_site(m, texts), else: decl_sites(m, texts, name, false)
+  end
+
+  fn brought(p: Program, source: Mod, name: String) :: [{Mod, String}] do
+    let named = List.fold(source.picks, [], fn pick, acc ->
+      let {local, module, original} = pick
+
+      if (local == name), do: with_module(p, module, original, acc), else: acc
+    end)
+
+    if (named != []), do: named, else: List.fold(source.loads, [], fn load, acc -> loaded(p, load, name, acc) end)
+  end
+
+  fn loaded(p: Program, load: Ast.Item, name: String, acc: [{Mod, String}]) :: [{Mod, String}] do
+    case load do
+      {:pick, _, package, module, picks} ->
+        List.fold(picks, acc, fn pick, found ->
+          let {_, one, other} = pick
+
+          if (one == name or other == name) do
+            with_module(p, home(package, module), one, with_module(p, joined(home(package, module), one), "", found))
+          else
+            found
+          end
+        end)
+
+      {:load, _, package, module, renamed} ->
+        if (renamed == name), do: with_module(p, home(package, module), "", acc), else: acc
+
+      _ -> acc
+    end
+  end
+
+  fn home(package: String, module: String?) :: String do
+    case module do
+      nil -> package
+      short -> joined(package, short)
+    end
+  end
+
+  fn with_module(p: Program, module: String, name: String, acc: [{Mod, String}]) :: [{Mod, String}] do
+    case Program.get(p, module) do
+      nil -> acc
+      m -> [{m, name} | acc]
+    end
+  end
+
+  fn decl_sites(m: Mod, texts: %{String => String}, name: String, private: Bool) :: [Site] do
+    case Map.get(texts, m.file) do
+      nil -> []
+
+      text ->
+        let consts = List.filter(Ast.consts(m.items), fn c -> c.name == name and (private or not c.private) end)
+
+        List.map(Workspace.named(m.items, m.file, name, private), fn entry -> decl_site(entry, text) end) ++
+          List.map(consts, fn c -> {Workspace.uri_of(m.file), text, c.at, String.byte_size(name)} end)
+    end
+  end
+
+  fn decl_site(entry: {String, Decl}, text: String) :: Site do
+    let {file, d} = entry
+
+    {Workspace.uri_of(file), text, d.at, String.byte_size(d.name)}
+  end
+
+  pub fn module_site(m: Mod, texts: %{String => String}) :: [Site] do
+    case Map.get(texts, m.file) do
+      nil -> []
+
+      text ->
+        case module_at(text, m) do
+          nil -> [{Workspace.uri_of(m.file), text, 0, 0}]
+          at -> [{Workspace.uri_of(m.file), text, at, String.byte_size(last_part(m.short))}]
+        end
+    end
+  end
+
+  fn type_site(m: Mod, texts: %{String => String}, name: String) :: [Site] do
+    case Map.get(texts, m.file) do
+      nil -> []
+
+      text ->
+        case type_at(m.items, name) do
+          nil -> []
+
+          at ->
+            case declared(text, at, ["type"], name) do
+              nil -> []
+              found -> [{Workspace.uri_of(m.file), text, found, String.byte_size(name)}]
+            end
+        end
+    end
+  end
+
+  fn type_at(items: [Ast.Item], name: String) :: Int? do
+    case items do
+      [] -> nil
+      [{:type, at, _, found, _, _, _} | rest] -> if (found == name), do: at, else: type_at(rest, name)
+      [_ | rest] -> type_at(rest, name)
+    end
+  end
+
+  fn module_at(text: String, m: Mod) :: Int? do
+    declared(text, 0, ["mod", "struct", "protocol", "annotation"], last_part(m.short))
+  end
+
+  fn last_part(name: String) :: String do
+    case String.last_index_of(name, ".") do
+      nil -> name
+      dot -> String.slice(name, dot + 1, String.byte_size(name) - dot - 1)
+    end
+  end
+
+  fn declared(text: String, start: Int, words: [String], name: String) :: Int? do
+    let begin = line_start(text, start)
+
+    declared_in(text, begin, words, name)
+  end
+
+  fn line_start(text: String, at: Int) :: Int do
+    if (at > 0 and String.byte_at(text, at - 1) != 10), do: line_start(text, at - 1), else: at
+  end
+
+  fn declared_in(text: String, at: Int, words: [String], name: String) :: Int? do
+    if (at >= String.byte_size(text)) do
+      nil
+    else
+      let first = after_pub(text, spaces(text, at))
+
+      case keyword(text, first, words) do
+        nil -> declared_in(text, next_line(text, at), words, name)
+
+        place ->
+          if (String.matches_at?(text, place, name) and not word_byte?(text, place + String.byte_size(name))) do
+            place
+          else
+            declared_in(text, next_line(text, at), words, name)
+          end
+      end
+    end
+  end
+
+  fn spaces(text: String, at: Int) :: Int do
+    if (at < String.byte_size(text) and String.byte_at(text, at) == 32), do: spaces(text, at + 1), else: at
+  end
+
+  fn after_pub(text: String, at: Int) :: Int, do: if (String.matches_at?(text, at, "pub ")), do: at + 4, else: at
+
+  fn keyword(text: String, at: Int, words: [String]) :: Int? do
+    case words do
+      [] -> nil
+
+      [w | rest] ->
+        if (String.matches_at?(text, at, w <> " ")), do: at + String.byte_size(w) + 1, else: keyword(text, at, rest)
+    end
+  end
+
+  fn next_line(text: String, at: Int) :: Int do
+    if (at >= String.byte_size(text) or String.byte_at(text, at) == 10), do: at + 1, else: next_line(text, at + 1)
+  end
+
+  fn word_byte?(text: String, at: Int) :: Bool do
+    if (at >= String.byte_size(text)) do
+      false
+    else
+      let b = String.byte_at(text, at)
+
+      (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 63
+    end
+  end
+end

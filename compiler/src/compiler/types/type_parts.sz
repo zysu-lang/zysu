@@ -1,0 +1,56 @@
+mod TypeParts do
+  # Recursive types never end, so walks stop here.
+  pub fn too_deep?(depth: Int) :: Bool, do: depth > 48
+
+  # A generic function that needs itself with an ever larger type. Real types are far below these limits.
+  pub fn endless?(t: Type.T) :: Bool, do: parts_left(t, 128, 4096) < 0
+
+  # Suspicious: may be growing without end.
+  pub fn large?(t: Type.T) :: Bool, do: parts_left(t, 16, 256) < 0
+
+  fn parts_left(t: Type.T, levels: Int, parts: Int) :: Int do
+    if (levels == 0 or parts == 0) do
+      -1
+    else
+      List.fold(of(t), parts - 1, fn part, left ->
+        if (left < 0), do: left, else: parts_left(part, levels - 1, left)
+      end)
+    end
+  end
+
+  pub fn of(t: Type.T) :: [Type.T] do
+    case t do
+      {:tuple, items} -> items
+      {:list, item} -> [item]
+      {:array, item} -> [item]
+      {:map, item} -> [item]
+      {:pointer, item} -> [item]
+      {:pid, item} -> [item]
+      {:reply, item} -> [item]
+      {:opt, inner} -> [inner]
+      {:fn, params, ret} -> [ret | params]
+      {:union, alternatives} -> alternatives
+      {:named, _, _, args} -> args
+      {:record, _, args} -> args
+      _ -> []
+    end
+  end
+
+  pub fn mapped(t: Type.T, change: (Type.T) -> Type.T) :: Type.T do
+    case t do
+      {:tuple, items} -> {:tuple, List.map(items, change)}
+      {:list, item} -> {:list, change(item)}
+      {:array, item} -> {:array, change(item)}
+      {:map, item} -> {:map, change(item)}
+      {:pointer, item} -> {:pointer, change(item)}
+      {:pid, item} -> {:pid, change(item)}
+      {:reply, item} -> {:reply, change(item)}
+      {:opt, inner} -> Type.optional(change(inner))
+      {:fn, params, ret} -> {:fn, List.map(params, change), change(ret)}
+      {:union, alternatives} -> {:union, List.map(alternatives, change)}
+      {:named, module, name, args} -> {:named, module, name, List.map(args, change)}
+      {:record, name, args} -> {:record, name, List.map(args, change)}
+      _ -> t
+    end
+  end
+end

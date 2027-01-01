@@ -1,0 +1,174 @@
+mod Syscalls do
+  pub type FileMode = :read_only | :read_write | :replace | :append | :directory
+
+  pub type Syscall =
+    | :read | :write | :close | :seek | :sleep | :pid | :cwd | :ppid | :tid | :clock | :open_at | :mkdir_at | :unlink_at
+    | :rename_at | :sync | :random | :statx | :map_memory | :protect_memory | :unmap_memory | :futex
+    | :directory_entries | :poll | :socket | :connect | :send_to | :recv_from | :send_message | :recv_message
+    | :send_messages | :recv_messages | :shutdown | :signal | :fork | :execve | :exit | :wait4 | :pipe2 | :dup2
+    | :sched_yield | :thread_signal | :set_affinity | :get_affinity | :get_cpu | :limits | :exit_group | :advise
+    | :remap_memory | :uname | :io_uring_setup | :io_uring_enter | :io_uring_register | :eventfd2 | :epoll_create1
+    | :epoll_ctl | :epoll_wait | :dup | :bind | :listen | :getsockname | :setsockopt | :accept | :fcntl | :getsockopt
+    | :read_at | :link_text | :open_beneath | :getpeername
+
+  pub fn invoke_kernel(operation: Syscall, a: Int, b: Int, c: Int, d: Int, e: Int) :: Int do
+    let fourth = if (operation == :accept), do: 524288, else: d
+
+    CpuSyscalls.call6(CpuSyscalls.number(operation), a, b, c, fourth, e)
+  end
+
+  pub fn poller_create() :: Int, do: invoke_kernel(:epoll_create1, 524288, 0, 0, 0, 0)
+
+  pub fn poller_control(poller: Int, op: Int, fd: Int, event: Pointer(UInt8)) :: Int do
+    let at: Int = event
+
+    invoke_kernel(:epoll_ctl, poller, op, fd, at, 0)
+  end
+
+  pub fn poller_poll(poller: Int, events: Pointer(UInt8), count: Int, timeout: Int) :: Int do
+    let at: Int = events
+
+    invoke_kernel(:epoll_wait, poller, at, count, timeout, 0)
+  end
+
+  pub fn semaphore_create() :: Int, do: invoke_kernel(:eventfd2, 0, 526337, 0, 0, 0)
+
+  pub fn counter_add(fd: Int, word: Pointer(UInt8)) :: Int, do: write(fd, word, 8)
+
+  pub fn counter_take(fd: Int, word: Pointer(UInt8)) :: Int, do: read(fd, word, 8)
+
+  pub fn duplicate(fd: Int) :: Int, do: invoke_kernel(:dup, fd, 0, 0, 0, 0)
+
+  pub fn fd_wait(record: Pointer(UInt8)) :: Int, do: fd_wait_for(record, -1)
+
+  pub fn fd_wait_for(record: Pointer(UInt8), timeout: Int) :: Int do
+    let at: Int = record
+
+    invoke_kernel(:poll, at, 1, timeout, 0, 0)
+  end
+
+  pub fn fd_wait_pair(record: Pointer(UInt8), timeout: Int) :: Int do
+    let at: Int = record
+
+    invoke_kernel(:poll, at, 2, timeout, 0, 0)
+  end
+
+  pub fn wake_open() :: Int do
+    let fd = invoke_kernel(:eventfd2, 0, 526336, 0, 0, 0)
+
+    if (fd < 0), do: fd, else: fd ||| (fd <<< 32)
+  end
+
+  pub fn wake_raise(fd: Int, one: Pointer(UInt8)) :: :ok do
+    let _ = write(fd, one, 8)
+
+    :ok
+  end
+
+  pub fn wake_drain(fd: Int, room: Pointer(UInt8)) :: :ok do
+    let _ = read(fd, room, 8)
+
+    :ok
+  end
+
+  pub fn pid() :: Int do
+    CpuSyscalls.call0(CpuSyscalls.number(:pid))
+  end
+
+  pub fn tid() :: Int do
+    CpuSyscalls.call0(CpuSyscalls.number(:tid))
+  end
+
+  pub fn read(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int do
+    CpuSyscalls.call3(CpuSyscalls.number(:read), fd, buffer, count)
+  end
+
+  pub fn write(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int do
+    CpuSyscalls.call3(CpuSyscalls.number(:write), fd, buffer, count)
+  end
+
+  pub fn map(
+    address: Pointer(UInt8),
+    size: Int,
+    protection: Int32,
+    flags: Int32,
+    fd: Int32,
+    offset: Int
+  ) :: Pointer(UInt8) do
+    let prot: Int = protection
+    let options: Int = flags
+    let file: Int = fd
+
+    CpuSyscalls.map(CpuSyscalls.number(:map_memory), address, size, prot, options, file, offset)
+  end
+
+  pub fn mapped?(address: Pointer(UInt8)) :: Bool do
+    let at: Int = address
+
+    at < -4095 or at >= 0
+  end
+
+  pub fn advise(address: Pointer(UInt8), size: Int, advice: Int) :: Int do
+    let at: Int = address
+
+    invoke_kernel(:advise, at, size, advice, 0, 0)
+  end
+
+  pub fn remap(address: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    let at: Int = address
+    let moved = invoke_kernel(:remap_memory, at, old_size, new_size, 1, 0)
+    let found = address_pointer(moved)
+
+    if (mapped?(found)), do: found, else: nil
+  end
+
+  pub fn uname(buffer: Pointer(UInt8)) :: Int do
+    let at: Int = buffer
+
+    invoke_kernel(:uname, at, 0, 0, 0, 0)
+  end
+
+  pub fn unmap(address: Pointer(UInt8), size: Int) :: Int do
+    CpuSyscalls.unmap(CpuSyscalls.number(:unmap_memory), address, size)
+  end
+
+  pub fn protect(address: Pointer(UInt8), size: Int, permission: Int) :: Int do
+    CpuSyscalls.protect(CpuSyscalls.number(:protect_memory), address, size, permission)
+  end
+
+  pub fn futex_wait_shared(word: Pointer(UInt32), expected: UInt32) :: Int do
+    futex(word, 0, expected)
+  end
+
+  pub fn futex_wait_private(word: Pointer(UInt32), expected: UInt32) :: Int do
+    futex(word, 128, expected)
+  end
+
+  pub fn futex_wake_private(word: Pointer(UInt32), count: UInt32) :: Int do
+    futex(word, 129, count)
+  end
+
+  pub fn futex(word: Pointer(UInt32), operation: Int, argument: UInt32) :: Int do
+    let value: Int = argument
+
+    CpuSyscalls.futex(CpuSyscalls.number(:futex), word, operation, value)
+  end
+
+  pub fn exit(code: Int) :: :ok do
+    invoke_kernel(:exit_group, code, 0, 0, 0, 0)
+    :ok
+  end
+
+  pub fn open_file(path: Int, mode: FileMode, permissions: Int) :: Int do
+    let flags = case mode do
+      :read_only -> 0
+      :read_write -> 2
+      :replace -> 1 ||| 64 ||| 512
+      :append -> 1 ||| 64 ||| 1024
+      :directory -> 65536
+    end
+    let file = invoke_kernel(:open_at, -100, path, flags ||| 524288, permissions, 0)
+
+    if (file == -4), do: open_file(path, mode, permissions), else: file
+  end
+end

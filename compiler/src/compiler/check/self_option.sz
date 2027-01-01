@@ -1,0 +1,189 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Layout, Mod, Program, Try, Types }
+
+# An option of type `self`: a constant of the record below the annotation. The library cannot know that type, so it
+# receives a `ConstantValue`.
+mod SelfOption do
+  pub fn type_of() :: Type.T, do: {:named, AnnotationValue.full_name("ConstantValue"), "ConstantValue", []}
+
+  # `self`, `self?`, `[self]` or `[{String, self}]`.
+  pub fn inside?(t: Type.T) :: Bool do
+    case t do
+      {:opt, inner} -> inside?(inner)
+      {:list, inner} -> inside?(inner)
+      {:tuple, items} -> List.any?(items, &inside?/1)
+      _ -> t == type_of()
+    end
+  end
+
+  pub fn resolved(program: Program, m: Mod, value: Ast.Expr, t: Type.T) :: Try.T(Ast.Expr) do
+    case {value, t} do
+      {{:nothing, at}, {:opt, _}} -> {:ok, {:nothing, at}}
+
+      {_, {:opt, inner}} -> resolved(program, m, value, inner)
+
+      {{:list, at, items, nil}, {:list, inner}} ->
+        with {:ok, found} <- Try.all(List.map(items, fn item -> resolved(program, m, item, inner) end)) do
+          {:ok, {:list, at, found, nil}}
+        end
+
+      {{:tuple, at, items}, {:tuple, types}} when List.length(items) == List.length(types) ->
+        with {:ok, found} <- Try.all(
+          List.zip_with(items, types, fn item, one -> resolved(program, m, item, one) end)
+        ) do
+          {:ok, {:tuple, at, found}}
+        end
+
+      {_, {:tuple, [:string, one]}} when one == type_of() -> {:error, Ast.at(value), Msg.of(:self_option_name, [])}
+
+      _ -> if (t == type_of()), do: constant(program, m, value), else: {:ok, value}
+    end
+  end
+
+  fn constant(program: Program, m: Mod, value: Ast.Expr) :: Try.T(Ast.Expr) do
+    let at = Ast.at(value)
+    let own = {:record, m.name, []}
+
+    cond do
+      m.fields == nil or m.vars != [] -> {:error, at, Msg.of(:self_option_record, [m.short])}
+
+      not constant?(value) -> {:error, at, Msg.of(:self_option_constant, [m.short])}
+
+      true ->
+        with {:ok, {made, needs}} <- Check.constant_with_needs(program, m, value, own) do
+          case CallGraph.of_value(program, made, needs) do
+            # A default of the record may call something that cannot run at compile time.
+            {:error, _, _} -> {:error, at, Msg.of(:self_option_constant, [m.short])}
+
+            {:ok, graph} -> evaluated(%Evaluator{program: program, graph: graph}, made, own, at)
+          end
+        end
+    end
+  end
+
+  fn evaluated(evaluator: Evaluator, made: Typed.E, own: Type.T, at: Int) :: Try.T(Ast.Expr) do
+    var budget = %Budget{}
+
+    case Evaluator.evaluate(evaluator, &budget, made) do
+      {:ok, found} -> {:ok, Constant.code(tree(evaluator.program, own, found), at)}
+      {:stop, why} -> {:error, at, why}
+    end
+  end
+
+  pub fn record?(e: Ast.Expr) :: Bool do
+    case e do
+      {:record, _, _, nil, _} -> constant?(e)
+      {:map, _, _} -> constant?(e)
+      _ -> false
+    end
+  end
+
+  pub fn constant?(e: Ast.Expr) :: Bool do
+    case e do
+      {:record, _, _, nil, fields} ->
+        List.all?(fields, fn field ->
+          let {_, value} = field
+
+          constant?(value)
+        end)
+
+      {:map, _, pairs} -> List.all?(Ast.in_pairs(pairs), &constant?/1)
+
+      {:list, _, items, nil} -> List.all?(items, &constant?/1)
+
+      {:tuple, _, items} -> List.all?(items, &constant?/1)
+
+      _ -> AnnotationOption.constant?(e)
+    end
+  end
+
+  fn tree(p: Program, t: Type.T, value: Value.T) :: Constant.T do
+    let resolved = case Types.resolve(p, t) do
+      {:opt, inner} -> Types.resolve(p, inner)
+      found -> found
+    end
+
+    case {value, resolved} do
+      {{:int, n}, _} -> Constant.tagged("int", [{:int, n}])
+      {{:float, n}, _} -> Constant.tagged("float", [{:float, n}])
+      {{:bool, flag}, _} -> Constant.tagged("bool", [{:bool, flag}])
+      {{:text, text}, _} -> Constant.tagged("text", [{:text, text}])
+      {{:atom, name}, _} -> Constant.tagged("atom", [{:text, name}])
+      {{:list, items}, {:list, item}} -> held("list", List.map(items, fn one -> tree(p, item, one) end))
+      {{:list, items}, {:array, item}} -> held("list", List.map(items, fn one -> tree(p, item, one) end))
+      {{:map, pairs}, {:map, item}} -> held("map", named(p, Map.pairs(pairs), item))
+      {{:tuple, slots}, _} -> held("tuple", parts(p, slots, tuple_types(resolved, slots)))
+      {{:chosen, own, slots}, _} -> held("tuple", parts(p, slots, tuple_types(Types.resolve(p, own), slots)))
+      {{:record, name, slots}, {:record, _, args}} -> record(p, name, args, slots)
+      _ -> {:atom, "nothing"}
+    end
+  end
+
+  fn held(tag: String, items: [Constant.T]) :: Constant.T, do: Constant.tagged(tag, [{:list, items}])
+
+  fn named(p: Program, pairs: [{String, Value.T}], t: Type.T) :: [Constant.T] do
+    List.map(pairs, fn pair ->
+      let {key, value} = pair
+
+      field(key, tree(p, t, value))
+    end)
+  end
+
+  fn field(name: String, value: Constant.T) :: Constant.T do
+    {:tuple, [{:string, {:text, name}}, {{:list, :int}, value}]}
+  end
+
+  fn parts(p: Program, slots: [Value.Slot], types: [Type.T]) :: [Constant.T] do
+    List.zip_with(slots, types, fn slot, t ->
+      let {_, value} = slot
+
+      tree(p, t, value)
+    end)
+  end
+
+  fn tuple_types(t: Type.T, slots: [Value.Slot]) :: [Type.T] do
+    case {t, slots} do
+      {{:tuple, items}, _} -> items
+
+      {{:union, alternatives}, [{_, {:atom, tag}} | _]} ->
+        let same = List.flat_map(alternatives, fn one ->
+          case one do
+            {:tuple, [{:atom, name} | rest]} when name == tag and List.length(rest) == List.length(slots) - 1 ->
+              [[{:atom, name} | rest]]
+
+            _ -> []
+          end
+        end)
+
+        case same do
+          [first | _] -> first
+          [] -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  fn record(p: Program, name: String, args: [Type.T], slots: [Value.Slot]) :: Constant.T do
+    case Program.get(p, name) do
+      nil -> {:atom, "nothing"}
+
+      m ->
+        let {names, types} = List.unzip(Types.instance_fields(m, Declaration.fields(m), args))
+        let {places, _} = Layout.record(p, types)
+        let fields = List.map(List.zip(names, List.zip(places, types)), fn one ->
+          let {field_name, {place, t}} = one
+
+          if (List.member?(Declaration.hidden(m), field_name)) do
+            field(field_name, {:atom, "hidden"})
+          else
+            field(field_name, tree(p, t, Value.slot({:record, name, slots}, place)))
+          end
+        end)
+
+        Constant.tagged("record", [{:text, ShapeName.full({m, "", args}, p)}, {:list, fields}])
+    end
+  end
+end

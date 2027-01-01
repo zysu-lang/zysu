@@ -1,0 +1,21 @@
+from compiler.types import { Type }
+
+mod Helper do
+  pub type Action = :drop | :copy | :share
+
+  pub struct
+    name: String,
+    key: String,
+    action: Action,
+    kind: String,
+    holds: Type.T
+
+  # Helpers whose name was already taken by another, the first by key.
+  pub fn clashing(helpers: [Helper]) :: [Helper] do
+    let named = List.group_by(helpers, fn helper -> copy helper.name end)
+
+    List.flat_map(Map.values(named), fn same ->
+      List.drop(List.sort(same, fn a, b -> String.before?(a.key, b.key) end), 1)
+    end)
+  end
+end

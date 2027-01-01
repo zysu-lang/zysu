@@ -1,0 +1,330 @@
+from compiler.types import { Type }
+from compiler.work import { Parallel }
+from compiler.ownership import { Cycles }
+from compiler.check import { Body, Tree, Typed }
+from compiler.llvm import { AllocaSize, Code, Frame }
+from compiler.program import { Program, StandardLibrary, Types }
+
+# The stack test at the start of a function. Running out must fail the process, not touch the guard page, so between two
+# tests a function uses less than the margin below the limit.
+mod StackCheck do
+  type Platform = :native | :darwin | :libc | :libc_aarch64
+
+  pub fn needed(bodies: [Body], tails: TailGroups) :: %{String => Bool} do
+    let calls = Map.from_pairs(Parallel.map(bodies, 256, fn b -> {b.fun.symbol, callees(b.code, [])} end))
+    let cyclic = List.flatten(List.filter(Cycles.of(calls), fn cycle -> not TailGroups.fused_alone?(tails, cycle) end))
+    let indirect = List.map(List.filter(bodies, fn b -> indirect?(b.code) end), fn b -> b.fun.symbol end)
+
+    let tested = List.reduce(cyclic ++ indirect, Map.new(), fn symbol, table -> Map.put(table, symbol, true) end)
+
+    CallDepth.tested(calls, tested)
+  end
+
+  # LLVM allocates the frame before the first instruction, so a test inside would be too late. The function becomes a
+  # small test that jumps to the real body, or to a third function that fails.
+  pub struct
+    room: Int,
+    over: String
+
+  # The landing pad cannot release these parameters: it only knows what is live at its calls.
+  pub fn failing(context: Context, inout code: Code, given: [{Int, Type.T}], suffix: String) :: String do
+    let body = copy code.frame.body
+    let ended = code.frame.ended
+
+    code.frame.body = ""
+    code.frame.ended = true
+    Code.start(&code, "zy.overflow#{suffix}")
+    for (one in given) do
+      let {id, t} = one
+
+      LandingPad.given_dropped(context, &code, id, t)
+    end
+    Code.line(&code, "call void @\"#{Context.failure(context, "stack_overflowed")}\"() cold")
+    Code.finish(&code, "unreachable")
+    let text = copy code.frame.body
+
+    code.frame.body = body
+    code.frame.ended = ended
+    text
+  end
+
+  pub fn body(
+    context: Context,
+    inout code: Code,
+    symbol: String,
+    closure: Bool,
+    given: [{Int, Type.T}]
+  ) :: {String, StackCheck?} do
+    let frame = copy code.frame
+    let bytes = if (checked?(symbol)), do: measured(context, frame, 0), else: 0
+
+    cond do
+      large?(context, symbol, bytes) ->
+        let arrived = String.slice(frame.body, 0, arguments_end(frame.body, 0))
+        let last = failing(context, &code, given, "")
+        let over = String.concat(
+          [used_slots(code.frame.entry, arrived <> last), arrived, "  br label %zy.overflow\n", last]
+        )
+
+        {Frame.text(frame), %StackCheck{room: bytes, over: over}}
+
+      checked?(symbol) and (closure or Map.has?(context.checked, symbol) or bytes >= small_bytes()) ->
+        Code.declare(&code, "llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        let last = failing(context, &code, given, "")
+
+        {code.frame.entry <> test(context.program, 0) <> tested(frame, last), nil}
+
+      true -> {Frame.text(frame), nil}
+    end
+  end
+
+  # The most stack that the function uses, with its untested callees. `others` are values of other functions numbered
+  # with it. With few registers, temporaries need stack too.
+  pub fn measured(context: Context, frame: Frame, others: Int) :: Int do
+    let {registers, _} = context.settings.registers
+    let kept = if (registers < 8), do: 12 * (frame.temps - others), else: 0
+
+    List.reduce(String.lines(frame.entry), frame.carried + frame.beyond + kept, fn row, sum ->
+      sum + AllocaSize.of_row(row)
+    end)
+  end
+
+  pub fn large?(context: Context, symbol: String, bytes: Int) :: Bool do
+    checked?(symbol) and bytes >= frame_limit(context, symbol)
+  end
+
+  # Tests may lower the limit, except in std: start-up and failure reports run without a stack limit.
+  fn frame_limit(context: Context, symbol: String) :: Int do
+    let limit = context.settings.frame_limit
+
+    if (String.starts_with?(symbol, "zy_f_std_")), do: Int.max(limit, 16384), else: limit
+  end
+
+  pub fn tested?(context: Context, symbol: String, bytes: Int) :: Bool do
+    checked?(symbol) and (Map.has?(context.checked, symbol) or bytes >= small_bytes())
+  end
+
+  # Process functions hold shared state and may not fail, so the caller checks the room for a large message: they use
+  # less than six times its size.
+  pub fn calling(context: Context, inout code: Code, symbol: String, types: [Type.T]) :: :ok do
+    if (String.starts_with?(symbol, "zy_f_std_os_Processes.")) do
+      let largest = List.reduce(types, 0, fn t, most -> Int.max(most, message(context, t)) end)
+
+      if (largest >= 256) do
+        code.frame.beyond = Int.max(code.frame.beyond, 6 * largest)
+      end
+    end
+    :ok
+  end
+
+  fn message(context: Context, t: Type.T) :: Int do
+    case Types.resolve(context.program, t) do
+      {:pid, inner} -> AllocaSize.of_kind(Context.held(context, inner))
+      {:reply, inner} -> AllocaSize.of_kind(Context.held(context, inner))
+      {:fn, _, inner} -> AllocaSize.of_kind(Context.held(context, inner))
+      _ -> AllocaSize.of_kind(Context.held(context, t))
+    end
+  end
+
+  # Below this, a function without cycles or lambdas is tested only for depth (see `CallDepth`). Above it, the test
+  # comes after the frame, which the margin covers.
+  fn small_bytes() :: Int, do: AllocaSize.page_bytes()
+
+  # One function, or three when the frame is large. `last` is the suffix of their names.
+  pub fn definition(
+    context: Context,
+    inout code: Code,
+    note: String,
+    made: StackCheck.Definition,
+    check: StackCheck?
+  ) :: String do
+    let {linkage, returned, {symbol, last}, params, attributes, body} = made
+
+    if (check == nil) do
+      "#{note}define #{linkage}#{returned} @\"#{symbol}#{last}\"(#{params})#{attributes} {\nentry:\n#{body}}\n\n"
+    else
+      let inner = "\"#{symbol}.frame#{last}\"(#{params})"
+      let failing = "\"#{symbol}.over#{last}\"(#{params})"
+      let apart = String.replace(attributes, " alwaysinline", "")
+      let marked = if (String.contains?(apart, "noinline")), do: apart, else: " noinline" <> apart
+      let personality = case String.index_of(attributes, " personality ") do
+        nil -> ""
+        at -> String.slice(attributes, at, String.byte_size(attributes) - at)
+      end
+
+      Code.declare(&code, "llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+      String.concat(
+        [
+          "#{note}define internal #{returned} @#{inner}#{marked} {\nentry:\n#{body}}\n\n",
+          "#{note}define internal #{returned} @#{failing} cold noinline#{personality} {\nentry:\n#{check.over}}\n\n",
+          "#{note}define #{linkage}#{returned} @\"#{symbol}#{last}\"(#{params}) {\nentry:\n",
+          test(context.program, check.room),
+          "  br i1 %zy.over, label %zy.full, label %zy.go\nzy.full:\n#{jump(context, returned, failing)}",
+          "zy.go:\n#{jump(context, returned, inner)}}\n\n"
+        ]
+      )
+    end
+  end
+
+  pub type Definition = {String, String, {String, String}, String, String, String}
+
+  # A tail jump, so the test leaves no frame. Impossible when the result is returned in memory.
+  fn jump(context: Context, returned: String, target: String) :: String do
+    let fits = returned == "void" or ReturnPlace.in_registers?(returned, context.settings.registers)
+    let made = "#{if (fits), do: "musttail ", else: ""}call #{returned} @#{target}"
+    let result = "%r#{String.byte_size(target)}"
+
+    if (returned == "void"), do: "  #{made}\n  ret void\n", else: "  #{result} = #{made}\n  ret #{returned} #{result}\n"
+  end
+
+  pub fn used_slots(entry: String, text: String) :: String do
+    let words = List.flat_map(String.lines(text), fn row -> String.split(String.replace(row, ",", " "), " ") end)
+    let named = List.reduce(words, Map.new(), fn word, known ->
+      if (String.starts_with?(word, "%")), do: Map.put(known, String.replace(word, ")", ""), true), else: known
+    end)
+
+    lines(List.filter(String.lines(entry), fn row -> Map.has?(named, slot(row)) end))
+  end
+
+  fn slot(row: String) :: String do
+    case String.split_once(String.trim(row), " = ") do
+      nil -> stored_in(row)
+      {name, _} -> name
+    end
+  end
+
+  fn stored_in(row: String) :: String do
+    case String.last_index_of(row, " ptr ") do
+      nil -> ""
+      at -> String.trim(String.slice(row, at + 5, String.byte_size(row) - at - 5))
+    end
+  end
+
+  pub fn passed(suffix: String, next: String, failing: String) :: String do
+    "  br i1 %zy.over, label %zy.overflow#{suffix}, label %#{next}\n" <> failing
+  end
+
+  fn tested(frame: Frame, failing: String) :: String do
+    let start = arguments_end(frame.body, 0)
+    let rest = String.slice(frame.body, start, String.byte_size(frame.body) - start)
+
+    String.concat([String.slice(frame.body, 0, start), passed("", "zy.go", failing), "zy.go:\n", entered(rest)])
+  end
+
+  fn checked?(symbol: String) :: Bool do
+    let written = String.starts_with?(symbol, "zy_f_") or String.starts_with?(symbol, "zy_d_")
+
+    written and not String.starts_with?(symbol, "zy_f_std_internal_") and
+      not String.starts_with?(symbol, "zy_f_std_os_Processes.")
+  end
+
+  pub fn test(p: Program, bytes: Int) :: String do
+    "  %zy.sp = call ptr @llvm.stacksave.p0()\n" <> "  %zy.at = ptrtoint ptr %zy.sp to i64\n" <>
+      "  %zy.need = sub i64 %zy.at, #{bytes}\n" <> limit(p, platform(p)) <>
+      "  %zy.over = icmp ult i64 %zy.need, %zy.limit\n"
+  end
+
+  fn platform(p: Program) :: Platform do
+    case Program.get(p, StandardLibrary.std_full(p, "CpuTls")) do
+      nil ->
+        :libc
+
+      m ->
+        cond do
+          String.contains?(m.file, "/native/") -> :native
+          String.contains?(m.file, "/darwin/") -> :darwin
+          String.contains?(m.file, "/libc/aarch64/") -> :libc_aarch64
+          true -> :libc
+        end
+    end
+  end
+
+  fn limit(p: Program, platform: Platform) :: String do
+    case platform do
+      :native ->
+        limit_read("movq %fs:16, $0")
+
+      :libc ->
+        limit_read("movq %fs:zy_stack_limit_tls@tpoff, $0")
+
+      :libc_aarch64 ->
+        limit_read(
+          String.join(
+            [
+              "mrs $0, tpidr_el0",
+              "add $0, $0, :tprel_hi12:zy_stack_limit_tls",
+              "add $0, $0, :tprel_lo12_nc:zy_stack_limit_tls",
+              "ldr $0, [$0]"
+            ],
+            "\\0A"
+          )
+        )
+
+      :darwin ->
+        "  %zy.key = load i64, ptr @\"zy.g.#{StandardLibrary.std_full(p, "CpuTls")}.limit_key\"\n" <>
+          "  %zy.tsd = call i64 asm sideeffect \"mrs $0, TPIDRRO_EL0\", \"=r\"()\n" <>
+          "  %zy.base = and i64 %zy.tsd, -8\n" <> "  %zy.off = shl i64 %zy.key, 3\n" <>
+          "  %zy.slot = add i64 %zy.base, %zy.off\n" <> "  %zy.place = inttoptr i64 %zy.slot to ptr\n" <>
+          "  %zy.limit = load i64, ptr %zy.place\n"
+    end
+  end
+
+  fn limit_read(assembly: String) :: String do
+    "  %zy.limit = call i64 asm sideeffect \"#{assembly}\", \"=r\"()\n"
+  end
+
+  fn arguments_end(body: String, at: Int) :: Int do
+    let stop = line_end(body, at)
+
+    if (stop > at and argument_step?(String.slice(body, at, stop - at))), do: arguments_end(body, stop + 1), else: at
+  end
+
+  fn argument_step?(row: String) :: Bool do
+    let steps = [" = load ", " = getelementptr ", " = extractvalue ", " = insertvalue "]
+    let named = String.starts_with?(row, "  %") and List.any?(steps, fn step -> String.contains?(row, step) end)
+
+    String.starts_with?(row, "  store ") or (named and not String.contains?(row, " volatile "))
+  end
+
+  fn entered(body: String) :: String do
+    let first = String.slice(body, 0, line_end(body, 0))
+
+    case String.strip_suffix(first, ":") do
+      nil -> body
+      label -> if (label == "" or String.starts_with?(label, " ")), do: body, else: "  br label %#{label}\n#{body}"
+    end
+  end
+
+  fn line_end(text: String, at: Int) :: Int do
+    if (at >= String.byte_size(text) or String.byte_at(text, at) == 10), do: at, else: line_end(text, at + 1)
+  end
+
+  fn lines(rows: [String]) :: String, do: String.concat(List.map(rows, fn row -> row <> "\n" end))
+
+  fn callees(e: Typed.E, sink acc: [String]) :: [String] do
+    let {_, _, x} = e
+
+    case x do
+      {:call, symbol, _} -> inner_callees(x, [symbol | acc])
+      {:call_io, symbol, _, _} -> inner_callees(x, [symbol | acc])
+      {:lambda, _, _, body} -> callees(body, acc)
+      {:lambda_lent, _, _, body} -> callees(body, acc)
+      _ -> inner_callees(x, acc)
+    end
+  end
+
+  fn inner_callees(x: Typed.X, acc: [String]) :: [String] do
+    Tree.fold_children(x, acc, fn child, found -> callees(child, found) end)
+  end
+
+  fn indirect?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:apply, _, _} -> true
+      {:lambda, _, _, body} -> indirect?(body)
+      {:lambda_lent, _, _, body} -> indirect?(body)
+      _ -> Tree.fold_children(x, false, fn child, found -> found or indirect?(child) end)
+    end
+  end
+end

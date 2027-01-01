@@ -1,0 +1,36 @@
+from std.internal.os import { Sockets }
+from std.internal.runtime import { Descriptors, FdTable, ProcessIo }
+
+# Unix domain sockets. File permissions decide who may connect. Once connected it is an ordinary TcpSocket.
+mod UnixSocket do
+  # `:bad_address`: an empty or too long path, or one with a zero byte. `{:errno, 2}`: nothing is there.
+  pub fn connect(path: String, ms: Int) :: Result(TcpSocket, NetError) do
+    if (path == "" or String.contains?(path, "\0") or String.byte_size(path) >= Sockets.longest_path()) do
+      {:error, :bad_address}
+    else
+      let fd = FdTable.placed(Sockets.unix())
+
+      if (fd < 0), do: {:error, NetError.of(fd)}, else: connected(fd, path, Int.max(1, ms))
+    end
+  end
+
+  fn connected(fd: Int, path: String, ms: Int) :: Result(TcpSocket, NetError) do
+    let record = Sockets.unix_address(path)
+    let there: Int = record
+    let size = Sockets.unix_address_size()
+    let got = if (there == 0) do
+      -12
+    else
+      ProcessIo.io_within(fd, ms, fn due -> ProcessIo.io_connect_until(fd, record, size, due) end)
+    end
+
+    if (there != 0), do: Sockets.release_address(record)
+    if (got < 0) do
+      let _ = Sockets.close(fd)
+
+      {:error, NetError.of(got)}
+    else
+      {:ok, %TcpSocket{handle: Descriptors.made(fd), read_ms: 0, write_ms: 0}}
+    end
+  end
+end

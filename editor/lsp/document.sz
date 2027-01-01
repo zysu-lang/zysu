@@ -1,0 +1,391 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+import std.collections.Slice as slices
+from compiler.syntax import { Ast, Lines }
+from compiler.syntax.lexer import { Lexer }
+from compiler.syntax.parser import { Parser }
+from compiler.syntax.show import { DeclarationText }
+from compiler.pipeline import { RepeatedNames, UnusedNames }
+
+mod Document do
+  pub type Navigation = :definition | :hover | {:references, Bool}
+  pub type Parsed = {:ok, [Ast.Item], Lexer.Tokens} | {:errors, [Msg.Fault]}
+
+  pub fn parse(src: String) :: Parsed do
+    case Lexer.run(src) do
+      {:error, at, message} ->
+        {:errors, Msg.faults(at, message)}
+
+      {:ok, toks} ->
+        case Parser.run(Lines.new(src), toks) do
+          {items, []} -> {:ok, items, toks}
+          {_, found} -> {:errors, found}
+        end
+    end
+  end
+
+  pub fn tokens(src: String, marks: [Names.Mark]) :: [Int] do
+    List.flatten(List.map(encoded(src, marks, Place.start(), 0, 0, []), fn item ->
+      let {line, start, size, k, zero} = item
+
+      [line, start, size, k, zero]
+    end))
+  end
+
+  pub fn error_list(src: String, errors: [Msg.Fault]) :: [Diagnostic] do
+    List.map(errors, fn e ->
+      let {at, _, _} = e
+
+      Diagnostics.diagnostic(src, at, 1, Msg.shown(e))
+    end)
+  end
+
+  pub fn warning_list(src: String, items: [Ast.Item], more: [{Int, String}]) :: [Diagnostic] do
+    let told = List.map(RepeatedNames.of_items(items) ++ more, fn found ->
+      let {at, text} = found
+
+      Diagnostics.diagnostic(src, at, 2, text)
+    end)
+
+    told ++ List.map(UnusedNames.of_items(items), fn unused ->
+      let {at, name} = unused
+
+      Diagnostics.unused(src, at, name)
+    end)
+  end
+
+  pub fn navigate(
+    docs: %{String => String},
+    src: String,
+    uri: String,
+    items: [Ast.Item],
+    toks: Lexer.Tokens,
+    line: Int,
+    col: Int,
+    action: Navigation
+  ) :: Protocol.Answer do
+    let typed = if (action == :hover), do: value_type(docs, src, uri, line, col), else: nil
+    let found = case typed do
+      nil -> marked(docs, src, uri, items, toks, line, col, action)
+      shown -> {:hover, hover(shown)}
+    end
+
+    case found do
+      :nothing ->
+        case action do
+          {:references, _} -> found
+
+          _ ->
+            case Symbols.at(toks, Place.offset(src, Place.start(), line, col)) do
+              nil -> found
+              word -> of_word(docs, uri, items, word, action)
+            end
+        end
+
+      _ -> found
+    end
+  end
+
+  fn of_word(
+    docs: %{String => String},
+    uri: String,
+    items: [Ast.Item],
+    word: Symbols.Word,
+    action: Navigation
+  ) :: Protocol.Answer do
+    let {_, _, _, at, _} = word
+    let package = case Workspace.view(docs, uri, items, at) do
+      nil -> nil
+
+      {p, source, texts} ->
+        case OptionModules.brought(p, source, items, word) do
+          nil -> nil
+          {name, modules} -> {name, modules, texts}
+        end
+    end
+
+    case package do
+      nil -> placed(Symbols.sites(docs, uri, items, word), action)
+
+      {name, modules, _} when action == :hover ->
+        {:hover, hover(String.join(["package " <> name | List.map(modules, fn m -> "  " <> m.name end)], "\n"))}
+
+      {_, modules, texts} ->
+        {:locations, List.map(List.flat_map(modules, fn m -> Symbols.module_site(m, texts) end), &site_location/1)}
+    end
+  end
+
+  # The type at this place: after a test against nil it has no `?`.
+  fn value_type(docs: %{String => String}, src: String, uri: String, line: Int, col: Int) :: String? do
+    let place = Place.offset(src, Place.start(), line, col)
+    let used = List.find(Workspace.hints(docs, uri), fn hint ->
+      case hint do
+        {:use, at, name, _} -> at <= place and place < at + String.byte_size(name)
+        _ -> false
+      end
+    end)
+
+    case used do
+      {:use, _, name, t} -> name <> ": " <> Type.show(t)
+      _ -> nil
+    end
+  end
+
+  fn placed(sites: [Symbols.Site], action: Navigation) :: Protocol.Answer do
+    case sites do
+      [] -> :nothing
+
+      [{uri, text, at, size}] ->
+        if (action == :definition) do
+          {:location, location(text, uri, at, size)}
+        else
+          {:hover, hover(declared(text, at))}
+        end
+
+      [{_, first, start, _} | _] ->
+        if (action == :definition) do
+          {:locations, List.map(sites, fn s -> site_location(s) end)}
+        else
+          {:hover, hover(declared(first, start))}
+        end
+    end
+  end
+
+  fn declared(text: String, at: Int) :: String do
+    let line = line_of(text, at)
+
+    if (String.starts_with?(line, "pub type ") or String.starts_with?(line, "type ")) do
+      line <> derived(text, line_edge(text, at, 1) + 1)
+    else
+      line
+    end
+  end
+
+  # Alternatives, annotations, comments and blank lines may come before the `derive`.
+  fn derived(text: String, at: Int) :: String do
+    let line = if (at >= String.byte_size(text)), do: "end", else: line_of(text, at)
+
+    cond do
+      String.starts_with?(line, "derive ") -> "\n" <> line
+
+      line == "" or List.any?(["|", "@", "#"], fn mark -> String.starts_with?(line, mark) end) ->
+        derived(text, line_edge(text, at, 1) + 1)
+
+      true -> ""
+    end
+  end
+
+  fn site_location(site: Symbols.Site) :: Location do
+    let {uri, text, at, size} = site
+
+    location(text, uri, at, size)
+  end
+
+  fn line_of(text: String, at: Int) :: String do
+    let start = line_edge(text, at, -1)
+
+    String.trim(String.slice(text, start, line_edge(text, at, 1) - start))
+  end
+
+  fn line_edge(text: String, at: Int, step: Int) :: Int do
+    cond do
+      step < 0 -> if (at > 0 and String.byte_at(text, at - 1) != 10), do: line_edge(text, at - 1, step), else: at
+      at < String.byte_size(text) and String.byte_at(text, at) != 10 -> line_edge(text, at + 1, step)
+      true -> at
+    end
+  end
+
+  fn marked(
+    docs: %{String => String},
+    src: String,
+    uri: String,
+    items: [Ast.Item],
+    toks: Lexer.Tokens,
+    line: Int,
+    col: Int,
+    action: Navigation
+  ) :: Protocol.Answer do
+    let marks = Names.run(items)
+
+    case symbol_at(src, toks, marks, Place.start(), line, col) do
+      nil -> :nothing
+
+      {_, _, _, nil} -> :nothing
+
+      {at, _, _, {:call, module, name, arity}} ->
+        case action do
+          {:references, _} ->
+            :nothing
+
+          _ ->
+            case Workspace.resolve(docs, uri, items, at, module, name, arity) do
+              nil ->
+                :nothing
+
+              {target_uri, text, d} ->
+                if (action == :definition) do
+                  {:location, location(text, target_uri, d.at, String.byte_size(d.name))}
+                else
+                  {:hover, hover(DeclarationText.signature(d))}
+                end
+            end
+        end
+
+      {_, _, _, {at, size, label}} ->
+        case action do
+          :definition ->
+            {:location, location(src, uri, at, size)}
+
+          :hover ->
+            case label do
+              nil -> :nothing
+              text -> {:hover, hover(text)}
+            end
+
+          {:references, include} ->
+            {:locations, references(src, uri, marks, Place.start(), at, include, [])}
+        end
+    end
+  end
+
+  fn hover(text: String) :: Hover do
+    %Hover{contents: %MarkupContent{kind: "plaintext", value: text}}
+  end
+
+  fn symbol_at(
+    src: String,
+    toks: Lexer.Tokens,
+    marks: [Names.Mark],
+    source: Place.T,
+    line: Int,
+    col: Int
+  ) :: Names.Mark? do
+    case marks do
+      [] -> nil
+
+      [m | rest] ->
+        let {at, size, kind, origin} = m
+        let place = Place.move(src, source, at)
+        let {_, row, start} = place
+
+        cond do
+          row > line or (row == line and start > col) -> nil
+          hits(src, toks, place, size, kind, origin, line, col) -> m
+          true -> symbol_at(src, toks, rest, place, line, col)
+        end
+    end
+  end
+
+  fn hits(
+    src: String,
+    toks: Lexer.Tokens,
+    place: Place.T,
+    size: Int,
+    kind: Names.Kind,
+    origin: Names.Target?,
+    line: Int,
+    col: Int
+  ) :: Bool do
+    let {at, row, start} = place
+
+    case origin do
+      {:call, module, name, _} when module != nil ->
+        let i = Place.token_index(toks, at, 0, slices.length(toks))
+
+        case member_offset(toks, i + 1, name, slices.length(toks)) do
+          nil -> false
+
+          offset ->
+            let {_, actual_line, actual_col} = Place.move(src, place, offset)
+
+            actual_line == line and col >= actual_col and col < actual_col + size
+        end
+
+      _ -> kind != :type and row == line and col < start + size
+    end
+  end
+
+  fn member_offset(toks: Lexer.Tokens, i: Int, name: String, count: Int) :: Int? do
+    if (i + 2 >= count) do
+      nil
+    else
+      case {slices.at(toks, i), slices.at(toks, i + 1), slices.at(toks, i + 2)} do
+        {{:sym, _, :dot}, {:name, at, found}, {:sym, _, :lparen}} -> if (found == name), do: at, else: nil
+        {{:sym, _, :dot}, {:module, _, _}, _} -> member_offset(toks, i + 2, name, count)
+        _ -> nil
+      end
+    end
+  end
+
+  fn location(src: String, uri: String, at: Int, size: Int) :: Location do
+    %Location{uri: uri, range: Place.span(src, at, at + size)}
+  end
+
+  fn references(
+    src: String,
+    uri: String,
+    marks: [Names.Mark],
+    source: Place.T,
+    target: Int,
+    include: Bool,
+    acc: [Location]
+  ) :: [Location] do
+    case marks do
+      [] ->
+        List.reverse(acc)
+
+      [{at, size, _, {origin, _, _}} | rest] when origin == target and (include or at != target) ->
+        let place = Place.move(src, source, at)
+        let found = location(src, uri, at, size)
+
+        references(src, uri, rest, place, target, include, [found | acc])
+
+      [_ | rest] ->
+        references(src, uri, rest, source, target, include, acc)
+    end
+  end
+
+  fn kind(k: Names.Kind) :: Int do
+    case k do
+      :parameter -> 0
+      :variable -> 1
+      :function -> 2
+      :type -> 3
+      :imported_call -> 2
+      :asm_memory -> 4
+      :asm_arithmetic -> 5
+      :asm_flow -> 6
+      :asm_system -> 7
+      :asm_register -> 8
+      :asm_number -> 9
+      :asm_symbol -> 10
+      :asm_directive -> 11
+      :asm_text -> 12
+      :asm_comment -> 13
+    end
+  end
+
+  fn encoded(
+    src: String,
+    marks: [Names.Mark],
+    source: Place.T,
+    line: Int,
+    col: Int,
+    acc: [{Int, Int, Int, Int, Int}]
+  ) :: [{Int, Int, Int, Int, Int}] do
+    case marks do
+      [] ->
+        List.reverse(acc)
+
+      [{_, _, :imported_call, _} | rest] ->
+        encoded(src, rest, source, line, col, acc)
+
+      [{at, size, k, _} | rest] ->
+        let here = Place.move(src, source, at)
+        let {_, l, c} = here
+        let start = if (l == line), do: c - col, else: c
+
+        encoded(src, rest, here, l, c, [{l - line, start, size, kind(k), 0} | acc])
+    end
+  end
+end

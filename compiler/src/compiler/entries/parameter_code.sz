@@ -1,0 +1,87 @@
+from compiler.program import { Program }
+from compiler.syntax import { Ast, Decl }
+from compiler.check import { AnnotationUse }
+
+mod ParameterCode do
+  pub struct
+    program: Program,
+    library: String,
+    stops: :answer | :error
+
+  # The reads are nested, so the first that fails ends the run.
+  pub fn read(code: ParameterCode, sources: [ParameterSource], rest: Ast.Expr) :: Ast.Expr do
+    case sources do
+      [] -> rest
+
+      [source | others] ->
+        let at = source.at
+        let inside = settled(code, source, read(code, others, rest))
+        let ok = {:clause, at, WrittenCode.tagged(at, "ok", ParameterSource.value_name(source)), nil, inside}
+        let stopped = stopped(code, at, {:name, at, "stopped"})
+
+        {
+          :case,
+          at,
+          reading(code, source),
+          [WrittenCode.clause(at, WrittenCode.tagged(at, "error", "stopped"), stopped), ok]
+        }
+    end
+  end
+
+  fn reading(code: ParameterCode, source: ParameterSource) :: Ast.Expr do
+    let at = source.at
+    let args = [
+      {:name, at, "request"},
+      ParameterSource.info(source, code.program),
+      AnnotationUse.value(source.use, at),
+      {:type_arg, at, ParameterSource.value_type(source)}
+    ]
+
+    {:remote, at, Program.reference(source.use.annotation.scope), source.reader, args}
+  end
+
+  fn stopped(code: ParameterCode, at: Int, answer: Ast.Expr) :: Ast.Expr do
+    if (code.stops == :answer), do: answer, else: {:tuple, at, [{:atom, at, "error"}, answer]}
+  end
+
+  # For an absent value (nil): the default, nil, or the answer of `missing`.
+  fn settled(code: ParameterCode, source: ParameterSource, rest: Ast.Expr) :: [Ast.Expr] do
+    let at = source.at
+    let name = ParameterSource.value_name(source)
+    let value = {:name, at, name}
+
+    case source.default do
+      nil when source.optional -> [rest]
+
+      nil ->
+        let info = ParameterSource.info(source, code.program)
+        let missing = {:remote, at, Program.reference(code.library), "missing", [info]}
+
+        [WrittenCode.or_else(at, value, name, rest, stopped(code, at, missing))]
+
+      default ->
+        let settled = WrittenCode.or_else(at, value, name, value, default)
+
+        [{:bind, at, :let, {:p_name, at, name}, {:typed, at, settled, source.written}}, rest]
+    end
+  end
+
+  pub fn called(d: Decl, at: Int, sources: [ParameterSource]) :: Ast.Expr do
+    let {named, positional} = List.partition(sources, fn source -> source.default != nil end)
+    let values = List.map(positional, fn source -> {:name, source.at, ParameterSource.value_name(source)} end)
+    let fields = List.map(named, fn source ->
+      {source.name, {:name, source.at, ParameterSource.value_name(source)}}
+    end)
+    let by_name = if (fields == []), do: [], else: [{:record, at, "", nil, fields}]
+
+    {:call, at, {:name, at, d.name}, values ++ by_name}
+  end
+
+  # The parameters read before the providers are called, and those read after.
+  pub fn turns(sources: [ParameterSource]) :: {[ParameterSource], [ParameterSource]} do
+    let read = List.filter(sources, fn source -> source.asked == nil and source.told == nil end)
+    let {late, early} = List.partition(read, &ParameterSource.late?/1)
+
+    {early, late}
+  end
+end

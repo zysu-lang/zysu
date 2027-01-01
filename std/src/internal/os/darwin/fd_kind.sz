@@ -1,0 +1,20 @@
+from std.internal.runtime import { FdMode, Memory }
+
+mod FdKind do
+  extern "C" do
+    fn fstat(fd: Int32, buffer: Pointer(UInt8)) :: Int32
+  end
+
+  pub fn described(fd: Int, into: Pointer(Int)) :: Bool do
+    let raw = Memory.allocate(160)
+    let ok = Int32.to_int(fstat(Int32.wrap(fd), raw)) == 0
+
+    if (ok) do
+      FdMode.filled(into, FdMode.u16(raw, 4), FdMode.u32(raw, 0), FdMode.u64(raw, 8))
+    end
+    Memory.release(raw, 160)
+    ok
+  end
+
+  pub fn pipe_chunk() :: Int, do: 512
+end

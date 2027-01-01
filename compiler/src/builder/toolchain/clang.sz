@@ -1,0 +1,166 @@
+from std.io import { File }
+from std.os import { Process }
+from compiler.messages import { Msg }
+from builder.system import { Shell, Target }
+
+mod Clang do
+  pub struct
+    program: String,
+    target: Target,
+    profile: Profile.Kind,
+    lto: Profile.Lto,
+    sanitizer: Sanitizer.Kind?
+
+  pub fn linkable(target: Target, program: String) :: Shell.Done do
+    if (target.system == :macos or Target.here?(target) or finds_lld?(program)) do
+      :ok
+    else
+      {:error, Msg.text(:target_needs_lld, [Target.arch_name(target) <> "-linux"])}
+    end
+  end
+
+  fn finds_lld?(program: String) :: Bool do
+    let {code, said} = Process.capture("#{Shell.quoted(program)} -print-prog-name=ld.lld 2>/dev/null")
+
+    code == 0 and String.contains?(String.trim(said), "/")
+  end
+
+  pub fn links_lto?(target: Target) :: Bool do
+    target.system == :macos or Process.run("command -v ld.lld >/dev/null 2>&1") == 0
+  end
+
+  pub fn object_command(c: Clang, ir: String, out: String) :: String do
+    let files = "-o #{Shell.quoted(out)} #{Shell.quoted(ir)}"
+
+    "#{base(c)}#{Sanitizer.clang_flags(c.sanitizer)} -c -w #{files}#{freestanding(c)}"
+  end
+
+  pub fn part_command(c: Clang, native: Bool) :: String do
+    let lto = case c.lto do
+      _ when native -> ""
+      :none -> ""
+      :thin -> " -flto=thin"
+      :full -> " -flto"
+    end
+
+    "#{base(c)}#{lto}#{Sanitizer.clang_flags(c.sanitizer)}#{freestanding(c)} -w -c"
+  end
+
+  pub fn arguments(files: [String]) :: String do
+    let kept = List.map(files, fn file -> String.replace(String.replace(file, "\\", "\\\\"), "\"", "\\\"") end)
+
+    String.concat(List.map(kept, fn file -> "\"#{file}\"\n" end))
+  end
+
+  pub fn link_command(c: Clang, out: String, inputs: [String], cache: String, jobs: Int) :: String do
+    let lto = if (c.target.system == :macos), do: apple_lto(c, cache), else: linux_lto(c, cache, jobs)
+    let files = "-o #{Shell.quoted(out)} #{Shell.quoted(inputs)}"
+
+    "#{base(c)}#{lto}#{Sanitizer.clang_flags(c.sanitizer)} -w #{files}#{linking(c)}"
+  end
+
+  fn base(c: Clang) :: String, do: selected(c) <> optimized(c.profile)
+
+  fn selected(c: Clang) :: String do
+    let target = if (Target.here?(c.target)), do: "", else: " --target=" <> Target.triple(c.target)
+
+    Shell.quoted(c.program) <> target <> processor(c.target)
+  end
+
+  fn processor(target: Target) :: String do
+    let flag = if (target.arch == :x86_64), do: " -march=", else: " -mcpu="
+
+    case target.cpu do
+      :baseline -> ""
+      :native -> flag <> "native"
+      {:model, name} -> flag <> name
+    end
+  end
+
+  fn optimized(profile: Profile.Kind) :: String do
+    case profile do
+      :debug -> " -O0 -g"
+      :release -> " -O2"
+      :max -> " -O3"
+      :small -> " -Oz -ffunction-sections -fdata-sections"
+    end
+  end
+
+  fn freestanding(c: Clang) :: String do
+    let flags = " -ffreestanding -ffunction-sections -fdata-sections -fno-stack-protector -fno-pie"
+
+    if (Target.native?(c.target)), do: flags, else: ""
+  end
+
+  fn linking(c: Clang) :: String do
+    if (Target.native?(c.target)) do
+      let lld = if (Target.here?(c.target)), do: "", else: " -fuse-ld=lld"
+
+      " -no-pie -nostdlib -static#{lld} -Wl,--gc-sections,--no-undefined,-e,_start"
+    else
+      " -lm"
+    end
+  end
+
+  fn apple_lto(c: Clang, cache: String) :: String do
+    case {c.lto, c.profile} do
+      {:none, _} -> " -Wl,-dead_strip"
+      {:thin, _} -> " -flto=thin -Wl,-cache_path_lto,#{Shell.quoted(cache)}"
+      {:full, :small} -> " -flto -Wl,-dead_strip -Wl,-S -Wl,-x"
+      {:full, _} -> " -flto"
+    end
+  end
+
+  fn linux_lto(c: Clang, cache: String, jobs: Int) :: String do
+    let chosen_later = Target.native?(c.target) and Target.host().system == :macos
+    let lld = if (chosen_later), do: "", else: " -fuse-ld=lld -Wl,--threads=#{jobs}"
+
+    case {c.lto, c.profile} do
+      {:none, _} ->
+        ""
+
+      {:thin, _} ->
+        " -flto=thin#{lld} -Wl,--thinlto-jobs=#{jobs} -Wl,--thinlto-cache-dir=#{Shell.quoted(cache)}"
+
+      {:full, :small} ->
+        " -flto#{lld} -Wl,--lto-O2 -Wl,--gc-sections -s"
+
+      {:full, _} ->
+        " -flto#{lld} -Wl,--lto-O3"
+    end
+  end
+
+  pub fn identity(c: Clang) :: String do
+    let {code, said} = Process.capture("#{Shell.quoted(c.program)} --version 2>/dev/null")
+    let version = if (code == 0), do: said, else: c.program
+
+    if (c.target.cpu == :native), do: "#{version}\n#{computer(c)}", else: version
+  end
+
+  fn computer(c: Clang) :: String do
+    let {_, said} = Process.capture("#{selected(c)} -### -c -x c /dev/null -o /dev/null 2>&1")
+    let words = List.filter(String.split(String.replace(said, "\n", " "), " "), fn word -> word != "" end)
+
+    case processor_words(words) do
+      [] -> said
+      found -> String.join(found, " ")
+    end
+  end
+
+  fn processor_words(words: [String]) :: [String] do
+    case words do
+      [] -> []
+      ["\"-target-cpu\"", value | rest] -> [value | processor_words(rest)]
+      ["\"-target-feature\"", value | rest] -> [value | processor_words(rest)]
+      [_ | rest] -> processor_words(rest)
+    end
+  end
+
+  pub fn refusal(c: Clang, base: String, block: String) :: String? do
+    let ir = base <> ".asm.ll"
+    let errors = base <> ".asm.err"
+    let command = "#{selected(c)} -c -w -x ir -o /dev/null #{Shell.quoted(ir)} 2> #{Shell.quoted(errors)}"
+
+    if (File.write(ir, block) != {:ok, :ok} or Process.run(command) == 0), do: nil, else: Shell.read(errors)
+  end
+end

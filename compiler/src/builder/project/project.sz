@@ -1,0 +1,218 @@
+from std.io import { File }
+from std.text import { Toml }
+from std.os import { Process }
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from builder.system import { Path, Shell }
+from compiler.pipeline import { Compile, Package }
+
+mod Project do
+  pub type Entry = {String, String, String}
+
+  pub struct
+    name: String,
+    version: String,
+    description: String = "",
+    authors: [String] = [],
+    license: String = "",
+    repository: String = "",
+    root: String,
+    module: String,
+    function: String,
+    profile: String = "",
+    jobs: Int = 0,
+    target: String = "",
+    cpu: String = "",
+    dependencies: [Dependency] = []
+
+  pub fn here?() :: Bool, do: File.exists?("zysu.toml")
+
+  pub fn folder_name() :: String, do: Path.base_name(Process.cwd())
+
+  pub fn read() :: Compile.Result(Project), do: read_file("zysu.toml", folder_name())
+
+  pub fn read_at(dir: String) :: Compile.Result(Project), do: read_file(dir <> "/zysu.toml", Path.base_name(dir))
+
+  pub fn read_file(path: String, folder: String) :: Compile.Result(Project) do
+    case File.read(path) do
+      {:ok, text} -> parsed(path, text, folder)
+      {:error, _} -> {:error, Msg.text(:cannot_read_file, [path])}
+    end
+  end
+
+  pub fn library_roots(p: Project, dir: String) :: [String] do
+    case Dependencies.local(p, dir, "") do
+      {:error, _} ->
+        []
+
+      {:ok, found} ->
+        let {fetched, _} = fetched(library_folder(dir), Dependencies.asks(found, p), [], {[], []})
+
+        Dependencies.roots(found) ++ fetched
+    end
+  end
+
+  # The first library that is not here, and why. Downloads nothing. The name is "" when the project itself is wrong.
+  pub fn trouble(dir: String) :: {String, String}? do
+    case with {:ok, p} <- read_at(dir), {:ok, found} <- Dependencies.local(p, dir, "") do
+      let {_, missing} = fetched(library_folder(dir), Dependencies.asks(found, p), [], {[], []})
+
+      {:ok, missing}
+    end do
+      {:error, why} -> {"", why}
+      {:ok, []} -> nil
+      {:ok, [name | _]} -> {name, Msg.text(:library_not_here, [name])}
+    end
+  end
+
+  # Inside lib/, the other libraries are in the same folder.
+  fn library_folder(dir: String) :: String do
+    let parent = Package.joined(dir, "..")
+    let is_library = Path.base_name(parent) == "lib" and File.exists?(parent <> "/../zysu.toml")
+
+    if (is_library), do: parent, else: dir <> "/lib"
+  end
+
+  fn fetched(folder: String, asks: [Ask], seen: [String], done: {[String], [String]}) :: {[String], [String]} do
+    let {roots, missing} = done
+
+    case List.drop_while(asks, fn ask -> List.member?(seen, ask.wanted.name) end) do
+      [] ->
+        {List.reverse(roots), List.reverse(missing)}
+
+      [ask | rest] ->
+        let name = ask.wanted.name
+        let place = "#{folder}/#{name}"
+
+        case read_at(place) do
+          {:error, _} ->
+            fetched(folder, rest, [name | seen], {roots, [name | missing]})
+
+          {:ok, p} ->
+            let more = rest ++ Ask.all(name, p.dependencies)
+
+            fetched(folder, more, [name | seen], {[Package.joined(place, p.root) | roots], missing})
+        end
+    end
+  end
+
+  # Errors show the file as written, so passwords in addresses are hidden.
+  pub fn parsed(path: String, text: String, folder: String) :: Compile.Result(Project) do
+    with {:error, why} <- in_text(%ProjectText{path: path, text: text}, folder) do
+      {:error, Screen.safe(why)}
+    end
+  end
+
+  fn in_text(file: ProjectText, folder: String) :: Compile.Result(Project) do
+    case Toml.decode(WrittenProject, file.text) do
+      {:error, why} -> ProjectText.misread(file, why)
+
+      {:ok, written} ->
+        with {:ok, project} <- described(file, written.project, folder),
+             {:ok, dependencies} <- Declared.dependencies(file, written.dependencies) do
+          {:ok, with_build(%Project{project | dependencies: dependencies}, written.build)}
+        end
+    end
+  end
+
+  fn described(file: ProjectText, written: WrittenDescription?, folder: String) :: Compile.Result(Project) do
+    case written do
+      nil -> {:error, Msg.text(:project_missing, [file.path, "[project]"])}
+
+      top ->
+        let name = case top.name do
+          nil -> folder
+          given -> given
+        end
+
+        with :ok <- valid_name(file, name),
+             :ok <- valid_version(file, top.version),
+             {:ok, {root, module, function}} <- entry(file, top.entry) do
+          {
+            :ok,
+            %Project{
+              name: name,
+              version: top.version,
+              description: top.description,
+              authors: top.authors,
+              license: top.license,
+              repository: top.repository,
+              root: root,
+              module: module,
+              function: function
+            }
+          }
+        end
+    end
+  end
+
+  fn with_build(sink project: Project, written: WrittenBuild?) :: Project do
+    case written do
+      nil -> project
+      build -> %Project{project | profile: build.profile, jobs: build.jobs, target: build.target, cpu: build.cpu}
+    end
+  end
+
+  fn valid_name(file: ProjectText, name: String) :: Shell.Done do
+    let plain = Text.only?(name, 0, fn byte -> byte >= 32 and byte != 47 end) and name != "." and name != ".."
+
+    if (plain), do: :ok, else: ProjectText.refused(file, ["project", "name"], :project_name_form, [name])
+  end
+
+  fn valid_version(file: ProjectText, version: String) :: Shell.Done do
+    let valid = Version.full(version) != nil
+
+    if (valid), do: :ok, else: ProjectText.refused(file, ["project", "version"], :project_version_form, [version])
+  end
+
+  fn entry(file: ProjectText, written: String) :: Compile.Result(Entry) do
+    case String.split_once(written, ":") do
+      nil ->
+        {:ok, {root_of(written), "", "main"}}
+
+      {place, target} ->
+        case function_in(target) do
+          {"", _} -> ProjectText.refused(file, ["project", "entry"], :project_entry_form, [written])
+          {_, ""} -> ProjectText.refused(file, ["project", "entry"], :project_entry_form, [written])
+          {module, function} -> {:ok, {root_of(place), module, function}}
+        end
+    end
+  end
+
+  fn function_in(target: String) :: {String, String} do
+    case Text.last_dot(target) do
+      nil -> {"", target}
+      at -> {String.slice(target, 0, at), String.slice(target, at + 1, String.byte_size(target) - at - 1)}
+    end
+  end
+
+  fn root_of(place: String) :: String do
+    cond do
+      not String.ends_with?(place, ".sz") -> place
+      not String.contains?(place, "/") -> "."
+      true -> Path.parent(place)
+    end
+  end
+
+  pub fn dependency(p: Project, name: String) :: Dependency? do
+    List.find(p.dependencies, fn one -> one.name == name end)
+  end
+
+  pub fn outside?(p: Project) :: Bool do
+    let folder = Package.joined(".", p.root)
+
+    folder == ".." or String.starts_with?(folder, "../") or String.starts_with?(p.root, "/")
+  end
+
+  pub fn package_name?(name: String) :: Bool do
+    name != "" and lower?(String.byte_at(name, 0)) and Text.only?(name, 1, &in_name?/1)
+  end
+
+  pub fn library_name?(name: String) :: Bool, do: package_name?(name) and name != "std"
+
+  fn lower?(byte: Int) :: Bool, do: byte >= 97 and byte <= 122
+
+  fn in_name?(byte: Int) :: Bool, do: lower?(byte) or (byte >= 48 and byte <= 57) or byte == 95
+end

@@ -1,0 +1,117 @@
+from std.internal.runtime import { Memory, Runtime }
+
+mod OsInterface do
+  pub struct
+    name: String,
+    index: Int,
+    flags: Int,
+    family: Int,
+    address: Binary,
+    netmask: Binary
+end
+
+mod OsInterfaces do
+  extern "C" do
+    fn getifaddrs(out: Pointer(Int)) :: Int32
+    fn freeifaddrs(list: Pointer(UInt8)) :: :ok
+    fn if_nametoindex(name: Pointer(UInt8)) :: UInt32
+  end
+
+  pub fn up() :: Int, do: 1
+
+  pub fn loopback() :: Int, do: 8
+
+  pub fn multicast() :: Int, do: Sockets.multicast_flag()
+
+  pub fn entries() :: [OsInterface] do
+    let cell = OsMemory.allocate(8)
+    let out: Pointer(Int) = cell
+
+    out[0] = 0
+    let status: Int = getifaddrs(out)
+    let head: Int = out[0]
+
+    OsMemory.release(cell)
+    if (status != 0 or head == 0) do
+      []
+    else
+      let first = at(head)
+      let found = walked(first, [])
+
+      freeifaddrs(first)
+      found
+    end
+  end
+
+  fn walked(node: Pointer(UInt8), sink acc: [OsInterface]) :: [OsInterface] do
+    if (dead?(node)) do
+      reversed(acc, [])
+    else
+      let next = word(node, 0)
+      let name_raw = word(node, 8)
+      let flags = u32(node, 16)
+      let addr = word(node, 24)
+      let mask = word(node, 32)
+      let family = if (dead?(addr)), do: 0, else: Sockets.family_at(addr)
+
+      if (family == 0) do
+        walked(next, acc)
+      else
+        let name = Runtime.from_c(name_raw)
+        let index: Int = if_nametoindex(name_raw)
+        let offset = if (family == 4), do: 4, else: 8
+        let size = if (family == 4), do: 4, else: 16
+        let entry = %OsInterface{
+          name: name,
+          index: index,
+          flags: flags,
+          family: family,
+          address: copied(addr + offset, size),
+          netmask: if (dead?(mask)), do: Binary.new(size), else: copied(mask + offset, size)
+        }
+
+        walked(next, [entry | acc])
+      end
+    end
+  end
+
+  fn reversed(items: [OsInterface], sink acc: [OsInterface]) :: [OsInterface] do
+    case items do
+      [] -> acc
+      [x | rest] -> reversed(rest, [x | acc])
+    end
+  end
+
+  fn copied(source: Pointer(UInt8), count: Int) :: Binary do
+    let made = Binary.new(count)
+
+    Memory.copy_bytes(made.bytes, source, count)
+    made
+  end
+
+  fn word(base: Pointer(UInt8), offset: Int) :: Pointer(UInt8) do
+    let cell: Pointer(Int) = base + offset
+    let raw: Int = cell[0]
+
+    at(raw)
+  end
+
+  fn at(raw: Int) :: Pointer(UInt8) do
+    let place: Pointer(UInt8) = address_pointer(raw)
+
+    place
+  end
+
+  fn u32(base: Pointer(UInt8), offset: Int) :: Int do
+    let cell: Pointer(UInt32) = base + offset
+    let v: Int = cell[0]
+
+    v
+  end
+
+  fn dead?(p: Pointer(UInt8)) :: Bool do
+    let raw: Int = p
+
+    raw == 0
+  end
+end

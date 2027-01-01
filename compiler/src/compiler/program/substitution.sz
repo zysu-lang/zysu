@@ -1,0 +1,34 @@
+from compiler.types import { Type, TypeParts }
+
+mod Substitution do
+  pub fn replace(t: Type.T, vars: [String], args: [Type.T]) :: Type.T do
+    case t do
+      {:var, name} -> argument_or(name, vars, args, t)
+      _ when vars == [] or not TypeVariables.open?(t) -> t
+      _ -> TypeParts.mapped(t, fn part -> replace(part, vars, args) end)
+    end
+  end
+
+  pub fn replace_all(items: [Type.T], vars: [String], args: [Type.T]) :: [Type.T] do
+    case items do
+      [item | rest] when TypeVariables.any_open?(items) ->
+        [replace(item, vars, args) | replace_all(rest, vars, args)]
+
+      _ -> items
+    end
+  end
+
+  pub fn argument(name: String, vars: [String], args: [Type.T]) :: Type.T? do
+    case {vars, args} do
+      {[v | more], [arg | others]} -> if (v == name), do: arg, else: argument(name, more, others)
+      _ -> nil
+    end
+  end
+
+  pub fn argument_or(name: String, vars: [String], args: [Type.T], default: Type.T) :: Type.T do
+    case argument(name, vars, args) do
+      nil -> default
+      found -> found
+    end
+  end
+end

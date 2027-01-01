@@ -1,0 +1,215 @@
+from compiler.types import { Type }
+from compiler.layout import { Shape }
+from compiler.check import { Tree, Typed }
+from compiler.llvm import { Code, FieldKinds, Value }
+
+mod Composite do
+  type Before = :empty | :filled
+
+  pub fn tuple(context: Context, inout code: Code, items: [Typed.Placed], t: Type.T) :: Value do
+    let values = Operands.values(context, &code, Tree.values(items))
+    let made = if (Context.by_address?(context, t)) do
+      let place = room(context, &code, t)
+
+      stored(context, &code, values, place, nil)
+      Value.pointer(place.at)
+    else
+      built(context, &code, values, t)
+    end
+
+    Handover.cleared(context, &code, Tree.values(items))
+    made
+  end
+
+  pub fn tuple_at(context: Context, inout code: Code, items: [Typed.Placed], t: Type.T, to: Destination) :: Value do
+    let kept = Destination.kept(to)
+    let aimed = List.map_with_index(Tree.values(items), fn e, index ->
+      if (index == kept), do: ThreadedCall.aimed(context, e), else: e
+    end)
+    let values = Operands.values(context, &code, aimed)
+
+    stored(context, &code, values, %Place{at: to.at, holds: t, kind: Context.open(context, t)}, kept)
+    Handover.cleared(context, &code, Tree.values(items))
+    Value.pointer(to.at)
+  end
+
+  pub fn record(context: Context, inout code: Code, slots: [Typed.Placed], t: Type.T) :: Value do
+    let parts = Operands.placed(context, &code, slots)
+    let made = if (Context.by_address?(context, t)) do
+      let place = room(context, &code, t)
+
+      emptied(context, &code, place, List.length(parts))
+      filled(context, &code, place, parts, :empty)
+    else
+      filled(context, &code, %Operand{value: Code.zero(Context.kind(context, t)), holds: t}, parts, :empty)
+    end
+
+    Handover.cleared(context, &code, Tree.values(slots))
+    made
+  end
+
+  pub fn record_at(context: Context, inout code: Code, slots: [Typed.Placed], t: Type.T, to: Destination) :: Value do
+    let kept = Destination.kept(to)
+    let aimed = List.map(slots, fn slot ->
+      let {place, e} = slot
+
+      {place, if (Fields.index_of(context, t, place) == kept), do: ThreadedCall.aimed(context, e), else: e}
+    end)
+    let parts = List.filter(Operands.placed(context, &code, aimed), fn part ->
+      Fields.index_of(context, t, Pair.first(part)) != kept
+    end)
+    let place = %Place{at: to.at, holds: t, kind: Context.open(context, t)}
+
+    emptied(context, &code, place, List.length(parts) + (if (kept == nil), do: 0, else: 1))
+    filled(context, &code, place, parts, :empty)
+    Handover.cleared(context, &code, Tree.values(slots))
+    Value.pointer(to.at)
+  end
+
+  pub fn updated(context: Context, inout code: Code, base: Typed.E, slots: [Typed.Placed], t: Type.T) :: Value do
+    updated(context, &code, {base, slots}, t, nil)
+  end
+
+  # Updates a copy made directly in the destination.
+  pub fn updated_at(context: Context, inout code: Code, e: Typed.E, t: Type.T, to: Destination) :: Value do
+    case e do
+      {_, _, {:update, base, _, slots}} -> updated(context, &code, {base, slots}, t, to)
+      _ -> Expression.value(context, &code, e)
+    end
+  end
+
+  fn updated(
+    context: Context,
+    inout code: Code,
+    given: {Typed.E, [Typed.Placed]},
+    t: Type.T,
+    to: Destination?
+  ) :: Value do
+    let {base, slots} = given
+    let {whole, parts} = operands(context, &code, given, t, to)
+    let made = if (Context.by_address?(context, t)) do
+      filled(context, &code, %Place{at: whole.value.ref, holds: t, kind: Context.open(context, t)}, parts, :filled)
+    else
+      filled(context, &code, whole, parts, :filled)
+    end
+
+    Handover.cleared(context, &code, [base | Tree.values(slots)])
+    made
+  end
+
+  pub fn updated_copy(context: Context, inout code: Code, base: Typed.E, slots: [Typed.Placed], t: Type.T) :: Value do
+    let {whole, parts} = operands(context, &code, {base, slots}, t, nil)
+    let made = if (Context.by_address?(context, t)) do
+      let layout = Context.open(context, t)
+      let copy = Address.duplicate(&code, whole.value.ref, layout)
+
+      filled(context, &code, %Place{at: copy.ref, holds: t, kind: layout}, parts, :empty)
+    else
+      filled(context, &code, whole, parts, :empty)
+    end
+
+    Handover.cleared(context, &code, Tree.values(slots))
+    made
+  end
+
+  fn operands(
+    context: Context,
+    inout code: Code,
+    given: {Typed.E, [Typed.Placed]},
+    t: Type.T,
+    to: Destination?
+  ) :: {Operand, [Operand.Part]} do
+    let {base, slots} = given
+    let values = Operands.values(context, &code, [base | Tree.values(slots)], to)
+    let whole = Conversion.converted(context, &code, Value.first(values), Typed.type_of(base), t)
+
+    {%Operand{value: whole, holds: t}, Operand.parts(slots, List.drop(values, 1))}
+  end
+
+  fn emptied(context: Context, inout code: Code, place: Place, written: Int) :: :ok do
+    if (written < List.length(Context.items(context, place.holds))) do
+      Code.store(&code, Code.zero(place.kind), place.at)
+    end
+    :ok
+  end
+
+  fn room(context: Context, inout code: Code, t: Type.T) :: Place do
+    let layout = Context.open(context, t)
+
+    %Place{at: Code.temporary(&code, layout), holds: t, kind: layout}
+  end
+
+  fn stored(context: Context, inout code: Code, values: [Value], place: Place, kept: Int?) :: :ok do
+    for (pair in List.with_index(values)) do
+      let {value, index} = pair
+
+      if (index != kept) do
+        let field = Fields.place(context, &code, place, index)
+
+        put(context, &code, %Operand{value: value, holds: field.holds}, field)
+      end
+    end
+    :ok
+  end
+
+  fn built(context: Context, inout code: Code, values: [Value], t: Type.T) :: Value do
+    let kind = Context.kind(context, t)
+    let types = Context.items(context, t)
+    var whole = %Value{kind: kind, ref: if (values == []), do: "zeroinitializer", else: "undef"}
+
+    for (pair in List.with_index(List.zip(values, types))) do
+      let {{value, field}, index} = pair
+      let part = inline(context, &code, %Operand{value: value, holds: field}, field, FieldKinds.at(kind, index))
+
+      whole = Code.insert(&code, whole, part, index)
+    end
+    whole
+  end
+
+  fn put(context: Context, inout code: Code, operand: Operand, field: Place) :: :ok do
+    let made = Conversion.converted(context, &code, operand.value, operand.holds, field.holds)
+
+    if (made.kind == field.kind or Context.by_address?(context, field.holds)) do
+      Address.put(context, &code, made, field)
+    else
+      Code.store(&code, Boxing.boxed(context, &code, made, field.holds), field.at)
+    end
+  end
+
+  fn inline(context: Context, inout code: Code, operand: Operand, t: Type.T, kind: String) :: Value do
+    let made = Conversion.converted(context, &code, operand.value, operand.holds, t)
+    let content = Address.inlined(context, &code, made, t, kind)
+
+    if (content.kind == kind), do: content, else: Boxing.boxed(context, &code, content, t)
+  end
+
+  fn filled(context: Context, inout code: Code, place: Place, parts: [Operand.Part], before: Before) :: Value do
+    for (part in parts) do
+      let {where, operand} = part
+      let field = Fields.place(context, &code, place, Fields.index_of(context, place.holds, where))
+
+      if (before == :filled) do
+        Drop.drop(context, &code, Fields.read(context, &code, field), field.holds)
+      end
+      put(context, &code, operand, field)
+    end
+    Value.pointer(place.at)
+  end
+
+  fn filled(context: Context, inout code: Code, base: Operand, parts: [Operand.Part], before: Before) :: Value do
+    var whole = base.value
+
+    for (part in parts) do
+      let {where, operand} = part
+      let index = Fields.index_of(context, base.holds, where)
+      let field = Shape.nth(Context.items(context, base.holds), index)
+      let content = inline(context, &code, operand, field, FieldKinds.at(whole.kind, index))
+
+      if (before == :filled) do
+        Drop.drop(context, &code, Code.part(&code, whole, index), field)
+      end
+      whole = Code.insert(&code, whole, content, index)
+    end
+    whole
+  end
+end

@@ -1,0 +1,49 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Value }
+
+mod Memory do
+  pub fn load(context: Context, inout code: Code, pointer: Operand, index: Value, t: Type.T) :: Value do
+    let kind = Context.held(context, t)
+    let at = Code.item(&code, kind, pointer.value.ref, index.ref)
+
+    if (Context.by_address?(context, t)), do: Address.duplicate(&code, at, kind), else: Code.loaded(&code, kind, at)
+  end
+
+  pub fn store(context: Context, inout code: Code, pointer: Operand, index: Value, content: Operand) :: Value do
+    let item = item_of(context, pointer.holds)
+    let kind = Context.held(context, item)
+    let at = Code.item(&code, kind, pointer.value.ref, index.ref)
+
+    Address.put(context, &code, content.value, %Place{at: at, holds: item, kind: kind})
+    Literals.ok(&code)
+  end
+
+  pub fn offset(context: Context, inout code: Code, pointer: Operand, index: Value) :: Value do
+    let kind = Context.held(context, item_of(context, pointer.holds))
+
+    Value.pointer(Code.item(&code, kind, pointer.value.ref, index.ref))
+  end
+
+  pub fn stride(context: Context, inout code: Code, pointer: Type.T) :: Value do
+    Value.int(Code.size_of(&code, Context.held(context, item_of(context, pointer))))
+  end
+
+  pub fn store_global(context: Context, inout code: Code, symbol: String, content: Operand) :: Value do
+    let value = content.value
+    let place = %Place{at: "@\"#{symbol}\"", holds: content.holds, kind: value.kind}
+
+    Code.store(&code, value, place.at)
+    if (not Value.unit?(value)) do
+      Share.share(context, &code, place)
+    end
+    Literals.ok(&code)
+  end
+
+  fn item_of(context: Context, pointer: Type.T) :: Type.T do
+    case Types.resolve(context.program, pointer) do
+      {:pointer, item} -> item
+      _ -> {:sized, 8, false}
+    end
+  end
+end

@@ -1,0 +1,36 @@
+# A small web server. Build and run, then open http://localhost:8080/:
+#   zysu examples/web_server.sz -o web_server && ./web_server
+from std.text import { Json }
+from std.codec import { DecodeError }
+from std.net.http import { Http, HttpExchange, HttpServerConfig }
+
+pub fn main(args: [String]) :: :ok do
+  let config = %HttpServerConfig{idle_ms: 5000, connections: 10000}
+
+  case Http.listen_and_serve(8080, &handle/1, config: config) do
+    {:ok, _} -> :ok
+    {:error, why} -> print("cannot listen on 8080: #{why}")
+  end
+end
+
+fn handle(ex: HttpExchange) :: HttpExchange do
+  case {Http.method(ex), Http.path(ex)} do
+    {"GET", "/"} -> Http.respond_text(ex, 200, [{"content-type", "text/plain"}], "hello from zysu\n")
+
+    {"GET", "/hello/" <> name} -> Http.respond_text(ex, 200, [{"content-type", "text/plain"}], "hello #{name}\n")
+
+    {"POST", "/echo"} ->
+      case Http.read_json(ex, 65536, Json.Value) do
+        {:ok, value, next} ->
+          let echo: Json.Value = {:object, Map.put(Map.new(), "echo", value)}
+
+          Http.respond_json(next, 200, echo)
+
+        {:invalid, e, next} -> Http.respond_text(next, 422, [], DecodeError.show(e))
+
+        {:error, status, next} -> Http.respond_text(next, status, [], "")
+      end
+
+    _ -> Http.respond_text(ex, 404, [], "not found\n")
+  end
+end

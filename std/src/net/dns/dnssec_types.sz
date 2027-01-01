@@ -1,0 +1,51 @@
+# The type bitmap (RFC 4034, 4.1.2). Never expanded into a list: one answer can have half a million types.
+mod DnssecTypes do
+  pub fn read(raw: Binary, start: Int) :: Binary? do
+    if (start <= Binary.size(raw) and good?(raw, start, -1)), do: DnssecOctets.rest(raw, start), else: nil
+  end
+
+  pub fn has?(map: Binary, t: Int) :: Bool, do: found?(map, 0, t)
+
+  pub fn none?(map: Binary) :: Bool, do: empty?(map, 0)
+
+  fn good?(raw: Binary, at: Int, before: Int) :: Bool do
+    let window = DnssecOctets.at(raw, at)
+    let size = DnssecOctets.at(raw, at + 1)
+
+    cond do
+      at == Binary.size(raw) -> true
+      window <= before or size < 1 or size > 32 or at + 2 + size > Binary.size(raw) -> false
+      true -> good?(raw, at + 2 + size, window)
+    end
+  end
+
+  fn found?(map: Binary, at: Int, t: Int) :: Bool do
+    let window = DnssecOctets.at(map, at)
+    let size = DnssecOctets.at(map, at + 1)
+    let octet = (t &&& 255) / 8
+
+    cond do
+      at >= Binary.size(map) or window > t / 256 -> false
+      window < t / 256 -> found?(map, at + 2 + size, t)
+      octet >= size -> false
+      true -> ((DnssecOctets.at(map, at + 2 + octet) >>> (7 - (t &&& 7))) &&& 1) == 1
+    end
+  end
+
+  fn empty?(map: Binary, at: Int) :: Bool do
+    let size = DnssecOctets.at(map, at + 1)
+
+    if (at >= Binary.size(map)) do
+      true
+    else
+      let clear = List.all?(List.range(0, size), fn i ->
+        let octet = DnssecOctets.at(map, at + 2 + i)
+
+        # RRSIG (46) and NSEC (47) are the last two bits of this byte.
+        if (DnssecOctets.at(map, at) == 0 and i == 5), do: octet < 4, else: octet == 0
+      end)
+
+      clear and empty?(map, at + 2 + size)
+    end
+  end
+end

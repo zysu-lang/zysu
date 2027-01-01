@@ -1,0 +1,80 @@
+[
+  {
+    "token_type": "asmMemory",
+    "token_modifiers": [],
+    "style": [
+      "function"
+    ]
+  },
+  {
+    "token_type": "asmArithmetic",
+    "token_modifiers": [],
+    "style": [
+      "variable.special",
+      "keyword.operator",
+      "operator"
+    ]
+  },
+  {
+    "token_type": "asmFlow",
+    "token_modifiers": [],
+    "style": [
+      "keyword.control",
+      "keyword"
+    ]
+  },
+  {
+    "token_type": "asmSystem",
+    "token_modifiers": [],
+    "style": [
+      "attribute",
+      "function.builtin",
+      "function"
+    ]
+  },
+  {
+    "token_type": "asmRegister",
+    "token_modifiers": [],
+    "style": [
+      "variable.parameter",
+      "variable"
+    ]
+  },
+  {
+    "token_type": "asmNumber",
+    "token_modifiers": [],
+    "style": [
+      "number",
+      "constant"
+    ]
+  },
+  {
+    "token_type": "asmSymbol",
+    "token_modifiers": [],
+    "style": [
+      "type"
+    ]
+  },
+  {
+    "token_type": "asmDirective",
+    "token_modifiers": [],
+    "style": [
+      "property",
+      "keyword"
+    ]
+  },
+  {
+    "token_type": "asmText",
+    "token_modifiers": [],
+    "style": [
+      "string"
+    ]
+  },
+  {
+    "token_type": "asmComment",
+    "token_modifiers": [],
+    "style": [
+      "comment"
+    ]
+  }
+]

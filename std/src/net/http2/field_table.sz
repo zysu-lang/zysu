@@ -1,0 +1,67 @@
+# A dynamic table of HPACK (RFC 7541 2.3.2) or QPACK (RFC 9204 3.2), as a queue of two lists: `fresh` has the newest
+# first, and `old` the oldest first, refilled from `fresh` when empty. So each entry is moved once, and evicting is
+# cheap. Keep the record small: it is copied with the connection.
+mod FieldTable do
+  pub struct
+    fresh: [{String, String}] = [],
+    old: [{String, String}] = [],
+    size: Int = 0
+
+  pub fn entry_size(name: String, value: String) :: Int, do: String.byte_size(name) + String.byte_size(value) + 32
+
+  pub fn count(t: FieldTable) :: Int, do: List.length(t.fresh) + List.length(t.old)
+
+  pub fn added(t: FieldTable, name: String, value: String) :: FieldTable do
+    %FieldTable{t | fresh: [{name, value} | t.fresh], size: t.size + entry_size(name, value)}
+  end
+
+  pub fn trimmed(t: FieldTable, room: Int) :: FieldTable do
+    if (t.size <= room) do
+      t
+    else
+      case t.old do
+        [{name, value} | rest] -> trimmed(%FieldTable{t | old: rest, size: t.size - entry_size(name, value)}, room)
+
+        [] ->
+          case t.fresh do
+            [] -> %FieldTable{}
+            some -> trimmed(%FieldTable{old: List.reverse(some), size: t.size}, room)
+          end
+      end
+    end
+  end
+
+  # Position 0 is the newest entry.
+  pub fn at(t: FieldTable, position: Int) :: {String, String}? do
+    if (position < 0), do: nil, else: found_at(t.fresh, t.old, position)
+  end
+
+  fn found_at(fresh: [{String, String}], old: [{String, String}], position: Int) :: {String, String}? do
+    case fresh do
+      [first | rest] -> if (position == 0), do: first, else: found_at(rest, old, position - 1)
+
+      [] ->
+        let at = List.length(old) - 1 - position
+
+        if (at < 0), do: nil, else: List.at(old, at)
+    end
+  end
+
+  pub fn position(t: FieldTable, test: ({String, String}) -> Bool) :: Int do
+    case List.find_index(t.fresh, test) do
+      nil ->
+        let last = last_index(t.old, test, 0, -1)
+
+        if (last < 0), do: -1, else: count(t) - 1 - last
+
+      at -> at
+    end
+  end
+
+  fn last_index(items: [{String, String}], test: ({String, String}) -> Bool, at: Int, found: Int) :: Int do
+    case items do
+      [] -> found
+      [first | rest] -> last_index(rest, test, at + 1, if (test(first)), do: at, else: found)
+    end
+  end
+end

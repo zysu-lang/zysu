@@ -1,0 +1,275 @@
+from std.os.Clock import { now }
+from std.internal.crypto import { DnssecCrypto }
+
+mod DnssecSig do
+  pub struct
+    owner: String,
+    covered: Int,
+    algorithm: Int,
+    labels: Int,
+    original_ttl: Int,
+    expiration: Int,
+    inception: Int,
+    tag: Int,
+    signer: String,
+    fixed: Binary,
+    signature: Binary,
+    ttl: Int
+end
+
+mod DnssecKey do
+  pub struct
+    tag: Int,
+    algorithm: Int,
+    public: Binary,
+    rdata: Binary
+end
+
+# Checks signatures with trusted keys (RFC 4035, 5.3). The caller decides whether the zone may sign the name.
+mod DnssecSignature do
+  # Limits per answer, against many signatures and keys with one tag (CVE-2023-50387).
+  pub fn most_signatures() :: Int, do: 8
+
+  pub fn most_keys_tried() :: Int, do: 4
+
+  pub fn most_checks() :: Int, do: 64
+
+  pub fn rrsig() :: Int, do: 46
+
+  pub fn found(records: [DnsRecord]) :: [DnssecSig] do
+    List.reverse(List.reduce(records, [], fn rec, acc -> case read(rec) do
+      nil -> acc
+      sig -> [sig | acc]
+    end end))
+  end
+
+  pub fn covering(sigs: [DnssecSig], set: [DnsRecord]) :: [DnssecSig] do
+    case set do
+      [] -> []
+
+      [first | _] ->
+        List.filter(sigs, fn s -> s.covered == first.rtype and DnsMessage.same_name?(s.owner, first.name) end)
+    end
+  end
+
+  # The signature of `zone` that is valid for the set, or nil. All records must have the same owner and type.
+  pub fn verified(
+    inout r: DnsResolver,
+    set: [DnsRecord],
+    sigs: [DnssecSig],
+    keys: [DnssecKey],
+    zone: String
+  ) :: DnssecSig? do
+    case set do
+      [] -> nil
+
+      [first | _] ->
+        let moment = now()
+        let good = List.filter(covering(sigs, set), fn s ->
+          DnsMessage.same_name?(s.signer, zone) and current?(s, moment) and DnssecCrypto.supported?(s.algorithm) and
+            s.labels <= DnssecNames.signed_count(first.name)
+        end)
+
+        if (good == []), do: nil, else: tried(&r, List.take(good, most_signatures()), first, canonical_set(set), keys)
+    end
+  end
+
+  # Expanded from a wildcard (RFC 4035, 5.3.4).
+  pub fn expanded?(sig: DnssecSig) :: Bool, do: sig.labels < DnssecNames.signed_count(sig.owner)
+
+  # Seconds that the record may be cached (RFC 4035, 5.3.3).
+  pub fn lasts(sig: DnssecSig) :: Int do
+    let left = (sig.expiration - now()) &&& 4294967295
+    let until = if (left >= 2147483648), do: 0, else: left
+
+    let own = if (sig.ttl < sig.original_ttl), do: sig.ttl, else: sig.original_ttl
+
+    if (until < own), do: until, else: own
+  end
+
+  # Zone keys with protocol 3, not revoked (RFC 5011, 2.1).
+  pub fn keys(records: [DnsRecord]) :: [DnssecKey] do
+    let good = List.filter(records, fn k ->
+      Binary.size(k.rdata) > 4 and (DnssecOctets.u16(k.rdata, 0) &&& 384) == 256 and DnssecOctets.at(k.rdata, 2) == 3
+    end)
+
+    List.map(good, fn k ->
+      %DnssecKey{
+        tag: key_tag(k.rdata),
+        algorithm: DnssecOctets.at(k.rdata, 3),
+        public: DnssecOctets.rest(k.rdata, 4),
+        rdata: k.rdata
+      }
+    end)
+  end
+
+  # RFC 4034, appendix B.
+  fn key_tag(rdata: Binary) :: Int do
+    let total = List.reduce(List.range(0, Binary.size(rdata)), 0, fn i, acc ->
+      acc + if ((i &&& 1) == 0), do: DnssecOctets.at(rdata, i) <<< 8, else: DnssecOctets.at(rdata, i)
+    end)
+
+    (total + ((total >>> 16) &&& 65535)) &&& 65535
+  end
+
+  fn read(rec: DnsRecord) :: DnssecSig? do
+    let raw = rec.rdata
+
+    if (rec.rtype != rrsig() or Binary.size(raw) < 20) do
+      nil
+    else
+      case DnsMessage.name_at(raw, 18) do
+        {:error, _} -> nil
+
+        {:ok, {signer, next}} ->
+          %DnssecSig{
+            owner: rec.name,
+            covered: DnssecOctets.u16(raw, 0),
+            algorithm: DnssecOctets.at(raw, 2),
+            labels: DnssecOctets.at(raw, 3),
+            original_ttl: DnssecOctets.u32(raw, 4),
+            expiration: DnssecOctets.u32(raw, 8),
+            inception: DnssecOctets.u32(raw, 12),
+            tag: DnssecOctets.u16(raw, 16),
+            signer: String.lower(DnsMessage.canonical(signer)),
+            fixed: Binary.slice(raw, 0, 18),
+            signature: DnssecOctets.rest(raw, next),
+            ttl: rec.ttl
+          }
+      end
+    end
+  end
+
+  fn current?(sig: DnssecSig, moment: Int) :: Bool do
+    let here = moment &&& 4294967295
+
+    before?(sig.inception, here) and before?(here, sig.expiration)
+  end
+
+  # Serial number arithmetic (RFC 1982).
+  fn before?(a: Int, b: Int) :: Bool, do: a == b or ((b - a) &&& 4294967295) < 2147483648
+
+  fn tried(
+    inout r: DnsResolver,
+    sigs: [DnssecSig],
+    first: DnsRecord,
+    datas: [Binary],
+    keys: [DnssecKey]
+  ) :: DnssecSig? do
+    case sigs do
+      [] -> nil
+
+      [s | rest] ->
+        let matching = if (r.dnssec_verified >= most_checks()) do
+          []
+        else
+          List.take(List.filter(keys, fn k -> k.tag == s.tag and k.algorithm == s.algorithm end), most_keys_tried())
+        end
+
+        if (matching != [] and signed_by?(&r, matching, s, signed_data(first, datas, s))) do
+          s
+        else
+          tried(&r, rest, first, datas, keys)
+        end
+    end
+  end
+
+  fn signed_by?(inout r: DnsResolver, keys: [DnssecKey], sig: DnssecSig, data: Binary) :: Bool do
+    case keys do
+      [] -> false
+
+      [k | rest] ->
+        r = %DnsResolver{r | dnssec_verified: r.dnssec_verified + 1}
+        cond do
+          r.dnssec_verified > most_checks() -> false
+          DnssecCrypto.verify(sig.algorithm, k.public, data, sig.signature) -> true
+          true -> signed_by?(&r, rest, sig, data)
+        end
+    end
+  end
+
+  # RFC 4034, 3.1.8.1.
+  fn signed_data(first: DnsRecord, datas: [Binary], sig: DnssecSig) :: Binary do
+    let owner = if (sig.labels < DnssecNames.signed_count(first.name)) do
+      DnssecNames.wildcard(DnssecNames.ending(first.name, sig.labels))
+    else
+      first.name
+    end
+    let head = DnssecOctets.two(first.rtype) <> DnssecOctets.two(DnsMessage.class_in()) <>
+      DnssecOctets.four(sig.original_ttl)
+    let start = text(DnsMessage.name_wire(owner, true)) <> head
+    let parts = List.reduce(List.reverse(datas), [], fn d, acc ->
+      [start, DnssecOctets.two(Binary.size(d)), text(d) | acc]
+    end)
+
+    Binary.from_string(String.concat([text(sig.fixed), text(DnsMessage.name_wire(sig.signer, true)) | parts]))
+  end
+
+  fn text(data: Binary) :: String do
+    let same: String = data
+
+    same
+  end
+
+  fn canonical_set(set: [DnsRecord]) :: [Binary] do
+    let ordered = List.sort(List.map(set, fn rec -> DnssecCanonical.rdata(rec) end), fn a, b ->
+      DnssecOctets.order(a, b) < 0
+    end)
+
+    List.reverse(List.reduce(ordered, [], fn d, acc -> case acc do
+      [last | _] -> if (last == d), do: acc, else: [d | acc]
+      [] -> [d]
+    end end))
+  end
+end
+
+# Canonical form: lowercase, uncompressed names in the types of RFC 4034, 6.2, but not NSEC (RFC 6840, 5.1).
+mod DnssecCanonical do
+  pub fn rdata(rec: DnsRecord) :: Binary do
+    let raw = rec.rdata
+
+    cond do
+      # NS, MD, MF, CNAME, MB, MG, MR, PTR and DNAME: one name.
+      List.any?([2, 3, 4, 5, 7, 8, 9, 12, 39], fn t -> t == rec.rtype end) -> lowered(raw, 0, 1)
+
+      # SOA, MINFO and RP: two names.
+      rec.rtype == 6 or rec.rtype == 14 or rec.rtype == 17 -> lowered(raw, 0, 2)
+
+      # MX, AFSDB, RT and KX: a number and a name. PX: a number and two names. SRV: three numbers and a name.
+      List.any?([15, 18, 21, 36], fn t -> t == rec.rtype end) -> lowered(raw, 2, 1)
+
+      rec.rtype == 26 -> lowered(raw, 2, 2)
+
+      rec.rtype == 33 -> lowered(raw, 6, 1)
+
+      # NAPTR: two numbers, three strings and a name.
+      rec.rtype == 35 -> lowered(raw, after_text(raw, after_text(raw, after_text(raw, 4))), 1)
+
+      true -> raw
+    end
+  end
+
+  fn after_text(raw: Binary, at: Int) :: Int, do: at + 1 + DnssecOctets.at(raw, at)
+
+  # Lowercases `count` names from `at`. Unreadable data stays as it is, and then no signature matches.
+  fn lowered(raw: Binary, at: Int, count: Int) :: Binary do
+    if (count == 0) do
+      raw
+    else
+      case DnsMessage.name_at(raw, at) do
+        {:error, _} -> raw
+
+        {:ok, {name, next}} ->
+          let wire = DnsMessage.name_wire(name, true)
+
+          if (Binary.size(wire) != next - at) do
+            raw
+          else
+            let made = Binary.concat(Binary.concat(Binary.slice(raw, 0, at), wire), DnssecOctets.rest(raw, next))
+
+            lowered(made, next, count - 1)
+          end
+      end
+    end
+  end
+end

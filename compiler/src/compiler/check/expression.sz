@@ -1,0 +1,172 @@
+from compiler.work import { Deep }
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax.show import { TypeText }
+from compiler.syntax.parser import { ExceptionClause }
+
+mod Expression do
+  # Recurses as deep as the expression is nested.
+  pub fn check(context: Context, scope: Scope, e: Ast.Expr) :: Scope.Value do
+    if (Deep.low?()) do
+      Deep.grown({context, scope, e}, fn held ->
+        let {inner, around, part} = held
+
+        check(inner, around, part)
+      end)
+    else
+      case node(context, scope, e) do
+        {:ok, value, next} ->
+          let seen = if (next.hints == nil), do: next, else: call_hint(next, e, Typed.type_of(value))
+
+          {:ok, Typed.placed(value, Ast.at(e)), seen}
+
+        {:error, at, message} -> ExpressionFaults.gathered(context, scope, e, at, message)
+      end
+    end
+  end
+
+  pub fn check(context: Context, scope: Scope, e: Ast.Expr, want: Type.T?) :: Scope.Value do
+    check(Context.wanting(context, want), scope, e)
+  end
+
+  pub fn value(context: Context, scope: Scope, e: Ast.Expr) :: Scope.Value do
+    with {:ok, found, next} <- check(context, scope, e, nil) do
+      if (Typed.type_of(found) == :unit) do
+        {:error, Ast.at(e), Msg.of(:expression_without_value, [])}
+      else
+        {:ok, found, next}
+      end
+    end
+  end
+
+  pub fn fitting(context: Context, scope: Scope, e: Ast.Expr, t: Type.T, where: Msg.Key) :: Scope.Value do
+    with {:ok, found, next} <- check(context, scope, e, t),
+         :ok <- Conversion.wants(context, Ast.at(e), found, t, where) do
+      {:ok, found, next}
+    end
+  end
+
+  pub fn test(context: Context, scope: Scope, e: Ast.Expr, where: Msg.Key) :: Scope.Value do
+    with {:ok, found, next} <- check(context, scope, e, nil),
+         :ok <- Conversion.wants(context, Ast.at(e), found, :bool, where) do
+      {:ok, found, next}
+    end
+  end
+
+  pub fn todo(at: Int, feature: Msg.Key) :: {:error, Int, Msg.T} do
+    {:error, at, Msg.of(:not_implemented, [Msg.text(feature, [])])}
+  end
+
+  fn call_hint(scope: Scope, e: Ast.Expr, t: Type.T) :: Scope do
+    case e do
+      {:call, _, {:name, at, _}, _} -> Scope.hint(scope, {:call, at, t})
+      {:remote, at, _, _, _} -> Scope.hint(scope, {:call, at, t})
+      {:binary, _, :pipe, _, right} -> call_hint(scope, right, t)
+      _ -> scope
+    end
+  end
+
+  pub fn node(context: Context, scope: Scope, e: Ast.Expr, want: Type.T?) :: Scope.Value do
+    node(Context.wanting(context, want), scope, e)
+  end
+
+  pub fn node(context: Context, scope: Scope, e: Ast.Expr) :: Scope.Value do
+    case e do
+      {:name, at, name} -> NamedValue.named(context, scope, at, name)
+
+      {:string, _, parts} -> Literal.string(context, scope, parts)
+
+      {:unary, at, op, operand} -> Operator.unary(context, scope, at, op, operand)
+
+      {:binary, at, op, left, right} -> Operator.binary(context, scope, at, op, {left, right})
+
+      {:call, at, target, args} -> Call.local_call(context, scope, at, target, args)
+
+      {:remote, at, module, name, args} ->
+        let own = %Context{context | apart_next: ExceptionClause.runs?(module, name)}
+
+        Call.remote_call(own, scope, at, {module, name}, args)
+
+      {:if, at, test, yes, no} -> Conditional.if_expr(context, scope, at, test, {yes, no})
+
+      {:cond, _, tests} -> Conditional.cond_expr(context, scope, tests)
+
+      {:while, _, test, body} -> Loop.while_loop(context, scope, test, body)
+
+      {:for, at, name, source, body} -> Loop.for_loop(context, scope, at, source, {name, body})
+
+      {:case, at, subject, clauses} -> CaseExpression.case_expr(context, scope, at, subject, clauses)
+
+      {:block, _, items} -> Block.block(context, scope, items)
+
+      {:bind, at, kind, pattern, right} -> Binding.bind(context, scope, at, {kind, pattern}, right)
+
+      {:tuple, _, items} -> TupleValue.tuple(context, scope, items)
+
+      {:list, _, items, rest} -> ListValue.list(context, scope, items, rest)
+
+      {:record, at, name, base, fields} -> RecordValue.record(context, scope, at, name, {base, fields})
+
+      {:map, at, pairs} -> MapValue.map(context, scope, at, pairs)
+
+      {:field, at, target, name} -> FieldAccess.field(context, scope, at, target, name)
+
+      {:copy, at, target} -> copied(context, scope, at, target)
+
+      {:capture, at, module, name, count} -> Capture.capture(context, scope, at, {module, name}, count)
+
+      {:index, at, target, position} -> Indexing.indexed(context, scope, at, target, position)
+
+      {:assign, at, target, right} -> Indexing.placed_value(context, scope, at, target, right)
+
+      {:typed, _, inner, written} -> ascribed(context, scope, inner, written)
+
+      {:piped, _, inner} -> node(context, scope, inner)
+
+      {:derived, at, site, extra} -> DerivedExpression.derived_node(context, scope, at, site, extra)
+
+      {:lambda, at, params, code} ->
+        Lambda.lambda(context, scope, at, {params, code}, Lambda.shape(Context.wanted(context)))
+
+      {:with, at, steps, code, otherwise} ->
+        WithExpression.with_expr(context, scope, at, {steps, code}, otherwise)
+
+      {:receive, at, clauses, later} -> Receive.receive_expr(context, scope, at, clauses, later)
+
+      _ -> literal(context, scope, e)
+    end
+  end
+
+  fn literal(context: Context, scope: Scope, e: Ast.Expr) :: Scope.Value do
+    case e do
+      {:int, at, negative, digits} -> Literal.number(context, scope, at, negative, digits)
+      {:bool, _, flag} -> {:ok, Typed.new(:bool, {:bool, flag}), scope}
+      {:atom, _, name} -> {:ok, Literal.atom(name), scope}
+      {:float, _, text} -> {:ok, Typed.new(:float, {:float, text}), scope}
+      {:inout, at, name} -> {:error, at, Msg.of(:inout_outside_call, [name])}
+      {:type_arg, at, t} -> {:error, at, Msg.of(:type_arg_where, [TypeText.short(t)])}
+      {:text, at, _} -> todo(at, :feature_loose_text)
+      _ -> {:ok, Typed.new(:nothing, {:nothing}), scope}
+    end
+  end
+
+  fn ascribed(context: Context, scope: Scope, inner: Ast.Expr, written: Ast.Type) :: Scope.Value do
+    with {:ok, t} <- TypeArguments.written(context, written), {:ok, found, next} <- check(context, scope, inner, t) do
+      case Conversion.converted(context, found, t) do
+        nil -> {:error, Ast.at(inner), Conversion.refused(context, found, t)}
+        done -> {:ok, done, next}
+      end
+    end
+  end
+
+  fn copied(context: Context, scope: Scope, at: Int, target: Ast.Expr) :: Scope.Value do
+    with {:ok, found, next} <- value(context, scope, target) do
+      if (ReplyType.reply_typed?(context, Typed.type_of(found))) do
+        {:error, at, Msg.of(:reply_copied, [])}
+      else
+        {:ok, Typed.new(Typed.type_of(found), {:copy, found}), next}
+      end
+    end
+  end
+end

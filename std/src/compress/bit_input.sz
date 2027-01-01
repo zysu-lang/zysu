@@ -1,0 +1,45 @@
+# Bits of one input part, lowest bit of each byte first. `bits` holds the next `held` bits; anything above them is zero
+# or the bytes that follow. Never more than 63: bit 63 is the sign, and `>>>` copies it down.
+mod BitInput do
+  pub struct
+    bits: Int = 0,
+    held: Int = 0,
+    at: Int = 0
+
+  pub fn of(bits: UInt64, held: Int, at: Int) :: BitInput do
+    let all: Int = bits
+
+    clean(%BitInput{bits: all, held: held, at: at})
+  end
+
+  # Call it when a new part starts: all unread input is already in `bits`.
+  pub fn again(b: BitInput) :: BitInput, do: %BitInput{b | at: 0}
+
+  # Refills to at least 56 bits, or to the end of the input.
+  pub fn filled(b: BitInput, bytes: Pointer(UInt8), size: Int) :: BitInput do
+    var bits = b.bits
+    var held = b.held
+    var at = b.at
+
+    while (held < 56 and at < size) do
+      let byte: Int = bytes[at]
+
+      bits = bits ||| (byte <<< held)
+      held = held + 8
+      at = at + 1
+    end
+    %BitInput{bits: bits, held: held, at: at}
+  end
+
+  pub fn low(b: BitInput, count: Int) :: Int, do: b.bits &&& ((1 <<< count) - 1)
+
+  pub fn without(b: BitInput, count: Int) :: BitInput do
+    %BitInput{bits: b.bits >>> count, held: b.held - count, at: b.at}
+  end
+
+  pub fn aligned(b: BitInput) :: BitInput, do: without(b, b.held &&& 7)
+
+  pub fn clean(b: BitInput) :: BitInput do
+    %BitInput{b | bits: b.bits &&& (9223372036854775807 >>> (63 - b.held))}
+  end
+end

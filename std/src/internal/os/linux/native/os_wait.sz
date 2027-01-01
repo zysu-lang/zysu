@@ -1,0 +1,25 @@
+mod OsWait do
+  pub fn io_capacity() :: Int, do: 128
+
+  pub fn wait_word(word: Pointer(Int), expected: UInt32) :: Int do
+    let low: Pointer(UInt32) = word
+
+    Syscalls.futex_wait_private(low, expected)
+  end
+
+  pub fn wait_word_for(word: Pointer(Int), expected: UInt32, timeout: Pointer(Int)) :: Bool do
+    let low: Int = word
+    let limit: Int = timeout
+    let value: Int = expected
+
+    Syscalls.invoke_kernel(:futex, low, 128, value, limit, 0) == -110
+  end
+
+  pub fn wake_word(word: Pointer(Int), count: UInt32) :: Int do
+    let low: Pointer(UInt32) = word
+
+    Syscalls.futex_wake_private(low, count)
+  end
+
+  pub fn woke?(result: Int) :: Bool, do: result > 0
+end

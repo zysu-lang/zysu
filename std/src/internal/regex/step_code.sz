@@ -1,0 +1,229 @@
+from std.internal.runtime import { Runtime }
+
+# The compiled pattern, immutable and shared. Each step is a kind and two numbers; the ranges of `:many` come last.
+mod StepCode do
+  # Step 0 is the start and the last one the match. `looks`: 1 if there are line conditions, plus 2 for word conditions.
+  pub struct
+    words: Binary,
+    count: Int,
+    slots: Int,
+    looks: Int,
+    anchored: Bool,
+    literal: Literal
+
+  # `:one`: a range, as low | high * 256, and the next step. `:many`: position and count of such pairs.
+  pub fn one() :: Int, do: 0
+
+  pub fn many() :: Int, do: 1
+
+  pub fn split() :: Int, do: 2
+
+  pub fn keep() :: Int, do: 3
+
+  pub fn look() :: Int, do: 4
+
+  pub fn match() :: Int, do: 5
+
+  pub fn of(tree: RegexTree, groups: Int) :: StepCode do
+    let count = tree.size + 1
+    var made = %Made{free: count * 3}
+
+    for (step in StepWriter.of(tree)) do
+      made = with_step(made, step)
+    end
+    code(made, tree, count, groups)
+  end
+
+  pub fn of(tree: RegexTree, groups: Int, inout pace: Pace) :: StepCode do
+    let count = tree.size + 1
+    var made = %Made{free: count * 3}
+
+    for (step in StepWriter.of(tree, &pace)) do
+      Pace.spent(&pace, 1)
+      made = with_step(made, step)
+    end
+    code(made, tree, count, groups)
+  end
+
+  # Built from the last step to the first. `free` is where the next parts go.
+  struct Made do
+    free: Int
+    looks: Int = 0
+    steps: [{Int, Int, Int}] = []
+    rows: [[{Int, Int}]] = []
+  end
+
+  fn code(made: Made, tree: RegexTree, count: Int, groups: Int) :: StepCode do
+    %StepCode{
+      words: Runtime.concat({made.steps, made.rows, made.free}),
+      count: count,
+      slots: (groups + 1) * 2,
+      looks: made.looks,
+      anchored: tree.anchored,
+      literal: Literal.of(tree)
+    }
+  end
+
+  fn looks_of(look: RegexTree.Look) :: Int do
+    case look do
+      :line_start -> 1
+      :line_stop -> 1
+      :word -> 2
+      :not_word -> 2
+      _ -> 0
+    end
+  end
+
+  fn with_step(sink made: Made, step: StepWriter.Step) :: Made do
+    case step do
+      {:take, [{range, next}]} -> put(made, {one(), range, next})
+
+      {:take, row} ->
+        let count = List.length(row)
+
+        put(%Made{made | free: made.free + count * 2, rows: [row | made.rows]}, {many(), made.free, count})
+
+      {:split, inside, other} -> put(made, {split(), inside, other})
+
+      {:keep, slot, next} -> put(made, {keep(), slot, next})
+
+      {:look, edge, next} ->
+        put(%Made{made | looks: made.looks ||| looks_of(edge)}, {look(), TextEdge.number(edge), next})
+
+      :match -> put(made, {match(), 0, 0})
+    end
+  end
+
+  fn put(sink made: Made, step: {Int, Int, Int}) :: Made, do: %Made{made | steps: [step | made.steps]}
+
+  pub fn after_byte(words: Pointer(Int32), step: Int, byte: Int) :: Int do
+    hot()
+    let first: Int = words[step * 3 + 1]
+    let second: Int = words[step * 3 + 2]
+
+    if (words[step * 3] == 0) do
+      if (byte >= (first &&& 255) and byte <= first >>> 8), do: second, else: -1
+    else
+      among(words, first, second, byte)
+    end
+  end
+
+  fn among(words: Pointer(Int32), start: Int, count: Int, byte: Int) :: Int do
+    var low = 0
+    var high = count
+    var next = -1
+
+    while (low < high) do
+      let middle = (low + high) >>> 1
+      let part: Int = words[start + middle * 2]
+
+      cond do
+        byte < (part &&& 255) ->
+          high = middle
+          :ok
+
+        byte > part >>> 8 ->
+          low = middle + 1
+          :ok
+
+        true ->
+          next = Int32.to_int(words[start + middle * 2 + 1])
+          high = low
+          :ok
+      end
+    end
+    next
+  end
+
+  pub fn numbers(code: StepCode) :: Pointer(Int32) do
+    let words: Pointer(Int32) = code.words.bytes
+
+    words
+  end
+
+  pub fn ways(code: StepCode, step: Int) :: [Int] do
+    let words = numbers(code)
+    let kind: Int = words[step * 3]
+    let one: Int = words[step * 3 + 1]
+    let two: Int = words[step * 3 + 2]
+
+    cond do
+      kind == split() -> [one, two]
+      kind == keep() or kind == look() -> [two]
+      true -> []
+    end
+  end
+
+  pub fn passed(words: Pointer(Int32), step: Int, before: Int, next: Int, rest: [Int]) :: [Int] do
+    let kind: Int = words[step * 3]
+    let one: Int = words[step * 3 + 1]
+    let two: Int = words[step * 3 + 2]
+
+    cond do
+      kind == split() -> [one, two | rest]
+      kind == keep() -> [two | rest]
+      kind == look() -> if (TextEdge.holds?(one, before, next)), do: [two | rest], else: rest
+      true -> rest
+    end
+  end
+
+  pub fn passes?(words: Pointer(Int32), step: Int, before: Int, next: Int) :: Bool do
+    let kind: Int = words[step * 3]
+
+    kind != look() or TextEdge.holds?(Int32.to_int(words[step * 3 + 1]), before, next)
+  end
+
+  pub fn takers(code: StepCode, inout pace: Pace) :: [Int] do
+    let words = numbers(code)
+    var steps: [Int] = []
+    var step = code.count
+
+    while (step > 0) do
+      Pace.spent(&pace, 1)
+      step = step - 1
+      if (takes?(Int32.to_int(words[step * 3]))) do
+        steps = [step | steps]
+      end
+    end
+    steps
+  end
+
+  pub fn before(code: StepCode, inout pace: Pace) :: Array([Int]) do
+    var before: Array([Int]) = Array.fill(code.count, [])
+    var step = 0
+
+    while (step < code.count) do
+      Pace.spent(&pace, 1)
+      for (next in ways(code, step)) do
+        Array.set(&before, next, [step | Array.at(before, next)])
+      end
+      step = step + 1
+    end
+    before
+  end
+
+  pub fn ranges(code: StepCode, inout pace: Pace) :: [Int] do
+    let words = numbers(code)
+    var ranges: [Int] = []
+
+    for (step in takers(code, &pace)) do
+      let first: Int = words[step * 3 + 1]
+      var left: Int = words[step * 3 + 2]
+
+      if (Int32.to_int(words[step * 3]) == one()) do
+        ranges = [first | ranges]
+        :ok
+      else
+        while (left > 0) do
+          Pace.spent(&pace, 1)
+          left = left - 1
+          ranges = [Int32.to_int(words[first + left * 2]) | ranges]
+        end
+        :ok
+      end
+    end
+    ranges
+  end
+
+  pub fn takes?(kind: Int) :: Bool, do: kind < 2
+end

@@ -1,0 +1,127 @@
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Value }
+from compiler.ownership import { LastCalls }
+from compiler.ownership import { ParameterMode }
+
+mod Calls do
+  pub fn called(context: Context, inout code: Code, callee: Call, args: [Typed.E]) :: Value do
+    let values = arguments(context, &code, callee.symbol, args)
+
+    case Map.get(context.functions, callee.symbol) do
+      nil ->
+        emitted(context, &code, callee, values)
+
+      f ->
+        let types = List.map(args, fn arg -> Typed.type_of(arg) end)
+        let passed = Conversion.converted(context, &code, values, types, f.params)
+        let result = emitted(context, &code, %Call{callee | returns: f.ret}, passed)
+
+        # A result written to a given slot already has the type of that slot.
+        if (callee.slot == ""), do: Conversion.converted(context, &code, result, f.ret, callee.returns), else: result
+    end
+  end
+
+  pub fn arguments(context: Context, inout code: Code, symbol: String, args: [Typed.E]) :: [Value] do
+    let values = Operands.values(context, &code, args)
+
+    Handover.cleared(context, &code, args)
+    passed(context, &code, values, args, Context.modes_of(context, symbol))
+  end
+
+  pub fn passed(
+    context: Context,
+    inout code: Code,
+    values: [Value],
+    args: [Typed.E],
+    modes: [ParameterMode.T]
+  ) :: [Value] do
+    case {values, args, modes} do
+      {[value | more], [arg | others], [mode | rest]} ->
+        let first = given(context, &code, value, arg, mode)
+
+        [first | passed(context, &code, more, others, rest)]
+
+      _ ->
+        copy values
+    end
+  end
+
+  pub fn emitted(context: Context, inout code: Code, callee: Call, values: [Value]) :: Value do
+    case Map.get(context.functions, callee.symbol) do
+      nil -> :ok
+      f -> StackCheck.calling(context, &code, callee.symbol, [f.ret | f.params])
+    end
+    let kind = Context.kind(context, callee.returns)
+
+    case values do
+      _ when ReturnPlace.by_address?(context, callee.symbol) ->
+        by_address(context, &code, callee, values)
+
+      [a, b] when callee.target == context.text_equal ->
+        Comparison.texts(&code, callee.target, a, b)
+
+      _ ->
+        let text = "call #{kind} @\"#{callee.target}\"(#{Value.show(values)})"
+
+        cond do
+          # `notail`: as a jump, the function that raised would not be in the stack trace.
+          LastCalls.raises?(callee.symbol) ->
+            Code.invoke(&code, "notail " <> text)
+            Value.unit()
+
+          kind == "{}" or Call.never?(context, callee) ->
+            Code.invoke(&code, text)
+            Value.unit()
+
+          Exposure.compares?(callee.symbol) ->
+            Code.value(&code, kind, text)
+
+          true ->
+            Code.invoke(&code, kind, text)
+        end
+    end
+  end
+
+  fn by_address(context: Context, inout code: Code, callee: Call, values: [Value]) :: Value do
+    let layout = Context.held(context, callee.returns)
+    let stays = Context.by_address?(context, callee.returns)
+
+    # A result that is read at once shares its slot with later calls.
+    let slot = cond do
+      callee.slot != "" -> copy callee.slot
+      stays -> Code.arm_slot(&code, "answer", layout)
+      true -> Code.shared_slot(&code, "answer", layout)
+    end
+
+    Code.invoke(&code, "call void @\"#{callee.target}\"(#{Value.show([Value.pointer(slot) | values])})")
+    if (stays or callee.slot != "") do
+      Value.pointer(slot)
+    else
+      Code.loaded(&code, Context.kind(context, callee.returns), slot)
+    end
+  end
+
+  fn given(context: Context, inout code: Code, value: Value, arg: Typed.E, mode: ParameterMode.T) :: Value do
+    case mode do
+      :shared ->
+        Share.share(context, &code, value, Typed.type_of(arg))
+        copy value
+
+      :sunk ->
+        sunk(context, &code, value, arg)
+
+      _ ->
+        copy value
+    end
+  end
+
+  fn sunk(context: Context, inout code: Code, value: Value, arg: Typed.E) :: Value do
+    case arg do
+      {_, t, {:var, _}} when Context.by_address?(context, t) ->
+        if (Value.pointer?(value)), do: Address.duplicate(&code, value.ref, Context.held(context, t)), else: copy value
+
+      _ ->
+        copy value
+    end
+  end
+end

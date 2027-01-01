@@ -1,0 +1,301 @@
+from std.internal.os import { OsSleep, OsThreads, Sockets }
+
+mod Descriptor do
+  pub struct cell: Pointer(Int)
+end
+
+mod Descriptors do
+  pub type Drop = (Int) -> :ok
+
+  pub fn made(fd: Int) :: Descriptor, do: %Descriptor{cell: cell_of(fd, 0, 0)}
+
+  # Owns a value of a C library: `drop` runs with the last copy, also when the process fails.
+  pub fn holding(value: Int, drop: Drop) :: Descriptor do
+    let empty: Pointer(Drop) = nil
+    let held: Pointer(Drop) = Memory.allocate(empty.stride)
+
+    held[0] = drop
+    let place: Int = held
+
+    %Descriptor{cell: cell_of(-1, value, place)}
+  end
+
+  # Words: copies; fd; operations inside times two, plus one once closed; close finished; C value; its drop.
+  fn cell_of(fd: Int, value: Int, drop: Int) :: Pointer(Int) do
+    let words: Pointer(Int) = Memory.allocate(48)
+
+    words[0] = 1
+    words[1] = fd
+    words[2] = 0
+    words[3] = 0
+    words[4] = value
+    words[5] = drop
+    words
+  end
+
+  # Valid as long as the descriptor lives, even after a close.
+  pub fn value(shared d: Descriptor) :: Int do
+    let cell = d.cell
+
+    cell[4]
+  end
+
+  pub fn place(shared d: Descriptor) :: Pointer(UInt8), do: address_pointer(value(d))
+
+  pub fn open?(shared d: Descriptor) :: Bool, do: (atomic_load(d.cell + 2) &&& 1) == 0
+
+  # Enters only if it is open and nobody is inside. Leave with `left`, or by dropping the entry.
+  pub fn entered_alone(shared d: Descriptor) :: Descriptor do
+    let cell = d.cell
+
+    if (atomic_compare_exchange(cell + 2, 0, 2) != 0) do
+      %Descriptor{cell: nil}
+    else
+      let at: Int = cell
+      let tagged: Pointer(Int) = address_pointer(at + 1)
+
+      %Descriptor{cell: tagged}
+    end
+  end
+
+  pub fn inside?(shared entry: Descriptor) :: Bool do
+    let at: Int = entry.cell
+
+    at != 0
+  end
+
+  # Closes without waiting for those inside. true when nobody was.
+  pub fn ended_alone?(shared d: Descriptor) :: Bool, do: ended_from(d.cell + 2) == 0
+
+  fn ended_from(word: Pointer(Int)) :: Int do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, seen ||| 1) != seen), do: ended_from(word), else: seen
+  end
+
+  pub fn fd(shared d: Descriptor) :: Int do
+    if ((atomic_load(d.cell + 2) &&& 1) != 0), do: -1, else: atomic_load(d.cell + 1)
+  end
+
+  pub fn entered(shared d: Descriptor) :: Descriptor do
+    let cell = d.cell
+    let before = added(cell + 2, 2)
+
+    if ((before &&& 1) != 0) do
+      let _ = cell_left(cell)
+
+      %Descriptor{cell: nil}
+    else
+      let at: Int = cell
+      let tagged: Pointer(Int) = address_pointer(at + 1)
+
+      %Descriptor{cell: tagged}
+    end
+  end
+
+  pub fn number(shared entry: Descriptor) :: Int do
+    let at: Int = entry.cell
+
+    if (at == 0) do
+      -1
+    else
+      let words: Pointer(Int) = address_pointer(at - 1)
+      let fd = atomic_load(words + 1)
+
+      lent(fd)
+      fd
+    end
+  end
+
+  pub fn left(shared entry: Descriptor, result: Int) :: Int do
+    let at: Int = entry.cell
+
+    if (at == 0 or result > 0) do
+      result
+    else
+      let words: Pointer(Int) = address_pointer(at - 1)
+
+      if ((atomic_load(words + 2) &&& 1) != 0), do: -9, else: result
+    end
+  end
+
+  pub fn closed(shared d: Descriptor) :: Int, do: closed_as(d, 0)
+
+  pub fn closed_as(shared d: Descriptor, how: Int) :: Int do
+    let cell = d.cell
+    let before = marked(cell + 2)
+
+    if ((before &&& 1) != 0) do
+      let done = cell_left(cell)
+
+      closed_waited(cell, SchedulerCore.now_ms() + closing_ms())
+      done
+    else
+      let fd = atomic_load(cell + 1)
+      let others = before >>> 1
+
+      if (fd >= 0) do
+        let _ = cond do
+          how == 1 -> Sockets.shutdown(fd)
+
+          how == 2 ->
+            let _ = Sockets.abort(fd)
+
+            if (others > 0), do: Sockets.reset_now(fd), else: Sockets.shutdown_read(fd)
+
+          true -> 0
+        end
+
+        if (others > 0) do
+          closing_woken(fd)
+        end
+      end
+      let done = cell_left(cell)
+
+      if (others > 0) do
+        closed_waited(cell, SchedulerCore.now_ms() + closing_ms())
+      end
+      done
+    end
+  end
+
+  fn closing_ms() :: Int, do: 500
+
+  fn closed_waited(cell: Pointer(Int), until: Int) :: :ok do
+    if (atomic_load(cell + 3) == 0 and not closed_spun(cell, 256)) do
+      closed_slept(cell, until)
+    end
+    :ok
+  end
+
+  fn closed_spun(cell: Pointer(Int), left: Int) :: Bool do
+    cond do
+      atomic_load(cell + 3) != 0 -> true
+
+      left == 0 -> false
+
+      true ->
+        OsThreads.relax()
+        closed_spun(cell, left - 1)
+    end
+  end
+
+  fn closed_slept(cell: Pointer(Int), until: Int) :: :ok do
+    if (atomic_load(cell + 3) == 0 and SchedulerCore.now_ms() < until) do
+      OsSleep.millis(1)
+      closed_slept(cell, until)
+    end
+    :ok
+  end
+
+  fn closing_woken(fd: Int) :: :ok do
+    ProcessIo.fd_marked_closing(fd)
+    SchedulerCore.fd_closing(fd)
+    RingBatch.fd_closing(fd)
+    let _ = Sockets.shutdown_read(fd)
+
+    :ok
+  end
+
+  pub fn detached(shared d: Descriptor) :: Int, do: atomic_exchange(d.cell + 1, -1)
+
+  pub fn retained(cell: Pointer(Int)) :: :ok do
+    let at: Int = cell
+
+    if ((at &&& 1) != 0) do
+      let words: Pointer(Int) = address_pointer(at - 1)
+      let _ = added(words + 2, 2)
+    else
+      let _ = added(cell, 1)
+    end
+    :ok
+  end
+
+  pub fn released(cell: Pointer(Int)) :: :ok do
+    let at: Int = cell
+
+    if ((at &&& 1) != 0) do
+      let words: Pointer(Int) = address_pointer(at - 1)
+      let _ = cell_left(words)
+    else
+      if (added(cell, -1) == 0) do
+        let fd = atomic_exchange(cell + 1, -1)
+
+        if (fd >= 0) do
+          let _ = closed_now(fd)
+        end
+        if (fd < -1) do
+          RingBatch.dropped(RingBatch.at(-2 - fd))
+        end
+        value_dropped(cell)
+        let raw: Pointer(UInt8) = cell
+
+        Memory.release(raw, 48)
+      end
+    end
+    :ok
+  end
+
+  fn value_dropped(cell: Pointer(Int)) :: :ok do
+    if (cell[5] != 0) do
+      let held: Pointer(Drop) = address_pointer(cell[5])
+      let drop = held[0]
+
+      drop(cell[4])
+      Memory.discard(held, 0)
+      let raw: Pointer(UInt8) = held
+
+      Memory.release(raw, held.stride)
+    end
+    :ok
+  end
+
+  fn cell_left(cell: Pointer(Int)) :: Int do
+    if (added(cell + 2, -2) == 1) do
+      let fd = atomic_exchange(cell + 1, -1)
+      let done = if (fd >= 0), do: closed_now(fd), else: 0
+
+      atomic_exchange(cell + 3, 1)
+      done
+    else
+      0
+    end
+  end
+
+  fn closed_now(fd: Int) :: Int do
+    RingBatch.fd_closing(fd)
+    Sockets.close(fd)
+  end
+
+  fn marked(word: Pointer(Int)) :: Int do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, (seen + 2) ||| 1) != seen), do: marked(word), else: seen
+  end
+
+  fn added(word: Pointer(Int), delta: Int) :: Int do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, seen + delta) != seen), do: added(word, delta), else: seen + delta
+  end
+
+  pub fn pause_next_lend(fd: Int, ms: Int) :: :ok do
+    atomic_exchange(static_word_address(lend_target), fd)
+    atomic_exchange(static_word_address(lend_pause), ms)
+    :ok
+  end
+
+  fn lent(fd: Int) :: :ok do
+    if (atomic_load(static_word_address(lend_pause)) != 0 and atomic_load(static_word_address(lend_target)) == fd) do
+      let ms = atomic_exchange(static_word_address(lend_pause), 0)
+
+      if (ms > 0) do
+        OsSleep.millis(ms)
+      end
+    end
+    :ok
+  end
+
+  var lend_pause: Int = 0
+  var lend_target: Int = -1
+end

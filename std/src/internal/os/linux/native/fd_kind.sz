@@ -1,0 +1,25 @@
+from std.internal.runtime import { FdMode, Memory }
+
+mod FdKind do
+  pub fn described(fd: Int, into: Pointer(Int)) :: Bool do
+    let raw = Memory.allocate(264)
+
+    raw[256] = 0
+    let path: Int = raw + 256
+    let buffer: Int = raw
+    let ok = Syscalls.invoke_kernel(:statx, fd, path, 4096, 257, buffer) == 0
+
+    if (ok) do
+      FdMode.filled(
+        into,
+        FdMode.u16(raw, 28),
+        (FdMode.u32(raw, 136) <<< 32) ||| FdMode.u32(raw, 140),
+        FdMode.u64(raw, 32)
+      )
+    end
+    Memory.release(raw, 264)
+    ok
+  end
+
+  pub fn pipe_chunk() :: Int, do: 4096
+end

@@ -1,0 +1,80 @@
+# The syntax tree. It also runs at compile time, so it uses only lists and records. Each node computes its properties
+# from its children when it is made, so nothing recurses over a tree, whose depth comes from strangers.
+mod RegexTree do
+  pub type Look = :start | :stop | :line_start | :line_stop | :word | :not_word
+
+  pub type Part = :empty | {:set, ByteSet} | {:look, Look} | {:all, [RegexTree]} | {:any, [RegexTree]}
+    # Least, most (-1 for no limit), and whether it is greedy.
+    | {:repeat, RegexTree, Int, Int, Bool} | {:group, Int, RegexTree}
+
+  # `size`: steps it makes. `nullable`: can match nothing. `anchored`: only at the start of the text. `start`: prefix.
+  pub struct
+    part: Part,
+    size: Int,
+    nullable: Bool,
+    anchored: Bool,
+    start: Literal.Start
+
+  pub fn empty() :: RegexTree do
+    %RegexTree{part: :empty, size: 0, nullable: true, anchored: false, start: {[], true, true}}
+  end
+
+  pub fn empty?(tree: RegexTree) :: Bool, do: tree.size == 0
+
+  pub fn set(set: ByteSet) :: RegexTree do
+    %RegexTree{part: {:set, set}, size: set.count, nullable: false, anchored: false, start: Literal.of_set(set)}
+  end
+
+  pub fn look(look: Look) :: RegexTree do
+    %RegexTree{part: {:look, look}, size: 1, nullable: true, anchored: look == :start, start: {[], true, false}}
+  end
+
+  pub fn all(items: [RegexTree]) :: RegexTree do
+    case items do
+      [] ->
+        empty()
+
+      [only] ->
+        only
+
+      [first | _] ->
+        %RegexTree{
+          part: {:all, items},
+          size: StepCount.together(items),
+          nullable: List.all?(items, fn item -> item.nullable end),
+          anchored: first.anchored,
+          start: Literal.of_all(items)
+        }
+    end
+  end
+
+  pub fn any(items: [RegexTree]) :: RegexTree do
+    %RegexTree{
+      part: {:any, items},
+      size: StepCount.limited(StepCount.together(items) + List.length(items) - 1),
+      nullable: List.any?(items, fn item -> item.nullable end),
+      anchored: List.all?(items, fn item -> item.anchored end),
+      start: {[], false, false}
+    }
+  end
+
+  pub fn repeat(item: RegexTree, least: Int, most: Int, greedy: Bool) :: RegexTree do
+    if (empty?(item) or most == 0) do
+      empty()
+    else
+      %RegexTree{
+        part: {:repeat, item, least, most, greedy},
+        size: StepCount.repeated(item, least, most),
+        nullable: least == 0 or item.nullable,
+        anchored: least > 0 and item.anchored,
+        start: if (least > 0), do: Literal.cut(item.start), else: {[], false, false}
+      }
+    end
+  end
+
+  pub fn group(index: Int, item: RegexTree) :: RegexTree do
+    let {bytes, open, _} = item.start
+
+    %RegexTree{item | part: {:group, index, item}, size: StepCount.limited(item.size + 2), start: {bytes, open, false}}
+  end
+end

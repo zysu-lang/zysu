@@ -1,0 +1,395 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.check import { Body, Tree, Typed }
+from compiler.program import { StandardLibrary, Types }
+
+mod BatchEdit do
+  type Walked = {[Int], [Msg.Fault]}
+
+  pub fn faults(given_context: ViewContext, symbol: String, given: Typed.E, found: [Msg.Fault]) :: [Msg.Fault] do
+    let near = Places.of_call(given_context, symbol)
+    let at = if (near >= 0), do: near, else: Places.of_edit(given_context, symbol)
+    let k = %ViewContext{given_context | here: at}
+
+    case change(k, symbol, given) do
+      {_, _, {:lambda, [data | _], _, body}} -> in_result(k, body, walked(k, body, true, {[data], found}))
+      {_, _, {:lambda_lent, [data | _], _, body}} -> in_result(k, body, walked(k, body, true, {[data], found}))
+      _ -> [{at, :edit_inline, []} | found]
+    end
+  end
+
+  pub fn lambda?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:lambda, _, _, _} -> true
+      {:lambda_lent, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn names_of(k: ViewContext, pat: Typed.Pat, acc: [Int]) :: [Int] do
+    case pat do
+      {:bind, id, t} -> if (carries?(k, t)), do: [id | acc], else: acc
+
+      {:tuple, _, _, given} -> names_placed(k, given, acc)
+
+      {:record, _, _, given} -> names_placed(k, given, acc)
+
+      {:list, items, rest} ->
+        let inner = List.reduce(items, acc, fn item, names -> names_of(k, item, names) end)
+
+        case rest do
+          nil -> inner
+          found -> names_of(k, found, inner)
+        end
+
+      _ -> acc
+    end
+  end
+
+  fn change(k: ViewContext, symbol: String, given: Typed.E) :: Typed.E do
+    if (lambda?(given)) do
+      given
+    else
+      let lifted = inlined(k, symbol, given)
+      let id = View.named(given)
+
+      if (id >= 0 and not lambda?(lifted)), do: value_of(k.body.code, id, given), else: lifted
+    end
+  end
+
+  fn value_of(code: Typed.E, id: Int, fallback: Typed.E) :: Typed.E do
+    case bound_to(code, id) do
+      nil -> fallback
+      init -> init
+    end
+  end
+
+  fn bound_to(e: Typed.E, id: Int) :: Typed.E? do
+    let {_, _, x} = e
+    let none: Typed.E? = nil
+
+    case x do
+      {:let, name, init} when name == id -> init
+
+      _ ->
+        Tree.fold_children(x, none, fn child, found ->
+          case found do
+            nil -> bound_to(child, id)
+            init -> init
+          end
+        end)
+    end
+  end
+
+  fn inlined(k: ViewContext, symbol: String, given: Typed.E) :: Typed.E do
+    case Map.get(k.bodies, symbol) do
+      nil ->
+        given
+
+      b ->
+        case lifted_in(k, b.code) do
+          nil -> given
+          lifted -> as_lambda(given, lifted)
+        end
+    end
+  end
+
+  fn as_lambda(given: Typed.E, lifted: Body) :: Typed.E do
+    case List.last(lifted.params) do
+      nil -> given
+      data -> Typed.new(Typed.type_of(given), {:lambda, [data], [], lifted.code})
+    end
+  end
+
+  fn lifted_in(k: ViewContext, e: Typed.E) :: Body? do
+    let {_, _, x} = e
+    let here = case x do
+      {:call, name, _} -> if (outside?(k, name) and lifted_name?(name, 0)), do: Map.get(k.bodies, name), else: nil
+      _ -> nil
+    end
+
+    Tree.fold_children(x, here, fn child, found ->
+      case found do
+        nil -> lifted_in(k, child)
+        lifted -> lifted
+      end
+    end)
+  end
+
+  fn outside?(k: ViewContext, name: String) :: Bool do
+    case Map.get(k.context.functions, name) do
+      nil -> true
+      f -> not StandardLibrary.in_std?(f.module)
+    end
+  end
+
+  fn lifted_name?(name: String, i: Int) :: Bool do
+    if (i + 2 >= String.byte_size(name)) do
+      false
+    else
+      let digit = String.byte_at(name, i + 2)
+      let marked = String.byte_at(name, i) == 46 and String.byte_at(name, i + 1) == 108
+
+      (marked and digit >= 48 and digit <= 57) or lifted_name?(name, i + 1)
+    end
+  end
+
+  fn in_result(k: ViewContext, body: Typed.E, done: Walked) :: [Msg.Fault] do
+    let {derived, found} = done
+    let last = Views.last_of(body)
+
+    case last do
+      {_, _, {:tuple, _, _}} -> found
+
+      {_, t, _} ->
+        let kept = carried?(k, derived, last) and first_carries?(k, t)
+
+        if (kept), do: [stored(k, :view_in_edit_result) | found], else: found
+    end
+  end
+
+  fn first_carries?(k: ViewContext, t: Type.T) :: Bool do
+    case Types.resolve(k.context.program, t) do
+      {:tuple, [first | _]} -> carries?(k, first)
+      _ -> true
+    end
+  end
+
+  fn carries?(k: ViewContext, t: Type.T) :: Bool do
+    case Types.resolve(k.context.program, t) do
+      :binary -> true
+      :string -> true
+      {:tuple, items} -> List.any?(items, fn item -> carries?(k, item) end)
+      {:opt, inner} -> carries?(k, inner)
+      {:union, items} -> List.any?(items, fn item -> carries?(k, item) end)
+      _ -> false
+    end
+  end
+
+  fn stored(k: ViewContext, how: Msg.Key) :: Msg.Fault do
+    {k.here, :view_stored, [Msg.text(how, []), Places.line(k, k.here)]}
+  end
+
+  fn carried?(k: ViewContext, derived: [Int], e: Typed.E) :: Bool do
+    let {_, t, x} = e
+
+    case x do
+      {:var, id} -> List.member?(derived, id)
+      {:take_var, id} -> List.member?(derived, id)
+      {:cast, inner} -> carried?(k, derived, inner)
+      {:item, inner, _} -> carried?(k, derived, inner)
+      {:block, items} -> carried?(k, derived, Tree.last(items))
+      {:if, _, yes, no} -> any_carried?(k, derived, [yes | Tree.present(no)])
+      {:cond, tests} -> any_carried?(k, derived, Tree.answers(tests))
+      {:case, _, arms} -> any_carried?(k, derived, Tree.bodies(arms))
+      {:call, symbol, args} -> given_away?(k, symbol, args, derived)
+      {:call_io, symbol, args, _} -> given_away?(k, symbol, args, derived)
+      {:apply, _, args} -> carries?(k, t) and any_carried?(k, derived, args)
+      _ -> false
+    end
+  end
+
+  fn any_carried?(k: ViewContext, derived: [Int], items: [Typed.E]) :: Bool do
+    List.any?(items, fn item -> carried?(k, derived, item) end)
+  end
+
+  fn given_away?(k: ViewContext, symbol: String, args: [Typed.E], derived: [Int]) :: Bool do
+    case Map.get(k.context.modes, symbol) do
+      nil -> any_carried?(k, derived, args)
+      modes -> any_carried?(k, derived, sunk(args, modes))
+    end
+  end
+
+  fn sunk(args: [Typed.E], modes: [ParameterMode.T]) :: [Typed.E] do
+    case args do
+      [] ->
+        []
+
+      [arg | rest] ->
+        let mode = ParameterMode.at(modes, 0)
+        let more = sunk(rest, List.drop(modes, 1))
+
+        if (mode == :sunk or mode == :shared), do: [arg | more], else: more
+    end
+  end
+
+  fn local_body(k: ViewContext, symbol: String) :: Body? do
+    let local = Map.get(k.context.modes, symbol) == nil and lifted_name?(symbol, 0) and symbol != k.body.fun.symbol
+
+    if (local), do: Map.get(k.bodies, symbol), else: nil
+  end
+
+  fn walked(k: ViewContext, e: Typed.E, tail: Bool, acc: Walked) :: Walked do
+    let {_, t, x} = e
+
+    case x do
+      {:block, items} -> statements(k, items, tail, acc)
+
+      {:let, id, init} -> named(k, id, init, walked(k, init, false, acc))
+
+      {:assign, id, init} -> named(k, id, init, walked(k, init, false, acc))
+
+      {:match, pat, init} -> matched(k, pat, init, walked(k, init, false, acc))
+
+      {:if, test, yes, no} ->
+        List.reduce([yes | Tree.present(no)], walked(k, test, false, acc), fn body, inner ->
+          walked(k, body, tail, inner)
+        end)
+
+      {:cond, tests} -> List.reduce(tests, acc, fn test, inner ->
+        let {check, code} = test
+
+        walked(k, code, tail, walked(k, check, false, inner))
+      end)
+
+      {:case, subject, arms} ->
+        let start = walked(k, subject, false, acc)
+        let {derived, _} = start
+        let taken = carried?(k, derived, subject)
+
+        List.reduce(arms, start, fn arm, inner -> in_arm(k, arm, taken, tail, inner) end)
+
+      {:tuple, _, _} -> in_tuple(k, Tree.children(x), tail, each(k, Tree.children(x), acc))
+
+      {:record, _, _, _, _} -> built(k, x, :view_in_record, acc)
+
+      {:update, _, _, _} -> built(k, x, :view_in_record, acc)
+
+      {:list, _, _} -> built(k, x, :view_in_list, acc)
+
+      {:array, _} -> built(k, x, :view_in_list, acc)
+
+      {:list_concat, _, _} -> built(k, x, :view_in_list, acc)
+
+      {:global_set, _, _} -> built(k, x, :view_in_record, acc)
+
+      {:lambda, _, captured, body} -> in_capture(k, captured, walked(k, body, false, acc))
+
+      {:lambda_lent, _, captured, body} -> in_capture(k, captured, walked(k, body, false, acc))
+
+      {:call, symbol, args} -> called(k, symbol, args, t, each(k, args, acc))
+
+      {:call_io, symbol, args, _} -> called(k, symbol, args, t, each(k, args, acc))
+
+      {:apply, f, args} -> applied(k, f, args, each(k, [f | args], acc))
+
+      _ -> each(k, Tree.children(x), acc)
+    end
+  end
+
+  fn each(k: ViewContext, items: [Typed.E], acc: Walked) :: Walked do
+    List.reduce(items, acc, fn item, inner -> walked(k, item, false, inner) end)
+  end
+
+  fn statements(k: ViewContext, items: [Typed.E], tail: Bool, acc: Walked) :: Walked do
+    case items do
+      [] -> acc
+      [last] -> walked(k, last, tail, acc)
+      [item | rest] -> statements(k, rest, tail, walked(k, item, false, acc))
+    end
+  end
+
+  fn named(k: ViewContext, id: Int, init: Typed.E, acc: Walked) :: Walked do
+    let {derived, found} = acc
+    let taken = carried?(k, derived, init) and carries?(k, Typed.type_of(init))
+
+    if (taken), do: {[id | derived], found}, else: acc
+  end
+
+  fn matched(k: ViewContext, pat: Typed.Pat, init: Typed.E, acc: Walked) :: Walked do
+    let {derived, found} = acc
+
+    if (carried?(k, derived, init)), do: {names_of(k, pat, derived), found}, else: acc
+  end
+
+  fn in_arm(k: ViewContext, arm: Typed.Arm, taken: Bool, tail: Bool, acc: Walked) :: Walked do
+    let {pat, guard, code} = arm
+    let {derived, found} = acc
+    let start = if (taken), do: {names_of(k, pat, derived), found}, else: acc
+
+    walked(k, code, tail, each(k, Tree.present(guard), start))
+  end
+
+  fn names_placed(k: ViewContext, given: [Typed.PatPlaced], acc: [Int]) :: [Int] do
+    case given do
+      [] -> acc
+      [{_, pat} | rest] -> names_placed(k, rest, names_of(k, pat, acc))
+    end
+  end
+
+  fn in_tuple(k: ViewContext, values: [Typed.E], tail: Bool, acc: Walked) :: Walked do
+    let answer = tail and List.length(values) == 2
+    let how = if (answer), do: :view_in_edit_result, else: :view_in_tuple
+
+    kept(k, if (answer), do: List.take(values, 1), else: values, how, acc)
+  end
+
+  fn built(k: ViewContext, x: Typed.X, how: Msg.Key, acc: Walked) :: Walked do
+    kept(k, Tree.children(x), how, each(k, Tree.children(x), acc))
+  end
+
+  fn kept(k: ViewContext, values: [Typed.E], how: Msg.Key, acc: Walked) :: Walked do
+    let {derived, found} = acc
+
+    if (any_carried?(k, derived, values)), do: {derived, [stored(k, how) | found]}, else: acc
+  end
+
+  fn in_capture(k: ViewContext, captured: [Int], acc: Walked) :: Walked do
+    let {derived, found} = acc
+    let taken = List.any?(captured, fn id -> List.member?(derived, id) end)
+
+    if (taken), do: {derived, [stored(k, :view_in_capture) | found]}, else: acc
+  end
+
+  fn called(k: ViewContext, symbol: String, args: [Typed.E], t: Type.T, acc: Walked) :: Walked do
+    let {derived, found} = acc
+
+    case local_body(k, symbol) do
+      nil ->
+        let taken = not carries?(k, t) and given_away?(k, symbol, args, derived)
+
+        if (taken), do: {derived, [stored(k, :view_in_sink) | found]}, else: acc
+
+      b ->
+        inside(k, b.params, args, b.code, acc)
+    end
+  end
+
+  fn applied(k: ViewContext, f: Typed.E, args: [Typed.E], acc: Walked) :: Walked do
+    let {derived, found} = acc
+
+    if (any_carried?(k, derived, args)) do
+      case value_of(k.body.code, View.named(f), f) do
+        {_, _, {:lambda, ids, _, code}} when View.named(f) >= 0 -> inside(k, ids, args, code, acc)
+        _ -> {derived, [stored(k, :view_in_sink) | found]}
+      end
+    else
+      acc
+    end
+  end
+
+  fn inside(k: ViewContext, params: [Int], args: [Typed.E], code: Typed.E, acc: Walked) :: Walked do
+    let {derived, found} = acc
+
+    case taken_names(k, params, args, derived, []) do
+      [] ->
+        acc
+
+      names ->
+        let {_, more} = walked(k, code, false, {names, []})
+
+        {derived, more ++ found}
+    end
+  end
+
+  fn taken_names(k: ViewContext, params: [Int], args: [Typed.E], derived: [Int], acc: [Int]) :: [Int] do
+    case {params, args} do
+      {[id | ids], [arg | rest]} ->
+        taken_names(k, ids, rest, derived, if (carried?(k, derived, arg)), do: [id | acc], else: acc)
+
+      _ -> acc
+    end
+  end
+end

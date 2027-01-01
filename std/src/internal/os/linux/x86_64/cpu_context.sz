@@ -1,0 +1,71 @@
+mod CpuContext do
+  pub asm(@x86_64.att) fn switch(origin: Pointer(Int), to: Pointer(Int)) :: :ok do
+    movq %rsp, 0(%rdi)
+    movq %rbx, 8(%rdi)
+    movq %rbp, 16(%rdi)
+    movq %r12, 24(%rdi)
+    movq %r13, 32(%rdi)
+    movq %r14, 40(%rdi)
+    movq %r15, 48(%rdi)
+    stmxcsr 56(%rdi)
+    fnstcw 60(%rdi)
+    ldmxcsr 56(%rsi)
+    fldcw 60(%rsi)
+    movq 8(%rsi), %rbx
+    movq 16(%rsi), %rbp
+    movq 24(%rsi), %r12
+    movq 32(%rsi), %r13
+    movq 40(%rsi), %r14
+    movq 48(%rsi), %r15
+    movq 0(%rsi), %rsp
+    ret
+  end
+
+  pub asm(@x86_64.att) fn enter() :: :ok as "zy_context_enter" do
+    movq %r13, %rdi
+    jmp *%r12
+  end
+
+  pub asm(@x86_64.att) fn seed_task(context: Pointer(Int)) :: :ok do
+    leaq -16(%rdi), %rax
+    leaq zy_context_enter(%rip), %rcx
+    movq %rcx, 0(%rax)
+    movq $0, 8(%rax)
+    movq %rax, 0(%rdi)
+    leaq zy_enter_task(%rip), %rax
+    movq %rax, 24(%rdi)
+    movq %rdi, 32(%rdi)
+    stmxcsr 56(%rdi)
+    fnstcw 60(%rdi)
+    ret
+  end
+
+  pub asm(@x86_64.att) fn call_task_function(code: Pointer(Int), first: Pointer(Int), second: Pointer(Int)) :: :ok do
+    movq %rdi, %rax
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    jmp *%rax
+  end
+
+  pub asm(@x86_64.att) fn drive(scheduler: Pointer(Int), blocking: Int32, slot: Pointer(Int)) :: Int32 do
+    subq $136, %rsp
+    movq %rdx, %rcx
+    movq %rsp, %rdx
+    call zy_scheduler_run_impl
+    addq $136, %rsp
+    ret
+  end
+
+  pub asm(@x86_64.att) fn task_entry() :: Pointer(Int) do
+    leaq zy_zysu_invoke(%rip), %rax
+    ret
+  end
+
+  pub fn frame_words() :: Int, do: 8
+
+  pub fn task_frame(task: Pointer(Int)) :: Pointer(Int), do: task
+
+  pub fn task_bytes() :: Int, do: 192
+
+  pub fn main_task_bytes() :: Int, do: 8388608
+end

@@ -1,0 +1,32 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Program, StandardLibrary }
+
+# Builders for generated code. `at` is where errors in it are reported.
+mod WrittenCode do
+  pub fn text(at: Int, written: String) :: Ast.Expr do
+    if (written == ""), do: {:string, at, []}, else: {:string, at, [{:text, at, written}]}
+  end
+
+  pub fn block(at: Int, value: Ast.Expr) :: Ast.Expr, do: {:block, at, [value]}
+
+  pub fn clause(at: Int, pattern: Ast.Pat, value: Ast.Expr) :: Ast.Clause, do: {:clause, at, pattern, nil, [value]}
+
+  pub fn tagged(at: Int, tag: String, name: String) :: Ast.Pat do
+    {:p_tuple, at, [{:p_atom, at, tag}, {:p_name, at, name}]}
+  end
+
+  pub fn or_else(at: Int, value: Ast.Expr, name: String, found: Ast.Expr, other: Ast.Expr) :: Ast.Expr do
+    {:case, at, value, [clause(at, {:p_nothing, at}, other), clause(at, {:p_name, at, name}, found)]}
+  end
+
+  # Calls each function with `given` through List.map or flat_map. An inlined sequence would be slow for LLVM.
+  pub fn each_called(p: Program, at: Int, walk: String, functions: [Ast.Expr], given: [Ast.Expr]) :: Ast.Expr do
+    let make = {:lambda, at, [{:param, at, "make", :borrow, nil}], {:call, at, {:name, at, "make"}, given}}
+
+    if (functions == []) do
+      {:list, at, [], nil}
+    else
+      {:remote, at, StandardLibrary.std_full(p, "List"), walk, [{:list, at, functions, nil}, make]}
+    end
+  end
+end

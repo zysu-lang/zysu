@@ -1,0 +1,25 @@
+from std.internal.runtime import { Blocking, Memory }
+
+mod OsSleep do
+  extern "C" do
+    fn nanosleep(wanted: Pointer(Int), left: Pointer(Int)) :: Int32
+  end
+
+  pub fn millis(ms: Int) :: :ok do
+    let _ = Blocking.perform(fn -> slept(ms) end)
+
+    :ok
+  end
+
+  fn slept(ms: Int) :: Int do
+    let block = Memory.allocate(16)
+    let time: Pointer(Int) = block
+
+    time[0] = ms / 1000
+    time[1] = (ms - (ms / 1000) * 1000) * 1000000
+    let done: Int = nanosleep(time, nil)
+
+    Memory.release(block, 16)
+    done
+  end
+end

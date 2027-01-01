@@ -1,0 +1,38 @@
+from compiler.llvm import { Code, Flow, IndexLoop, Value }
+mod IndexLoop do
+  pub struct
+    slot: String,
+    top: String,
+    inside: String,
+    done: String,
+    index: String = ""
+
+  pub fn counter(inout code: Code) :: String do
+    let slot = Code.slot(&code, "i64")
+
+    Code.store(&code, Value.int("0"), slot)
+    slot
+  end
+
+  pub fn open(inout code: Code, slot: String, count: String) :: IndexLoop do
+    let top = Code.label(&code)
+    let inside = Code.label(&code)
+
+    run(&code, %IndexLoop{slot: slot, top: top, inside: inside, done: Code.label(&code)}, count)
+  end
+
+  pub fn run(inout code: Code, loop: IndexLoop, count: String) :: IndexLoop do
+    Flow.meet(&code, loop.top)
+    let index = Code.load(&code, "i64", loop.slot)
+
+    Code.branch(&code, Code.set(&code, "icmp slt i64 #{index}, #{count}"), loop.inside, loop.done)
+    Code.start(&code, loop.inside)
+    %IndexLoop{loop | index: index}
+  end
+
+  pub fn close(inout code: Code, loop: IndexLoop) :: :ok do
+    Code.store(&code, Code.value(&code, "i64", "add i64 #{loop.index}, 1"), loop.slot)
+    Code.jump(&code, loop.top)
+    Code.start(&code, loop.done)
+  end
+end

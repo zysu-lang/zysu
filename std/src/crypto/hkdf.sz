@@ -1,0 +1,37 @@
+from std.internal.runtime import { Runtime }
+
+# HKDF with SHA-256 (RFC 5869): derives keys from a strong secret. For passwords use `Scrypt.key`. `info` names the use
+# of the key, so that each use has its own.
+#
+#   let mail = Hkdf.key(secret, 32, info: Binary.from_string("mail"))
+#   let disk = Hkdf.key(secret, 32, info: Binary.from_string("disk"))
+mod Hkdf do
+  # `extract` and then `expand`. `salt` need not be secret.
+  pub fn key(secret: Binary, size: Int, salt: Binary? = nil, info: Binary? = nil) :: Binary do
+    expand(extract(secret, salt: salt), size, info: info)
+  end
+
+  pub fn extract(secret: Binary, salt: Binary? = nil) :: Binary, do: Hmac.sha256(octets_or_none(salt), secret)
+
+  # `key` must already be a uniform key, as `extract` returns. Raises unless `size` is from 0 to 8160.
+  pub fn expand(key: Binary, size: Int, info: Binary? = nil) :: Binary do
+    if (size < 0 or size > 8160) do
+      Runtime.bad_argument()
+    else
+      let ready = Hmac.ready(key)
+      let ending = octets_or_none(info)
+      let {_, made} = List.reduce(List.range(1, (size + 31) / 32 + 1), {Binary.new(0), Binary.new(0)}, fn number, acc ->
+        let {last, made} = acc
+        let next = Hmac.signed(ready, Binary.concat(Binary.concat(last, ending), octet(number)))
+
+        {next, Binary.concat(made, next)}
+      end)
+
+      Binary.slice(made, 0, size)
+    end
+  end
+
+  fn octet(number: Int) :: Binary, do: Binary.set(Binary.new(1), 0, UInt8.wrap(number))
+
+  fn octets_or_none(octets: Binary?) :: Binary, do: if (octets == nil), do: Binary.new(0), else: octets
+end

@@ -1,0 +1,96 @@
+from compiler.types import { Type }
+from compiler.ownership import { Ids }
+from compiler.llvm import { Code, Flow, SpareBlock, Value, Variable }
+
+mod LandingPad do
+  pub fn closed(context: Context, inout code: Code) :: String do
+    if (code.frame.pad.used) do
+      let pad = code.frame.pad
+      let caught = open(&code)
+
+      for (id in Ids.to_list(Ids.common(pad.ids, pad.seen))) do
+        name_dropped(context, &code, id)
+      end
+      for (held in pad.held) do
+        if (Ids.has?(pad.seen, held.marker)) do
+          dropped(context, &code, held.slot, held.holds)
+        end
+      end
+      resume(&code, caught)
+      personality()
+    else
+      ""
+    end
+  end
+
+  pub fn personality() :: String, do: " personality ptr @zy_personality"
+
+  pub fn open(inout code: Code) :: String do
+    Code.start(&code, code.frame.pad.label)
+    code.frame.pad.label = ""
+    let landed = Code.set(&code, "landingpad { ptr, i32 } cleanup")
+
+    Code.set(&code, "extractvalue { ptr, i32 } #{landed}, 0")
+  end
+
+  pub fn resume(inout code: Code, caught: String) :: :ok do
+    let resumed = "call void @zy_unwind_resume(ptr #{caught})"
+
+    if (code.frame.fused) do
+      SpareBlock.marked_return(&code, resumed, "unreachable")
+    else
+      SpareBlock.all_released(&code)
+      Code.line(&code, resumed)
+      Code.finish(&code, "unreachable")
+    end
+  end
+
+  fn name_dropped(context: Context, inout code: Code, id: Int) :: :ok do
+    case Code.lookup(code, id) do
+      nil -> :ok
+
+      variable ->
+        if (Variable.own?(variable)), do: dropped(context, &code, variable, Code.bound_type(code, id, :unit)), else: :ok
+    end
+  end
+
+  pub fn given_dropped(context: Context, inout code: Code, id: Int, t: Type.T) :: :ok do
+    case Code.lookup(code, id) do
+      nil -> :ok
+      slot -> present_dropped(context, &code, Code.loaded(&code, slot.kind, slot.place), t)
+    end
+  end
+
+  fn present_dropped(context: Context, inout code: Code, value: Value, t: Type.T) :: :ok do
+    if (value.kind == "ptr") do
+      let absent = Flow.present(&code, value.ref)
+
+      Drop.drop_in_pad(context, &code, value, t)
+      Flow.meet(&code, absent)
+    else
+      Drop.drop_in_pad(context, &code, value, t)
+    end
+  end
+
+  fn dropped(context: Context, inout code: Code, slot: Variable, t: Type.T) :: :ok do
+    let value = Code.loaded(&code, slot.kind, slot.place)
+    let present = Code.temp(&code)
+
+    case slot.kind do
+      "ptr" ->
+        Code.set(&code, present, "icmp ne ptr #{value.ref}, null")
+
+      kind when Variable.null_when_empty?(kind) ->
+        let pointer = Code.extract(&code, value, if (kind == "%zy.fn"), do: 1, else: 0)
+
+        Code.set(&code, present, "icmp ne ptr #{pointer}, null")
+
+      _ ->
+        Code.set(&code, present, "load i1, ptr #{Variable.flag(slot)}")
+    end
+    let done = Flow.only_if(&code, present)
+
+    Drop.drop_in_pad(context, &code, value, t)
+    Flow.meet(&code, done)
+  end
+end

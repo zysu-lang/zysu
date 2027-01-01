@@ -1,0 +1,183 @@
+from std.io import { ByteSource, ReadError }
+from std.internal.crypto import { CipherCrypto, StreamCrypto }
+from std.internal.runtime import { Descriptor, Descriptors, Runtime }
+
+# Opens what `StreamSealer` made, one segment at a time.
+#
+#   var opener = StreamOpener.new([key], File.source(file), context: Binary.from_string("backup of monday"))
+#
+#   case StreamOpener.next(&opener) do
+#     {:part, data} -> ...
+#     {:last, data} -> ...
+#     {:error, :refused} -> ...
+#     {:error, {:read, why}} -> ...
+#   end
+#
+# Every part is authentic, but only `:last` proves that the stream is complete. Write to a temporary file, rename it at
+# `:last` and delete it at `:refused`.
+#
+# The first segment is tried with each of `keys`. `context` and `segment` must be those of the sealer. It keeps two
+# segments in memory.
+mod StreamOpener do
+  pub type State = :open | :ended | :refused
+
+  pub type Failure = :refused | {:read, ReadError}
+
+  pub type Answer = {:part, Binary} | {:last, Binary} | {:error, Failure}
+
+  pub struct StreamOpener(s) do
+    source: s
+    keys: [StreamKey]
+    context: Binary
+    segment: Int
+    buffer: Binary
+    filled: Int
+    header: Binary
+    number: Int
+    opened: Descriptor?
+    state: State
+  end
+
+  pub fn new(
+    keys: [StreamKey],
+    sink source: s,
+    context: Binary? = nil,
+    segment: Int = 1048576
+  ) :: StreamOpener(s) when s: ByteSource do
+    if (not StreamCrypto.good_segment?(segment)) do
+      Runtime.bad_argument()
+    end
+
+    %StreamOpener{
+      source: source,
+      keys: keys,
+      context: if (context == nil), do: Binary.new(0), else: context,
+      segment: segment,
+      buffer: Binary.new(segment + 1),
+      filled: 0,
+      header: Binary.new(0),
+      number: 0,
+      opened: nil,
+      state: :open
+    }
+  end
+
+  # After `:last` it returns `:last` again, empty. After a read error the next call continues where it stopped.
+  pub fn next(inout opener: StreamOpener(s)) :: Answer when s: ByteSource do
+    case opener.state do
+      :refused -> {:error, :refused}
+
+      :ended -> {:last, Binary.new(0)}
+
+      :open ->
+        case filled(&opener) do
+          {:error, why} -> {:error, {:read, why}}
+          {:ok, last} -> checked(&opener, last)
+        end
+    end
+  end
+
+  # Reads one byte past the segment, to know whether it is the last.
+  fn filled(inout opener: StreamOpener(s)) :: Result(Bool, ReadError) when s: ByteSource do
+    let left = opener.segment + 1 - opener.filled
+
+    if (left == 0) do
+      {:ok, false}
+    else
+      var source = opener.source
+      var buffer = opener.buffer
+      let got = ByteSource.read_into(&source, &buffer, opener.filled, left)
+
+      opener.source = source
+      opener.buffer = buffer
+      case got do
+        {:error, why} -> {:error, why}
+
+        {:ok, 0} -> {:ok, true}
+
+        {:ok, count} ->
+          opener.filled = opener.filled + count
+          filled(&opener)
+      end
+    end
+  end
+
+  fn checked(inout opener: StreamOpener(s), last: Bool) :: Answer do
+    let sealed = Binary.slice(opener.buffer, 0, if (last), do: opener.filled, else: opener.segment)
+    let data = cond do
+      opener.number >= StreamCrypto.most_segments() -> nil
+      opener.number > 0 -> later_opened(opener.opened, opener.header, {opener.number, last}, sealed)
+      header?(sealed) -> first_opened(&opener, opener.keys, sealed, last)
+      true -> nil
+    end
+
+    case data do
+      nil -> refused(&opener)
+      found -> given(&opener, found, last)
+    end
+  end
+
+  # The first byte is the header size. Even an empty stream has a tag.
+  fn header?(sealed: Binary) :: Bool do
+    let size = StreamCrypto.header_size()
+
+    Binary.size(sealed) >= size + CipherCrypto.tag_size() and UInt8.to_int(Binary.at(sealed, 0)) == size
+  end
+
+  fn refused(inout opener: StreamOpener(s)) :: Answer do
+    opener.state = :refused
+    {:error, :refused}
+  end
+
+  fn given(inout opener: StreamOpener(s), sink data: Binary, last: Bool) :: Answer do
+    if (last) do
+      opener.state = :ended
+      {:last, data}
+    else
+      let ahead = Binary.at(opener.buffer, opener.segment)
+
+      opener.buffer = Binary.put(opener.buffer, 0, byte: ahead)
+      opener.filled = 1
+      opener.number = opener.number + 1
+      {:part, data}
+    end
+  end
+
+  fn first_opened(inout opener: StreamOpener(s), keys: [StreamKey], sealed: Binary, last: Bool) :: Binary? do
+    case keys do
+      [] -> nil
+
+      [key | rest] ->
+        let header = Binary.slice(sealed, 0, StreamCrypto.header_size())
+        let context = context_held(key, header, opener.context)
+        let data = StreamCrypto.segment_opened(
+          Descriptors.value(context),
+          header,
+          {0, last},
+          sealed,
+          StreamCrypto.header_size()
+        )
+
+        if (data == nil) do
+          first_opened(&opener, rest, sealed, last)
+        else
+          opener.opened = context
+          opener.header = header
+          data
+        end
+    end
+  end
+
+  fn context_held(key: StreamKey, header: Binary, context: Binary) :: Descriptor do
+    let made = StreamCrypto.stream_context(Descriptors.value(key.held), header.bytes, context)
+
+    Descriptors.holding(made, fn one -> CipherCrypto.context_released(one) end)
+  end
+
+  fn later_opened(opened: Descriptor?, header: Binary, position: {Int, Bool}, sealed: Binary) :: Binary? do
+    case opened do
+      nil -> nil
+      context -> StreamCrypto.segment_opened(Descriptors.value(context), header, position, sealed, 0)
+    end
+  end
+end

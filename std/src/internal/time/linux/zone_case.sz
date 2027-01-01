@@ -1,0 +1,4 @@
+# File names are case-sensitive here, so there is nothing to check.
+mod ZoneCase do
+  pub fn same?(_folder: String, _name: String) :: Bool, do: true
+end

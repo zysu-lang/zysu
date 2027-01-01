@@ -1,0 +1,113 @@
+from compiler.check import { Typed }
+from compiler.layout import { LayoutChange }
+from compiler.llvm import { Code, Pad, Variable }
+
+mod Handover do
+  pub fn cleared(context: Context, inout code: Code, items: [Typed.E]) :: :ok do
+    for (item in items) do
+      case name(context, item) do
+        nil -> :ok
+        id -> gone(&code, id)
+      end
+    end
+    :ok
+  end
+
+  pub fn gone(inout code: Code, id: Int) :: :ok do
+    case Code.lookup(code, id) do
+      nil ->
+        :ok
+
+      variable ->
+        cond do
+          # Cleared because the caller releases it if this function fails first.
+          Variable.lent?(variable) -> Code.store(&code, Code.zero(variable.kind), variable.place)
+
+          Pad.covers?(code.frame.pad, id) and Variable.own?(variable) ->
+            Code.empty(&code, variable)
+            code.frame.pad = Pad.dead(code.frame.pad, id)
+            :ok
+
+          true -> :ok
+        end
+    end
+  end
+
+  pub fn part_taken(items: [Typed.E]) :: Int? do
+    case items do
+      [{_, _, {:release_rest, _, _, _}}, {_, _, {:take_var, id}}] -> id
+      _ -> nil
+    end
+  end
+
+  pub fn unnamed?(context: Context, e: Typed.E) :: Bool do
+    let {_, t, x} = e
+
+    case x do
+      {:call, symbol, _} -> not lends?(context, symbol)
+
+      {:cast, inner} ->
+        LayoutChange.fresh?(context.program, Typed.type_of(inner), t) or unnamed?(context, inner)
+
+      {:block, items} -> part_taken(items) != nil or last_unnamed?(context, items)
+
+      _ -> builds?(x)
+    end
+  end
+
+  fn name(context: Context, e: Typed.E) :: Int? do
+    let {_, t, x} = e
+
+    case x do
+      {:take_var, id} -> id
+
+      {:cast, inner} ->
+        if (LayoutChange.fresh?(context.program, Typed.type_of(inner), t)), do: nil, else: name(context, inner)
+
+      {:block, items} -> if (part_taken(items) == nil), do: last_name(context, items), else: nil
+
+      _ -> nil
+    end
+  end
+
+  fn last_name(context: Context, items: [Typed.E]) :: Int? do
+    case List.last(items) do
+      nil -> nil
+      last -> name(context, last)
+    end
+  end
+
+  pub fn lends?(context: Context, symbol: String) :: Bool, do: Map.has?(context.lends, symbol)
+
+  fn last_unnamed?(context: Context, items: [Typed.E]) :: Bool do
+    case items do
+      [{_, _, {:let, holder, _}}, {_, _, {:var, found}}] when holder == found -> false
+      [{_, _, {:var, _}}] -> true
+      [last] -> unnamed?(context, last)
+      [_ | rest] -> last_unnamed?(context, rest)
+      [] -> false
+    end
+  end
+
+  pub fn builds?(x: Typed.X) :: Bool do
+    case x do
+      {:call_io, _, _, _} -> true
+      {:apply, _, _} -> true
+      {:concat, _, _} -> true
+      {:list, [_ | _], _} -> true
+      {:map_data, _} -> true
+      {:list_concat, _, _} -> true
+      {:array, _} -> true
+      {:copy, _} -> true
+      {:take_field, _, _, _} -> true
+      {:lambda, _, _, _} -> true
+      {:tuple, _, _} -> true
+      {:record, _, _, _, _} -> true
+      {:update, _, _, _} -> true
+      {:if, _, _, _} -> true
+      {:cond, _} -> true
+      {:case, _, _} -> true
+      _ -> false
+    end
+  end
+end

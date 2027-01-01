@@ -1,0 +1,35 @@
+from std.net import { Ip }
+from std.net.http2 import { Http2Port }
+from std.net.http3 import { Http3Port }
+
+mod HttpExchange do
+  pub struct
+    body: HttpBody,
+    method: String,
+    target: String,
+    path: String,
+    raw_path: String,
+    query: String,
+    host: String,
+    version: Int,
+    fields: [{String, String}],
+    expect: Bool,
+    continued: Bool,
+    keep: Bool,
+    head_only: Bool,
+    response: Int,
+    response_left: Int,
+    status: Int,
+    upgraded: Bool,
+    failed: Bool,
+    date_at: Int,
+    date_text: String,
+    h2: Http2Port?,
+    h3: Http3Port?,
+    # The `:protocol` of an extended CONNECT, as "websocket" (RFC 8441, RFC 9220).
+    extended: String = "",
+    # The peer, once asked for. A list to keep this record small. Never set in HTTP/3, where the client may move.
+    known_peer: [{Ip.Address, Int}] = [],
+    # Runs after the handler, with its stack free, and ends the answer. One at most. For what lasts hours.
+    later: [() -> :ok] = []
+end

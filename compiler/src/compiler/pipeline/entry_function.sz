@@ -1,0 +1,38 @@
+from compiler.program import { Fun, Program }
+
+mod EntryFunction do
+  pub type Found = {:ok, Fun} | {:error, [Compile.Problem]}
+
+  pub fn of(p: Program, request: Request, file: String) :: Found do
+    case mains(p, modules(p, request), request.function) do
+      [f] -> {:ok, f}
+      [] -> {:error, [missing(request, file)]}
+      _ -> {:error, [Diagnostics.problem(file, :main_duplicate, [])]}
+    end
+  end
+
+  fn modules(p: Program, request: Request) :: [String] do
+    if (request.entry == "") do
+      List.filter(p.names, fn name -> not List.member?(request.outside, Package.head(name)) end)
+    else
+      [request.entry]
+    end
+  end
+
+  fn mains(p: Program, names: [String], function: String) :: [Fun] do
+    List.flat_map(names, fn name ->
+      case Program.get(p, name) do
+        nil -> []
+        m -> List.filter(m.funs, fn f -> f.name == function and f.decl != nil and List.length(f.params) == 1 end)
+      end
+    end)
+  end
+
+  fn missing(request: Request, file: String) :: Compile.Problem do
+    cond do
+      request.function == "main" -> Diagnostics.problem(file, :main_missing, [])
+      request.entry == "" -> Diagnostics.problem(file, :entry_missing, [request.function])
+      true -> Diagnostics.problem(file, :entry_missing, ["#{request.entry}.#{request.function}"])
+    end
+  end
+end

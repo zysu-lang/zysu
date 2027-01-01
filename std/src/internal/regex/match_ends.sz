@@ -1,0 +1,209 @@
+# Lazy DFA that finds where the first match ends. A state is the ordered list of simulation steps before following those
+# that take no byte, because that depends on the next byte. So a match is seen one byte late.
+mod MatchEnds do
+  # `marks`: per step, the turn when it was last reached without a byte, and then when last added to a state.
+  pub struct
+    code: StepCode,
+    aim: Span.Aim,
+    fixed: Bool,
+    table: StateTable,
+    marks: Array(Int),
+    turn: Int = 0
+
+  type Spot = {Int, Int, Int}
+
+  struct Made do
+    steps: [Int] = []
+    found: Bool = false
+  end
+
+  pub fn new(span: Span, kinds: ByteKinds, limit: Int) :: MatchEnds do
+    %MatchEnds{
+      code: span.code,
+      aim: span.aim,
+      fixed: span.fixed,
+      table: StateTable.new(kinds, limit),
+      marks: Array.fill(span.code.count * 2, 0)
+    }
+  end
+
+  # The step that starts a match at any position. It goes last, so earlier matches win.
+  fn anywhere(ends: MatchEnds) :: Int, do: ends.code.count
+
+  # The end of the first match, -1 for none, or -2 when the table is tired. The span must go to the end of the text.
+  pub fn stop(span: Span, inout ends: MatchEnds, inout pace: Pace) :: Int do
+    let quick = span.aim == :any
+
+    # Without a fixed start, the step that starts anywhere checks each position itself.
+    let starts = not ends.fixed or Span.starts?(span, span.start)
+    var spot: Spot = {if (starts), do: started(span, &ends), else: 0, span.start, -1}
+    var going = starts
+
+    while (going) do
+      let {_, from_at, _} = spot
+      let {row, at, found} = run(ends.table, span, Int.min(span.stop, from_at + Pace.stretch()), quick, spot)
+
+      Pace.spent(&pace, at - from_at + 1)
+      ends.table.read = ends.table.read + at - from_at + 1
+      cond do
+        row == 0 or (quick and found >= 0) ->
+          spot = {0, at, found}
+          going = false
+          :ok
+
+        at == from_at + Pace.stretch() ->
+          spot = {row, at, found}
+          :ok
+
+        true ->
+          let entry = entry(&ends, row, if (at < span.stop), do: Span.byte(span, at), else: -1, &pace)
+          let last = if (entry >= StateTable.found()), do: at, else: found
+
+          spot = {entry &&& (StateTable.found() - 1), at + 1, last}
+          going = at < span.stop and not ends.table.tired
+          :ok
+      end
+    end
+    let {_, far, found} = spot
+
+    pace.far = Int.min(far, span.stop)
+    if (ends.table.tired), do: -2, else: found
+  end
+
+  fn run(table: StateTable, span: Span, stop: Int, quick: Bool, spot: Spot) :: Spot do
+    let entries = table.entries.data
+    let classes = table.kinds.classes.bytes
+    let bytes = span.text.bytes
+    let {first_row, first_at, first_found} = spot
+    var row = first_row
+    var at = first_at
+    var found = first_found
+    var going = true
+
+    while (going and at < stop) do
+      let byte: Int = bytes[at]
+      let class: Int = classes[byte]
+      let entry: Int = entries[row +% class]
+
+      cond do
+        entry > 0 and entry < 1073741824 ->
+          row = entry
+          at = at +% 1
+          :ok
+
+        entry >= 1073741824 ->
+          found = at
+          row = entry -% 1073741824
+          at = at +% 1
+          going = row > 0 and not quick
+          :ok
+
+        true ->
+          going = false
+          row = if (entry == 0), do: 0, else: row
+          :ok
+      end
+    end
+    {row, at, found}
+  end
+
+  fn started(span: Span, inout ends: MatchEnds) :: Int do
+    var table = ends.table
+    let before = if (span.start > 0), do: Span.byte(span, span.start - 1), else: -1
+    let first = if (ends.fixed), do: 0, else: anywhere(ends)
+    let row = StateTable.opening(&table, ByteKinds.side(table.kinds, before), first)
+
+    ends.table = table
+    row
+  end
+
+  fn entry(inout ends: MatchEnds, row: Int, byte: Int, inout pace: Pace) :: Int do
+    let place = row + ByteKinds.class(ends.table.kinds, byte)
+    let known: Int = Array.at(ends.table.entries, place)
+
+    if (known >= 0) do
+      known
+    else
+      let made = made(&ends, StateTable.state(ends.table, row), byte, &pace)
+      var table = ends.table
+      let turns = table.turns
+      let state = StateTable.written(ByteKinds.side(table.kinds, byte), List.reverse(made.steps))
+      let next = if (made.steps == []), do: 0, else: StateTable.row(&table, state)
+      let entry = next + if (made.found), do: StateTable.found(), else: 0
+
+      if (table.turns == turns) do
+        StateTable.put(&table, place, entry)
+      end
+      ends.table = table
+      entry
+    end
+  end
+
+  fn made(inout ends: MatchEnds, state: String, byte: Int, inout pace: Pace) :: Made do
+    let before = ByteKinds.seen_as(StateTable.side(state))
+    var marks = ends.marks
+    var made = %Made{}
+
+    ends.marks = Array.new()
+    ends.turn = ends.turn + 1
+    for (step in StateTable.steps(state)) do
+      Pace.spent(&pace, 1)
+      if (not made.found) do
+        if (step < ends.code.count) do
+          followed(ends, {step, before, byte}, &marks, &made, &pace)
+        else
+          if (TextEdge.starts?(byte)) do
+            followed(ends, {0, before, byte}, &marks, &made, &pace)
+          end
+          if (not made.found and byte >= 0) do
+            made.steps = [step | made.steps]
+          end
+        end
+      end
+    end
+    ends.marks = marks
+    made
+  end
+
+  # Follows steps that take no byte, preferred ones first. A match drops all that come after it.
+  fn followed(
+    ends: MatchEnds,
+    from_step: {Int, Int, Int},
+    inout marks: Array(Int),
+    inout made: Made,
+    inout pace: Pace
+  ) :: :ok do
+    let words = StepCode.numbers(ends.code)
+    let {start, before, byte} = from_step
+    var left = [start]
+
+    while (left != [] and not made.found) do
+      Pace.spent(&pace, 1)
+      left = case left do
+        [] ->
+          []
+
+        [step | rest] when Array.at(marks, step) == ends.turn ->
+          rest
+
+        [step | rest] ->
+          let kind: Int = words[step * 3]
+
+          Array.set(&marks, step, ends.turn)
+          if (StepCode.takes?(kind)) do
+            let to = if (byte < 0), do: -1, else: StepCode.after_byte(words, step, byte)
+
+            if (to >= 0 and Array.at(marks, ends.code.count + to) != ends.turn) do
+              Array.set(&marks, ends.code.count + to, ends.turn)
+              made.steps = [to | made.steps]
+            end
+          end
+          if (kind == StepCode.match() and (ends.aim != :whole or byte < 0)) do
+            made.found = true
+          end
+          StepCode.passed(words, step, before, byte, rest)
+      end
+    end
+    :ok
+  end
+end

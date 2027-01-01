@@ -1,0 +1,50 @@
+mod Pending do
+  pub struct
+    levels: Array([Int]),
+    waiting: Array(Bool),
+    lowest: Int = 0
+
+  pub fn none(heights: Array(Int)) :: Pending do
+    let count = Array.length(heights)
+
+    %Pending{levels: Array.fill(count + 1, []), waiting: Array.fill(count, false)}
+  end
+
+  pub fn all(heights: Array(Int)) :: Pending do
+    var pending = none(heights)
+
+    for (place in 0..(Array.length(heights) - 1)) do
+      add(&pending, heights, place)
+    end
+    pending
+  end
+
+  pub fn add(inout pending: Pending, heights: Array(Int), place: Int) :: :ok do
+    if (not Array.at(pending.waiting, place)) do
+      let height = Array.at(heights, place)
+      let level = Array.at(pending.levels, height)
+
+      pending.waiting = Array.set(pending.waiting, place, true)
+      pending.levels = Array.set(pending.levels, height, [place | level])
+      pending.lowest = Int.min(pending.lowest, height)
+    end
+    :ok
+  end
+
+  pub fn next(inout pending: Pending) :: [Int] do
+    while (pending.lowest < Array.length(pending.levels) and Array.at(pending.levels, pending.lowest) == []) do
+      pending.lowest = pending.lowest + 1
+    end
+    if (pending.lowest == Array.length(pending.levels)) do
+      []
+    else
+      let places = Array.at(pending.levels, pending.lowest)
+
+      pending.levels = Array.set(pending.levels, pending.lowest, [])
+      for (place in places) do
+        pending.waiting = Array.set(pending.waiting, place, false)
+      end
+      places
+    end
+  end
+end

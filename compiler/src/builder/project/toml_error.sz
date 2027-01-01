@@ -1,0 +1,55 @@
+from compiler.messages import { Msg }
+from std.codec import { DecodeError, TomlFault }
+
+mod TomlError do
+  pub fn place(file: String, line: Int?) :: String do
+    case line do
+      nil -> file
+      number -> "#{file}:#{number}"
+    end
+  end
+
+  pub fn text(why: DecodeError) :: String do
+    case why.reason do
+      {:toml, fault} -> text(fault)
+      _ -> DecodeError.message(why)
+    end
+  end
+
+  fn text(fault: TomlFault) :: String do
+    case fault do
+      :key_expected -> Msg.text(:toml_key, [])
+      :value_expected -> Msg.text(:toml_value, [])
+      :digit_expected -> Msg.text(:toml_digit, [])
+      {:equals_expected, key} -> Msg.text(:toml_equals, [key])
+      :list_open -> Msg.text(:toml_list_open, [])
+      :nesting_limit -> Msg.text(:toml_nesting, [])
+      :string_open -> Msg.text(:toml_text_open, [])
+      :table_name_open -> Msg.text(:toml_table_open, [])
+      :text_after_value -> Msg.text(:toml_after_value, [])
+      :character_in_value -> Msg.text(:toml_value_character, [])
+      :character_in_number -> Msg.text(:toml_number_character, [])
+      :leading_zeros -> Msg.text(:toml_zeros, [])
+      :integer_range -> Msg.text(:toml_range, [])
+      :escape_unknown -> Msg.text(:toml_escape, [])
+      :escape_digits -> Msg.text(:toml_escape_digits, [])
+      :escape_scalar -> Msg.text(:toml_escape_scalar, [])
+      {:key_twice, key} -> Msg.text(:toml_key_twice, [key])
+      {:table_twice, name} -> Msg.text(:toml_table_twice, [name])
+      {:not_a_table, name} -> Msg.text(:toml_not_a_table, [name])
+      {:unsupported, feature} -> Msg.text(unsupported(feature), [])
+    end
+  end
+
+  fn unsupported(feature: TomlFault.Feature) :: Msg.Key do
+    case feature do
+      :arrays_of_tables -> :toml_arrays_of_tables
+      :dates -> :toml_dates
+      :dotted_keys -> :toml_dotted_keys
+      :floats -> :toml_floats
+      :inline_tables -> :toml_inline_tables
+      :multi_line_strings -> :toml_multi_line
+      :other_bases -> :toml_other_bases
+    end
+  end
+end

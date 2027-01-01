@@ -1,0 +1,45 @@
+from std.io import { File }
+from builder.system import { Blake3 }
+from builder.project import { Dependency }
+
+# Addresses with the same origin are one repository. The way each one was written is kept for git and for zysu.lock.
+mod Addresses do
+  pub fn noted(store: LibraryStore, wanted: [Dependency]) :: :ok do
+    List.each(all(wanted), fn address -> noted(store, address) end)
+  end
+
+  fn noted(store: LibraryStore, address: String) :: :ok do
+    let note = note(store, Git.origin(address))
+    let _ = if (File.exists?(note)), do: {:ok, :ok}, else: File.write(note, address)
+
+    :ok
+  end
+
+  pub fn full(store: LibraryStore, origin: String) :: String do
+    case File.read(note(store, origin)) do
+      {:ok, address} -> address
+      {:error, _} -> origin
+    end
+  end
+
+  fn note(store: LibraryStore, origin: String) :: String, do: "#{store.scratch}/address-#{Blake3.hex(origin)}"
+
+  pub fn by_origin(project: [Dependency], libraries: [Dependency]) :: %{String => String} do
+    Map.from_pairs(first_last(libraries) ++ first_last(project))
+  end
+
+  fn first_last(wanted: [Dependency]) :: [{String, String}] do
+    all(wanted)
+    |> List.sort(fn a, b -> String.before?(b, a) end)
+    |> List.map(fn address -> {Git.origin(address), address} end)
+  end
+
+  fn all(wanted: [Dependency]) :: [String] do
+    List.flat_map(wanted, fn one ->
+      case Dependency.address(one) do
+        nil -> []
+        address -> [address]
+      end
+    end)
+  end
+end

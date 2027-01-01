@@ -1,0 +1,172 @@
+from compiler.types import { Type, TypeParts }
+
+# Whether a type can match two implementations of a protocol, including their `when` constraints. The whole program is
+# known, so a type has only the protocols implemented in it.
+mod ImplOverlap do
+  struct
+    env: Impls.Env = [],
+    above: [[Impls.Wanted]] = []
+
+  # A type that matches both, with its constraints. `:unknown` when the search grows without end.
+  pub type Common = :none | :unknown | {:some, Type.T, [Impls.Wanted]}
+
+  type Met = :none | :unknown | {:some, Impls.Env}
+
+  pub fn common(p: Program, a: Impl, b: Impl) :: Common do
+    let other = renamed(b, "'")
+    let wanted = Impls.asked(a, []) ++ Impls.asked(other, [])
+
+    case unified(p, [{a.target, other.target}], []) do
+      nil -> :none
+
+      env ->
+        var steps = 2000
+
+        case met(p, wanted, %ImplOverlap{env: env}, &steps) do
+          {:some, last} -> {:some, filled(a.target, last), known(wanted, last)}
+          :none -> :none
+          :unknown -> :unknown
+        end
+    end
+  end
+
+  # Solves all the goals. `steps` limits the number of implementations tried, so that growing goals end.
+  fn met(p: Program, wanted: [Impls.Wanted], search: ImplOverlap, inout steps: Int) :: Met do
+    let {open, closed} = List.partition(known(wanted, search.env), fn one -> variables([one]) != [] end)
+    let {any, shaped} = List.partition(open, &any_type?/1)
+
+    # Goals with a known shape first: they bind more variables.
+    case shaped ++ any do
+      _ when not List.all?(closed, fn one -> Impls.holds?(p, one, []) end) -> :none
+
+      [] -> {:some, search.env}
+
+      [first | rest] ->
+        let {together, others} = linked([first], rest)
+
+        case found(p, together, search, &steps) do
+          {:some, next} -> met(p, others, %ImplOverlap{search | env: next}, &steps)
+          answer -> answer
+        end
+    end
+  end
+
+  fn any_type?(wanted: Impls.Wanted) :: Bool do
+    case wanted do
+      {_, {:var, _}} -> true
+      _ -> false
+    end
+  end
+
+  # Goals that share a variable must be solved together; the others are independent.
+  fn linked(together: [Impls.Wanted], others: [Impls.Wanted]) :: {[Impls.Wanted], [Impls.Wanted]} do
+    let names = variables(together)
+    let {near, far} = List.partition(others, fn one ->
+      List.any?(variables([one]), fn name -> List.member?(names, name) end)
+    end)
+
+    if (near == []), do: {together, far}, else: linked(together ++ near, far)
+  end
+
+  # A goal equal to one in progress, up to variable names, fails instead of looping.
+  fn found(p: Program, wanted: [Impls.Wanted], search: ImplOverlap, inout steps: Int) :: Met do
+    let numbered = numbered(wanted)
+
+    steps = steps - 1
+
+    case wanted do
+      _ when List.member?(search.above, numbered) -> :none
+
+      _ when steps < 0 -> :unknown
+
+      [{name, t} | rest] ->
+        let inside = %ImplOverlap{search | above: [numbered | search.above]}
+
+        tried(p, Program.impls_of(p, name), {t, rest}, inside, &steps)
+
+      [] -> {:some, search.env}
+    end
+  end
+
+  fn tried(p: Program, impls: [Impl], wanted: {Type.T, [Impls.Wanted]}, search: ImplOverlap, inout steps: Int) :: Met do
+    let {t, rest} = wanted
+
+    case impls do
+      [] -> :none
+
+      [first | others] ->
+        # Each step binds one more variable, so the count gives fresh names.
+        let one = renamed(first, "'#{List.length(search.env)}")
+        let answer = case unified(p, [{one.target, t}], search.env) do
+          nil -> :none
+          next -> met(p, Impls.asked(one, []) ++ rest, %ImplOverlap{search | env: next}, &steps)
+        end
+
+        if (answer == :none), do: tried(p, others, wanted, search, &steps), else: answer
+    end
+  end
+
+  fn unified(p: Program, pairs: [{Type.T, Type.T}], env: Impls.Env) :: Impls.Env? do
+    case pairs do
+      [] -> env
+
+      [{x, y} | rest] ->
+        let a = Types.unaliased(p, filled(x, env))
+        let b = Types.unaliased(p, filled(y, env))
+
+        case {a, b} do
+          _ when a == b -> unified(p, rest, env)
+          {{:var, name}, _} -> if (within?(name, b)), do: nil, else: unified(p, rest, [{name, b} | env])
+          {_, {:var, name}} -> if (within?(name, a)), do: nil, else: unified(p, rest, [{name, a} | env])
+          _ when Impls.same_outline?(a, b) -> unified(p, List.zip(TypeParts.of(a), TypeParts.of(b)) ++ rest, env)
+          _ -> nil
+        end
+    end
+  end
+
+  fn within?(name: String, t: Type.T) :: Bool, do: List.member?(TypeVariables.vars_of([t], []), name)
+
+  fn filled(t: Type.T, env: Impls.Env) :: Type.T do
+    case t do
+      {:var, name} ->
+        case Named.find(env, name) do
+          nil -> t
+          found -> filled(found, env)
+        end
+
+      _ when TypeVariables.open?(t) -> TypeParts.mapped(t, fn part -> filled(part, env) end)
+
+      _ -> t
+    end
+  end
+
+  fn known(wanted: [Impls.Wanted], env: Impls.Env) :: [Impls.Wanted] do
+    List.uniq(List.map(wanted, fn one ->
+      let {name, t} = one
+
+      {name, filled(t, env)}
+    end))
+  end
+
+  fn variables(wanted: [Impls.Wanted]) :: [String] do
+    let {_, types} = List.unzip(wanted)
+
+    List.uniq(TypeVariables.vars_of(types, []))
+  end
+
+  fn numbered(wanted: [Impls.Wanted]) :: [Impls.Wanted] do
+    known(wanted, List.map_with_index(variables(wanted), fn name, index -> {name, {:var, "#{index}'"}} end))
+  end
+
+  fn renamed(found: Impl, mark: String) :: Impl do
+    let names = TypeVariables.vars_of([found.target], [])
+    let target = Substitution.replace(found.target, names, List.map(names, fn name -> {:var, name <> mark} end))
+    let constraints = List.map(found.constraints, fn constraint ->
+      let {name, protocol_name} = constraint
+
+      {name <> mark, protocol_name}
+    end)
+
+    %Impl{found | target: target, constraints: constraints}
+  end
+end

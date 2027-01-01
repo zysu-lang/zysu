@@ -1,0 +1,47 @@
+from compiler.check import { Typed }
+
+mod Loops do
+  pub fn loop_node(context: Context, scope: Scope, e: Typed.E, later: Ids.T) :: Walk.Out do
+    case e do
+      {_, t, {:while, test, body}} ->
+        let around = Ids.union(Ids.union(FreeNames.reached(scope, test), FreeNames.reached(scope, body)), later)
+        let {tested, scope1} = LastUse.test_released(context, Walk.walk(context, scope, test, Use.keep(around)))
+        let {made, scope2} = turn(context, scope1, body, around)
+
+        {Typed.new(t, {:while, tested, made}), scope2, Ids.none(), Ids.none()}
+
+      {_, t, {:for, id, array, source, body}} ->
+        let given = steady_source(context, scope, source)
+        let after_source = Use.keep(Ids.union(FreeNames.reached(scope, body), later))
+        let {items, walked, gone, temps} = Operands.one(context, scope, given, after_source)
+        let inside = Scope.aliasing(walked, Ids.one(id), Ids.union(Borrow.owners(context, walked, items), temps))
+        let held = Ids.union(FreeNames.reached(inside, items), temps)
+        let around = Ids.union(Ids.union(FreeNames.reached(inside, body), held), later)
+        let {made, next} = turn(context, inside, body, around)
+
+        {Typed.new(t, {:for, id, array, items, made}), next, gone, temps}
+
+      {_, t, {:for_range, id, source, body}} ->
+        let after_source = Use.keep(Ids.union(FreeNames.reached(scope, body), later))
+        let {range, walked, gone, temps} = Operands.one(context, scope, source, after_source)
+        let {made, next} = turn(context, walked, body, Ids.union(FreeNames.reached(walked, body), later))
+
+        {Typed.new(t, {:for_range, id, range, made}), next, gone, temps}
+
+      _ ->
+        Walk.walk(context, scope, e, Use.keep(later))
+    end
+  end
+
+  fn turn(context: Context, scope: Scope, body: Typed.E, around: Ids.T) :: {Typed.E, Scope} do
+    let {made, next, _, _} = Statements.block(context, scope, [body], Use.keep(around), Ids.none())
+
+    {made, next}
+  end
+
+  fn steady_source(context: Context, scope: Scope, source: Typed.E) :: Typed.E do
+    let stable = Borrow.steady?(context, scope, source) or not Borrow.borrowed?(context, scope, source)
+
+    if (stable), do: source, else: Typed.new(Typed.type_of(source), {:copy, source})
+  end
+end

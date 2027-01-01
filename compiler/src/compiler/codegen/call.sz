@@ -1,0 +1,20 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+
+mod Call do
+  pub struct
+    symbol: String,
+    target: String,
+    returns: Type.T,
+    slot: String = ""
+
+  pub fn to(symbol: String, returns: Type.T) :: Call do
+    %Call{symbol: symbol, target: symbol, returns: returns}
+  end
+
+  pub fn threaded(symbol: String, returns: Type.T) :: Call do
+    %Call{symbol: symbol, target: ThreadedResult.symbol(symbol), returns: returns}
+  end
+
+  pub fn never?(context: Context, callee: Call) :: Bool, do: Types.head(context.program, callee.returns) == :never
+end

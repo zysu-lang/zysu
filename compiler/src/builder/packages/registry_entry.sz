@@ -1,0 +1,102 @@
+from std.text import { Toml }
+from compiler.text import { Text }
+from std.text.Toml import { Value }
+from compiler.check import { Value }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from builder.project import { Attempt, Edit, Project, TomlError }
+
+mod RegistryEntry do
+  pub struct
+    name: String,
+    description: String,
+    repository: String,
+    releases: [Release]
+
+  pub fn file(name: String) :: String, do: "packages/#{name}.toml"
+
+  pub fn library_in(path: String) :: String? do
+    let file = Text.or_empty(String.strip_prefix(path, "packages/"))
+    let name = Text.or_empty(String.strip_suffix(file, ".toml"))
+
+    if (Project.library_name?(name)), do: name, else: nil
+  end
+
+  pub fn release(entry: RegistryEntry, version: Version) :: Release? do
+    List.find(entry.releases, fn release -> release.version == version end)
+  end
+
+  pub fn published(entry: RegistryEntry, version: Version) :: Compile.Result(Release) do
+    case release(entry, version) do
+      nil -> {:error, Msg.text(:registry_unknown, ["#{entry.name} #{Version.show(version)}"])}
+      release -> {:ok, release}
+    end
+  end
+
+  pub fn newest(entry: RegistryEntry) :: Version? do
+    entry.releases
+    |> List.filter(fn release -> release.withdrawn == "" and release.version.suffix == "" end)
+    |> List.map(fn release -> release.version end)
+    |> List.last()
+  end
+
+  pub fn parsed(name: String, text: String) :: Compile.Result(RegistryEntry) do
+    case Toml.decode(%{String => Value}, text) do
+      {:ok, entries} -> described(name, %TomlSection{file: file(name), entries: entries})
+
+      {:error, why} ->
+        {:error, Msg.text(:registry_entry, [TomlError.place(file(name), why.line), TomlError.text(why)])}
+    end
+  end
+
+  fn wrong(section: TomlSection, what: String) :: {:error, String} do
+    {:error, Msg.text(:registry_entry, [section.file, what])}
+  end
+
+  fn described(name: String, section: TomlSection) :: Compile.Result(RegistryEntry) do
+    let description = TomlSection.plain(section, "description")
+    let repository = TomlSection.plain(section, "repository")
+
+    case Map.get(section.entries, "versions") do
+      _ when TomlSection.plain(section, "name") != name -> wrong(section, "name")
+
+      _ when not Screen.clean?(description) -> wrong(section, "description")
+
+      _ when not Registry.repository?(repository) -> wrong(section, "repository")
+
+      {:table, versions} ->
+        with {:ok, releases} <- releases(section, versions) do
+          {:ok, %RegistryEntry{name: name, description: description, repository: repository, releases: releases}}
+        end
+
+      _ -> wrong(section, "versions")
+    end
+  end
+
+  fn releases(section: TomlSection, versions: %{String => Value}) :: Compile.Result([Release]) do
+    let names = List.sort(Map.keys(versions), &String.before?/2)
+
+    with {:ok, releases} <- Attempt.map(names, fn name -> release(section, name, Map.get(versions, name)) end) do
+      {:ok, List.sort(releases, fn a, b -> Version.before?(a.version, b.version) end)}
+    end
+  end
+
+  fn release(section: TomlSection, name: String, value: Value?) :: Compile.Result(Release) do
+    let place = "versions.\"#{Screen.line(name)}\""
+
+    case value do
+      {:table, entries} -> Release.read(%TomlSection{file: section.file, name: place, entries: entries}, name)
+      _ -> wrong(section, place)
+    end
+  end
+
+  pub fn shown(entry: RegistryEntry) :: String do
+    let name = "name = #{Edit.quoted(entry.name)}\n"
+    let description = "description = #{Edit.quoted(entry.description)}\n"
+    let repository = "repository = #{Edit.quoted(entry.repository)}\n"
+
+    name <> description <> repository <> String.concat(List.map(entry.releases, &Release.shown/1))
+  end
+end

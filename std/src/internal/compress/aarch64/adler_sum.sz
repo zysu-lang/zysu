@@ -1,0 +1,38 @@
+# The two sums of Adler-32, 16 bytes at a time, with baseline NEON.
+mod AdlerSum do
+  # Low 32 bits: the sum of the bytes. High bits: the sum of each byte times its distance to the end. `count` is a
+  # multiple of 16, from 16 to 5552; more would overflow.
+  pub asm(@aarch64.gnu) fn both(bytes: Pointer(UInt8), count: Int) :: Int do
+    movi v0.4s, #0
+    movi v1.4s, #0
+    movi v3.4s, #0
+    movz x3, #0x0f10
+    movk x3, #0x0d0e, lsl #16
+    movk x3, #0x0b0c, lsl #32
+    movk x3, #0x090a, lsl #48
+    movz x4, #0x0708
+    movk x4, #0x0506, lsl #16
+    movk x4, #0x0304, lsl #32
+    movk x4, #0x0102, lsl #48
+    fmov d2, x3
+    mov v2.d[1], x4
+    1:
+    ldr q4, [x0], #16
+    add v3.4s, v3.4s, v0.4s
+    uaddlp v5.8h, v4.16b
+    umull v6.8h, v4.8b, v2.8b
+    uadalp v0.4s, v5.8h
+    umlal2 v6.8h, v4.16b, v2.16b
+    uadalp v1.4s, v6.8h
+    subs x1, x1, #16
+    b.ne 1b
+    shl v3.4s, v3.4s, #4
+    add v1.4s, v1.4s, v3.4s
+    addv s0, v0.4s
+    addv s1, v1.4s
+    fmov w0, s0
+    fmov w1, s1
+    orr x0, x0, x1, lsl #32
+    ret
+  end
+end

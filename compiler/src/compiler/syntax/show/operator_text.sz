@@ -1,0 +1,49 @@
+from compiler.syntax import { Ast }
+
+mod OperatorText do
+  pub fn show(op: Ast.Op) :: String do
+    case op do
+      :or -> "or"
+      :and -> "and"
+      :eq -> "=="
+      :ne -> "!="
+      :lt -> "<"
+      :le -> "<="
+      :gt -> ">"
+      :ge -> ">="
+      :pipe -> "|>"
+      :concat -> "++"
+      :scat -> "<>"
+      :add -> "+"
+      :sub -> "-"
+      :mul -> "*"
+      :pow -> "**"
+      :range -> ".."
+      :range_open -> "..."
+      :div -> "/"
+      :neg -> "-"
+      :not -> "not"
+      :band -> "&&&"
+      :bor -> "|||"
+      :bxor -> "^^^"
+      :bnot -> "~~~"
+      :shl -> "<<<"
+      :shr -> ">>>"
+      :wadd -> "+%"
+      :wsub -> "-%"
+      :wmul -> "*%"
+    end
+  end
+
+  pub fn show(word: Ast.Word) :: String do
+    case word do
+      :send -> "send"
+      :reply -> "reply"
+      :spawn -> "spawn"
+      :spawn_link -> "spawn_link"
+      :spawn_monitor -> "spawn_monitor"
+      :call -> "call"
+      :try_call -> "try_call"
+    end
+  end
+end

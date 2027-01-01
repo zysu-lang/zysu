@@ -1,0 +1,102 @@
+mod BoundNames do
+  pub fn of(pat: Typed.Pat) :: [Int], do: List.reverse(fold(pat, [], fn id, acc -> [id | acc] end))
+
+  pub fn of_arms(arms: [Typed.Arm]) :: [Int] do
+    case arms do
+      [] -> []
+      [{pat, _, _} | rest] -> of(pat) ++ of_arms(rest)
+    end
+  end
+
+  pub fn of_step(step: Typed.Step) :: [Int] do
+    case step do
+      {:try, pat, _, _} -> of(pat)
+      {:set, pat, _} -> of(pat)
+    end
+  end
+
+  pub fn fold(pat: Typed.Pat, acc: s, visit: (Int, s) -> s) :: s do
+    case pat do
+      {:bind, id, _} -> visit(id, acc)
+
+      {:text_starts, _, rest} -> fold(rest, acc, visit)
+
+      {:tuple, _, _, given} -> fold_placed(given, acc, visit)
+
+      {:record, _, _, given} -> fold_placed(given, acc, visit)
+
+      {:list, items, rest} ->
+        let inner = fold_items(items, acc, visit)
+
+        case rest do
+          nil -> inner
+          found -> fold(found, inner, visit)
+        end
+
+      _ -> acc
+    end
+  end
+
+  pub fn highest_in(b: Body) :: Int, do: highest_of(b.params, highest(b.code, 0))
+
+  fn highest(e: Typed.E, top: Int) :: Int do
+    let {_, _, x} = e
+    let here = case x do
+      {:var, id} -> larger(id, top)
+
+      {:take_var, id} -> larger(id, top)
+
+      {:take_field, id, _, _} -> larger(id, top)
+
+      {:let, id, _} -> larger(id, top)
+
+      {:assign, id, _} -> larger(id, top)
+
+      {:drop, id, _} -> larger(id, top)
+
+      {:release_rest, id, _, _} -> larger(id, top)
+
+      {:call_io, _, _, outs} -> highest_of(outs, top)
+
+      {:case, _, arms} -> highest_of(of_arms(arms), top)
+
+      {:match, pat, _} -> highest_of(of(pat), top)
+
+      {:for, id, _, _, _} -> larger(id, top)
+
+      {:for_range, id, _, _} -> larger(id, top)
+
+      {:lambda, ids, captured, code} -> highest(code, highest_of(captured, highest_of(ids, top)))
+
+      {:with, holder, steps, _, _} ->
+        highest_of(List.flat_map(steps, fn step -> of_step(step) end), larger(holder, top))
+
+      _ -> top
+    end
+
+    Tree.fold_children(x, here, fn child, acc -> highest(child, acc) end)
+  end
+
+  fn larger(id: Int, top: Int) :: Int, do: if (id > top), do: id, else: top
+
+  fn highest_of(ids: [Int], top: Int) :: Int do
+    case ids do
+      [] -> top
+      [id | rest] -> highest_of(rest, larger(id, top))
+    end
+  end
+
+  fn fold_placed(given: [Typed.PatPlaced], acc: s, visit: (Int, s) -> s) :: s do
+    case given do
+      [] -> acc
+      [{_, pat} | rest] -> fold_placed(rest, fold(pat, acc, visit), visit)
+    end
+  end
+
+  fn fold_items(items: [Typed.Pat], acc: s, visit: (Int, s) -> s) :: s do
+    case items do
+      [] -> acc
+      [pat | rest] -> fold_items(rest, fold(pat, acc, visit), visit)
+    end
+  end
+end

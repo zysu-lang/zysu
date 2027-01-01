@@ -1,0 +1,134 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Fun, Program }
+from compiler.check import { Body, BoundNames, Need, Tree, Typed }
+
+mod Accumulator do
+  pub type Split = {[Body], [Need.T]}
+
+  pub fn split(p: Program, raw: Body) :: Split do
+    if (raw.fun.generic) do
+      {[raw], []}
+    else
+      let {given, needs} = Fusion.run(p, raw)
+      let {bodies, more} = looped(p, given)
+
+      {bodies, needs ++ more}
+    end
+  end
+
+  fn looped(p: Program, given: Body) :: Split do
+    let b = %Body{given | code: CastPush.pushed(given.code)}
+
+    case b.fun.decl do
+      nil ->
+        {[given], []}
+
+      d ->
+        let shares = List.any?(d.params, fn param -> inout?(param) end)
+        let found = if (shares), do: nil, else: Recursion.families(p, b, Tree.tails(b.code), [])
+
+        case found do
+          nil -> {[given], []}
+
+          [] -> {[given], []}
+
+          [first | rest] ->
+            cond do
+              not List.all?(rest, fn other -> other == first end) -> {[given], []}
+              OverflowProof.allowed?(p, b, first) -> made(p, b, d, first)
+              true -> {[warned(p, given, first, List.length(rest) + 1)], []}
+            end
+        end
+    end
+  end
+
+  fn inout?(param: Ast.Param) :: Bool do
+    let {:param, _, _, mode, _} = param
+
+    mode == :inout
+  end
+
+  fn warned(p: Program, b: Body, family: Recursion.Family, sites: Int) :: Body do
+    let once_each = self_calls(b.fun.symbol, b.code, 0) == sites
+    let warns = Ranges.outside_std?(p, b.fun.module) and once_each and Recursion.checked?(family)
+
+    case calls_to_self(b) do
+      [{at, _} | _] when warns -> %Body{b | notes: b.notes ++ [{at, Msg.text(:recursion_grows, [])}]}
+      _ -> b
+    end
+  end
+
+  fn self_calls(symbol: String, e: Typed.E, count: Int) :: Int do
+    let {_, _, x} = e
+    let here = case x do
+      {:call, found, _} -> if (found == symbol), do: count + 1, else: count
+      {:lambda, _, _, code} -> self_calls(symbol, code, count)
+      {:lambda_lent, _, _, code} -> self_calls(symbol, code, count)
+      _ -> count
+    end
+
+    Tree.fold_children(x, here, fn child, total -> self_calls(symbol, child, total) end)
+  end
+
+  fn calls_to_self(b: Body) :: [{Int, String}] do
+    List.filter(b.calls, fn site ->
+      let {_, symbol} = site
+
+      symbol == b.fun.symbol
+    end)
+  end
+
+  fn made(p: Program, b: Body, d: Decl, family: Recursion.Family) :: Split do
+    case family do
+      {:frame, _, hole, _} ->
+        case Recursion.shape(b.fun.symbol, Tree.tails(b.code)) do
+          nil ->
+            {[b], []}
+
+          shape ->
+            let rebuild = FrameRebuild.body(p, b, shape, hole)
+            let {bodies, needs} = with_worker(p, b, d, family, {:list, {:tuple, FrameRebuild.other_types(shape, hole)}})
+
+            {bodies ++ [rebuild], needs}
+        end
+
+      _ ->
+        with_worker(p, b, d, family, b.fun.ret)
+    end
+  end
+
+  fn with_worker(p: Program, b: Body, d: Decl, family: Recursion.Family, acc_type: Type.T) :: Split do
+    let symbol = b.fun.symbol
+    let name = symbol <> ".ctx"
+    let id = BoundNames.highest_in(b) + 1
+    let holes = family == :cons and List.all?(Tree.tails(b.code), fn tail -> Recursion.holes_fit?(symbol, tail) end)
+    let t = if (holes), do: {:pointer, acc_type}, else: acc_type
+    let worker = %Worker{
+      p: p,
+      symbol: symbol,
+      name: name,
+      rebuild: symbol <> ".rebuild",
+      family: family,
+      acc: Typed.variable(id, t),
+      ret: b.fun.ret,
+      inside: false,
+      holes: holes
+    }
+    let {outer, next, needs} = Worker.rewritten(worker, b.code, id + 1)
+    let {inner, _, more} = Worker.rewritten(%Worker{worker | inside: true}, b.code, next)
+    let calls = b.calls ++ List.map(calls_to_self(b), fn site -> renamed(site, name) end)
+    let decl = %Decl{d | params: d.params ++ [{:param, d.at, "acc", :sink, nil}], private: true}
+    let fun = %Fun{b.fun | symbol: name, params: b.fun.params ++ [t], decl: decl, private: true}
+    let loop = %Body{b | fun: fun, params: b.params ++ [id], code: inner, notes: [], calls: calls}
+
+    {[%Body{b | code: outer, calls: calls}, loop], needs ++ more}
+  end
+
+  fn renamed(site: {Int, String}, symbol: String) :: {Int, String} do
+    let {at, _} = site
+
+    {at, symbol}
+  end
+end

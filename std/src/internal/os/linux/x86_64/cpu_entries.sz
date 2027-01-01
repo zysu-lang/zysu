@@ -1,0 +1,16 @@
+mod CpuEntries do
+  pub asm(@x86_64.att) fn worker_entry() :: Pointer(Int) do
+    leaq zy_worker_main(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn io_worker_entry() :: Pointer(Int) do
+    leaq zy_io_worker_main(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn process_entry() :: Pointer(Int) do
+    leaq zy_process_watch_main(%rip), %rax
+    ret
+  end
+end

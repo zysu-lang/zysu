@@ -1,0 +1,179 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program, StandardLibrary, Try, Types, WrittenPackage }
+
+# Modules, functions and messages named by options become constants: `Database.pool` is `%Function{module: "Database",
+# name: "pool"}`.
+mod OptionReference do
+  pub type Kind = :function | :module | :alternative
+
+  pub fn kind(program: Program, t: Type.T) :: Kind? do
+    case Types.canonical(program, t) do
+      {:record, name, []} ->
+        cond do
+          name == StandardLibrary.std_full(program, "Function") -> :function
+          name == StandardLibrary.std_full(program, "Module") -> :module
+          name == StandardLibrary.std_full(program, "Alternative") -> :alternative
+          true -> nil
+        end
+
+      _ -> nil
+    end
+  end
+
+  pub fn example(program: Program, t: Type.T) :: String do
+    case kind(program, t) do
+      :function -> "Module.name"
+      :module -> "Module"
+      :alternative -> ":name"
+      nil -> "..."
+    end
+  end
+
+  pub fn modules?(program: Program, t: Type.T) :: Bool do
+    case Types.canonical(program, t) do
+      {:list, inner} -> kind(program, inner) == :module
+      {:opt, inner} -> kind(program, inner) == :module
+      _ -> kind(program, t) == :module
+    end
+  end
+
+  pub fn module_list?(program: Program, t: Type.T) :: Bool do
+    case Types.canonical(program, t) do
+      {:opt, inner} -> module_list?(program, inner)
+      {:list, inner} -> kind(program, inner) == :module
+      _ -> false
+    end
+  end
+
+  fn package_fault(program: Program, m: Mod, value: Ast.Expr, t: Type.T) :: Msg.T? do
+    let path = if (modules?(program, t) or module_list?(program, t)), do: WrittenPackage.path(value), else: nil
+
+    cond do
+      path == nil or WrittenPackage.meant(m.loads, path) == [] -> nil
+      module_list?(program, t) -> Msg.of(:option_package_list, [path])
+      true -> Msg.of(:option_package_one, [path])
+    end
+  end
+
+  pub fn alternative(program: Program, annotation: Mod) :: String? do
+    let found = List.find(Declaration.fields(annotation), fn field ->
+      let {_, t} = field
+
+      kind(program, t) == :alternative
+    end)
+
+    case found do
+      nil -> nil
+      {name, _} -> name
+    end
+  end
+
+  # Whether `resolved` built the record: programs never write its full name.
+  pub fn constant?(name: String) :: Bool, do: StandardLibrary.in_std?(name)
+
+  pub fn resolved(program: Program, m: Mod, value: Ast.Expr, t: Type.T) :: Try.T(Ast.Expr) do
+    case package_fault(program, m, value, t) do
+      nil -> of_type(program, m, value, t)
+      message -> {:error, Ast.start(value), message}
+    end
+  end
+
+  fn of_type(program: Program, m: Mod, value: Ast.Expr, t: Type.T) :: Try.T(Ast.Expr) do
+    case {value, Types.canonical(program, t)} do
+      {{:nothing, _}, _} -> {:ok, value}
+
+      {_, {:opt, inner}} -> resolved(program, m, value, inner)
+
+      {{:list, at, items, nil}, {:list, inner}} ->
+        with {:ok, found} <- Try.all(List.map(items, fn item -> resolved(program, m, item, inner) end)) do
+          {:ok, {:list, at, found, nil}}
+        end
+
+      {{:tuple, at, items}, {:tuple, types}} when List.length(items) == List.length(types) ->
+        with {:ok, found} <- Try.all(
+          List.zip_with(items, types, fn item, one -> resolved(program, m, item, one) end)
+        ) do
+          {:ok, {:tuple, at, found}}
+        end
+
+      {{:capture, at, name, function, ""}, {:fn, params, _}} ->
+        captured(program, m, {:capture, at, name, function, "#{List.length(params)}"})
+
+      {_, {:fn, _, _}} -> {:error, Ast.at(value), Msg.of(:option_function, [])}
+
+      _ -> named(program, m, value, kind(program, t))
+    end
+  end
+
+  # An option of function type holds the function, as `&Db.close/1`. Here only the form is checked; types come later.
+  fn captured(program: Program, m: Mod, reference: Ast.Expr) :: Try.T(Ast.Expr) do
+    case reference do
+      {:capture, at, name, function, count} ->
+        with {:ok, owner} <- module(program, m, at, name) do
+          let same = List.filter(Ast.functions(owner.items), fn d -> d.name == function end)
+          let fitting = List.filter(same, fn d -> "#{Decl.arity(d)}" == count end)
+
+          case {same, List.any?(fitting, fn d -> not d.private end)} do
+            {[], _} -> {:error, at, Msg.of(:function_missing_in_module, [function, owner.name])}
+            {_, true} -> {:ok, {:capture, at, Program.reference(owner.name), function, count}}
+            {_, false} when fitting != [] -> {:error, at, Msg.of(:function_private, [function, owner.name])}
+            _ -> {:error, at, Msg.of(:capture_missing, [owner.short <> "." <> function, count])}
+          end
+        end
+
+      _ -> {:ok, reference}
+    end
+  end
+
+  fn named(program: Program, m: Mod, value: Ast.Expr, kind: Kind?) :: Try.T(Ast.Expr) do
+    case {value, kind} do
+      {{:type_arg, at, {:t_named, _, name, []}}, :module} ->
+        with {:ok, found} <- module(program, m, at, name) do
+          {:ok, constant(program, at, "Module", [{"name", found.name}])}
+        end
+
+      {{:capture, at, name, function, ""}, :function} ->
+        with {:ok, owner} <- module(program, m, at, name), :ok <- one_public(owner, at, function) do
+          {:ok, constant(program, at, "Function", [{"module", owner.name}, {"name", function}])}
+        end
+
+      {{:atom, at, name}, :alternative} -> {:ok, constant(program, at, "Alternative", [{"name", name}])}
+
+      {_, :alternative} -> {:error, Ast.at(value), Msg.of(:option_alternative, [])}
+
+      {_, :module} -> {:error, Ast.at(value), Msg.of(:option_module, [])}
+
+      {_, :function} -> {:error, Ast.at(value), Msg.of(:option_function, [])}
+
+      _ -> {:ok, value}
+    end
+  end
+
+  fn module(program: Program, m: Mod, at: Int, name: String) :: Try.T(Mod) do
+    case Program.find(program, m, name) do
+      nil -> {:error, at, Msg.of(:module_missing_here, [name])}
+      found -> {:ok, found}
+    end
+  end
+
+  fn one_public(owner: Mod, at: Int, name: String) :: Try.Done do
+    case List.filter(Ast.functions(owner.items), fn d -> d.name == name end) do
+      [] -> {:error, at, Msg.of(:function_missing_in_module, [name, owner.name])}
+      [%Decl{private: true}] -> {:error, at, Msg.of(:function_private, [name, owner.name])}
+      [_] -> :ok
+      more -> {:error, at, Msg.of(:option_function_many, [owner.short <> "." <> name, "#{List.length(more)}"])}
+    end
+  end
+
+  fn constant(program: Program, at: Int, short: String, values: [{String, String}]) :: Ast.Expr do
+    let fields = List.map(values, fn pair ->
+      let {name, text} = pair
+
+      {name, {:string, at, [{:text, at, text}]}}
+    end)
+
+    {:record, at, StandardLibrary.std_full(program, short), nil, fields}
+  end
+end

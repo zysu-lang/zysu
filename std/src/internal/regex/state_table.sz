@@ -1,0 +1,152 @@
+# The DFA states found so far, built lazily. When it reaches its memory limit it is emptied. A state is a text that only
+# its maker understands.
+#
+# An entry is the row of the next state: 0 is dead, -1 unknown. `found()` is added when a match ends before the byte.
+mod StateTable do
+  # `openings`: starting row per side, or -1. `read`: bytes since it was emptied. `tired`: it fills up too often.
+  pub struct
+    kinds: ByteKinds,
+    limit: Int,
+    entries: Array(Int32),
+    states: Array(String),
+    rows: %{String => Int},
+    openings: Array(Int),
+    used: Int = 0,
+    turns: Int = 0,
+    read: Int = 0,
+    tired: Bool = false
+
+  pub fn found() :: Int, do: 1073741824
+
+  pub fn new(kinds: ByteKinds, limit: Int) :: StateTable do
+    var table = %StateTable{
+      kinds: kinds,
+      limit: limit,
+      entries: Array.new(),
+      states: Array.new(),
+      rows: Map.new(),
+      openings: Array.new()
+    }
+
+    emptied(&table)
+    table
+  end
+
+  fn cost(table: StateTable, state: String) :: Int do
+    ByteKinds.width(table.kinds) * 4 + String.byte_size(state) * 2 + 96
+  end
+
+  # Row 0 is the dead state.
+  fn emptied(inout table: StateTable) :: :ok do
+    table.entries = Array.fill(ByteKinds.width(table.kinds), Int32.wrap(0))
+    table.states = Array.from_list([""])
+    table.rows = Map.new()
+    table.openings = Array.fill(5, -1)
+    table.used = cost(table, "")
+    table.read = 0
+    table.turns = table.turns + 1
+    :ok
+  end
+
+  pub fn state(table: StateTable, row: Int) :: String, do: Array.at(table.states, row / ByteKinds.width(table.kinds))
+
+  # All searches of a table must start at the same step.
+  pub fn opening(inout table: StateTable, side: Int, step: Int) :: Int do
+    if (Array.at(table.openings, side) < 0) do
+      let row = row(&table, written(side, [step]))
+      var openings = table.openings
+
+      table.openings = Array.new()
+      Array.set(&openings, side, row)
+      table.openings = openings
+    end
+    Array.at(table.openings, side)
+  end
+
+  # If `turns` changes, the table was emptied and older rows are invalid.
+  pub fn row(inout table: StateTable, state: String) :: Int do
+    case Map.get(table.rows, state) do
+      nil ->
+        if (table.used + cost(table, state) > table.limit) do
+          table.tired = table.tired or table.read < Array.length(table.states) * 10
+          emptied(&table)
+        end
+        added(&table, state)
+
+      row -> row
+    end
+  end
+
+  fn added(inout table: StateTable, state: String) :: Int do
+    var entries = table.entries
+    var states = table.states
+    var rows = table.rows
+    let row = Array.length(entries)
+    var left = ByteKinds.width(table.kinds)
+
+    # Taken out of the record so that they are unique, and written in place.
+    table.entries = Array.new()
+    table.states = Array.new()
+    table.rows = Map.new()
+    while (left > 0) do
+      Array.push(&entries, Int32.wrap(-1))
+      left = left - 1
+    end
+    Array.push(&states, state)
+    Map.put(&rows, state, row)
+    table.entries = entries
+    table.states = states
+    table.rows = rows
+    table.used = table.used + cost(table, state)
+    :ok
+    row
+  end
+
+  pub fn put(inout table: StateTable, place: Int, entry: Int) :: :ok do
+    var entries = table.entries
+
+    table.entries = Array.new()
+    Array.set(&entries, place, Int32.wrap(entry))
+    table.entries = entries
+    :ok
+  end
+
+  # The side, and then 3 bytes per step.
+  pub fn written(side: Int, steps: [Int]) :: String do
+    let made = Binary.new(List.length(steps) * 3 + 1)
+    let bytes = made.bytes
+
+    bytes[0] = UInt8.wrap(side)
+    filled(bytes, steps, 1)
+    let state: String = made
+
+    state
+  end
+
+  fn filled(bytes: Pointer(UInt8), steps: [Int], at: Int) :: :ok do
+    case steps do
+      [] ->
+        :ok
+
+      [step | rest] ->
+        bytes[at] = UInt8.wrap(step)
+        bytes[at + 1] = UInt8.wrap(step >>> 8)
+        bytes[at + 2] = UInt8.wrap(step >>> 16)
+        filled(bytes, rest, at + 3)
+    end
+  end
+
+  pub fn side(state: String) :: Int, do: String.byte_at(state, 0)
+
+  pub fn steps(state: String) :: [Int], do: read_steps(state, String.byte_size(state) - 3, [])
+
+  fn read_steps(state: String, at: Int, done: [Int]) :: [Int] do
+    if (at < 1) do
+      done
+    else
+      let step = String.byte_at(state, at) + String.byte_at(state, at + 1) * 256 + String.byte_at(state, at + 2) * 65536
+
+      read_steps(state, at - 3, [step | done])
+    end
+  end
+end

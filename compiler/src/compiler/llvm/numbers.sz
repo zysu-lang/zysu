@@ -1,0 +1,82 @@
+from compiler.llvm import { GroupFunction, Helper, ModulePart }
+
+# What every part must write the same way: numbers of atoms and blocks, and names of helpers whose hash clashes. Once
+# given, they never change.
+
+mod Numbers do
+  # Atoms are newest first. Blocks are numbered within a group; `sizes` has the count of each group.
+  pub struct
+    names: [String] = [],
+    atoms: %{String => Int},
+    blocks: %{String => Int},
+    sizes: %{String => Int},
+    helpers: %{String => String}
+
+  pub fn new() :: Numbers do
+    %Numbers{atoms: Map.new(), blocks: Map.new(), sizes: Map.new(), helpers: Map.new()}
+  end
+
+  pub fn with_atoms(sink known: Numbers, names: [String]) :: Numbers do
+    List.reduce(names, known, fn name, numbers -> with_atom(numbers, name) end)
+  end
+
+  pub fn with_atom(sink known: Numbers, name: String) :: Numbers do
+    if (Map.has?(known.atoms, name)) do
+      known
+    else
+      let number = Map.size(known.atoms)
+      var numbers = known
+
+      numbers.names = [name | numbers.names]
+      numbers.atoms = Map.put(numbers.atoms, name, number)
+      numbers
+    end
+  end
+
+  # Blocks that may be needed, each with its group.
+  pub fn with_foreseen(sink known: Numbers, blocks: [{Int, String}]) :: Numbers do
+    List.reduce(blocks, known, fn pair, numbers ->
+      let {group, key} = pair
+      let dropped = with_block(numbers, {GroupFunction.name(:drop, group), GroupFunction.key(:drop, key)})
+
+      with_block(dropped, {GroupFunction.name(:share, group), GroupFunction.key(:share, key)})
+    end)
+  end
+
+  pub fn with_missing(sink known: Numbers, made: ModulePart) :: Numbers do
+    let more = List.reduce(made.missing_blocks, known, fn asked, numbers -> with_block(numbers, asked) end)
+
+    with_atoms(more, made.missing_atoms)
+  end
+
+  pub fn with_names(sink known: Numbers, helpers: [Helper]) :: Numbers do
+    var numbers = known
+
+    for (helper in helpers) do
+      let name = "#{helper.name}.#{Map.size(numbers.helpers)}"
+
+      numbers.helpers = Map.put(numbers.helpers, helper.key, name)
+    end
+    numbers
+  end
+
+  # A queue entry has 16 bits: 15 for the block number and one for "visited".
+  pub fn most_blocks() :: Int, do: 32768
+
+  pub fn fit?(known: Numbers) :: Bool, do: List.all?(Map.values(known.sizes), fn size -> size <= most_blocks() end)
+
+  fn with_block(sink known: Numbers, asked: {String, String}) :: Numbers do
+    let {function, key} = asked
+
+    if (Map.has?(known.blocks, key)) do
+      known
+    else
+      let number = Map.get_or(known.sizes, function, 0)
+      var numbers = known
+
+      numbers.blocks = Map.put(numbers.blocks, key, number)
+      numbers.sizes = Map.put(numbers.sizes, function, number + 1)
+      numbers
+    end
+  end
+end

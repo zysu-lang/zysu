@@ -1,0 +1,52 @@
+mod OsWait do
+  pub fn io_capacity() :: Int, do: 128
+
+  extern "C" do
+    fn syscall(
+      number: Int,
+      word: Pointer(UInt32),
+      operation: Int,
+      value: Int,
+      timeout: Pointer(UInt8),
+      other: Pointer(UInt8)
+    ) :: Int
+  end
+
+  pub fn raw_syscall(number: Int, first: Int, second: Int, third: Int, fourth: Int) :: Int do
+    let word: Pointer(UInt32) = address_pointer(first)
+
+    syscall(number, word, second, third, address_pointer(fourth), nil)
+  end
+
+  pub fn wait_word(word: Pointer(Int), expected: UInt32) :: Int do
+    let low: Pointer(UInt32) = word
+
+    futex(low, 128, expected, nil)
+  end
+
+  pub fn wait_word_for(word: Pointer(Int), expected: UInt32, timeout: Pointer(Int)) :: Bool do
+    let low: Pointer(UInt32) = word
+    let limit: Pointer(UInt8) = timeout
+
+    futex(low, 128, expected, limit) == -110
+  end
+
+  pub fn wake_word(word: Pointer(Int), count: UInt32) :: Int do
+    let low: Pointer(UInt32) = word
+
+    futex(low, 129, count, nil)
+  end
+
+  pub fn woke?(result: Int) :: Bool, do: result > 0
+
+  # Preserves errno: the heap lock may wait between a failed C call and the read of its errno.
+  fn futex(word: Pointer(UInt32), operation: Int, given: UInt32, timeout: Pointer(UInt8)) :: Int do
+    let before = System.error_number()
+    let value: Int = given
+    let made = syscall(LinuxNumbers.futex(), word, operation, value, timeout, nil)
+    let result = if (made < 0), do: 0 - System.error_number(), else: made
+
+    System.error_number_set(before)
+    result
+  end
+end

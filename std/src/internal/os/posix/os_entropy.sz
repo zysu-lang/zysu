@@ -1,0 +1,16 @@
+mod OsEntropy do
+  extern "C" do
+    fn getentropy(buffer: Pointer(UInt8), count: Int) :: Int32
+  end
+
+  pub fn bytes(count: Int) :: Binary? do
+    if (count < 0 or count > 256) do
+      nil
+    else
+      let made = Binary.new(count)
+      let filled: Int = getentropy(made.bytes, count)
+
+      if (filled == 0), do: made, else: nil
+    end
+  end
+end

@@ -1,0 +1,83 @@
+mod FilePlatform do
+  pub fn open(path: Pointer(UInt8), code: Int, handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Int) = handle
+    let mode = case code do
+      0 -> :read_only
+      1 -> :read_write
+      2 -> :replace
+      _ -> :append
+    end
+    let address: Int = path
+    let fd = Syscalls.open_file(address, mode, 438)
+
+    if (fd < 0) do
+      fd
+    else
+      state[0] = fd
+      0
+    end
+  end
+
+  pub fn adopt(file: Int, handle: Pointer(UInt8)) :: :ok do
+    let state: Pointer(Int) = handle
+
+    state[0] = file
+    :ok
+  end
+
+  pub fn number(handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Int) = handle
+
+    state[0]
+  end
+
+  pub fn read(handle: Pointer(UInt8), buffer: Pointer(UInt8), count: Int) :: Int do
+    let state: Pointer(Int) = handle
+
+    Syscalls.read(state[0], buffer, count)
+  end
+
+  pub fn write(handle: Pointer(UInt8), buffer: Pointer(UInt8), count: Int) :: Int do
+    let state: Pointer(Int) = handle
+
+    Syscalls.write(state[0], buffer, count)
+  end
+
+  pub fn seek(handle: Pointer(UInt8), offset: Int, basis: Int) :: Int do
+    let state: Pointer(Int) = handle
+
+    Syscalls.invoke_kernel(:seek, state[0], offset, basis, 0, 0)
+  end
+
+  pub fn sync(handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Int) = handle
+
+    Syscalls.invoke_kernel(:sync, state[0], 0, 0, 0, 0)
+  end
+
+  pub fn close(handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Int) = handle
+
+    Syscalls.invoke_kernel(:close, state[0], 0, 0, 0, 0)
+  end
+
+  pub fn lock(word: Pointer(Int)) :: :ok do
+    let lock: Pointer(UInt32) = word
+
+    if (atomic_compare_exchange(word, 0, 1) != 0) do
+      while (atomic_exchange(word, 2) != 0) do
+        Syscalls.futex_wait_private(lock, 2)
+      end
+    end
+    :ok
+  end
+
+  pub fn unlock(word: Pointer(Int)) :: :ok do
+    let lock: Pointer(UInt32) = word
+
+    if (atomic_exchange(word, 0) == 2) do
+      Syscalls.futex_wake_private(lock, 1)
+    end
+    :ok
+  end
+end

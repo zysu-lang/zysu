@@ -1,0 +1,16 @@
+from std.net.tls import { TlsConfig }
+
+mod WebSocketClientConfig do
+  pub struct
+    # Handshake fields, as Authorization or Origin. Those of the handshake itself are not allowed.
+    fields: [{String, String}] = [],
+    # For wss://. nil builds a new one with the system roots for each connection: to open many, pass one.
+    tls: TlsConfig? = nil,
+    # Limits for the TCP connection, and for the whole opening. 0 is no limit.
+    connect_ms: Int = 10000,
+    open_ms: Int = 20000,
+    # Longest time that the server may leave a write blocked.
+    write_ms: Int = 30000,
+    # `subprotocols` are the ones offered; `origins` is ignored.
+    socket: WebSocketConfig? = nil
+end

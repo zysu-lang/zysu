@@ -1,0 +1,37 @@
+from std.internal.runtime import { Descriptor, Descriptors }
+
+mod UdpSocket do
+  pub struct
+    handle: Descriptor,
+    port: Int
+
+  pub fn fd(socket: UdpSocket) :: Int, do: Descriptors.fd(socket.handle)
+end
+
+mod UdpSource do
+  pub struct
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int,
+    port: Int
+end
+
+mod UdpBatch do
+  pub struct
+    block: Binary,
+    slots: Int,
+    max: Int,
+    count: Int,
+    ring: Descriptor
+end
+
+mod UdpMeta do
+  pub struct
+    source: Ip.Address,
+    port: Int,
+    local: Ip.Address?,
+    interface: Int,
+    ecn: Int,
+    segment: Int
+end

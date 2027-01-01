@@ -1,0 +1,15 @@
+mod LinuxNumbers do
+  pub fn page_bytes() :: Int, do: 4096
+
+  pub fn limits() :: Int, do: 302
+
+  pub fn futex() :: Int, do: 202
+
+  pub fn fcntl() :: Int, do: 72
+
+  pub fn io_uring_setup() :: Int, do: 425
+
+  pub fn io_uring_enter() :: Int, do: 426
+
+  pub fn io_uring_register() :: Int, do: 427
+end

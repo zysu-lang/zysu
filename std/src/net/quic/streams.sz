@@ -1,0 +1,534 @@
+mod QuicStream do
+  pub struct
+    id: Int,
+    front: [Binary],
+    back: [Binary],
+    queued: Int,
+    offset: Int,
+    resend: [{Int, Binary, Bool}],
+    send_max: Int,
+    fin: Bool,
+    fin_sent: Bool,
+    fin_acked: Bool,
+    acked: Int,
+    reset: Int,
+    reset_acked: Bool,
+    stop_code: Int,
+    blocked_at: Int,
+    received: Int,
+    ready_front: [Binary],
+    ready_back: [Binary],
+    ready: Int,
+    consumed: Int,
+    runs: [{Int, Int, [Binary]}],
+    highest: Int,
+    final: Int,
+    limit: Int,
+    window: Int,
+    peer_reset: Int,
+    stopped: Int,
+    error: Int,
+    grew: Int,
+    open: Bool,
+    seen_end: Bool,
+    front_at: Int,
+    rank: Int
+end
+
+mod QuicStreams do
+  pub fn flow_control_error() :: Int, do: 3
+  pub fn stream_state_error() :: Int, do: 5
+  pub fn final_size_error() :: Int, do: 6
+  pub fn internal_error() :: Int, do: 1
+
+  pub fn max_runs() :: Int, do: 256
+
+  pub fn client_initiated?(id: Int) :: Bool, do: (id &&& 1) == 0
+  pub fn bidirectional?(id: Int) :: Bool, do: (id &&& 2) == 0
+
+  pub fn new(id: Int, send_max: Int, window: Int, can_send: Bool, can_receive: Bool) :: QuicStream do
+    %QuicStream{
+      id: id,
+      front: [],
+      back: [],
+      queued: 0,
+      offset: 0,
+      resend: [],
+      send_max: send_max,
+      fin: not can_send,
+      fin_sent: not can_send,
+      fin_acked: not can_send,
+      acked: 0,
+      reset: -1,
+      reset_acked: false,
+      stop_code: -1,
+      blocked_at: -1,
+      received: 0,
+      ready_front: [],
+      ready_back: [],
+      ready: 0,
+      consumed: 0,
+      runs: [],
+      highest: 0,
+      final: (if (can_receive), do: -1, else: 0),
+      limit: (if (can_receive), do: window, else: 0),
+      window: window,
+      peer_reset: -1,
+      stopped: -1,
+      error: 0,
+      grew: 0,
+      open: true,
+      seen_end: not can_receive,
+      front_at: 0,
+      rank: 7
+    }
+  end
+
+  pub fn gone(id: Int) :: QuicStream do
+    let s = new(id, 0, 0, false, false)
+
+    %QuicStream{s | open: false}
+  end
+
+  fn bin(text: String) :: Binary do
+    let b: Binary = text
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  pub fn incoming(sink s: QuicStream, at: Int, data: Binary, fin: Bool) :: QuicStream do
+    let size = Binary.size(data)
+    let stop = at + size
+    let cleared = %QuicStream{s | error: 0, grew: 0}
+
+    cond do
+      cleared.final >= 0 and (stop > cleared.final or (fin and stop != cleared.final)) ->
+        %QuicStream{cleared | error: final_size_error()}
+
+      fin and stop < cleared.highest -> %QuicStream{cleared | error: final_size_error()}
+
+      stop > cleared.limit -> %QuicStream{cleared | error: flow_control_error()}
+
+      true ->
+        let grew = if (stop > cleared.highest), do: stop - cleared.highest, else: 0
+        let sized = %QuicStream{
+          cleared | grew: grew,
+          highest: cleared.highest + grew,
+          final: if (fin), do: stop, else: cleared.final
+        }
+
+        cond do
+          sized.peer_reset >= 0 or sized.stopped >= 0 ->
+            %QuicStream{sized | received: if (stop > sized.received), do: stop, else: sized.received}
+
+          stop <= sized.received -> sized
+
+          at <= sized.received ->
+            let fresh = if (at == sized.received) do
+              data
+            else
+              Binary.slice(data, sized.received - at, stop - sized.received)
+            end
+
+            drained(
+              %QuicStream{
+                sized | ready_back: [fresh | sized.ready_back],
+                ready: sized.ready + Binary.size(fresh),
+                received: stop
+              }
+            )
+
+          true ->
+            let placed = %QuicStream{sized | runs: inserted(sized.runs, at, stop, data)}
+
+            if (List.length(placed.runs) > max_runs()), do: %QuicStream{placed | error: internal_error()}, else: placed
+        end
+    end
+  end
+
+  # Out-of-order data: runs sorted by offset, as {start, end, pieces, newest first}. The caller bounds the bytes.
+  pub type Runs = [{Int, Int, [Binary]}]
+
+  pub fn inserted(runs: Runs, at: Int, stop: Int, data: Binary) :: Runs do
+    case runs do
+      [] -> [{at, stop, [data]}]
+
+      [{start, end_at, pieces} | rest] ->
+        cond do
+          stop < start -> [{at, stop, [data]} | runs]
+
+          at < start ->
+            let before = {at, start, [Binary.slice(data, 0, start - at)]}
+
+            if (stop <= end_at) do
+              [before | runs]
+            else
+              [
+                before,
+                {start, end_at, pieces} | inserted(rest, end_at, stop, Binary.slice(data, end_at - at, stop - end_at))
+              ]
+            end
+
+          stop <= end_at -> runs
+
+          at <= end_at ->
+            let fresh = if (at == end_at), do: data, else: Binary.slice(data, end_at - at, stop - end_at)
+
+            joined({start, stop, gathered(pieces, fresh)}, rest)
+
+          true -> [{start, end_at, pieces} | inserted(rest, at, stop, data)]
+        end
+    end
+  end
+
+  # Merges small pieces: lists are copied when runs join, and one-byte frames would make them huge.
+  fn gathered(pieces: [Binary], piece: Binary) :: [Binary] do
+    case pieces do
+      [last | rest] when small?(last) and small?(piece) -> [Binary.concat(last, piece) | rest]
+      _ -> [piece | pieces]
+    end
+  end
+
+  fn small?(piece: Binary) :: Bool, do: Binary.size(piece) < 1024
+
+  fn seamed(later: [Binary], earlier: [Binary]) :: [Binary] do
+    case {later, earlier} do
+      {[first], [last | rest]} when small?(first) and small?(last) -> [Binary.concat(last, first) | rest]
+      {[piece | rest], _} -> [piece | seamed(rest, earlier)]
+      {[], _} -> earlier
+    end
+  end
+
+  fn joined(run: {Int, Int, [Binary]}, rest: Runs) :: Runs do
+    let {start, stop, pieces} = run
+
+    case rest do
+      [] -> [run]
+
+      [{next_start, next_stop, next_pieces} | more] ->
+        cond do
+          stop < next_start -> [run | rest]
+
+          stop >= next_stop ->
+            joined(run, more)
+
+          true ->
+            case pieces do
+              [] -> [run | rest]
+
+              [last | earlier] ->
+                let keep = Binary.size(last) - (stop - next_start)
+                let cut = if (keep >= Binary.size(last)) do
+                  [last | earlier]
+                else
+                  (if (keep <= 0), do: earlier, else: [Binary.slice(last, 0, keep) | earlier])
+                end
+
+                [{start, next_stop, seamed(next_pieces, cut)} | more]
+            end
+        end
+    end
+  end
+
+  fn drained(sink s: QuicStream) :: QuicStream do
+    let {pieces, received, left} = continued(s.runs, s.received, s.ready_back)
+
+    %QuicStream{s | runs: left, ready_back: pieces, ready: s.ready + received - s.received, received: received}
+  end
+
+  # Moves runs that continue from `received` into `ready`. Returns `ready`, newest first, its end and the other runs.
+  pub fn continued(runs: Runs, received: Int, ready: [Binary]) :: {[Binary], Int, Runs} do
+    case runs do
+      [{start, stop, pieces} | rest] when start <= received ->
+        if (stop <= received) do
+          continued(rest, received, ready)
+        else
+          let ordered = skipped(List.reverse(pieces), received - start)
+
+          continued(rest, stop, List.reverse(ordered) ++ ready)
+        end
+
+      _ -> {ready, received, runs}
+    end
+  end
+
+  fn skipped(pieces: [Binary], count: Int) :: [Binary] do
+    if (count <= 0) do
+      pieces
+    else
+      case pieces do
+        [] -> []
+
+        [first | rest] ->
+          let size = Binary.size(first)
+
+          if (size <= count), do: skipped(rest, count - size), else: [Binary.slice(first, count, size - count) | rest]
+      end
+    end
+  end
+
+  pub fn reset_in(sink s: QuicStream, code: Int, final: Int) :: QuicStream do
+    let cleared = %QuicStream{s | error: 0, grew: 0}
+
+    cond do
+      cleared.final >= 0 and final != cleared.final -> %QuicStream{cleared | error: final_size_error()}
+
+      final < cleared.highest -> %QuicStream{cleared | error: final_size_error()}
+
+      final > cleared.limit -> %QuicStream{cleared | error: flow_control_error()}
+
+      cleared.peer_reset >= 0 -> cleared
+
+      true ->
+        %QuicStream{
+          cleared | grew: final - cleared.highest,
+          highest: final,
+          final: final,
+          peer_reset: code,
+          runs: [],
+          ready_front: [],
+          ready_back: [],
+          ready: 0,
+          received: final
+        }
+    end
+  end
+
+  pub fn readable(s: QuicStream) :: Int, do: s.ready
+
+  pub fn ended?(s: QuicStream) :: Bool, do: s.final >= 0 and s.consumed == s.final and s.peer_reset < 0
+
+  pub fn read(sink s: QuicStream, max: Int) :: {QuicStream, Binary} do
+    let fronted = if (s.ready_front == [] and s.ready_back != []) do
+      %QuicStream{s | ready_front: List.reverse(s.ready_back), ready_back: []}
+    else
+      s
+    end
+    let {taken, left, count} = pieces_taken(fronted.ready_front, max, [], 0)
+    let later = %QuicStream{
+      fronted | ready_front: left,
+      ready: fronted.ready - count,
+      consumed: fronted.consumed + count
+    }
+
+    if (count < max and later.ready_back != []) do
+      let {next, more} = read(later, max - count)
+
+      {next, Binary.concat(bin(String.concat(taken)), more)}
+    else
+      {later, bin(String.concat(taken))}
+    end
+  end
+
+  fn pieces_taken(pieces: [Binary], max: Int, sink acc: [String], count: Int) :: {[String], [Binary], Int} do
+    case pieces do
+      [] -> {List.reverse(acc), [], count}
+
+      [first | rest] ->
+        let size = Binary.size(first)
+
+        cond do
+          max <= 0 -> {List.reverse(acc), pieces, count}
+
+          size <= max -> pieces_taken(rest, max - size, [text_of(first) | acc], count + size)
+
+          true ->
+            {
+              List.reverse([String.slice(text_of(first), 0, max) | acc]),
+              [Binary.slice(first, max, size - max) | rest],
+              count + max
+            }
+        end
+    end
+  end
+
+  pub fn credit(s: QuicStream) :: Int do
+    if (s.final >= 0 or s.peer_reset >= 0 or s.stopped >= 0) do
+      -1
+    else
+      if (s.limit - s.consumed < s.window / 2), do: s.consumed + s.window, else: -1
+    end
+  end
+
+  pub fn with_limit(sink s: QuicStream, limit: Int) :: QuicStream, do: %QuicStream{s | limit: limit}
+
+  pub fn receive_done?(s: QuicStream) :: Bool, do: s.final >= 0 and (s.peer_reset >= 0 or s.received == s.final)
+
+  pub fn queued(s: QuicStream) :: Int, do: s.queued
+
+  pub fn write(sink s: QuicStream, data: Binary, fin: Bool) :: QuicStream do
+    if (s.fin or s.reset >= 0) do
+      s
+    else
+      let size = Binary.size(data)
+      let more = if (size > 0) do
+        %QuicStream{s | back: pieces(data, 0, size, []) ++ s.back, queued: s.queued + size}
+      else
+        s
+      end
+
+      %QuicStream{more | fin: fin}
+    end
+  end
+
+  fn pieces(data: Binary, at: Int, size: Int, sink acc: [Binary]) :: [Binary] do
+    cond do
+      at == 0 and size <= 16384 -> [data | acc]
+      size - at <= 16384 -> [Binary.slice(data, at, size - at) | acc]
+      true -> pieces(data, at + 16384, size, [Binary.slice(data, at, 16384) | acc])
+    end
+  end
+
+  pub fn sendable?(s: QuicStream) :: Bool do
+    cond do
+      s.reset >= 0 -> false
+      s.resend != [] -> true
+      s.queued > 0 and s.offset < s.send_max -> true
+      true -> s.fin and not s.fin_sent and s.queued == 0
+    end
+  end
+
+  pub fn blocked?(s: QuicStream) :: Bool, do: s.reset < 0 and s.queued > 0 and s.offset >= s.send_max
+
+  pub fn next_frame(sink s: QuicStream, room: Int, credit: Int) :: {QuicStream, [QuicFrame.T], Int} do
+    case s.resend do
+      [{at, data, fin} | rest] ->
+        let size = Binary.size(data)
+        let fits = room - QuicFrame.stream_overhead(s.id, at, size)
+
+        cond do
+          fits >= size -> {%QuicStream{s | resend: rest}, [{:stream, s.id, at, data, fin}], 0}
+
+          fits <= 0 -> {s, [], 0}
+
+          true ->
+            let space = room - QuicFrame.stream_overhead(s.id, at, fits)
+            let part = if (space < fits), do: space, else: fits
+
+            if (part <= 0) do
+              {s, [], 0}
+            else
+              {
+                %QuicStream{s | resend: [{at + part, Binary.slice(data, part, size - part), fin} | rest]},
+                [{:stream, s.id, at, Binary.slice(data, 0, part), false}],
+                0
+              }
+            end
+        end
+
+      [] ->
+        let allowed = s.send_max - s.offset
+        let most = if (s.queued < allowed), do: s.queued, else: allowed
+        let within = if (most < credit), do: most, else: credit
+        let fits = room - QuicFrame.stream_overhead(s.id, s.offset, if (within > 0), do: within, else: 0)
+        let count = if (within < fits), do: within, else: fits
+
+        cond do
+          count > 0 ->
+            let fronted = if (s.front == []) do
+              %QuicStream{s | front: List.reverse(s.back), back: [], front_at: 0}
+            else
+              s
+            end
+            let {taken, left, at, got} = pieces_sent(fronted.front, fronted.front_at, count, [], 0)
+
+            framed(%QuicStream{fronted | front: left, front_at: at}, taken, got)
+
+          s.fin and not s.fin_sent and s.queued == 0 and fits >= 0 ->
+            {%QuicStream{s | fin_sent: true}, [{:stream, s.id, s.offset, Binary.new(0), true}], 0}
+
+          true -> {s, [], 0}
+        end
+    end
+  end
+
+  fn pieces_sent(
+    pieces: [Binary],
+    at: Int,
+    max: Int,
+    sink acc: [String],
+    count: Int
+  ) :: {[String], [Binary], Int, Int} do
+    case pieces do
+      [] -> {List.reverse(acc), [], 0, count}
+
+      [first | rest] ->
+        let size = Binary.size(first) - at
+
+        cond do
+          max <= 0 -> {List.reverse(acc), pieces, at, count}
+
+          size <= max ->
+            pieces_sent(
+              rest,
+              0,
+              max - size,
+              [(if (at == 0), do: text_of(first), else: String.slice(text_of(first), at, size)) | acc],
+              count + size
+            )
+
+          true -> {List.reverse([String.slice(text_of(first), at, max) | acc]), pieces, at + max, count + max}
+        end
+    end
+  end
+
+  fn framed(sink s: QuicStream, taken: [String], got: Int) :: {QuicStream, [QuicFrame.T], Int} do
+    let at = s.offset
+    let left = s.queued - got
+    let last = s.fin and left == 0
+    let id = s.id
+    let data = case taken do
+      [one] -> bin(one)
+      _ -> bin(String.concat(taken))
+    end
+
+    {
+      %QuicStream{s | queued: left, offset: at + got, fin_sent: s.fin_sent or last},
+      [{:stream, id, at, data, last}],
+      got
+    }
+  end
+
+  pub fn on_acked(sink s: QuicStream, size: Int, fin: Bool) :: QuicStream do
+    %QuicStream{s | acked: s.acked + size, fin_acked: s.fin_acked or fin}
+  end
+
+  pub fn on_lost(sink s: QuicStream, at: Int, data: Binary, fin: Bool) :: QuicStream do
+    if (s.reset >= 0), do: s, else: %QuicStream{s | resend: placed(s.resend, at, data, fin)}
+  end
+
+  fn placed(resend: [{Int, Binary, Bool}], at: Int, data: Binary, fin: Bool) :: [{Int, Binary, Bool}] do
+    case resend do
+      [] -> [{at, data, fin}]
+
+      [{first_at, first_data, first_fin} | rest] ->
+        if (at < first_at) do
+          [{at, data, fin} | resend]
+        else
+          [{first_at, first_data, first_fin} | placed(rest, at, data, fin)]
+        end
+    end
+  end
+
+  pub fn reset_out(sink s: QuicStream, code: Int) :: QuicStream do
+    if (s.reset >= 0 or (s.fin_sent and s.fin_acked and s.acked >= s.offset)) do
+      s
+    else
+      %QuicStream{s | reset: code, front: [], back: [], front_at: 0, queued: 0, resend: [], fin: true}
+    end
+  end
+
+  pub fn send_done?(s: QuicStream) :: Bool do
+    if (s.reset >= 0), do: s.reset_acked, else: s.fin_sent and s.fin_acked and s.acked >= s.offset
+  end
+
+  pub fn finished?(s: QuicStream) :: Bool do
+    send_done?(s) and receive_done?(s) and (s.seen_end or s.stopped >= 0)
+  end
+end

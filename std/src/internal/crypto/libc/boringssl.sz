@@ -1,0 +1,1088 @@
+from std.internal.os import { OsMemory }
+from std.internal.runtime import { Intrinsics, Memory, Runtime }
+
+mod Boringssl do
+  var live_blocks: Int = 0
+  var live_bytes: Int = 0
+  var shared_roots: Int = 0
+  var quic_hooks: Int = 0
+
+  extern "C", library: "boringssl" do
+    fn tls_method() :: Pointer(UInt8) as "TLS_method"
+    fn ctx_new(method: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_CTX_new"
+    fn ctx_free(ctx: Pointer(UInt8)) :: :ok as "SSL_CTX_free"
+    fn ctx_min_version(ctx: Pointer(UInt8), version: UInt16) :: Int32 as "SSL_CTX_set_min_proto_version"
+    fn ctx_max_version(ctx: Pointer(UInt8), version: UInt16) :: Int32 as "SSL_CTX_set_max_proto_version"
+    fn ctx_ciphers(ctx: Pointer(UInt8), list: Pointer(UInt8)) :: Int32 as "SSL_CTX_set_strict_cipher_list"
+    fn ctx_groups(ctx: Pointer(UInt8), ids: Pointer(UInt16), count: Int) :: Int32 as "SSL_CTX_set1_group_ids"
+    fn ctx_verify(ctx: Pointer(UInt8), mode: Int32, callback: Pointer(UInt8)) :: :ok as "SSL_CTX_set_verify"
+    fn ctx_custom_verify(
+      ctx: Pointer(UInt8),
+      mode: Int32,
+      callback: Pointer(UInt8)
+    ) :: :ok as "SSL_CTX_set_custom_verify"
+    fn ctx_verify_store(ctx: Pointer(UInt8), store: Pointer(UInt8)) :: Int32 as "SSL_CTX_set1_verify_cert_store"
+    fn ctx_cache_mode(ctx: Pointer(UInt8), mode: Int32) :: Int32 as "SSL_CTX_set_session_cache_mode"
+    fn ctx_alpn(ctx: Pointer(UInt8), wire: Pointer(UInt8), size: Int) :: Int32 as "SSL_CTX_set_alpn_protos"
+    fn ctx_alpn_select(
+      ctx: Pointer(UInt8),
+      callback: Pointer(UInt8),
+      arg: Pointer(UInt8)
+    ) :: :ok as "SSL_CTX_set_alpn_select_cb"
+    fn select_next(
+      out: Pointer(Pointer(UInt8)),
+      size: Pointer(UInt8),
+      mine: Pointer(UInt8),
+      mine_size: UInt32,
+      offered: Pointer(UInt8),
+      offered_size: UInt32
+    ) :: Int32 as "SSL_select_next_proto"
+    fn store_new() :: Pointer(UInt8) as "X509_STORE_new"
+    fn store_free(store: Pointer(UInt8)) :: :ok as "X509_STORE_free"
+    fn store_add(store: Pointer(UInt8), cert: Pointer(UInt8)) :: Int32 as "X509_STORE_add_cert"
+    fn bio_mem_buf(data: Pointer(UInt8), size: Int) :: Pointer(UInt8) as "BIO_new_mem_buf"
+    fn bio_free(bio: Pointer(UInt8)) :: Int32 as "BIO_free"
+    fn bio_s_mem() :: Pointer(UInt8) as "BIO_s_mem"
+    fn bio_new(method: Pointer(UInt8)) :: Pointer(UInt8) as "BIO_new"
+    fn bio_read(bio: Pointer(UInt8), data: Pointer(UInt8), size: Int32) :: Int32 as "BIO_read"
+    fn bio_write(bio: Pointer(UInt8), data: Pointer(UInt8), size: Int32) :: Int32 as "BIO_write"
+    fn bio_pending(bio: Pointer(UInt8)) :: Int as "BIO_pending"
+    fn bio_memory(bio: Pointer(UInt8), out: Pointer(Pointer(Int))) :: Int32 as "BIO_get_mem_ptr"
+    fn read_x509(
+      bio: Pointer(UInt8),
+      out: Pointer(UInt8),
+      callback: Pointer(UInt8),
+      user: Pointer(UInt8)
+    ) :: Pointer(UInt8) as "PEM_read_bio_X509"
+    fn x509_free(cert: Pointer(UInt8)) :: :ok as "X509_free"
+    fn ssl_new(ctx: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_new"
+    fn ssl_free(ssl: Pointer(UInt8)) :: :ok as "SSL_free"
+    fn set_bio(ssl: Pointer(UInt8), input: Pointer(UInt8), output: Pointer(UInt8)) :: :ok as "SSL_set_bio"
+    fn connect_state(ssl: Pointer(UInt8)) :: :ok as "SSL_set_connect_state"
+    fn accept_state(ssl: Pointer(UInt8)) :: :ok as "SSL_set_accept_state"
+    fn host_name(ssl: Pointer(UInt8), name: Pointer(UInt8)) :: Int32 as "SSL_set_tlsext_host_name"
+    fn set_host(ssl: Pointer(UInt8), name: Pointer(UInt8)) :: Int32 as "SSL_set1_host"
+    fn host_flags(ssl: Pointer(UInt8), flags: UInt32) :: :ok as "SSL_set_hostflags"
+    fn get_param(ssl: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_get0_param"
+    fn param_ip(param: Pointer(UInt8), ip: Pointer(UInt8), size: Int) :: Int32 as "X509_VERIFY_PARAM_set1_ip"
+    fn do_handshake(ssl: Pointer(UInt8)) :: Int32 as "SSL_do_handshake"
+    fn ssl_read(ssl: Pointer(UInt8), buffer: Pointer(UInt8), size: Int32) :: Int32 as "SSL_read"
+    fn ssl_write(ssl: Pointer(UInt8), buffer: Pointer(UInt8), size: Int32) :: Int32 as "SSL_write"
+    fn ssl_has_pending(ssl: Pointer(UInt8)) :: Int32 as "SSL_has_pending"
+    fn ssl_shutdown(ssl: Pointer(UInt8)) :: Int32 as "SSL_shutdown"
+    fn get_error(ssl: Pointer(UInt8), result: Int32) :: Int32 as "SSL_get_error"
+    fn verify_result(ssl: Pointer(UInt8)) :: Int as "SSL_get_verify_result"
+    fn alpn_selected(
+      ssl: Pointer(UInt8),
+      out: Pointer(Pointer(UInt8)),
+      size: Pointer(UInt32)
+    ) :: :ok as "SSL_get0_alpn_selected"
+    fn ssl_version(ssl: Pointer(UInt8)) :: Int32 as "SSL_version"
+    fn current_cipher(ssl: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_get_current_cipher"
+    fn cipher_name(cipher: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_CIPHER_get_name"
+    fn group_id(ssl: Pointer(UInt8)) :: UInt16 as "SSL_get_group_id"
+    fn group_name(id: UInt16) :: Pointer(UInt8) as "SSL_get_group_name"
+    fn servername(ssl: Pointer(UInt8), kind: Int32) :: Pointer(UInt8) as "SSL_get_servername"
+    fn peer_certs(ssl: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_get0_peer_certificates"
+    fn stack_count(stack: Pointer(UInt8)) :: Int as "OPENSSL_sk_num"
+    fn stack_value(stack: Pointer(UInt8), index: Int) :: Pointer(UInt8) as "OPENSSL_sk_value"
+    fn buffer_data(buffer: Pointer(UInt8)) :: Pointer(UInt8) as "CRYPTO_BUFFER_data"
+    fn buffer_size(buffer: Pointer(UInt8)) :: Int as "CRYPTO_BUFFER_len"
+    fn extms(ssl: Pointer(UInt8)) :: Int32 as "SSL_get_extms_support"
+    fn secure_renegotiation(ssl: Pointer(UInt8)) :: Int32 as "SSL_get_secure_renegotiation_support"
+    fn fatal_alert(ssl: Pointer(UInt8), alert: UInt8) :: Int32 as "SSL_send_fatal_alert"
+    fn set_data(ssl: Pointer(UInt8), index: Int32, data: Pointer(UInt8)) :: Int32 as "SSL_set_ex_data"
+    fn get_data(ssl: Pointer(UInt8), index: Int32) :: Pointer(UInt8) as "SSL_get_ex_data"
+    fn error_get() :: UInt32 as "ERR_get_error"
+    fn error_clear() :: :ok as "ERR_clear_error"
+    fn set_quic_method(ssl: Pointer(UInt8), method: Pointer(UInt8)) :: Int32 as "SSL_set_quic_method"
+    fn provide_quic_data(
+      ssl: Pointer(UInt8),
+      level: Int32,
+      data: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "SSL_provide_quic_data"
+    fn process_quic_post_handshake(ssl: Pointer(UInt8)) :: Int32 as "SSL_process_quic_post_handshake"
+    fn set_quic_transport_params(
+      ssl: Pointer(UInt8),
+      data: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "SSL_set_quic_transport_params"
+    fn get_peer_quic_transport_params(
+      ssl: Pointer(UInt8),
+      out: Pointer(Pointer(UInt8)),
+      size: Pointer(UInt8)
+    ) :: :ok as "SSL_get_peer_quic_transport_params"
+    fn cipher_protocol_id(cipher: Pointer(UInt8)) :: UInt16 as "SSL_CIPHER_get_protocol_id"
+    fn ssl_min_version(ssl: Pointer(UInt8), version: UInt16) :: Int32 as "SSL_set_min_proto_version"
+    fn ssl_max_version(ssl: Pointer(UInt8), version: UInt16) :: Int32 as "SSL_set_max_proto_version"
+    fn crypto_malloc(size: Int) :: Pointer(UInt8) as "OPENSSL_malloc"
+    fn crypto_free(block: Pointer(UInt8)) :: :ok as "OPENSSL_free"
+  end
+
+  fn memory_alloc(size: Int) :: Pointer(UInt8) as "OPENSSL_memory_alloc" do
+    let block = OsMemory.allocate(size + 16)
+
+    if (none?(block)) do
+      block
+    else
+      let header: Pointer(Int) = block
+
+      header[0] = size
+      added(static_word_address(live_blocks), 1)
+      added(static_word_address(live_bytes), size)
+      block + 16
+    end
+  end
+
+  fn memory_free(given: Pointer(UInt8)) :: :ok as "OPENSSL_memory_free" do
+    let block = given - 16
+    let header: Pointer(Int) = block
+    let size = header[0]
+
+    Intrinsics.fill_volatile(block, 0, size + 16)
+    added(static_word_address(live_blocks), -1)
+    added(static_word_address(live_bytes), 0 - size)
+    OsMemory.release(block)
+  end
+
+  pub fn release_block(given: Pointer(UInt8)) :: :ok, do: memory_free(given)
+
+  fn memory_size(given: Pointer(UInt8)) :: Int as "OPENSSL_memory_get_size" do
+    let header: Pointer(Int) = given - 16
+
+    header[0]
+  end
+
+  fn added(word: Pointer(Int), delta: Int) :: :ok do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, seen + delta) != seen), do: added(word, delta), else: :ok
+  end
+
+  pub fn library_memory() :: {Int, Int} do
+    {atomic_load(static_word_address(live_blocks)), atomic_load(static_word_address(live_bytes))}
+  end
+
+  fn alpn_select(
+    ssl: Pointer(UInt8),
+    out: Pointer(Pointer(UInt8)),
+    size: Pointer(UInt8),
+    offered: Pointer(UInt8),
+    offered_size: UInt32,
+    _arg: Pointer(UInt8)
+  ) :: Int32 as "zy_tls_alpn_select" do
+    let zero: Int32 = 0
+    let held = get_data(ssl, zero)
+    let fine: Int32 = 0
+    let fatal: Int32 = 2
+    let unused: Int32 = 3
+
+    if (none?(held)) do
+      unused
+    else
+      let words: Pointer(Int) = held
+      let list = words[9]
+
+      if (list == 0) do
+        unused
+      else
+        let header: Pointer(Int) = address_pointer(list)
+        let mine = UInt32.wrap(header[0])
+        let chosen = select_next(out, size, at(list) + 8, mine, offered, offered_size)
+
+        if (chosen == 1), do: fine, else: fatal
+      end
+    end
+  end
+
+  fn verify_peer(ssl: Pointer(UInt8), alert: Pointer(UInt8)) :: Int32 as "zy_tls_verify_peer" do
+    let words: Pointer(Int) = get_data(ssl, 0)
+    let status = words[3]
+    let fine: Int32 = 0
+    let invalid: Int32 = 1
+    let retry: Int32 = 2
+
+    cond do
+      status == 1 ->
+        fine
+
+      status == 2 ->
+        alert[0] = UInt8.wrap(words[4] &&& 255)
+        invalid
+
+      true ->
+        retry
+    end
+  end
+
+  fn at(raw: Int) :: Pointer(UInt8) do
+    let place: Pointer(UInt8) = address_pointer(raw)
+
+    place
+  end
+
+  fn raw(place: Pointer(UInt8)) :: Int do
+    let n: Int = place
+
+    n
+  end
+
+  fn none?(place: Pointer(UInt8)) :: Bool, do: raw(place) == 0
+
+  fn c_owned(text: String) :: Pointer(UInt8) do
+    let made = crypto_malloc(text.size + 1)
+
+    if (not none?(made)) do
+      Memory.copy_bytes(made, text.bytes, text.size)
+      made[text.size] = 0
+    end
+    made
+  end
+
+  fn copied(data: Pointer(UInt8), size: Int) :: Binary do
+    let room = size + 1
+    let bytes = Memory.allocate(room)
+
+    Memory.copy_bytes(bytes, data, size)
+    bytes[size] = 0
+    let made: Binary = %String{bytes: bytes, size: size, capacity: room}
+
+    made
+  end
+
+  fn text_of(data: Pointer(UInt8)) :: String, do: if (none?(data)), do: "", else: Runtime.from_c(data)
+
+  pub fn client_context(tls13_only: Bool, platform: Bool) :: Int do
+    let ctx = ctx_new(tls_method())
+
+    if (none?(ctx)) do
+      0
+    else
+      let low = UInt16.wrap(if (tls13_only), do: 772, else: 771)
+      let high = UInt16.wrap(772)
+      let a = ctx_min_version(ctx, low)
+      let b = ctx_max_version(ctx, high)
+      let c = suites(ctx)
+      let d = groups(ctx)
+      let off: Int32 = 0
+      let peer: Int32 = 1
+      let _ = ctx_cache_mode(ctx, off)
+
+      if (platform) do
+        ctx_custom_verify(ctx, peer, TlsEntries.verify_peer())
+      else
+        TlsKeys.strict_verify(raw(ctx), 1)
+      end
+      TlsKeys.client_sessions(raw(ctx), platform)
+      let block = TlsKeys.config_block()
+
+      if (a == 1 and b == 1 and c == 1 and d == 1 and block != 0 and TlsKeys.attach(raw(ctx), block)) do
+        raw(ctx)
+      else
+        dropped(ctx)
+      end
+    end
+  end
+
+  pub fn server_context(chain: Binary, key: Binary) :: Int do
+    let ctx = ctx_new(tls_method())
+
+    if (none?(ctx)) do
+      0
+    else
+      let a = ctx_min_version(ctx, UInt16.wrap(771))
+      let b = ctx_max_version(ctx, UInt16.wrap(772))
+      let c = suites(ctx)
+      let d = groups(ctx)
+      let off: Int32 = 0
+      let _ = ctx_cache_mode(ctx, off)
+      let block = TlsKeys.config_block()
+
+      if (not (a == 1 and b == 1 and c == 1 and d == 1 and block != 0 and TlsKeys.attach(raw(ctx), block))) do
+        dropped(ctx)
+      else
+        ctx_alpn_select(ctx, TlsEntries.alpn_select(), nil)
+        TlsKeys.enable_names(raw(ctx), block)
+        let made = TlsKeys.credential(chain, key)
+
+        cond do
+          made == 0 -> dropped(ctx)
+          made < 0 -> dropped_with(ctx, made)
+          TlsKeys.add_default(raw(ctx), made) -> raw(ctx)
+          true -> dropped_with(ctx, -2)
+        end
+      end
+    end
+  end
+
+  fn dropped(ctx: Pointer(UInt8)) :: Int do
+    ctx_free(ctx)
+    0
+  end
+
+  fn dropped_with(ctx: Pointer(UInt8), code: Int) :: Int do
+    ctx_free(ctx)
+    code
+  end
+
+  fn suites(ctx: Pointer(UInt8)) :: Int32 do
+    let names = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+    let text = c_owned(names)
+    let done = ctx_ciphers(ctx, text)
+
+    crypto_free(text)
+    done
+  end
+
+  fn groups(ctx: Pointer(UInt8)) :: Int32 do
+    let block = crypto_malloc(8)
+    let ids: Pointer(UInt16) = block
+
+    ids[0] = UInt16.wrap(4588)
+    ids[1] = UInt16.wrap(29)
+    ids[2] = UInt16.wrap(23)
+    ids[3] = UInt16.wrap(24)
+    let done = ctx_groups(ctx, ids, 4)
+
+    crypto_free(block)
+    done
+  end
+
+  pub fn new_store(pem: Binary) :: {Int, Int} do
+    let store = store_new()
+
+    if (none?(store)) do
+      {0, 0}
+    else
+      let bio = bio_mem_buf(pem.bytes, pem.size)
+      let count = stored(store, bio, 0)
+      let _ = bio_free(bio)
+
+      error_clear()
+      {raw(store), count}
+    end
+  end
+
+  fn stored(store: Pointer(UInt8), bio: Pointer(UInt8), count: Int) :: Int do
+    let next = read_x509(bio, nil, nil, nil)
+
+    if (none?(next)) do
+      count
+    else
+      let added_one = store_add(store, next)
+
+      x509_free(next)
+      stored(store, bio, if (added_one == 1), do: count + 1, else: count)
+    end
+  end
+
+  pub fn use_store(ctx: Int, store: Int) :: Bool do
+    let peer: Int32 = 1
+
+    ctx_custom_verify(at(ctx), peer, nil)
+    TlsKeys.reverify(ctx, false)
+    TlsKeys.strict_verify(ctx, 1)
+    ctx_verify_store(at(ctx), at(store)) == 1
+  end
+
+  pub fn free_store(store: Int) :: :ok, do: store_free(at(store))
+
+  pub fn tls13_only(ctx: Int) :: Bool, do: ctx_min_version(at(ctx), UInt16.wrap(772)) == 1
+
+  pub fn shared_store(store: Int) :: Int do
+    let word = static_word_address(shared_roots)
+    let seen = atomic_load(word)
+
+    cond do
+      seen != 0 ->
+        free_store(store)
+        seen
+
+      atomic_compare_exchange(word, 0, store) == 0 ->
+        store
+
+      true ->
+        free_store(store)
+        atomic_load(word)
+    end
+  end
+
+  pub fn known_store() :: Int, do: atomic_load(static_word_address(shared_roots))
+
+  pub fn release_shared_store() :: :ok do
+    let store = atomic_exchange(static_word_address(shared_roots), 0)
+
+    if (store != 0), do: free_store(store), else: :ok
+  end
+
+  fn wire_size(protocols: [String], total: Int) :: Int do
+    case protocols do
+      [] -> total
+      [p | rest] -> if (p.size < 1 or p.size > 255), do: -1, else: wire_size(rest, total + 1 + p.size)
+    end
+  end
+
+  fn wire_fill(target: Pointer(UInt8), protocols: [String]) :: :ok do
+    case protocols do
+      [] ->
+        :ok
+
+      [p | rest] ->
+        target[0] = UInt8.wrap(p.size)
+        Memory.copy_bytes(target + 1, p.bytes, p.size)
+        wire_fill(target + 1 + p.size, rest)
+    end
+  end
+
+  pub fn client_alpn(ctx: Int, protocols: [String]) :: Bool do
+    let size = wire_size(protocols, 0)
+
+    if (size <= 0 or size > 65535) do
+      false
+    else
+      let block = crypto_malloc(size)
+
+      wire_fill(block, protocols)
+      let done = ctx_alpn(at(ctx), block, size)
+
+      crypto_free(block)
+      done == 0
+    end
+  end
+
+  pub fn server_wire(protocols: [String]) :: Binary? do
+    let size = wire_size(protocols, 0)
+
+    if (size <= 0 or size > 65535) do
+      nil
+    else
+      let block = crypto_malloc(size)
+
+      if (none?(block)) do
+        nil
+      else
+        wire_fill(block, protocols)
+        let wire = copied(block, size)
+
+        crypto_free(block)
+        wire
+      end
+    end
+  end
+
+  pub fn offer_protocols(conn: Int, wire: Binary) :: Int do
+    if (conn == 0 or wire.size == 0) do
+      conn
+    else
+      let block = crypto_malloc(wire.size + 8)
+
+      if (none?(block)) do
+        if (words_of(conn)[8] != 0), do: quic_close(conn), else: close(conn)
+        0
+      else
+        let header: Pointer(Int) = block
+
+        header[0] = wire.size
+        Memory.copy_bytes(block + 8, wire.bytes, wire.size)
+        words_of(conn)[9] = raw(block)
+        conn
+      end
+    end
+  end
+
+  pub fn free_context(ctx: Int) :: :ok, do: ctx_free(at(ctx))
+
+  pub fn open(ctx: Int, client: Bool, name: String, ip: [Int]) :: Int do
+    let ssl = ssl_new(at(ctx))
+
+    if (none?(ssl)) do
+      0
+    else
+      let input = bio_new(bio_s_mem())
+      let output = bio_new(bio_s_mem())
+
+      set_bio(ssl, input, output)
+      let block = crypto_malloc(80)
+
+      Intrinsics.fill(block, 0, 80)
+      let words: Pointer(Int) = block
+
+      words[0] = raw(ssl)
+      words[1] = raw(input)
+      words[2] = raw(output)
+      let zero: Int32 = 0
+      let _ = set_data(ssl, zero, block)
+
+      if (client) do
+        connect_state(ssl)
+        named(ssl, name, ip)
+      else
+        accept_state(ssl)
+      end
+      raw(block)
+    end
+  end
+
+  fn named(ssl: Pointer(UInt8), name: String, ip: [Int]) :: :ok do
+    case ip do
+      [_ | _] ->
+        let count = List.length(ip)
+        let block = crypto_malloc(count)
+
+        ip_placed(block, ip, 0)
+        let _ = param_ip(get_param(ssl), block, count)
+
+        crypto_free(block)
+
+      [] ->
+        let text = c_owned(name)
+        let _ = host_name(ssl, text)
+        let _ = set_host(ssl, text)
+
+        host_flags(ssl, UInt32.wrap(32))
+        crypto_free(text)
+    end
+    :ok
+  end
+
+  pub fn ip_placed(block: Pointer(UInt8), ip: [Int], i: Int) :: :ok do
+    case ip do
+      [] -> :ok
+
+      [byte | rest] ->
+        block[i] = UInt8.wrap(byte)
+        ip_placed(block, rest, i + 1)
+    end
+  end
+
+  fn words_of(conn: Int) :: Pointer(Int) do
+    let words: Pointer(Int) = address_pointer(conn)
+
+    words
+  end
+
+  fn ssl_of(conn: Int) :: Pointer(UInt8), do: at(words_of(conn)[0])
+
+  pub fn step(conn: Int) :: Int do
+    error_clear()
+    let ssl = ssl_of(conn)
+    let done = do_handshake(ssl)
+
+    if (done == 1) do
+      1
+    else
+      let why = get_error(ssl, done)
+
+      cond do
+        why == 2 -> 0
+        why == 16 -> 2
+        true -> failure_code(why)
+      end
+    end
+  end
+
+  fn failure_code(why: Int32) :: Int do
+    let packed: Int = error_get()
+    let lib = (packed >>> 24) &&& 255
+    let reason = packed &&& 4095
+    let kind: Int = why
+
+    if (packed == 0), do: 0 - 100000 - kind, else: 0 - (lib * 4096 + reason)
+  end
+
+  pub fn pending(conn: Int) :: Binary do
+    let output = at(words_of(conn)[2])
+    let size = bio_pending(output)
+
+    if (size <= 0) do
+      copied(output, 0)
+    else
+      let room = size + 1
+      let bytes = Memory.allocate(room)
+      let got = bio_read(output, bytes, Int32.wrap(size))
+      let count: Int = got
+
+      bytes[count] = 0
+      let made: Binary = %String{bytes: bytes, size: count, capacity: room}
+
+      made
+    end
+  end
+
+  pub fn holds?(conn: Int) :: Bool, do: ssl_has_pending(ssl_of(conn)) != 0 or bio_pending(at(words_of(conn)[1])) != 0
+
+  # Frees the BIO buffers of an idle connection: they never shrink by themselves.
+  pub fn rested(conn: Int) :: :ok do
+    emptied(at(words_of(conn)[1]))
+    emptied(at(words_of(conn)[2]))
+  end
+
+  # BUF_MEM is {length, data, capacity}. With no data it allocates again.
+  fn emptied(bio: Pointer(UInt8)) :: :ok do
+    let place = Memory.allocate(8)
+    let found: Pointer(Pointer(Int)) = place
+
+    if (bio_memory(bio, found) == 1) do
+      let words = found[0]
+
+      if (words[0] == 0 and words[1] != 0) do
+        crypto_free(at(words[1]))
+        words[1] = 0
+        words[2] = 0
+      end
+    end
+    Memory.release(place, 8)
+  end
+
+  pub fn feed(conn: Int, data: Binary) :: Bool do
+    let input = at(words_of(conn)[1])
+    let put = bio_write(input, data.bytes, Int32.wrap(data.size))
+    let count: Int = put
+
+    count == data.size
+  end
+
+  pub fn read(conn: Int, max: Int) :: {Int, Binary} do
+    error_clear()
+    let ssl = ssl_of(conn)
+    let room = max + 1
+    let bytes = Memory.allocate(room)
+    let got = ssl_read(ssl, bytes, Int32.wrap(max))
+    let count: Int = got
+
+    if (count > 0) do
+      bytes[count] = 0
+      let made: Binary = %String{bytes: bytes, size: count, capacity: room}
+
+      # Copies a short result, because the reader may keep it for long.
+      {count, if (count * 4 < max), do: Binary.slice(made, 0, count), else: made}
+    else
+      Memory.release(bytes, room)
+      let why = get_error(ssl, got)
+      let code = cond do
+        why == 2 -> 0
+        why == 6 -> -1
+        true -> failure_code(why)
+      end
+
+      {code, copied(bytes, 0)}
+    end
+  end
+
+  pub fn read_into(conn: Int, into: Pointer(UInt8), max: Int) :: Int do
+    error_clear()
+    let ssl = ssl_of(conn)
+    let got = ssl_read(ssl, into, Int32.wrap(max))
+    let count: Int = got
+
+    if (count > 0) do
+      count
+    else
+      let why = get_error(ssl, got)
+
+      cond do
+        why == 2 -> 0
+        why == 6 -> -1
+        true -> failure_code(why)
+      end
+    end
+  end
+
+  pub fn write(conn: Int, data: Binary) :: Int do
+    error_clear()
+    let ssl = ssl_of(conn)
+    let put = ssl_write(ssl, data.bytes, Int32.wrap(data.size))
+    let count: Int = put
+
+    if (count > 0), do: count, else: failure_code(get_error(ssl, put))
+  end
+
+  pub fn shutdown(conn: Int) :: :ok do
+    let _ = ssl_shutdown(ssl_of(conn))
+
+    error_clear()
+  end
+
+  pub fn alert(conn: Int, code: Int) :: :ok do
+    let _ = fatal_alert(ssl_of(conn), UInt8.wrap(code))
+
+    error_clear()
+  end
+
+  pub fn close(conn: Int) :: :ok do
+    ssl_free(ssl_of(conn))
+    TlsKeys.session_released(conn)
+    let list = words_of(conn)[9]
+
+    if (list != 0) do
+      crypto_free(at(list))
+    end
+    crypto_free(at(conn))
+  end
+
+  pub fn verify_code(conn: Int) :: Int, do: verify_result(ssl_of(conn))
+
+  pub fn set_verified(conn: Int, status: Int, alert_code: Int) :: :ok do
+    let words = words_of(conn)
+
+    words[4] = alert_code
+    words[3] = status
+    :ok
+  end
+
+  pub fn set_verified_code(conn: Int, code: Int) :: :ok do
+    let words = words_of(conn)
+
+    words[5] = code
+    :ok
+  end
+
+  pub fn verified_code(conn: Int) :: Int, do: words_of(conn)[5]
+
+  pub fn weakness(conn: Int) :: Int, do: words_of(conn)[7]
+
+  pub fn peer_chain(conn: Int) :: [Binary] do
+    let stack = peer_certs(ssl_of(conn))
+
+    if (none?(stack)), do: [], else: chain_from(stack, stack_count(stack) - 1, [])
+  end
+
+  fn chain_from(stack: Pointer(UInt8), i: Int, acc: [Binary]) :: [Binary] do
+    if (i < 0) do
+      acc
+    else
+      let buffer = stack_value(stack, i)
+
+      chain_from(stack, i - 1, [copied(buffer_data(buffer), buffer_size(buffer)) | acc])
+    end
+  end
+
+  pub fn alpn(conn: Int) :: String? do
+    let block = crypto_malloc(16)
+
+    Intrinsics.fill(block, 0, 16)
+    let out: Pointer(Pointer(UInt8)) = block
+    let size: Pointer(UInt32) = block + 8
+
+    alpn_selected(ssl_of(conn), out, size)
+    let count: Int = size[0]
+    let found = if (count == 0), do: nil, else: copied_text(out[0], count)
+
+    crypto_free(block)
+    found
+  end
+
+  fn copied_text(data: Pointer(UInt8), size: Int) :: String do
+    let room = size + 1
+    let bytes = Memory.allocate(room)
+
+    Memory.copy_bytes(bytes, data, size)
+    bytes[size] = 0
+    %String{bytes: bytes, size: size, capacity: room}
+  end
+
+  pub fn version(conn: Int) :: Int do
+    let v: Int = ssl_version(ssl_of(conn))
+
+    v
+  end
+
+  pub fn cipher(conn: Int) :: String, do: text_of(cipher_name(current_cipher(ssl_of(conn))))
+
+  pub fn group(conn: Int) :: String, do: text_of(group_name(group_id(ssl_of(conn))))
+
+  pub fn server_name(conn: Int) :: String? do
+    let zero: Int32 = 0
+    let found = servername(ssl_of(conn), zero)
+
+    if (none?(found)), do: nil, else: Runtime.from_c(found)
+  end
+
+  pub fn secure_legacy?(conn: Int) :: Bool do
+    let ssl = ssl_of(conn)
+
+    extms(ssl) == 1 and secure_renegotiation(ssl) == 1
+  end
+
+  fn quic_block(ssl: Pointer(UInt8)) :: Pointer(Int) do
+    let zero: Int32 = 0
+    let conn: Pointer(Int) = get_data(ssl, zero)
+    let block: Pointer(Int) = address_pointer(conn[8])
+
+    block
+  end
+
+  fn secret_stored(
+    ssl: Pointer(UInt8),
+    base: Int,
+    level: Int32,
+    cipher: Pointer(UInt8),
+    secret: Pointer(UInt8),
+    size: Int
+  ) :: Int32 do
+    let one: Int32 = 1
+    let zero: Int32 = 0
+    let l: Int = level
+
+    if (l < 0 or l > 3 or size > 48) do
+      zero
+    else
+      let block = quic_block(ssl)
+      let at = base + l * 8
+      let id: Int = cipher_protocol_id(cipher)
+
+      block[at] = size
+      block[at + 1] = id
+      let into: Pointer(UInt8) = block + (at + 2)
+
+      Memory.copy_bytes(into, secret, size)
+      one
+    end
+  end
+
+  fn quic_set_read_secret(
+    ssl: Pointer(UInt8),
+    level: Int32,
+    cipher: Pointer(UInt8),
+    secret: Pointer(UInt8),
+    size: Int
+  ) :: Int32 as "zy_quic_set_read_secret" do
+    secret_stored(ssl, 0, level, cipher, secret, size)
+  end
+
+  fn quic_set_write_secret(
+    ssl: Pointer(UInt8),
+    level: Int32,
+    cipher: Pointer(UInt8),
+    secret: Pointer(UInt8),
+    size: Int
+  ) :: Int32 as "zy_quic_set_write_secret" do
+    secret_stored(ssl, 32, level, cipher, secret, size)
+  end
+
+  fn quic_add_handshake_data(
+    ssl: Pointer(UInt8),
+    level: Int32,
+    data: Pointer(UInt8),
+    size: Int
+  ) :: Int32 as "zy_quic_add_handshake_data" do
+    let one: Int32 = 1
+    let zero: Int32 = 0
+    let l: Int = level
+    let block = quic_block(ssl)
+
+    if (l < 0 or l > 3 or size < 0) do
+      zero
+    else
+      let at = 64 + l * 3
+      let used = block[at + 1]
+      let room = block[at + 2]
+
+      if (used + size > room) do
+        let wanted = if ((used + size) * 2 < 4096), do: 4096, else: (used + size) * 2
+        let made = crypto_malloc(wanted)
+
+        if (none?(made)) do
+          zero
+        else
+          let before: Pointer(UInt8) = address_pointer(block[at])
+
+          if (used > 0) do
+            Memory.copy_bytes(made, before, used)
+          end
+          if (block[at] != 0) do
+            crypto_free(before)
+          end
+          block[at] = raw(made)
+          block[at + 2] = wanted
+          Memory.copy_bytes(made + used, data, size)
+          block[at + 1] = used + size
+          one
+        end
+      else
+        let buffer: Pointer(UInt8) = address_pointer(block[at])
+
+        Memory.copy_bytes(buffer + used, data, size)
+        block[at + 1] = used + size
+        one
+      end
+    end
+  end
+
+  fn quic_flush_flight(ssl: Pointer(UInt8)) :: Int32 as "zy_quic_flush_flight" do
+    let one: Int32 = 1
+    let block = quic_block(ssl)
+
+    block[76] = block[76] + 1
+    one
+  end
+
+  fn quic_send_alert(ssl: Pointer(UInt8), level: Int32, alert: UInt8) :: Int32 as "zy_quic_send_alert" do
+    let one: Int32 = 1
+    let block = quic_block(ssl)
+    let l: Int = level
+    let code: Int = alert
+
+    block[78] = code
+    block[77] = l + 1
+    one
+  end
+
+  fn quic_method() :: Pointer(UInt8) do
+    let word = static_word_address(quic_hooks)
+    let seen = atomic_load(word)
+
+    if (seen != 0) do
+      at(seen)
+    else
+      let made = OsMemory.allocate(40)
+      let slots: Pointer(Int) = made
+
+      slots[0] = raw(QuicEntries.set_read_secret())
+      slots[1] = raw(QuicEntries.set_write_secret())
+      slots[2] = raw(QuicEntries.add_handshake_data())
+      slots[3] = raw(QuicEntries.flush_flight())
+      slots[4] = raw(QuicEntries.send_alert())
+      if (atomic_compare_exchange(word, 0, raw(made)) == 0) do
+        made
+      else
+        OsMemory.release(made)
+        at(atomic_load(word))
+      end
+    end
+  end
+
+  pub fn quic_open(ctx: Int, client: Bool, name: String, ip: [Int], params: Binary) :: Int do
+    let conn = open(ctx, client, name, ip)
+
+    if (conn == 0) do
+      0
+    else
+      let block = crypto_malloc(640)
+
+      if (none?(block)) do
+        close(conn)
+        0
+      else
+        Intrinsics.fill(block, 0, 640)
+        words_of(conn)[8] = raw(block)
+        let ssl = ssl_of(conn)
+        let low = ssl_min_version(ssl, UInt16.wrap(772))
+        let high = ssl_max_version(ssl, UInt16.wrap(772))
+        let hooked = set_quic_method(ssl, quic_method())
+        let given = set_quic_transport_params(ssl, params.bytes, params.size)
+
+        if (low == 1 and high == 1 and hooked == 1 and given == 1) do
+          conn
+        else
+          quic_close(conn)
+          0
+        end
+      end
+    end
+  end
+
+  pub fn quic_close(conn: Int) :: :ok do
+    let words = words_of(conn)
+
+    if (words[8] != 0) do
+      let block: Pointer(Int) = address_pointer(words[8])
+
+      quic_buffer_freed(block, 0)
+      quic_buffer_freed(block, 1)
+      quic_buffer_freed(block, 2)
+      quic_buffer_freed(block, 3)
+      let bytes: Pointer(UInt8) = block
+
+      Intrinsics.fill_volatile(bytes, 0, 640)
+      crypto_free(bytes)
+      words[8] = 0
+    end
+    close(conn)
+  end
+
+  fn quic_buffer_freed(block: Pointer(Int), level: Int) :: :ok do
+    let at = 64 + level * 3
+
+    if (block[at] != 0) do
+      let buffer: Pointer(UInt8) = address_pointer(block[at])
+
+      crypto_free(buffer)
+      block[at] = 0
+    end
+    :ok
+  end
+
+  fn quic_words(conn: Int) :: Pointer(Int) do
+    let block: Pointer(Int) = address_pointer(words_of(conn)[8])
+
+    block
+  end
+
+  pub fn quic_provide(conn: Int, level: Int, data: Binary) :: Bool do
+    error_clear()
+    provide_quic_data(ssl_of(conn), Int32.wrap(level), data.bytes, data.size) == 1
+  end
+
+  pub fn quic_post(conn: Int) :: Bool do
+    error_clear()
+    process_quic_post_handshake(ssl_of(conn)) == 1
+  end
+
+  pub fn quic_taken(conn: Int, level: Int) :: Binary do
+    let block = quic_words(conn)
+    let at = 64 + level * 3
+    let used = block[at + 1]
+
+    if (used <= 0) do
+      copied(nil, 0)
+    else
+      let buffer: Pointer(UInt8) = address_pointer(block[at])
+
+      block[at + 1] = 0
+      copied(buffer, used)
+    end
+  end
+
+  pub fn quic_secret(conn: Int, level: Int, writing: Bool) :: {Int, Binary}? do
+    let block = quic_words(conn)
+    let at = (if (writing), do: 32, else: 0) + level * 8
+    let size = block[at]
+
+    if (size <= 0) do
+      nil
+    else
+      let source: Pointer(UInt8) = block + (at + 2)
+
+      {block[at + 1] - 4864, copied(source, size)}
+    end
+  end
+
+  pub fn quic_alert(conn: Int) :: Int do
+    let block = quic_words(conn)
+
+    if (block[77] == 0), do: -1, else: block[78]
+  end
+
+  pub fn quic_flights(conn: Int) :: Int, do: quic_words(conn)[76]
+
+  pub fn quic_peer_params(conn: Int) :: Binary do
+    let cell = crypto_malloc(16)
+
+    if (none?(cell)) do
+      copied(nil, 0)
+    else
+      Intrinsics.fill(cell, 0, 16)
+      let out: Pointer(Pointer(UInt8)) = cell
+      let size: Pointer(Int) = cell + 8
+
+      get_peer_quic_transport_params(ssl_of(conn), out, cell + 8)
+      let count = size[0]
+      let found = if (count == 0), do: copied(nil, 0), else: copied(out[0], count)
+
+      crypto_free(cell)
+      found
+    end
+  end
+end

@@ -1,0 +1,105 @@
+from std.collections import { Slice }
+from compiler.syntax import { Lines, Token }
+
+# Not counted: blank lines, comments, items of a literal, arms of a table and assembly instructions.
+
+mod CodeLines do
+  type Opened = :block | :items | :table
+
+  pub type Sized = {Int, String, Int}
+
+  struct
+    text: String,
+    tables: [Int],
+    until: Int = -1,
+    count: Int = 0,
+    opened: [Opened] = [],
+    in_table: Bool = false,
+    function: {Int, String, Int, Int}? = nil,
+    functions: [Sized] = []
+
+  pub fn of(text: String, tokens: Slice(Token.T), tables: [Int]) :: {Int, [Sized]} do
+    let found = all(tokens, %CodeLines{text: text, tables: tables})
+
+    {found.count, found.functions}
+  end
+
+  fn all(tokens: Slice(Token.T), sink found: CodeLines) :: CodeLines do
+    case tokens do
+      [] -> found
+      [{:eof, _} | _] -> found
+      [{:nl, _} | rest] -> all(rest, with_end(found))
+      [{:asm_line, _, _} | rest] -> all(rest, found)
+      [token | rest] -> all(rest, with_token(found, token, rest))
+    end
+  end
+
+  fn with_end(sink found: CodeLines) :: CodeLines do
+    case found.function do
+      {at, name, before, open} when open == List.length(found.opened) ->
+        let sized = {at, name, found.count - before}
+
+        %CodeLines{found | functions: [sized | found.functions], function: nil}
+
+      _ -> found
+    end
+  end
+
+  fn with_token(sink found: CodeLines, token: Token.T, rest: Slice(Token.T)) :: CodeLines do
+    let at = Token.off(token)
+    let counts = at > found.until and in_block?(found)
+    let counted = if (counts) do
+      let until = Lines.line_end(found.text, at)
+
+      %CodeLines{found | count: found.count + 1, until: until}
+    else
+      found
+    end
+
+    after_token(counted, token, rest)
+  end
+
+  fn in_block?(found: CodeLines) :: Bool do
+    case found.opened do
+      [] -> true
+      [first | _] -> first == :block
+    end
+  end
+
+  fn after_token(sink found: CodeLines, token: Token.T, rest: Slice(Token.T)) :: CodeLines do
+    case token do
+      {:kw, at, :case} -> if (List.member?(found.tables, at)), do: %CodeLines{found | in_table: true}, else: found
+      {:kw, _, :do} -> %CodeLines{opened(found, if (found.in_table), do: :table, else: :block) | in_table: false}
+      {:kw, _, :fn} -> with_function(found, rest)
+      {:kw, _, :end} -> closed(found)
+      {:str_start, _} -> opened(found, :items)
+      {:str_end, _} -> closed(found)
+      {:sym, _, symbol} -> after_symbol(found, symbol)
+      _ -> found
+    end
+  end
+
+  fn after_symbol(sink found: CodeLines, symbol: Token.Symbol) :: CodeLines do
+    cond do
+      symbol == :lparen or symbol == :lbracket or symbol == :lbrace or symbol == :map_open -> opened(found, :items)
+      symbol == :rparen or symbol == :rbracket or symbol == :rbrace -> closed(found)
+      true -> found
+    end
+  end
+
+  fn opened(sink found: CodeLines, what: Opened) :: CodeLines, do: %CodeLines{found | opened: [what | found.opened]}
+
+  fn closed(sink found: CodeLines) :: CodeLines, do: %CodeLines{found | opened: List.drop(found.opened, 1)}
+
+  # `fn name(` is a declaration, opened by `do`; `fn name ->` is a value, closed by `end`.
+  fn with_function(sink found: CodeLines, rest: Slice(Token.T)) :: CodeLines do
+    case rest do
+      [{:name, at, name}, {:sym, _, :lparen} | _] ->
+        let started = {at, name, found.count - 1, List.length(found.opened)}
+
+        %CodeLines{found | function: started}
+
+      _ -> opened(found, :block)
+    end
+  end
+end

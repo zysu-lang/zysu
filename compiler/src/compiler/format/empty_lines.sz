@@ -1,0 +1,36 @@
+mod EmptyLines do
+  # At most one blank line, none at the start or end of a block, and one line break at the end of the file.
+  pub fn arranged(lines: [Line]) :: [Line] do
+    arranged(List.drop_while(lines, &Line.blank?/1), []) ++ [Line.blank()]
+  end
+
+  fn arranged(lines: [Line], sink done: [Line]) :: [Line] do
+    case lines do
+      [] -> List.reverse(done)
+
+      [first | rest] ->
+        let blank = Line.blank?(first)
+        let below = List.drop_while(rest, &Line.blank?/1)
+
+        cond do
+          blank and ends?(below) -> arranged(below, done)
+          blank or opens?(first) -> arranged(below, [first | done])
+          true -> arranged(rest, [first | done])
+        end
+    end
+  end
+
+  fn ends?(below: [Line]) :: Bool do
+    case below do
+      [] -> true
+      [next | _] -> Line.closes?(next) or Line.ends_block?(next)
+    end
+  end
+
+  fn opens?(line: Line) :: Bool do
+    case List.last(line.pieces) do
+      nil -> false
+      last -> Piece.opens?(last) or Piece.is?(last, :do) or Piece.is?(last, :arrow) or Piece.is?(last, :else)
+    end
+  end
+end

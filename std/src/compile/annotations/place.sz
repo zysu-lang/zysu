@@ -1,0 +1,3 @@
+mod Place do
+  pub type Place = :mod | :struct | :type | :field | :variant | :fn | :param
+end

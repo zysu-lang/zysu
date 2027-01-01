@@ -1,0 +1,46 @@
+from compiler.check import { Tree, Typed }
+
+# Names read later when names can be rebound: reads after a rebinding are of the new value.
+mod LaterNames do
+  pub fn after_each(items: [Typed.E], later: Ids.T) :: [Ids.T] do
+    case items do
+      [] ->
+        []
+
+      [_ | rest] ->
+        case {rest, after_each(rest, later)} do
+          {[next | _], [then | more]} -> [used(next, then), then | more]
+          _ -> [later]
+        end
+    end
+  end
+
+  pub fn in_any(items: [Typed.E], later: Ids.T) :: Ids.T do
+    List.reduce(items, later, fn item, names -> Ids.union(used(item, Ids.none()), names) end)
+  end
+
+  pub fn next_turn(parts: [Typed.E], later: Ids.T) :: Ids.T do
+    let made = List.reduce(parts, Ids.none(), fn part, ids -> Ids.union(FreeNames.defined(part), ids) end)
+
+    Ids.union(Ids.minus(before(parts, Ids.none()), made), later)
+  end
+
+  fn before(items: [Typed.E], later: Ids.T) :: Ids.T do
+    case items do
+      [] -> later
+      [item | rest] -> used(item, before(rest, later))
+    end
+  end
+
+  fn used(e: Typed.E, later: Ids.T) :: Ids.T do
+    let {_, _, x} = e
+
+    case x do
+      {:var, id} -> Ids.added(later, id)
+      {:let, id, init} -> used(init, Ids.removed(later, id))
+      {:block, items} -> before(items, later)
+      {:lambda, _, captured, _} -> Ids.union(Ids.from_list(captured), later)
+      _ -> Tree.fold_children(x, later, fn child, names -> Ids.union(used(child, Ids.none()), names) end)
+    end
+  end
+end

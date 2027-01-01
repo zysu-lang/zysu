@@ -1,0 +1,41 @@
+mod Test do
+  # The limit of a test in ms, instead of 10 s: `@Test.limit(30000)`.
+  pub annotation Limit, key: :limit, on: :fn, first: ms do
+    ms: Int
+  end
+
+  # A group, for `zysu test --only database`: `@Test.tag("database")`. A test may have several.
+  pub annotation Tag, key: :tag, on: :fn, first: name do
+    name: String
+  end
+
+  pub annotation Skip, key: :skip, on: :fn, first: why do
+    why: String
+  end
+
+  pub fn fail(why: String) :: Never, do: raise(:test_failed, one_line(why))
+
+  # `whole` is the place and the text of the `assert`, and `first` the place and its left side. The failure carries one
+  # line for each: place, sign, left text, both values, whole text.
+  pub fn refuted(whole: String, first: String, op: String, left: String, right: String) :: Never do
+    let {place, text} = parts(whole)
+    let {_, before} = parts(first)
+
+    raise(:test_failed, String.join([place, op, before, one_line(left), one_line(right), text], "\n"))
+  end
+
+  pub fn untrue(whole: String) :: Never do
+    let {place, text} = parts(whole)
+
+    raise(:test_failed, "#{place}\n\n#{text}")
+  end
+
+  fn parts(said: String) :: {String, String} do
+    case String.split_once(said, "\n") do
+      nil -> {"", copy said}
+      {place, text} -> {place, String.join(List.map(String.lines(text), fn line -> String.trim(line) end), " ")}
+    end
+  end
+
+  fn one_line(text: String) :: String, do: String.replace(text, "\n", "\\n")
+end

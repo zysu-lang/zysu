@@ -1,0 +1,53 @@
+from std.os import { Mailbox, Processes }
+from std.internal.runtime import { Deadlines, FdTable, ProcessIo }
+
+# Detects that an HTTP/1.1 client left during an answer. Reading could take the next request, so a process waits only
+# for the socket to close. It exists only when asked for, and ends before the next read.
+mod HttpLeaving do
+  pub type Tell = () -> :ok
+
+  pub fn told(fd: Int, tell: Tell) :: :ok do
+    if (FdTable.has?(fd)), do: Processes.post(watcher(fd), tell), else: :ok
+  end
+
+  fn watcher(fd: Int) :: Pid(Tell) do
+    let key = Deadlines.watcher(fd)
+
+    if (key != 0) do
+      Processes.pid_from(key)
+    else
+      let made: Pid(Tell) = spawn fn -> watching(fd) end
+
+      Deadlines.watched_by(fd, Processes.pid_key(made))
+      made
+    end
+  end
+
+  fn watching(fd: Int) :: :ok receives Tell do
+    ProcessIo.until_left(fd)
+    telling()
+  end
+
+  fn telling() :: :ok receives Tell do
+    receive do
+      tell -> tell()
+    end
+    telling()
+  end
+
+  # Returns once nothing waits on the socket any more.
+  pub fn ended(fd: Int) :: :ok do
+    let key = Deadlines.watcher(fd)
+
+    if (key != 0) do
+      let watcher: Pid(Tell) = Processes.pid_from(key)
+      let box: Mailbox(Bool) = Mailbox.open()
+
+      Deadlines.watched_by(fd, 0)
+      Processes.monitor(watcher, Mailbox.pid(box), fn _, _ -> true end)
+      Processes.exit_signal(watcher, :cancelled)
+      let _ = Mailbox.take(box, 1000)
+    end
+    :ok
+  end
+end

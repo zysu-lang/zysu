@@ -1,0 +1,202 @@
+from std.internal.runtime import { Descriptor, Descriptors, Memory, Runtime }
+
+mod DnsInfoResolver do
+  pub struct
+    domain: String,
+    nameservers: [{Int, Binary, Int, Int}],
+    port: Int,
+    search: [String],
+    options: String,
+    timeout: Int,
+    order: Int,
+    if_index: Int,
+    flags: Int
+end
+
+mod Dnsinfo do
+  extern "C" do
+    fn dns_configuration_copy() :: Pointer(UInt8)
+    fn dns_configuration_free(config: Pointer(UInt8)) :: :ok
+    fn dns_configuration_notify_key() :: Pointer(UInt8)
+    fn notify_register_check(name: Pointer(UInt8), token: Pointer(Int32)) :: UInt32
+    fn notify_cancel(token: Int32) :: UInt32
+    fn notify_check(token: Int32, check: Pointer(Int32)) :: UInt32
+  end
+
+  pub fn known_version() :: Int, do: 20170629
+
+  pub fn scoped() :: Int, do: 4096
+  pub fn supplemental() :: Int, do: 16384
+
+  pub fn resolvers() :: [DnsInfoResolver]? do
+    let config = dns_configuration_copy()
+
+    if (dead?(config)) do
+      nil
+    else
+      let version = u32(config, 44)
+      let found = if (version == known_version()), do: resolvers_at(word(config, 4), i32(config, 0), 0, []), else: nil
+
+      dns_configuration_free(config)
+      found
+    end
+  end
+
+  pub fn domain_files?() :: Bool, do: true
+
+  # Signals DNS changes. Must be released: macOS kills a program that holds thousands of them.
+  pub fn watch() :: Descriptor? do
+    let key = dns_configuration_notify_key()
+
+    if (dead?(key)) do
+      nil
+    else
+      let cell = OsMemory.allocate(8)
+      let token: Pointer(Int32) = cell
+
+      token[0] = 0
+      let status: Int = notify_register_check(key, token)
+      let value: Int = token[0]
+
+      OsMemory.release(cell)
+      if (status == 0), do: Descriptors.holding(value, fn made -> canceled(made) end), else: nil
+    end
+  end
+
+  fn canceled(token: Int) :: :ok do
+    let small: Int32 = token
+    let _ = notify_cancel(small)
+
+    :ok
+  end
+
+  pub fn changed?(watch: Descriptor?) :: Bool do
+    case watch do
+      nil -> false
+      token -> checked(Descriptors.value(token))
+    end
+  end
+
+  fn checked(token: Int) :: Bool do
+    let cell = OsMemory.allocate(8)
+    let flag: Pointer(Int32) = cell
+
+    flag[0] = 0
+    let t: Int32 = token
+    let status: Int = notify_check(t, flag)
+    let value: Int = flag[0]
+
+    OsMemory.release(cell)
+    status == 0 and value != 0
+  end
+
+  fn resolvers_at(table: Pointer(UInt8), count: Int, i: Int, sink acc: [DnsInfoResolver]) :: [DnsInfoResolver] do
+    if (i >= count or dead?(table)) do
+      reversed(acc, [])
+    else
+      let r = word(table, i * 8)
+
+      resolvers_at(table, count, i + 1, [resolver_at(r) | acc])
+    end
+  end
+
+  fn resolver_at(r: Pointer(UInt8)) :: DnsInfoResolver do
+    %DnsInfoResolver{
+      domain: text_at(word(r, 0)),
+      nameservers: addresses(word(r, 12), i32(r, 8), 0, []),
+      port: u16(r, 20),
+      search: texts(word(r, 28), i32(r, 24), 0, []),
+      options: text_at(word(r, 48)),
+      timeout: u32(r, 56),
+      order: u32(r, 60),
+      if_index: u32(r, 64),
+      flags: u32(r, 68)
+    }
+  end
+
+  fn addresses(
+    table: Pointer(UInt8),
+    count: Int,
+    i: Int,
+    sink acc: [{Int, Binary, Int, Int}]
+  ) :: [{Int, Binary, Int, Int}] do
+    if (i >= count or dead?(table)) do
+      reversed_pairs(acc, [])
+    else
+      let sa = word(table, i * 8)
+      let family = byte(sa, 1)
+      let port = byte(sa, 2) * 256 + byte(sa, 3)
+      let item = if (family == 30) do
+        {6, copied(sa + 8, 16), port, u32(sa, 24)}
+      else
+        {4, copied(sa + 4, 4), port, 0}
+      end
+
+      addresses(table, count, i + 1, [item | acc])
+    end
+  end
+
+  fn texts(table: Pointer(UInt8), count: Int, i: Int, sink acc: [String]) :: [String] do
+    if (i >= count or dead?(table)) do
+      reversed(acc, [])
+    else
+      texts(table, count, i + 1, [text_at(word(table, i * 8)) | acc])
+    end
+  end
+
+  fn reversed(items: [t], sink acc: [t]) :: [t] do
+    case items do
+      [] -> acc
+      [x | rest] -> reversed(rest, [x | acc])
+    end
+  end
+
+  fn reversed_pairs(
+    items: [{Int, Binary, Int, Int}],
+    sink acc: [{Int, Binary, Int, Int}]
+  ) :: [{Int, Binary, Int, Int}] do
+    case items do
+      [] -> acc
+      [x | rest] -> reversed_pairs(rest, [x | acc])
+    end
+  end
+
+  fn copied(source: Pointer(UInt8), count: Int) :: Binary do
+    let made = Binary.new(count)
+
+    Memory.copy_bytes(made.bytes, source, count)
+    made
+  end
+
+  fn text_at(raw: Pointer(UInt8)) :: String, do: if (dead?(raw)), do: "", else: Runtime.from_c(raw)
+
+  fn word(base: Pointer(UInt8), offset: Int) :: Pointer(UInt8) do
+    let cell: Pointer(Int) = base + offset
+    let raw: Int = cell[0]
+    let place: Pointer(UInt8) = address_pointer(raw)
+
+    place
+  end
+
+  fn byte(base: Pointer(UInt8), offset: Int) :: Int do
+    let b: Int = base[offset]
+
+    b
+  end
+
+  fn u16(base: Pointer(UInt8), offset: Int) :: Int, do: byte(base, offset) + byte(base, offset + 1) * 256
+
+  fn u32(base: Pointer(UInt8), offset: Int) :: Int, do: u16(base, offset) + u16(base, offset + 2) * 65536
+
+  fn i32(base: Pointer(UInt8), offset: Int) :: Int do
+    let v = u32(base, offset)
+
+    if (v >= 2147483648), do: v - 4294967296, else: v
+  end
+
+  fn dead?(p: Pointer(UInt8)) :: Bool do
+    let raw: Int = p
+
+    raw == 0
+  end
+end

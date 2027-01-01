@@ -1,0 +1,8 @@
+build/
+compiler/release/*
+!compiler/release/SHA256SUMS
+editor/zed/target/
+editor/zed/extension.wasm
+editor/zed/grammars/
+editor/zed/Cargo.lock
+.DS_Store

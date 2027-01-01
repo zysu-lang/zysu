@@ -1,0 +1,31 @@
+from compiler.types import { Type }
+from compiler.llvm import { ArmSlots, Frame, NamedSlot, Pad, SpareBlock, Variable }
+
+mod Frame do
+  pub struct
+    body: String = "",
+    entry: String = "",
+    temps: Int = 0,
+    labels: Int = 0,
+    ended: Bool = false,
+    vars: Array(Variable?),
+    bound: [{Int, Type.T}] = [],
+    fresh_binds: [Int] = [],
+    spare: [SpareBlock] = [],
+    fused: Bool = false,
+    marks: Int = 0,
+    line: Int = 0,
+    pad: Pad,
+    shared: [NamedSlot] = [],
+    arms: ArmSlots,
+    # Bytes of aggregates loaded whole: without optimization LLVM gives each one a stack slot.
+    carried: Int = 0,
+    # Stack used for large messages by the process functions called here, which have no stack test of their own.
+    beyond: Int = 0
+
+  pub fn new() :: Frame, do: %Frame{vars: Array.new(), pad: Pad.none(), arms: %ArmSlots{}}
+
+  pub fn padded(pad: Pad) :: Frame, do: %Frame{new() | pad: pad}
+
+  pub fn text(frame: Frame) :: String, do: frame.entry <> frame.body
+end

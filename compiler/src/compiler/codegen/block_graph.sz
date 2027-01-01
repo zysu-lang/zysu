@@ -1,0 +1,91 @@
+from compiler.types import { Type }
+from compiler.program import { Program }
+from compiler.ownership import { Cycles }
+from compiler.layout import { Block, Shape }
+
+# Groups heap blocks that can reach themselves, which are released in a loop: long chains do not use the stack.
+
+mod BlockGraph do
+  # A closure may capture any type, so all blocks that reach a closure are in one group.
+  pub struct
+    groups: %{String => Int},
+    closures: %{String => Bool}
+
+  pub fn none() :: BlockGraph, do: %BlockGraph{groups: Map.new(), closures: Map.new()}
+
+  pub fn of(p: Program, types: [Type.T]) :: BlockGraph do
+    let graph = List.reduce(types, Map.new(), fn t, found ->
+      with_all(found, p, Block.within(p, t, Shape.open(p, t)))
+    end)
+    let cycles = List.with_index(Cycles.of(graph))
+    let groups = List.reduce(cycles, Map.new(), fn pair, table ->
+      let {cycle, index} = pair
+
+      List.reduce(cycle, table, fn key, found -> Map.put(found, key, index + 1) end)
+    end)
+
+    %BlockGraph{groups: groups, closures: leading(graph, Map.put(Map.new(), closure_key(p), true))}
+  end
+
+  pub fn closure_group() :: Int, do: 0
+
+  pub fn members(graph: BlockGraph) :: [{Int, String}] do
+    let cyclic = List.filter(Map.keys(graph.groups), fn key -> not Map.has?(graph.closures, key) end)
+
+    List.map(cyclic, fn key -> {Map.get_or(graph.groups, key, 0), key} end) ++
+      List.map(Map.keys(graph.closures), fn key -> {closure_group(), key} end)
+  end
+
+  pub fn group(graph: BlockGraph, p: Program, block: Block) :: Int? do
+    if (to_closure?(graph, p, block)), do: closure_group(), else: Map.get(graph.groups, Block.key(p, block))
+  end
+
+  pub fn cycle(graph: BlockGraph, p: Program, place: Place) :: Int? do
+    case Block.at(p, place.holds, place.kind) do
+      nil -> nil
+      block -> if (cyclic?(graph, p, block)), do: group(graph, p, block), else: nil
+    end
+  end
+
+  fn cyclic?(graph: BlockGraph, p: Program, block: Block) :: Bool do
+    block.kind == :closure or Map.has?(graph.groups, Block.key(p, block))
+  end
+
+  fn closure_key(p: Program) :: String, do: Block.key(p, %Block{kind: :closure, holds: :unit})
+
+  fn with_all(sink graph: Cycles.Graph, p: Program, blocks: [Block]) :: Cycles.Graph do
+    List.reduce(blocks, graph, fn block, found -> with_block(found, p, block) end)
+  end
+
+  fn with_block(sink graph: Cycles.Graph, p: Program, block: Block) :: Cycles.Graph do
+    let key = Block.key(p, block)
+
+    if (Map.has?(graph, key)) do
+      graph
+    else
+      let inside = Block.inside(p, block)
+
+      with_all(Map.put(graph, key, List.map(inside, fn next -> Block.key(p, next) end)), p, inside)
+    end
+  end
+
+  fn leading(graph: Cycles.Graph, sink found: %{String => Bool}) :: %{String => Bool} do
+    let more = List.filter(Map.keys(graph), fn key ->
+      not Map.has?(found, key) and List.any?(Map.get_or(graph, key, []), fn next -> Map.has?(found, next) end)
+    end)
+
+    if (more == []) do
+      found
+    else
+      leading(graph, List.reduce(more, found, fn key, table -> Map.put(table, key, true) end))
+    end
+  end
+
+  fn to_closure?(graph: BlockGraph, p: Program, block: Block) :: Bool do
+    let key = Block.key(p, block)
+    let known = Map.has?(graph.groups, key)
+
+    block.kind == :closure or Map.has?(graph.closures, key) or
+      (not known and List.any?(Block.inside(p, block), fn next -> to_closure?(graph, p, next) end))
+  end
+end

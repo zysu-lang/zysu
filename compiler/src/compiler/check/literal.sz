@@ -1,0 +1,103 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.types import { Numbers, Type }
+from compiler.program import { StandardLibrary }
+
+mod Literal do
+  pub fn number(context: Context, scope: Scope, at: Int, negative: Bool, digits: String) :: Scope.Value do
+    case Context.wanted(context) do
+      {:sized, bits, signed} ->
+        let t = {:sized, bits, signed}
+
+        if (Numbers.fits?(negative, digits, bits, signed)) do
+          {:ok, Typed.new(t, {:int, negative, digits}), scope}
+        else
+          {:error, at, Msg.of(:number_out_of_range, [Type.show(t)])}
+        end
+
+      _ ->
+        if (Numbers.fits?(negative, digits, 64, true)) do
+          {:ok, Typed.new(:int, {:int, negative, digits}), scope}
+        else
+          {:error, at, Msg.of(:number_out_of_range, [Type.show(:int)])}
+        end
+    end
+  end
+
+  pub fn atom(name: String) :: Typed.E do
+    case name do
+      "true" -> Typed.new(:bool, {:bool, true})
+      "false" -> Typed.new(:bool, {:bool, false})
+      "nil" -> Typed.new(:nothing, {:nothing})
+      _ -> Typed.new({:atom, name}, {:atom, name})
+    end
+  end
+
+  # Long texts are split in halves, to keep the tree shallow.
+  pub fn string(context: Context, scope: Scope, parts: [Ast.Expr]) :: Scope.Value do
+    let count = List.length(parts)
+
+    if (count <= most_parts()) do
+      in_turn(context, scope, parts, nil)
+    else
+      let {left, right} = List.split_at(parts, count / 2)
+
+      with {:ok, first, s1} <- string(context, scope, left), {:ok, second, s2} <- string(context, s1, right) do
+        {:ok, joined(first, second), s2}
+      end
+    end
+  end
+
+  fn most_parts() :: Int, do: 64
+
+  fn in_turn(context: Context, scope: Scope, parts: [Ast.Expr], done: Typed.E?) :: Scope.Value do
+    case parts do
+      [] -> {:ok, or_empty(done), scope}
+
+      [{:text, _, text} | rest] -> in_turn(context, scope, rest, joined(done, Typed.text(text)))
+
+      [part | rest] ->
+        with {:ok, value, next} <- Expression.check(context, scope, part, nil) do
+          if (Typed.type_of(value) == :unit) do
+            {:error, Ast.at(part), Msg.of(:not_showable, [])}
+          else
+            let {whole, after_part} = with_part(context, next, done, value)
+
+            in_turn(context, after_part, rest, whole)
+          end
+        end
+    end
+  end
+
+  fn with_part(context: Context, scope: Scope, done: Typed.E?, value: Typed.E) :: {Typed.E, Scope} do
+    let t = Typed.type_of(value)
+
+    cond do
+      t == :string -> {joined(done, value), scope}
+
+      done != nil and Context.resolve(context, t) == :int ->
+        let appended = StandardLibrary.std_symbol(context.program, "Runtime", "int_appended")
+
+        {Typed.new(:string, {:call, appended, [or_empty(done), value]}), scope}
+
+      true ->
+        let {shown, next} = Scope.derived(scope, {:show, t}, :string, [value])
+
+        {joined(done, shown), next}
+    end
+  end
+
+  fn or_empty(done: Typed.E?) :: Typed.E do
+    case done do
+      nil -> Typed.text("")
+      found -> found
+    end
+  end
+
+  fn joined(done: Typed.E?, piece: Typed.E) :: Typed.E do
+    case done do
+      nil -> piece
+      before -> Typed.new(:string, {:concat, before, piece})
+    end
+  end
+end

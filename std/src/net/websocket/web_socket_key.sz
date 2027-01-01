@@ -1,0 +1,25 @@
+from std.os import { Random }
+from std.text import { Base64 }
+from std.internal.crypto import { Sha1 }
+
+# The handshake key (RFC 6455 4.1, 4.2.2).
+mod WebSocketKey do
+  # nil when the system has no random bytes.
+  pub fn fresh() :: String? do
+    case Random.bytes(16) do
+      nil -> nil
+      bytes -> Base64.encode(bytes)
+    end
+  end
+
+  pub fn valid?(key: String) :: Bool do
+    case Base64.decode(key) do
+      nil -> false
+      bytes -> Binary.size(bytes) == 16
+    end
+  end
+
+  pub fn accepted(key: String) :: String do
+    Base64.encode(Sha1.digest(Binary.from_string(key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+  end
+end

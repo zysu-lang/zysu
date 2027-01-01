@@ -1,0 +1,155 @@
+from std.io import { File }
+from std.os import { Process }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.project import { Attempt, GitName }
+from builder.system import { Cache, Shell, Target, Unique }
+
+mod LibraryStore do
+  pub type State = :missing | :same | {:older, String} | {:changed, String}
+
+  pub struct
+    place: String,
+    scratch: String,
+    offline: Bool,
+    quiet: Bool,
+    fresh: Bool
+
+  pub fn opened(offline: Bool, quiet: Bool, fresh: Bool) :: LibraryStore do
+    let cache = Cache.opened("build/cache/store")
+
+    %LibraryStore{place: cache.folder, scratch: cache.scratch, offline: offline, quiet: quiet, fresh: fresh}
+  end
+
+  pub fn used(store: LibraryStore, act: () -> Compile.Result(t)) :: Compile.Result(t) do
+    let folders = Shell.quoted([store.place <> "/deps/commits", store.place <> "/deps/registry"])
+    let done = Cache.used(%Cache{folder: store.place, scratch: store.scratch}, fn ->
+      with :ok <- Shell.run("mkdir -p " <> folders) do
+        act()
+      end
+    end)
+
+    with {:ok, result} <- done do
+      result
+    end
+  end
+
+  fn cannot_write(path: String) :: {:error, String}, do: {:error, Msg.text(:cannot_write_file, [path])}
+
+  pub fn folder(store: LibraryStore, hash: String) :: String, do: "#{store.place}/deps/#{hash}"
+
+  pub fn has?(store: LibraryStore, hash: String) :: Bool, do: File.dir?(folder(store, hash))
+
+  pub fn hash_of(store: LibraryStore, commit: String) :: String? do
+    case File.read("#{store.place}/deps/commits/#{commit}") do
+      {:ok, hash} -> if (GitName.hash?(hash) and has?(store, hash)), do: hash, else: nil
+      {:error, _} -> nil
+    end
+  end
+
+  pub fn brought(store: LibraryStore, name: String, wanted: Revision) :: Compile.Result(String) do
+    case hash_of(store, wanted.commit) do
+      nil when store.offline -> {:error, Msg.text(:library_offline, [name, wanted.address])}
+
+      nil ->
+        with {:ok, repository} <- GitDownload.one(name, wanted, store.scratch),
+             {:ok, files} <- GitFiles.library(name, repository, wanted.commit, store.scratch) do
+          kept(store, wanted.commit, files)
+        end
+
+      hash -> {:ok, hash}
+    end
+  end
+
+  # Written aside and renamed, so another zysu never sees half of a library.
+  fn kept(store: LibraryStore, commit: String, files: [LibraryFile]) :: Compile.Result(String) do
+    let hash = LibraryHash.of(files)
+    let draft = "#{store.scratch}/#{commit}.files"
+    let index = "#{store.scratch}/#{commit}.index"
+
+    with :ok <- written(draft, files), :ok <- write(index, hash) do
+      let _ = if (has?(store, hash)), do: {:ok, :ok}, else: File.rename(draft, folder(store, hash))
+
+      if (has?(store, hash)) do
+        let _ = File.rename(index, "#{store.place}/deps/commits/#{commit}")
+
+        {:ok, hash}
+      else
+        cannot_write(folder(store, hash))
+      end
+    end
+  end
+
+  fn written(folder: String, files: [LibraryFile]) :: Shell.Done do
+    let folders = List.flat_map(files, fn file -> LibraryFile.folders(file.path) end)
+    let once = Map.from_pairs(List.map(folders, fn path -> {path, true} end))
+    let parents_first = List.map(List.sort(Map.keys(once), &String.before?/2), fn path -> "#{folder}/#{path}" end)
+
+    with :ok <- Attempt.each([folder | parents_first], &made/1) do
+      Attempt.each(files, fn file -> write("#{folder}/#{file.path}", file.text) end)
+    end
+  end
+
+  fn made(folder: String) :: Shell.Done do
+    let _ = File.mkdir(folder)
+
+    if (File.dir?(folder)), do: :ok, else: cannot_write(folder)
+  end
+
+  fn write(path: String, text: String) :: Shell.Done do
+    if (File.write(path, text) == {:ok, :ok}), do: :ok, else: cannot_write(path)
+  end
+
+  pub fn state(store: LibraryStore, name: String, hash: String) :: State do
+    let place = "lib/" <> name
+    let listing = LibraryHash.listing(place)
+    let found = LibraryHash.of_listing(listing)
+
+    cond do
+      not File.exists?(place) -> :missing
+
+      found == hash -> :same
+
+      has?(store, found) -> {:older, found}
+
+      not has?(store, hash) -> {:changed, place}
+
+      true ->
+        let path = LibraryHash.first_difference(listing, LibraryHash.listing(folder(store, hash)))
+
+        {:changed, "#{place}/#{path}"}
+    end
+  end
+
+  pub fn installed(store: LibraryStore, name: String, hash: String) :: Shell.Done do
+    let source = folder(store, hash)
+
+    if (LibraryHash.of_listing(LibraryHash.listing(source)) != hash) do
+      Process.run("rm -rf #{Shell.quoted(source)}")
+      {:error, Msg.text(:store_damaged, [name])}
+    else
+      replaced("lib/" <> name, source, "lib/.zysu-#{Unique.name()}")
+      if (state(store, name, hash) == :same), do: :ok, else: cannot_write("lib/" <> name)
+    end
+  end
+
+  # cp shares the disk blocks with the store where the file system can.
+  fn replaced(place: String, source: String, aside: String) :: :ok do
+    let draft = Shell.quoted(aside <> "/new")
+    let stored = Shell.quoted(source)
+    let shared = if (Target.host().system == :macos), do: "cp -cR", else: "cp -R --reflink=auto"
+    let copy = "#{shared} #{stored} #{draft} 2>/dev/null || { rm -rf #{draft} && cp -R #{stored} #{draft}; }"
+
+    if (Process.run("rm -rf #{aside} && mkdir -p #{aside} && { #{copy}; }") == 0) do
+      let _ = File.rename(place, aside <> "/old")
+      let _ = File.rename(aside <> "/new", place)
+    end
+    Process.run("rm -rf #{aside}")
+    :ok
+  end
+
+  pub fn removed(name: String) :: :ok do
+    Process.run("rm -rf #{Shell.quoted("lib/" <> name)}; rmdir lib 2>/dev/null")
+    :ok
+  end
+end

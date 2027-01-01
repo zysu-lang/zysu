@@ -1,0 +1,116 @@
+from compiler.syntax import { Token }
+
+mod Pieces do
+  pub fn limit() :: Int, do: 120
+
+  pub fn width(pieces: [Piece]) :: Int do
+    case pieces do
+      [] -> 0
+
+      [first | rest] ->
+        List.reduce(rest, first.width, fn piece, sum -> sum + piece.width + if (piece.spaced), do: 1, else: 0 end)
+    end
+  end
+
+  pub fn fits?(pieces: [Piece], indent: Int) :: Bool, do: indent + width(pieces) <= limit()
+
+  pub fn starts?(pieces: [Piece], word: Token.Keyword) :: Bool do
+    case pieces do
+      [first | _] -> Piece.is?(first, word)
+      [] -> false
+    end
+  end
+
+  pub fn starts?(pieces: [Piece], symbol: Token.Symbol) :: Bool do
+    case pieces do
+      [first | _] -> Piece.is?(first, symbol)
+      [] -> false
+    end
+  end
+
+  pub fn ends?(pieces: [Piece], word: Token.Keyword) :: Bool do
+    case List.last(pieces) do
+      nil -> false
+      last -> Piece.is?(last, word)
+    end
+  end
+
+  pub fn ends?(pieces: [Piece], symbol: Token.Symbol) :: Bool do
+    case List.last(pieces) do
+      nil -> false
+      last -> Piece.is?(last, symbol)
+    end
+  end
+
+  pub fn answers?(pieces: [Piece], word: String) :: Bool do
+    case pieces do
+      [comma, next | _] -> Piece.is?(comma, :comma) and Piece.short?(next, word)
+      _ -> false
+    end
+  end
+
+  pub fn without_last(pieces: [Piece]) :: [Piece], do: List.take(pieces, List.length(pieces) - 1)
+
+  pub fn unmarked(pieces: [Piece]) :: [Piece] do
+    case pieces do
+      [%Piece{token: {:kw, _, :pub}} | rest] -> unmarked(rest)
+      [%Piece{token: {:name, _, "compile"}} | rest] when starts?(rest, :fn) -> rest
+      _ -> pieces
+    end
+  end
+
+  # `fn name(`: any other `fn` is a lambda.
+  pub fn declares?(pieces: [Piece]) :: Bool do
+    case unmarked(pieces) do
+      [%Piece{token: {:kw, _, :fn}}, %Piece{token: {:name, _, _}}, open | _] -> Piece.is?(open, :lparen)
+      _ -> false
+    end
+  end
+
+  pub fn index(pieces: [Piece], test: ([Piece]) -> Bool) :: Int?, do: index(pieces, 0, 0, test)
+
+  fn index(pieces: [Piece], at: Int, depth: Int, test: ([Piece]) -> Bool) :: Int? do
+    case pieces do
+      [] -> nil
+
+      [first | rest] ->
+        if (depth == 0 and test(pieces)), do: at, else: index(rest, at + 1, depth + Piece.depth(first), test)
+    end
+  end
+
+  pub fn outside?(pieces: [Piece], word: Token.Keyword) :: Bool do
+    index(pieces, fn rest -> starts?(rest, word) end) != nil
+  end
+
+  pub fn after_with(pieces: [Piece]) :: Int do
+    if (starts?(pieces, :with)) do
+      1
+    else
+      case index(pieces, &names_with?/1) do
+        nil -> 0
+        assign -> assign + 2
+      end
+    end
+  end
+
+  fn names_with?(pieces: [Piece]) :: Bool do
+    starts?(pieces, :assign) and starts?(List.drop(pieces, 1), :with)
+  end
+
+  pub fn groups(pieces: [Piece]) :: [{Int, Int}], do: groups(pieces, 0, 0, 0, [])
+
+  fn groups(pieces: [Piece], at: Int, depth: Int, start: Int, sink found: [{Int, Int}]) :: [{Int, Int}] do
+    case pieces do
+      [] -> List.reverse(found)
+
+      [first | rest] ->
+        let next = depth + Piece.depth(first)
+
+        cond do
+          depth == 0 and next == 1 -> groups(rest, at + 1, next, at, found)
+          depth == 1 and next == 0 -> groups(rest, at + 1, next, at, [{start, at} | found])
+          true -> groups(rest, at + 1, next, start, found)
+        end
+    end
+  end
+end

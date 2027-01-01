@@ -1,0 +1,143 @@
+from compiler.types import { Type }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+from compiler.program import { Program, Types }
+
+mod FusedLambda do
+  pub struct
+    ids: [Int],
+    captured: [Int],
+    code: Typed.E,
+    params: [Type.T],
+    ret: Type.T
+
+  pub fn of(p: Program, e: Typed.E) :: [FusedLambda] do
+    case {Types.resolve(p, Typed.type_of(e)), e} do
+      {{:fn, params, ret}, {_, _, {:lambda, ids, captured, code}}} ->
+        let plain = List.all?([ret | params], fn t -> Trivial.type?(p, t) end) and pure?(code)
+
+        if (plain), do: [%FusedLambda{ids: ids, captured: captured, code: code, params: params, ret: ret}], else: []
+
+      _ -> []
+    end
+  end
+
+  pub fn pure?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:int, _, _} -> true
+      {:bool, _} -> true
+      {:atom, _} -> true
+      {:nothing} -> true
+      {:unit} -> true
+      {:float, _} -> true
+      {:var, _} -> true
+      {:let, _, _} -> true
+      {:block, _} -> true
+      {:int_op, op, _, _} -> op == :add or op == :sub or op == :mul
+      {:sized_op, op, _, _, _, _} -> op == :add or op == :sub or op == :mul
+      {:bit_op, op, _, _, _, _} -> op == :band or op == :bor or op == :bxor or op == :wadd or op == :wsub or op == :wmul
+      {:int_cmp, _, _, _} -> true
+      {:sized_cmp, _, _, _, _, _} -> true
+      {:float_op, _, _, _} -> true
+      {:float_cmp, _, _, _} -> true
+      {:float_neg, _} -> true
+      {:neg, _} -> true
+      {:not, _} -> true
+      {:bit_not, _, _, _} -> true
+      {:same, _, _, _} -> true
+      {:both, _, _} -> true
+      {:either, _, _} -> true
+      {:if, _, _, _} -> true
+      {:cond, _} -> true
+      _ -> false
+    end
+
+    here and List.all?(Tree.children(x), fn child -> pure?(child) end)
+  end
+
+  pub fn fold_after_map(found: [FusedLambda]) :: Typed.E do
+    case found do
+      [f, g] ->
+        let params = [{id(f, 0), param(f, 0)}, {id(g, 1), param(g, 1)}]
+
+        built(found, params, g.ret, [bound(id(g, 0), f.code), g.code])
+
+      _ -> Tree.unit()
+    end
+  end
+
+  pub fn fold_after_filter(found: [FusedLambda]) :: Typed.E do
+    case found do
+      [keep, g] ->
+        let item = param(g, 0)
+        let acc = param(g, 1)
+        let chosen = {0, acc, {:if, keep.code, g.code, Tree.name(acc, id(g, 1))}}
+        let given = bound(id(keep, 0), Tree.name(item, id(g, 0)))
+
+        built(found, [{id(g, 0), item}, {id(g, 1), acc}], acc, [given, chosen])
+
+      _ ->
+        Tree.unit()
+    end
+  end
+
+  pub fn fold_after_both(found: [FusedLambda]) :: Typed.E do
+    case found do
+      [f, keep, g] ->
+        let acc = param(g, 1)
+        let taken = Tree.block(acc, [bound(id(g, 0), Tree.name(f.ret, id(keep, 0))), g.code])
+        let chosen = {0, acc, {:if, keep.code, taken, Tree.name(acc, id(g, 1))}}
+
+        built(found, [{id(f, 0), param(f, 0)}, {id(g, 1), acc}], acc, [bound(id(keep, 0), f.code), chosen])
+
+      _ ->
+        Tree.unit()
+    end
+  end
+
+  pub fn map_after_map(found: [FusedLambda]) :: Typed.E do
+    case found do
+      [f, g] -> built(found, [{id(f, 0), param(f, 0)}], g.ret, [bound(id(g, 0), f.code), g.code])
+      _ -> Tree.unit()
+    end
+  end
+
+  pub fn filter_after_filter(found: [FusedLambda]) :: Typed.E do
+    case found do
+      [first, keep] ->
+        let item = param(first, 0)
+        let second = Tree.block(:bool, [bound(id(keep, 0), Tree.name(item, id(first, 0))), keep.code])
+        let both = {0, :bool, {:if, first.code, second, {0, :bool, {:bool, false}}}}
+
+        {0, {:fn, [item], :bool}, {:lambda, [id(first, 0)], captured(found), both}}
+
+      _ ->
+        Tree.unit()
+    end
+  end
+
+  fn built(found: [FusedLambda], params: [{Int, Type.T}], ret: Type.T, items: [Typed.E]) :: Typed.E do
+    let {ids, types} = List.unzip(params)
+
+    {0, {:fn, types, ret}, {:lambda, ids, captured(found), Tree.block(ret, items)}}
+  end
+
+  fn captured(found: [FusedLambda]) :: [Int], do: List.uniq(List.flat_map(found, fn each -> each.captured end))
+
+  fn bound(id: Int, value: Typed.E) :: Typed.E, do: {0, Typed.type_of(value), {:let, id, value}}
+
+  fn id(lambda: FusedLambda, i: Int) :: Int do
+    case List.at(lambda.ids, i) do
+      nil -> 0
+      found -> found
+    end
+  end
+
+  fn param(lambda: FusedLambda, i: Int) :: Type.T do
+    case List.at(lambda.params, i) do
+      nil -> :unit
+      found -> found
+    end
+  end
+end

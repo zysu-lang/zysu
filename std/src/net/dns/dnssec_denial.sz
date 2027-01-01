@@ -1,0 +1,444 @@
+from std.internal.crypto import { DnssecCrypto }
+
+# An NSEC or NSEC3 record. `owner` and `next` are names in an NSEC and hashes in an NSEC3.
+mod DnssecSpan do
+  pub struct
+    owner: String,
+    next: String,
+    types: Binary,
+    opt_out: Bool,
+    salt: Binary,
+    iterations: Int
+end
+
+# What NSEC and NSEC3 records prove absent (RFC 4035, 5.4; RFC 5155, 8; RFC 6840, 4). Callers must pass only verified
+# records not expanded from a wildcard, and names inside the zone.
+mod DnssecDenial do
+  # :opt_out: an unsigned delegation may exist. :costly: too much hashing (RFC 9276, 3.2). Both are valid, not secure.
+  pub type Proof = :proved | :opt_out | :costly | :unproved
+
+  pub type Cut = :unsigned | :none | :unproved
+
+  type Spans = {:names, [DnssecSpan]} | {:hashes, [DnssecSpan]} | :costly | :nothing
+
+  pub fn nsec() :: Int, do: 47
+
+  pub fn nsec3() :: Int, do: 50
+
+  pub fn ds() :: Int, do: 43
+
+  pub fn dname() :: Int, do: 39
+
+  pub fn any() :: Int, do: 255
+
+  pub fn most_iterations() :: Int, do: 100
+
+  # SHA-1 budget per answer (CVE-2023-50868). The longest ip6.arpa name at the most iterations takes about 3700.
+  pub fn most_hashes() :: Int, do: 4096
+
+  # The name exists, or only has names below it, and has no record of this type.
+  pub fn no_data(proofs: [DnsRecord], zone: String, name: String, qtype: Int, inout left: Int) :: Proof do
+    case spans(proofs, zone) do
+      {:names, all} -> DnssecNsec.no_data(all, name, qtype)
+
+      {:hashes, all} ->
+        let found = DnssecNsec3.no_data(all, zone, name, qtype, &left)
+
+        within(found, left)
+
+      :costly -> :costly
+
+      :nothing -> :unproved
+    end
+  end
+
+  pub fn no_name(proofs: [DnsRecord], zone: String, name: String, inout left: Int) :: Proof do
+    case spans(proofs, zone) do
+      {:names, all} -> DnssecNsec.no_name(all, name)
+
+      {:hashes, all} ->
+        let found = DnssecNsec3.no_name(all, zone, name, &left)
+
+        within(found, left)
+
+      :costly -> :costly
+
+      :nothing -> :unproved
+    end
+  end
+
+  # For an answer from a wildcard below the last `count` labels: nothing closer to the name exists.
+  pub fn no_closer(proofs: [DnsRecord], zone: String, name: String, count: Int, inout left: Int) :: Proof do
+    case spans(proofs, zone) do
+      {:names, all} -> DnssecNsec.no_closer(all, name, count)
+
+      {:hashes, all} ->
+        let found = DnssecNsec3.no_closer(all, name, count, &left)
+
+        within(found, left)
+
+      :costly -> :costly
+
+      :nothing -> :unproved
+    end
+  end
+
+  pub fn cut(proofs: [DnsRecord], zone: String, name: String, inout left: Int) :: Cut do
+    case spans(proofs, zone) do
+      {:names, all} -> DnssecNsec.cut(all, name)
+
+      {:hashes, all} ->
+        let found = DnssecNsec3.cut(all, zone, name, &left)
+
+        if (left < 0), do: :unproved, else: found
+
+      :costly -> :unsigned
+
+      :nothing -> :unproved
+    end
+  end
+
+  # Out of budget: a hash that was not computed would look like an absent name.
+  fn within(proof: Proof, left: Int) :: Proof, do: if (left < 0), do: :unproved, else: proof
+
+  # The record is from the parent side of a zone cut, so it can only speak about the DS (RFC 6840, 4.1).
+  pub fn of_parent?(types: Binary) :: Bool do
+    DnssecTypes.has?(types, DnsMessage.ns()) and not DnssecTypes.has?(types, DnsMessage.soa())
+  end
+
+  pub fn hides_below?(types: Binary) :: Bool, do: of_parent?(types) or DnssecTypes.has?(types, dname())
+
+  # CNAME must be absent too, because an alias would have been the answer (RFC 6840, 4.3).
+  pub fn lacks?(types: Binary, qtype: Int, root: Bool) :: Bool do
+    cond do
+      DnssecTypes.has?(types, DnsMessage.cname()) or DnssecTypes.has?(types, qtype) -> false
+      qtype == any() -> DnssecTypes.none?(types)
+      qtype == ds() -> root or not DnssecTypes.has?(types, DnsMessage.soa())
+      true -> not of_parent?(types)
+    end
+  end
+
+  pub fn cut_of(types: Binary) :: Cut do
+    cond do
+      DnssecTypes.has?(types, ds()) or DnssecTypes.has?(types, DnsMessage.soa()) -> :unproved
+      DnssecTypes.has?(types, DnsMessage.ns()) -> :unsigned
+      true -> :none
+    end
+  end
+
+  fn spans(proofs: [DnsRecord], zone: String) :: Spans do
+    let names = read(proofs, fn p -> nsec_read(p, zone) end)
+    let hashes = read(proofs, fn p -> nsec3_read(p, zone) end)
+
+    cond do
+      names != [] ->
+        {:names, names}
+
+      hashes == [] ->
+        :nothing
+
+      List.any?(hashes, fn s -> s.iterations > most_iterations() end) ->
+        :costly
+
+      not alike?(hashes) ->
+        :nothing
+
+      true ->
+        {:hashes, hashes}
+    end
+  end
+
+  fn read(proofs: [DnsRecord], one: (DnsRecord) -> DnssecSpan?) :: [DnssecSpan] do
+    List.reduce(proofs, [], fn p, acc -> case one(p) do
+      nil -> acc
+      span -> [span | acc]
+    end end)
+  end
+
+  # RFC 5155, 8.2.
+  fn alike?(hashes: [DnssecSpan]) :: Bool do
+    case hashes do
+      [] -> true
+      [first | rest] -> List.all?(rest, fn s -> s.iterations == first.iterations and s.salt == first.salt end)
+    end
+  end
+
+  fn nsec_read(p: DnsRecord, zone: String) :: DnssecSpan? do
+    if (p.rtype != nsec()) do
+      nil
+    else
+      case DnsMessage.name_at(p.rdata, 0) do
+        {:error, _} -> nil
+
+        {:ok, {next, at}} ->
+          case DnssecTypes.read(p.rdata, at) do
+            nil -> nil
+            types -> nsec_span(p.name, next, zone, types)
+          end
+      end
+    end
+  end
+
+  # Both names are in the zone, and only the last record wraps around to the apex (RFC 4034, 4.1.1).
+  fn nsec_span(owner: String, next: String, zone: String, types: Binary) :: DnssecSpan? do
+    let ordered = DnssecNames.order(owner, next) < 0 or DnsMessage.same_name?(next, zone)
+
+    if (ordered and DnssecNames.within?(owner, zone) and DnssecNames.within?(next, zone)) do
+      %DnssecSpan{owner: owner, next: next, types: types, opt_out: false, salt: Binary.new(0), iterations: 0}
+    else
+      nil
+    end
+  end
+
+  # Ignores unknown hash algorithms and flags (RFC 5155, 8.1 and 8.2).
+  fn nsec3_read(p: DnsRecord, zone: String) :: DnssecSpan? do
+    let raw = p.rdata
+    let salt = DnssecOctets.at(raw, 4)
+    let start = 6 + salt
+    let flags = DnssecOctets.at(raw, 1)
+    let known = p.rtype == nsec3() and DnssecOctets.at(raw, 0) == 1 and flags < 2
+
+    if (
+      not known or
+      Binary.size(raw) < start + 20 or
+      DnssecOctets.at(raw, 5 + salt) != 20 or
+      not DnsMessage.same_name?(DnssecNames.parent(p.name), zone)
+    ) do
+      nil
+    else
+      case {DnssecNames.labels(p.name), DnssecTypes.read(raw, start + 20)} do
+        {[owner | _], types} ->
+          if (types == nil or String.byte_size(owner) != 32) do
+            nil
+          else
+            %DnssecSpan{
+              owner: owner,
+              next: DnssecOctets.base32hex(Binary.slice(raw, start, 20)),
+              types: types,
+              opt_out: flags == 1,
+              salt: Binary.slice(raw, 5, salt),
+              iterations: DnssecOctets.u16(raw, 2)
+            }
+          end
+
+        _ -> nil
+      end
+    end
+  end
+end
+
+mod DnssecNsec do
+  pub fn no_data(spans: [DnssecSpan], name: String, qtype: Int) :: DnssecDenial.Proof do
+    case at(spans, name) do
+      nil ->
+        case covering(spans, name) do
+          nil -> :unproved
+
+          cover ->
+            if (only_above?(cover, name) or wildcard_lacks?(spans, encloser(cover, name), qtype)) do
+              :proved
+            else
+              :unproved
+            end
+        end
+
+      found -> if (DnssecDenial.lacks?(found.types, qtype, name == ".")), do: :proved, else: :unproved
+    end
+  end
+
+  pub fn no_name(spans: [DnssecSpan], name: String) :: DnssecDenial.Proof do
+    case covering(spans, name) do
+      nil -> :unproved
+
+      cover ->
+        let wildcard = DnssecNames.wildcard(encloser(cover, name))
+
+        if (only_above?(cover, name) or covering(spans, wildcard) == nil), do: :unproved, else: :proved
+    end
+  end
+
+  pub fn no_closer(spans: [DnssecSpan], name: String, count: Int) :: DnssecDenial.Proof do
+    case covering(spans, name) do
+      nil -> :unproved
+
+      cover ->
+        let nearest = List.length(DnssecNames.labels(encloser(cover, name)))
+
+        if (only_above?(cover, name) or nearest != count), do: :unproved, else: :proved
+    end
+  end
+
+  pub fn cut(spans: [DnssecSpan], name: String) :: DnssecDenial.Cut do
+    case at(spans, name) do
+      nil -> if (covering(spans, name) == nil), do: :unproved, else: :none
+      found -> DnssecDenial.cut_of(found.types)
+    end
+  end
+
+  fn at(spans: [DnssecSpan], name: String) :: DnssecSpan? do
+    List.find(spans, fn s -> DnsMessage.same_name?(s.owner, name) end)
+  end
+
+  fn covering(spans: [DnssecSpan], name: String) :: DnssecSpan? do
+    List.find(spans, fn s ->
+      let last = DnssecNames.order(s.owner, s.next) >= 0
+
+      DnssecNames.order(s.owner, name) < 0 and (last or DnssecNames.order(name, s.next) < 0) and
+        not (DnssecNames.below?(name, s.owner) and DnssecDenial.hides_below?(s.types))
+    end)
+  end
+
+  # The name exists but is empty: the next name is below it (RFC 4592, 2.2.2).
+  fn only_above?(cover: DnssecSpan, name: String) :: Bool, do: DnssecNames.below?(cover.next, name)
+
+  fn encloser(cover: DnssecSpan, name: String) :: String do
+    let a = DnssecNames.common(name, cover.owner)
+    let b = DnssecNames.common(name, cover.next)
+
+    if (List.length(DnssecNames.labels(a)) >= List.length(DnssecNames.labels(b))), do: a, else: b
+  end
+
+  fn wildcard_lacks?(spans: [DnssecSpan], encloser: String, qtype: Int) :: Bool do
+    case at(spans, DnssecNames.wildcard(encloser)) do
+      nil -> false
+      found -> DnssecDenial.lacks?(found.types, qtype, false)
+    end
+  end
+end
+
+mod DnssecNsec3 do
+  pub fn no_data(spans: [DnssecSpan], zone: String, name: String, qtype: Int, inout left: Int) :: DnssecDenial.Proof do
+    case at(spans, name, &left) do
+      nil ->
+        let found = enclosed(spans, zone, name, &left)
+
+        wildcard_no_data(spans, found, qtype, &left)
+
+      found -> if (DnssecDenial.lacks?(found.types, qtype, name == ".")), do: :proved, else: :unproved
+    end
+  end
+
+  # The name does not exist, and its wildcard lacks the type (RFC 5155, 8.7). Without the wildcard, opt-out may have
+  # left out the name (RFC 5155, 8.6) or an ancestor of unsigned delegations.
+  fn wildcard_no_data(
+    spans: [DnssecSpan],
+    found: {String, DnssecSpan}?,
+    qtype: Int,
+    inout left: Int
+  ) :: DnssecDenial.Proof do
+    case found do
+      nil -> :unproved
+
+      {encloser, cover} ->
+        case at(spans, DnssecNames.wildcard(encloser), &left) do
+          nil -> if (cover.opt_out), do: :opt_out, else: :unproved
+          wildcard -> if (DnssecDenial.lacks?(wildcard.types, qtype, false)), do: proved_by(cover), else: :unproved
+        end
+    end
+  end
+
+  pub fn no_name(spans: [DnssecSpan], zone: String, name: String, inout left: Int) :: DnssecDenial.Proof do
+    if (at(spans, name, &left) != nil) do
+      :unproved
+    else
+      case enclosed(spans, zone, name, &left) do
+        nil -> :unproved
+
+        {encloser, cover} ->
+          if (covering(spans, DnssecNames.wildcard(encloser), &left) == nil), do: :unproved, else: proved_by(cover)
+      end
+    end
+  end
+
+  pub fn no_closer(spans: [DnssecSpan], name: String, count: Int, inout left: Int) :: DnssecDenial.Proof do
+    case covering(spans, DnssecNames.ending(name, count + 1), &left) do
+      nil -> :unproved
+      cover -> proved_by(cover)
+    end
+  end
+
+  pub fn cut(spans: [DnssecSpan], zone: String, name: String, inout left: Int) :: DnssecDenial.Cut do
+    case at(spans, name, &left) do
+      nil ->
+        case enclosed(spans, zone, name, &left) do
+          nil -> :unproved
+          {_, cover} -> if (cover.opt_out), do: :unsigned, else: :none
+        end
+
+      found -> DnssecDenial.cut_of(found.types)
+    end
+  end
+
+  # RFC 5155, 9.2.
+  fn proved_by(cover: DnssecSpan) :: DnssecDenial.Proof, do: if (cover.opt_out), do: :opt_out, else: :proved
+
+  # The closest encloser, and the record that covers the name one label longer (RFC 5155, 8.3).
+  fn enclosed(spans: [DnssecSpan], zone: String, name: String, inout left: Int) :: {String, DnssecSpan}? do
+    if (not DnssecNames.below?(name, zone)), do: nil, else: climbed(spans, zone, name, &left)
+  end
+
+  fn climbed(spans: [DnssecSpan], zone: String, closer: String, inout left: Int) :: {String, DnssecSpan}? do
+    let encloser = DnssecNames.parent(closer)
+
+    case at(spans, encloser, &left) do
+      nil -> if (DnsMessage.same_name?(encloser, zone)), do: nil, else: climbed(spans, zone, encloser, &left)
+
+      found ->
+        if (DnssecDenial.hides_below?(found.types)) do
+          nil
+        else
+          case covering(spans, closer, &left) do
+            nil -> nil
+            cover -> {encloser, cover}
+          end
+        end
+    end
+  end
+
+  fn at(spans: [DnssecSpan], name: String, inout left: Int) :: DnssecSpan? do
+    case hash(spans, name, &left) do
+      nil -> nil
+      h -> List.find(spans, fn s -> s.owner == h end)
+    end
+  end
+
+  fn covering(spans: [DnssecSpan], name: String, inout left: Int) :: DnssecSpan? do
+    case hash(spans, name, &left) do
+      nil -> nil
+      h -> List.find(spans, fn s -> between?(s, h) end)
+    end
+  end
+
+  fn between?(s: DnssecSpan, h: String) :: Bool do
+    let after_owner = String.compare(s.owner, h) < 0
+    let before_next = String.compare(h, s.next) < 0
+
+    if (String.compare(s.owner, s.next) < 0), do: after_owner and before_next, else: after_owner or before_next
+  end
+
+  # All records share the salt and iterations of the first. nil when the budget runs out.
+  fn hash(spans: [DnssecSpan], name: String, inout left: Int) :: String? do
+    case spans do
+      [] -> nil
+
+      [s | _] ->
+        if (s.iterations + 1 > left) do
+          left = -1
+          nil
+        else
+          left = left - s.iterations - 1
+          case hashed(Binary.concat(DnsMessage.name_wire(name, true), s.salt), s.salt, s.iterations) do
+            nil -> nil
+            h -> DnssecOctets.base32hex(h)
+          end
+        end
+    end
+  end
+
+  fn hashed(data: Binary, salt: Binary, left: Int) :: Binary? do
+    case DnssecCrypto.digest(1, data) do
+      nil -> nil
+      h -> if (left <= 0), do: h, else: hashed(Binary.concat(h, salt), salt, left - 1)
+    end
+  end
+end

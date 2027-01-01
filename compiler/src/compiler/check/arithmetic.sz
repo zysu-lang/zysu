@@ -1,0 +1,177 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod Arithmetic do
+  pub fn single(kind: Operation.Single, t: Type.T, value: Value.T) :: Value.Result do
+    case kind do
+      :neg -> negated(value)
+      :bit_not -> {:ok, Value.converted(t, {:int, ~~~Value.int(value)})}
+      :not -> {:ok, {:bool, not Value.truth(value)}}
+      :convert -> {:ok, Value.converted(t, value)}
+      {:narrow, signed} -> {:ok, narrowed(t, value, signed)}
+      {:float_fn, name} -> float_function(name, Value.float(value))
+    end
+  end
+
+  fn negated(value: Value.T) :: Value.Result do
+    case value do
+      {:int, n} -> calculated(:sub, 0, n)
+      {:float, f} -> {:ok, {:float, -f}}
+      _ -> Value.unsupported("-")
+    end
+  end
+
+  fn narrowed(t: Type.T, value: Value.T, signed: Bool) :: Value.T do
+    let same_sign = case t do
+      {:sized, _, found} -> found == signed
+      _ -> signed
+    end
+    let fits = Value.converted(t, value) == value and (same_sign or Value.int(value) >= 0)
+
+    if (fits), do: value, else: {:nil}
+  end
+
+  pub fn float_function(name: String, f: Float) :: Value.Result do
+    case name do
+      "sqrt" -> {:ok, {:float, Float.sqrt(f)}}
+      "floor" -> {:ok, {:float, Float.floor(f)}}
+      "ceil" -> {:ok, {:float, Float.ceil(f)}}
+      "round" -> {:ok, {:float, Float.round(f)}}
+      "abs" -> {:ok, {:float, Float.abs(f)}}
+      "fabs" -> {:ok, {:float, Float.abs(f)}}
+      _ -> Value.unsupported(name)
+    end
+  end
+
+  pub fn pair(kind: Operation.Pair, op: Ast.Op, a: Value.T, b: Value.T) :: Value.Result do
+    case kind do
+      :concat -> {:ok, joined(a, b)}
+      :lists -> {:ok, appended(a, b)}
+      {:whole, bits, signed} -> whole(op, Value.int(a), Value.int(b), {:sized, bits, signed})
+      {:compare, true} -> {:ok, {:bool, holds?(op, Value.int(a), Value.int(b))}}
+      {:compare, false} -> {:ok, {:bool, holds?(op, Value.int(a) ^^^ least(), Value.int(b) ^^^ least())}}
+      :float -> calculated(op, Value.float(a), Value.float(b))
+      :same -> {:ok, {:bool, Value.same?(a, b)}}
+      :differ -> {:ok, {:bool, not Value.same?(a, b)}}
+    end
+  end
+
+  fn joined(a: Value.T, b: Value.T) :: Value.T do
+    case {a, b} do
+      {{:text, x}, {:text, y}} -> {:text, x <> y}
+      _ -> a
+    end
+  end
+
+  fn appended(a: Value.T, b: Value.T) :: Value.T do
+    case {a, b} do
+      {{:list, x}, {:list, y}} -> {:list, x ++ y}
+      {{:list, _}, _} -> a
+      _ -> b
+    end
+  end
+
+  fn whole(op: Ast.Op, a: Int, b: Int, t: Type.T) :: Value.Result do
+    case t do
+      {:sized, bits, _} when (op == :shl or op == :shr) and (b < 0 or b >= bits) ->
+        {:stop, Msg.of(:compile_stop_bounds, [])}
+
+      {:sized, _, false} ->
+        with {:ok, value} <- unsigned(op, a, b) do
+          {:ok, Value.converted(t, value)}
+        end
+
+      _ ->
+        with {:ok, value} <- calculated(op, a, b) do
+          let kept = Value.converted(t, value)
+
+          if (kept == value or BitOperator.name(op) != nil), do: {:ok, kept}, else: overflow()
+        end
+    end
+  end
+
+  # An Int holds the 64 bits of a UInt64. Only a / 1 and a >>> 0 do not fit in an Int, and both are a.
+  fn unsigned(op: Ast.Op, a: Int, b: Int) :: Value.Result do
+    case op do
+      :add -> calculated(:wadd, a, b)
+      :sub -> calculated(:wsub, a, b)
+      :mul -> calculated(:wmul, a, b)
+      :div when b != 0 -> {:ok, {:int, int_or(UInt64.to_int(UInt64.wrap(a) / UInt64.wrap(b)), a)}}
+      :shr -> {:ok, {:int, int_or(UInt64.to_int(UInt64.wrap(a) >>> b), a)}}
+      _ -> calculated(op, a, b)
+    end
+  end
+
+  fn int_or(found: Int?, default: Int) :: Int do
+    case found do
+      nil -> default
+      n -> n
+    end
+  end
+
+  fn calculated(op: Ast.Op, a: Int, b: Int) :: Value.Result do
+    case op do
+      :add -> checked(a +% b, (a >= 0) == (b >= 0) and (a +% b >= 0) != (a >= 0))
+      :sub -> checked(a -% b, (a >= 0) != (b >= 0) and (a -% b >= 0) != (a >= 0))
+      :mul -> checked(a *% b, too_big?(a, b))
+      :div -> if (b == 0), do: {:stop, Msg.of(:compile_stop_zero, [])}, else: divided(a, b)
+      :wadd -> {:ok, {:int, a +% b}}
+      :wsub -> {:ok, {:int, a -% b}}
+      :wmul -> {:ok, {:int, a *% b}}
+      :band -> {:ok, {:int, a &&& b}}
+      :bor -> {:ok, {:int, a ||| b}}
+      :bxor -> {:ok, {:int, a ^^^ b}}
+      :shl -> {:ok, {:int, a <<< b}}
+      :shr -> {:ok, {:int, a >>> b}}
+      _ -> Value.unsupported("operator")
+    end
+  end
+
+  fn checked(result: Int, overflows: Bool) :: Value.Result do
+    if (overflows), do: overflow(), else: {:ok, {:int, result}}
+  end
+
+  fn overflow() :: Value.Result, do: {:stop, Msg.of(:compile_stop_raise, ["overflow"])}
+
+  fn least() :: Int, do: 0 -% 9223372036854775807 -% 1
+
+  fn too_big?(a: Int, b: Int) :: Bool do
+    case a do
+      0 -> false
+      -1 -> b == least()
+      _ -> (a *% b) / a != b
+    end
+  end
+
+  fn divided(a: Int, b: Int) :: Value.Result do
+    if (b == -1 and a == least()), do: overflow(), else: {:ok, {:int, a / b}}
+  end
+
+  fn calculated(op: Ast.Op, a: Float, b: Float) :: Value.Result do
+    case op do
+      :add -> {:ok, {:float, a + b}}
+      :sub -> {:ok, {:float, a - b}}
+      :mul -> {:ok, {:float, a * b}}
+      :div -> {:ok, {:float, a / b}}
+      :pow -> {:ok, {:float, a ** b}}
+      :eq -> {:ok, {:bool, a == b}}
+      :ne -> {:ok, {:bool, a != b}}
+      :lt -> {:ok, {:bool, a < b}}
+      :le -> {:ok, {:bool, a <= b}}
+      :gt -> {:ok, {:bool, a > b}}
+      :ge -> {:ok, {:bool, a >= b}}
+      _ -> Value.unsupported("operator")
+    end
+  end
+
+  # Integer == and != are {:same, _, _, _} and never come here.
+  fn holds?(op: Ast.Op, a: Int, b: Int) :: Bool do
+    case op do
+      :lt -> a < b
+      :le -> a <= b
+      :gt -> a > b
+      _ -> a >= b
+    end
+  end
+end

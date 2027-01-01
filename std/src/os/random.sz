@@ -1,0 +1,22 @@
+from std.internal.os import { OsEntropy }
+
+mod Random do
+  pub fn bytes(count: Int) :: Binary?, do: OsEntropy.bytes(count)
+
+  pub fn below_bytes(count: Int) :: Int? do
+    case OsEntropy.bytes(count) do
+      nil -> nil
+      data -> folded(data, 0, 0)
+    end
+  end
+
+  fn folded(data: Binary, i: Int, acc: Int) :: Int do
+    if (i >= Binary.size(data)) do
+      acc
+    else
+      let b: Int = Binary.at(data, i)
+
+      folded(data, i + 1, acc * 256 + b)
+    end
+  end
+end

@@ -1,0 +1,460 @@
+from std.os import { Processes, Random }
+from std.os.Clock import { monotonic_ms }
+from std.net.http import { Http, HttpStop }
+from std.os.Processes import { ExitReason }
+from std.internal.runtime import { Naps, StackRoom }
+
+# The process of a WebSocket. It never blocks on the peer. `client`: this side is the client.
+mod WebSocketLink do
+  pub type Tell = (WebSocket.Event) -> :ok
+
+  pub type Signal =
+    | {:begin, AnyPid, Tell, Binary}
+    | {:raw, Binary}
+    | {:written, Bool}
+    | {:out, Int, Binary, Reply(Result(:ok, WebSocket.SendError))}
+    | {:close, Int, String}
+    | {:left, ExitReason}
+    | :next
+    | :ending
+    | :gone
+
+  pub struct
+    wire: WebSocketWire,
+    config: WebSocketConfig,
+    stop: HttpStop?,
+    client: Bool,
+    frames: WebSocketFrames,
+    owner: AnyPid = nil,
+    tell: Tell? = nil,
+    # Whether the owner can take a message. If not, `ready` waits for it, and nothing more is parsed.
+    wanted: Bool = true,
+    ready: WebSocket.Event? = nil,
+    # Waiting frames, newest first; their size; and the size of the write in progress.
+    queue: [Binary] = [],
+    queued: Int = 0,
+    writing: Int = 0,
+    reading: Bool = false,
+    heard_at: Int = 0,
+    pinged: Bool = false,
+    # We sent a close, and wait for its answer until `close_at`.
+    closing: Bool = false,
+    close_at: Int = 0,
+    # No more input, but frames already read may remain.
+    dry: Bool = false,
+    # Writing failed. Input is still read until `close_at`, because it may say why.
+    broken: Bool = false,
+    told: Bool = false,
+    # Discards input after an invalid frame: closing with unread data would destroy our last words to the peer.
+    draining: Bool = false,
+    done: Bool = false,
+    lost: Bool = false,
+    dozing: Bool = false,
+    naps: Naps
+
+  type Pause = {:over, WebSocketLink} | {:quiet, WebSocketLink}
+
+  pub fn started(wire: WebSocketWire, config: WebSocketConfig, stop: HttpStop?, client: Bool) :: :ok receives Signal do
+    let me = self()
+    let shut = wire.shut
+
+    Processes.trap_exits(me, fn _, _ -> :gone end)
+    case stop do
+      nil -> :ok
+      known -> HttpStop.heard(known, me, :ending)
+    end
+    let first = %WebSocketLink{
+      wire: wire,
+      config: config,
+      stop: stop,
+      client: client,
+      frames: WebSocketFrames.new(config, not client),
+      naps: %Naps{}
+    }
+    let last = resting(working(first, :empty))
+
+    case stop do
+      nil -> :ok
+      known -> HttpStop.unwatched(known)
+    end
+    if (Processes.pid_key(last.owner) != 0), do: Processes.demonitor(last.owner)
+    shut()
+  end
+
+  # Sleeps here, where the stack is shallow, and returns the stack pages below this point.
+  fn resting(pause: Pause) :: WebSocketLink receives Signal do
+    case pause do
+      {:over, link} -> link
+
+      {:quiet, link} ->
+        let me = self()
+        let left = patience(link)
+
+        resting(woken(link, StackRoom.asleep(fn -> Processes.take(me, left) end)))
+    end
+  end
+
+  fn woken(link: WebSocketLink, got: Processes.Taken(Signal)) :: Pause receives Signal do
+    cold()
+
+    case got do
+      {:value, _} -> working(link, got)
+      :empty -> working(silent(link), :empty)
+    end
+  end
+
+  # Handles `got` and waits for the next signal; only briefly after a sleep, so that a ping costs one wake-up.
+  fn working(link: WebSocketLink, got: Processes.Taken(Signal)) :: Pause receives Signal do
+    let next = case got do
+      {:value, signal} -> handled(link, signal)
+      :empty -> link
+    end
+
+    if (next.lost or (next.done and next.writing == 0)) do
+      {:over, next}
+    else
+      let left = patience(next)
+      let most = if (next.dozing), do: Naps.together_ms(), else: Http.quiet_ms()
+
+      let long = next.writing == 0 and (left < 0 or left > most)
+      let found = Processes.take(self(), if (long), do: most, else: left)
+
+      case found do
+        {:value, _} -> working(next, found)
+        :empty -> if (long), do: calmed(next), else: working(silent(next), :empty)
+      end
+    end
+  end
+
+  fn calmed(link: WebSocketLink) :: Pause receives Signal do
+    cold()
+
+    if (not link.dozing) do
+      {:quiet, %WebSocketLink{link | dozing: true, naps: %Naps{}}}
+    else
+      let {naps, sleeps} = Naps.again(link.naps, monotonic_ms(), 0, 0)
+
+      if (sleeps) do
+        {:quiet, %WebSocketLink{link | naps: naps}}
+      else
+        working(%WebSocketLink{link | dozing: false}, :empty)
+      end
+    end
+  end
+
+  fn patience(link: WebSocketLink) :: Int do
+    let until = cond do
+      link.writing > 0 -> 0
+      link.closing or link.draining or link.broken -> link.close_at
+      link.reading and link.config.ping_ms > 0 -> link.heard_at + link.config.ping_ms
+      true -> 0
+    end
+    let left = until - monotonic_ms()
+
+    if (until == 0), do: -1, else: if (left < 1), do: 1, else: left
+  end
+
+  fn silent(link: WebSocketLink) :: WebSocketLink do
+    if (link.closing or link.draining or link.broken or link.pinged) do
+      gone(link)
+    else
+      out(%WebSocketLink{link | pinged: true, heard_at: monotonic_ms()}, WebSocketFrames.ping(), Binary.new(0))
+    end
+  end
+
+  fn handled(link: WebSocketLink, signal: Signal) :: WebSocketLink do
+    case signal do
+      {:begin, owner, tell, first} ->
+        let frames = WebSocketFrames.added(link.frames, first)
+
+        arrived(%WebSocketLink{link | owner: owner, tell: tell, frames: frames}, Binary.new(0))
+
+      {:raw, data} -> arrived(%WebSocketLink{link | reading: false, pinged: false}, data)
+
+      {:written, true} -> written(%WebSocketLink{link | writing: 0})
+
+      {:written, false} -> unwritten(link)
+
+      {:out, kind, payload, answer} ->
+        case refusal(link, payload.size) do
+          nil ->
+            reply answer, {:ok, :ok}
+            out(link, kind, payload)
+
+          why ->
+            reply answer, {:error, why}
+            link
+        end
+
+      {:close, code, reason} -> goodbye(link, code, reason)
+
+      {:left, why} when why == :normal or why == :noproc -> goodbye(link, WebSocketFrames.normal_closure(), "")
+
+      {:left, _} -> goodbye(link, WebSocketFrames.internal_error(), "")
+
+      :next -> wanted(link)
+
+      :ending -> goodbye(hurried(link), WebSocketFrames.going_away(), "")
+
+      :gone -> gone(link)
+    end
+  end
+
+  # Server shutdown: half of the remaining time to answer the close, so that it is not counted as a cut request.
+  fn hurried(link: WebSocketLink) :: WebSocketLink do
+    let most = case link.stop do
+      nil -> link.config.close_ms
+      stop -> HttpStop.left_ms(stop) / 2
+    end
+
+    if (most >= link.config.close_ms) do
+      link
+    else
+      let config = %WebSocketConfig{link.config | close_ms: most}
+      let near = Int.min(link.close_at, monotonic_ms() + most)
+
+      %WebSocketLink{link | config: config, close_at: near}
+    end
+  end
+
+  fn refusal(link: WebSocketLink, size: Int) :: WebSocket.SendError? do
+    let waiting = link.queued + link.writing
+
+    cond do
+      link.told or link.closing or link.broken -> :closed
+
+      # A message larger than the queue is sent when nothing waits; otherwise it could never go.
+      waiting > 0 and waiting + size > link.config.queue_bytes -> :full
+
+      true -> nil
+    end
+  end
+
+  fn out(link: WebSocketLink, kind: Int, payload: Binary) :: WebSocketLink do
+    if (link.broken) do
+      link
+    else
+      case framed(link, kind, payload) do
+        nil -> gone(link)
+        frame -> flushed(%WebSocketLink{link | queue: [frame | link.queue], queued: link.queued + frame.size})
+      end
+    end
+  end
+
+  # nil without random bytes: a predictable mask is not allowed.
+  fn framed(link: WebSocketLink, kind: Int, payload: Binary) :: Binary? do
+    if (not link.client) do
+      WebSocketFrames.encoded(kind, payload)
+    else
+      case Random.bytes(4) do
+        nil -> nil
+        mask -> WebSocketFrames.encoded(kind, payload, mask: mask)
+      end
+    end
+  end
+
+  fn flushed(link: WebSocketLink) :: WebSocketLink do
+    if (link.writing > 0 or (link.queue == [] and not link.wire.secure)) do
+      link
+    else
+      let layer = link.wire.layer
+      let write = link.wire.write
+
+      case layer(:seal, WebSocketFrames.joined(link.queue)) do
+        {:ok, bytes} when bytes.size == 0 -> link
+
+        {:ok, bytes} ->
+          write(bytes)
+          %WebSocketLink{link | writing: Int.max(link.queued, 1), queue: [], queued: 0}
+
+        {:error, _} -> unwritten(link)
+      end
+    end
+  end
+
+  fn written(link: WebSocketLink) :: WebSocketLink, do: flushed(waiting(link))
+
+  # The peer may have sent a close with its reason just before our write failed, so read on.
+  fn unwritten(link: WebSocketLink) :: WebSocketLink do
+    waiting(%WebSocketLink{link | writing: 0, queue: [], queued: 0, broken: true})
+  end
+
+  fn arrived(link: WebSocketLink, data: Binary) :: WebSocketLink do
+    if (link.draining) do
+      asked(link)
+    else
+      let layer = link.wire.layer
+
+      case layer(:open, data) do
+        {:ok, plain} ->
+          let frames = WebSocketFrames.added(link.frames, plain)
+
+          # TLS may have to send something although we do not.
+          advanced(flushed(%WebSocketLink{link | frames: frames}))
+
+        {:error, _} -> advanced(%WebSocketLink{link | dry: true})
+      end
+    end
+  end
+
+  fn asked(link: WebSocketLink) :: WebSocketLink do
+    let more = link.wire.more
+
+    cond do
+      link.reading -> link
+
+      link.dry -> gone(link)
+
+      true ->
+        more()
+        %WebSocketLink{link | reading: true, heard_at: monotonic_ms()}
+    end
+  end
+
+  fn advanced(link: WebSocketLink) :: WebSocketLink do
+    if (link.done or link.ready != nil) do
+      link
+    else
+      case WebSocketFrames.next(link.frames) do
+        {:more, frames} -> asked(%WebSocketLink{link | frames: frames})
+        {:message, kind, data, frames} -> message(%WebSocketLink{link | frames: frames}, kind, data)
+        {:ping, data, frames} -> advanced(ponged(%WebSocketLink{link | frames: frames}, data))
+        {:pong, frames} -> advanced(%WebSocketLink{link | frames: frames})
+        {:close, code, reason} -> farewell(link, code, reason)
+        {:spoiled, code, why} -> ended(link, {code, why}, {code, why})
+        {:refused, code, why, rest} -> refused(link, code, why, rest)
+      end
+    end
+  end
+
+  # No pong while the queue is full: the peer asks and does not read.
+  fn ponged(link: WebSocketLink, data: Binary) :: WebSocketLink do
+    let full = link.queued + link.writing > link.config.queue_bytes
+
+    if (link.closing or full), do: link, else: out(link, WebSocketFrames.pong(), data)
+  end
+
+  fn message(link: WebSocketLink, kind: Int, data: Binary) :: WebSocketLink do
+    if (link.closing) do
+      advanced(link)
+    else
+      case if (kind == WebSocketFrames.binary()), do: {:binary, data}, else: text_event(data) do
+        nil -> refused(link, WebSocketFrames.invalid_payload(), "a text that is not UTF-8", link.frames)
+        event -> advanced(given(%WebSocketLink{link | ready: event, dozing: false}))
+      end
+    end
+  end
+
+  fn text_event(data: Binary) :: WebSocket.Event? do
+    case Binary.to_string(data) do
+      nil -> nil
+      text -> {:text, text}
+    end
+  end
+
+  fn wanted(link: WebSocketLink) :: WebSocketLink do
+    let next = %WebSocketLink{link | wanted: true}
+
+    case next.ready do
+      nil -> next
+      {:closed, code, reason} -> answered(%WebSocketLink{next | ready: nil}, code, reason)
+      _ -> advanced(given(next))
+    end
+  end
+
+  # The close comes after the messages before it, so the owner can still answer them.
+  fn farewell(link: WebSocketLink, code: Int, reason: String) :: WebSocketLink do
+    if (link.wanted or link.closing) do
+      answered(link, code, reason)
+    else
+      asked(%WebSocketLink{link | ready: {:closed, code, reason}})
+    end
+  end
+
+  fn given(link: WebSocketLink) :: WebSocketLink do
+    case {link.ready, link.tell} do
+      {event, tell} when event != nil and tell != nil and link.wanted ->
+        tell(event)
+        %WebSocketLink{link | ready: nil, wanted: false}
+
+      _ -> link
+    end
+  end
+
+  fn goodbye(link: WebSocketLink, code: Int, reason: String) :: WebSocketLink do
+    if (link.told or link.closing) do
+      link
+    else
+      let said = out(link, WebSocketFrames.close(), WebSocketFrames.farewell(code, reason))
+
+      case link.ready do
+        {:closed, theirs, why} -> finished(over(said, theirs, why))
+        _ -> advanced(waiting(%WebSocketLink{said | closing: true, ready: nil}))
+      end
+    end
+  end
+
+  fn answered(link: WebSocketLink, code: Int, reason: String) :: WebSocketLink do
+    ended(link, {code, ""}, {code, reason})
+  end
+
+  fn ended(link: WebSocketLink, said: {Int, String}, heard: {Int, String}) :: WebSocketLink do
+    let {code, reason} = heard
+
+    finished(over(parting(link, said), code, reason))
+  end
+
+  # The server closes TCP first, and the client waits briefly for it (RFC 6455 7.1.1).
+  fn finished(link: WebSocketLink) :: WebSocketLink do
+    if (link.client and not link.broken) do
+      asked(waiting(%WebSocketLink{link | draining: true}))
+    else
+      %WebSocketLink{link | done: true}
+    end
+  end
+
+  # With `rest`, the state after the invalid frame, we can still read the answer to our close.
+  fn refused(link: WebSocketLink, code: Int, why: String, rest: WebSocketFrames?) :: WebSocketLink do
+    let told = waiting(over(parting(link, {code, why}), code, why))
+
+    case rest do
+      nil -> asked(%WebSocketLink{told | draining: true})
+      frames -> advanced(%WebSocketLink{told | closing: true, frames: frames})
+    end
+  end
+
+  fn parting(link: WebSocketLink, said: {Int, String}) :: WebSocketLink do
+    let {code, reason} = said
+
+    if (link.closing) do
+      link
+    else
+      out(link, WebSocketFrames.close(), WebSocketFrames.farewell(code, reason))
+    end
+  end
+
+  # Once the owner was told, wait only for our close to arrive.
+  fn waiting(link: WebSocketLink) :: WebSocketLink do
+    let ms = if (link.told and link.config.close_ms > 1000), do: 1000, else: link.config.close_ms
+
+    %WebSocketLink{link | close_at: monotonic_ms() + ms}
+  end
+
+  # A close not yet delivered still counts as the reason.
+  fn gone(link: WebSocketLink) :: WebSocketLink do
+    let {code, reason} = case link.ready do
+      {:closed, theirs, why} -> {theirs, why}
+      _ -> {WebSocketFrames.abnormal_closure(), ""}
+    end
+
+    %WebSocketLink{over(link, code, reason) | lost: true}
+  end
+
+  fn over(link: WebSocketLink, code: Int, reason: String) :: WebSocketLink do
+    case link.tell do
+      tell when tell != nil and not link.told -> tell({:closed, code, reason})
+      _ -> :ok
+    end
+    %WebSocketLink{link | told: true, ready: nil}
+  end
+end

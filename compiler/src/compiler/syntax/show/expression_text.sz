@@ -1,0 +1,153 @@
+from compiler.syntax import { Ast }
+
+mod ExpressionText do
+  pub fn show(e: Ast.Expr) :: String do
+    case e do
+      {:int, _, negative, digits} -> PatternText.number(negative, digits)
+      {:float, _, text} -> text
+      {:atom, _, name} -> ":" <> name
+      {:bool, _, value} -> if (value), do: "true", else: "false"
+      {:nothing, _} -> "nil"
+      {:name, _, name} -> name
+      {:string, _, []} -> "\"\""
+      {:string, _, [{:text, _, text}]} -> "\"" <> text <> "\""
+      {:text, _, text} -> "\"" <> text <> "\""
+      {:tuple, _, items} -> "{" <> Show.joined(items, " ", &show/1) <> "}"
+      {:list, _, items, rest} -> "[" <> Show.joined(items, " ", &show/1) <> Show.prefixed(" | ", rest, &show/1) <> "]"
+      {:inout, _, name} -> "(& " <> name <> ")"
+      {:capture, _, module, name, ""} -> module <> "." <> name
+      {:capture, _, "", name, count} -> "&" <> name <> "/" <> count
+      {:capture, _, module, name, count} -> "&" <> module <> "." <> name <> "/" <> count
+      {:piped, _, inner} -> show(inner)
+      _ -> "(" <> inside(e) <> ")"
+    end
+  end
+
+  fn inside(e: Ast.Expr) :: String do
+    case e do
+      {:string, _, parts} -> "str" <> all(parts)
+
+      {:record, _, name, base, fields} -> "%" <> name <> base_text(base) <> Show.spaced(fields, &field/1)
+
+      {:map, _, pairs} -> "%" <> Show.spaced(pairs, &pair/1)
+
+      {:unary, _, op, operand} -> OperatorText.show(op) <> " " <> show(operand)
+
+      {:binary, _, op, left, right} -> OperatorText.show(op) <> all([left, right])
+
+      {:call, _, target, arguments} -> "call " <> show(target) <> all(arguments)
+
+      {:remote, _, module, name, arguments} -> module <> "." <> name <> all(arguments)
+
+      {:field, _, target, name} -> ". " <> show(target) <> " " <> name
+
+      {:copy, _, target} -> "copy " <> show(target)
+
+      {:index, _, target, position} -> "at" <> all([target, position])
+
+      {:assign, _, target, value} -> "set" <> all([target, value])
+
+      {:typed, _, value, t} -> ": " <> show(value) <> " " <> TypeText.short(t)
+
+      {:type_arg, _, t} -> "type " <> TypeText.short(t)
+
+      {:derived, _, {:site, kind, variable, _, _, _, place, index}, _} ->
+        kind <> " " <> variable <> " " <> place <> " #{index}"
+
+      {:lambda, _, params, body} -> "fn (" <> Show.joined(params, ", ", &lambda_param/1) <> ") " <> show(body)
+
+      {:bind, _, kind, pattern, value} -> binding(kind) <> " " <> PatternText.show(pattern) <> " " <> show(value)
+
+      {:block, _, items} -> "do" <> all(items)
+
+      _ -> control(e)
+    end
+  end
+
+  fn pair(pair: Ast.Pair) :: String do
+    let {key, value} = pair
+
+    show(key) <> " => " <> show(value)
+  end
+
+  fn control(e: Ast.Expr) :: String do
+    case e do
+      {:case, _, subject, clauses} -> "case " <> show(subject) <> Show.spaced(clauses, &clause/1)
+
+      {:if, _, test, yes, no} -> "if" <> all([test, yes]) <> Show.prefixed(" ", no, &show/1)
+
+      {:cond, _, tests} -> "cond" <> Show.spaced(tests, &test/1)
+
+      {:while, _, test, body} -> "while" <> all([test, body])
+
+      {:for, _, name, source, body} -> "for " <> name <> all([source, body])
+
+      {:with, _, steps, body, otherwise} ->
+        "with" <> Show.spaced(steps, &step/1) <> " " <> show(body) <> Show.prefixed(" ", otherwise, &otherwise_text/1)
+
+      {:receive, _, clauses, timeout} ->
+        "receive" <> Show.spaced(clauses, &clause/1) <> Show.prefixed(" ", timeout, &timeout_text/1)
+
+      _ -> ""
+    end
+  end
+
+  fn all(items: [Ast.Expr]) :: String, do: Show.spaced(items, &show/1)
+
+  fn base_text(base: Ast.Expr?) :: String do
+    case base do
+      nil -> ""
+      updated -> " " <> show(updated) <> " |"
+    end
+  end
+
+  fn field(field: Ast.Field) :: String do
+    let {name, value} = field
+
+    name <> ": " <> show(value)
+  end
+
+  fn lambda_param(param: Ast.Param) :: String do
+    let {:param, _, name, _, t} = param
+
+    name <> Show.prefixed(": ", t, &TypeText.short/1)
+  end
+
+  fn binding(kind: Ast.Binding) :: String do
+    case kind do
+      :plain -> "="
+      :let -> "let"
+      :var -> "var"
+      :const -> "const"
+    end
+  end
+
+  fn clause(clause: Ast.Clause) :: String do
+    let {:clause, _, pattern, guard, body} = clause
+
+    "(" <> PatternText.show(pattern) <> Show.prefixed(" when ", guard, &show/1) <> " ->" <> all(body) <> ")"
+  end
+
+  fn test(test: Ast.Test) :: String do
+    let {:test, condition, body} = test
+
+    "(" <> show(condition) <> " ->" <> all(body) <> ")"
+  end
+
+  fn step(step: Ast.Step) :: String do
+    case step do
+      {:let, pattern, value} -> "(= " <> PatternText.show(pattern) <> " " <> show(value) <> ")"
+
+      {:match, pattern, guard, value} ->
+        "(<- " <> PatternText.show(pattern) <> Show.prefixed(" when ", guard, &show/1) <> " " <> show(value) <> ")"
+    end
+  end
+
+  fn otherwise_text(clauses: [Ast.Clause]) :: String, do: "(else" <> Show.spaced(clauses, &clause/1) <> ")"
+
+  fn timeout_text(timeout: Ast.After) :: String do
+    let {:timeout, wait, body} = timeout
+
+    "(after " <> show(wait) <> " ->" <> all(body) <> ")"
+  end
+end

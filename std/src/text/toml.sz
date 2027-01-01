@@ -1,0 +1,195 @@
+from std.text.TomlNode import { Table }
+from std.compile.annotations.TypeShape import { FieldShape, VariantShape }
+from std.codec import { Codec, Decode, DecodeError, Decoder, TomlFault, WrittenName }
+from std.compile.annotations import { CompileError, FieldInfo, TypeShape, VariantInfo }
+
+mod Toml do
+  pub type Value = {:text, String} | {:int, Int} | {:bool, Bool} | {:list, [Value]} | {:table, %{String => Value}}
+  pub type Parsed = {:ok, %{String => Value}} | {:error, Int, String}
+
+  pub annotation StructOptions, key: :toml, on: :struct do
+    rename_all: :none | :camel_case | :snake_case = :none
+    deny_unknown: Bool = false
+  end
+
+  pub annotation UnionOptions, key: :toml, on: :type do
+    tag: String? = nil
+    rename_all: :none | :camel_case | :snake_case = :none
+  end
+
+  pub annotation FieldOptions, key: :toml, on: :field do
+    name: String? = nil
+    skip: Bool = false
+  end
+
+  pub annotation VariantOptions, key: :toml, on: :variant do
+    name: String? = nil
+  end
+
+  type Variant = VariantShape(Codec.NoNote, StructOptions, UnionOptions, FieldOptions, VariantOptions)
+
+  pub fn parse(text: String) :: Parsed do
+    case TomlParser.parse(text) do
+      {:ok, root} -> {:ok, plain(root)}
+      {:error, line, fault} -> {:error, line, TomlFault.message(fault)}
+    end
+  end
+
+  pub fn decode(type t, text: String) :: Result(t, DecodeError) when t: Decode do
+    case TomlParser.parse(text) do
+      {:ok, root} -> decoded(t, root)
+      {:error, line, fault} -> {:error, %DecodeError{reason: {:toml, fault}, line: line, kind: :syntax}}
+    end
+  end
+
+  pub fn decode(type t, bytes: Binary) :: Result(t, DecodeError) when t: Decode do
+    let text: String = bytes
+
+    decode(t, text)
+  end
+
+  pub fn decode(text: String) :: Result(t, DecodeError) when t: Decode, do: decode(t, text)
+
+  pub fn decode(bytes: Binary) :: Result(t, DecodeError) when t: Decode, do: decode(t, bytes)
+
+  pub fn wire_name(record: StructOptions, field: FieldInfo, note: FieldOptions) :: String do
+    case note.name do
+      nil -> WrittenName.renamed(field.name, record.rename_all)
+      name -> name
+    end
+  end
+
+  pub fn variant_name(union: UnionOptions, variant: VariantInfo, note: VariantOptions) :: String do
+    case note.name do
+      nil -> WrittenName.renamed(variant.tag, union.rename_all)
+      name -> name
+    end
+  end
+
+  pub fn tag_name(union: UnionOptions) :: String do
+    case union.tag do
+      nil -> "type"
+      tag -> tag
+    end
+  end
+
+  pub compile fn check(
+    shape: TypeShape(Codec.NoNote, StructOptions, UnionOptions, FieldOptions, VariantOptions)
+  ) :: [CompileError] do
+    case shape do
+      {:struct, _, _, record, fields} ->
+        skip_errors(fields) ++ WrittenName.repeated(field_names(record, fields))
+
+      {:union, info, _, union, variants} ->
+        WrittenName.repeated(variant_names(union, variants)) ++ tag_errors(info.name, tag_name(union), variants)
+    end
+  end
+
+  fn decoded(type t, root: Table) :: Result(t, DecodeError) when t: Decode do
+    var d = TomlDecoder.new(root)
+    let got: Result(t, DecodeError) = Decode.decode(&d)
+
+    case got do
+      {:ok, value} -> {:ok, value}
+      {:error, e} -> {:error, TomlDecoder.placed(d, e)}
+    end
+  end
+
+  fn plain(table: Table) :: %{String => Value}, do: Map.map_values(table, fn node -> plain(node) end)
+
+  fn plain(node: TomlNode) :: Value do
+    case node.content do
+      {:text, text} -> {:text, text}
+      {:int, number} -> {:int, number}
+      {:bool, flag} -> {:bool, flag}
+      {:list, items} -> {:list, List.map(items, fn item -> plain(item) end)}
+      {:table, table} -> {:table, plain(table)}
+    end
+  end
+
+  compile fn skip_errors(fields: [FieldShape(FieldOptions)]) :: [CompileError] do
+    case fields do
+      [] ->
+        []
+
+      [{:field, field, note} | rest] ->
+        if (note.skip), do: WrittenName.skipped(field, "toml") ++ skip_errors(rest), else: skip_errors(rest)
+    end
+  end
+
+  compile fn field_names(record: StructOptions, fields: [FieldShape(FieldOptions)]) :: [WrittenName] do
+    case fields do
+      [] ->
+        []
+
+      [{:field, field, note} | rest] ->
+        let others = field_names(record, rest)
+        let written = %WrittenName{name: field.name, key: wire_name(record, field, note), at: field.at}
+
+        if (note.skip), do: others, else: [written | others]
+    end
+  end
+
+  compile fn variant_names(union: UnionOptions, variants: [Variant]) :: [WrittenName] do
+    case variants do
+      [] ->
+        []
+
+      [{:variant, variant, note, _} | rest] ->
+        let written = %WrittenName{name: variant.tag, key: variant_name(union, variant, note), at: variant.at}
+
+        [written | variant_names(union, rest)]
+    end
+  end
+
+  compile fn tag_errors(name: String, tag: String, variants: [Variant]) :: [CompileError] do
+    case variants do
+      [] ->
+        []
+
+      [{:variant, _, _, {:struct, info, _, record, fields}} | rest] ->
+        WrittenName.clashes(field_names(record, fields), tag, info.name, name) ++ tag_errors(name, tag, rest)
+
+      [_ | rest] ->
+        tag_errors(name, tag, rest)
+    end
+  end
+end
+
+impl Decode, for: Toml.Value do
+  pub fn decode(inout d) do
+    case Decoder.kind(d) do
+      :string ->
+        with {:ok, text} <- Decoder.string(&d) do
+          {:ok, {:text, text}}
+        end
+
+      :number ->
+        with {:ok, number} <- Decoder.int(&d) do
+          {:ok, {:int, number}}
+        end
+
+      :bool ->
+        with {:ok, flag} <- Decoder.bool(&d) do
+          {:ok, {:bool, flag}}
+        end
+
+      :list ->
+        let items: Result([Toml.Value], DecodeError) = Decode.decode(&d)
+
+        with {:ok, found} <- items do
+          {:ok, {:list, found}}
+        end
+
+      :map ->
+        let table: Result(%{String => Toml.Value}, DecodeError) = Decode.decode(&d)
+
+        with {:ok, found} <- table do
+          {:ok, {:table, found}}
+        end
+
+      _ ->
+        {:error, Decoder.error_for(d, {:expected, "a TOML value", nil})}
+    end
+  end
+end

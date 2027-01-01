@@ -1,0 +1,78 @@
+from compiler.syntax import { Ast, Decl }
+
+mod Foreign do
+  pub fn block(at: Int, tokens: Tokens) :: Parsed(Ast.Item) do
+    with {:ok, language, rest} <- text(tokens),
+         {:ok, library, rest} <- library(rest),
+         {:ok, rest} <- Parsed.expect(rest, :do, :expected_do),
+         {:ok, decls, rest} <- functions(rest, []) do
+      {:ok, {:extern, at, language, library, decls}, rest}
+    end
+  end
+
+  fn library(tokens: Tokens) :: Parsed(String) do
+    if (Tokens.at?(tokens, :comma)) do
+      with {:ok, rest} <- Parsed.expect_key(Tokens.drop(tokens), "library") do
+        text(rest)
+      end
+    else
+      {:ok, "", tokens}
+    end
+  end
+
+  fn text(tokens: Tokens) :: Parsed(String) do
+    case tokens do
+      [{:str_start, _}, {:str_text, _, name}, {:str_end, _} | rest] -> {:ok, name, rest}
+      [{:str_start, _}, {:str_end, _} | rest] -> {:ok, "", rest}
+      [{:str_start, _}, {:str_text, _, _} | rest] -> Parsed.unexpected(rest, :library_name_interpolation)
+      [{:str_start, _} | rest] -> Parsed.unexpected(rest, :library_name_interpolation)
+      _ -> Parsed.unexpected(tokens, :expected_library_name)
+    end
+  end
+
+  fn functions(tokens: Tokens, found: [Decl]) :: Parsed([Decl]) do
+    case Tokens.skip_lines(tokens) do
+      [{:kw, _, :end} | rest] -> {:ok, List.reverse(found), rest}
+
+      next ->
+        with {:ok, d, rest} <- function(next) do
+          functions(rest, [d | found])
+        end
+    end
+  end
+
+  fn function(tokens: Tokens) :: Parsed(Decl) do
+    let public = Tokens.at?(tokens, :pub)
+
+    with {:ok, rest} <- Parsed.expect(if (public), do: Tokens.drop(tokens), else: tokens, :fn, :expected_fn),
+         {:ok, d, rest} <- Signature.parse(rest, false),
+         {:ok, link, rest} <- link(rest) do
+      {:ok, %Decl{d | private: not public, link: link}, rest}
+    end
+  end
+
+  pub fn link(tokens: Tokens) :: Parsed(String?) do
+    case tokens do
+      [{:kw, _, :as}, {:str_start, _}, {:str_text, _, name}, {:str_end, _} | rest] -> {:ok, name, rest}
+      [{:kw, _, :as} | rest] -> Parsed.unexpected(rest, :expected_library_name)
+      _ -> {:ok, nil, tokens}
+    end
+  end
+
+  pub fn assembly(at: Int, arch: String, dialect: String, tokens: Tokens, private: Bool) :: Parsed(Ast.Item) do
+    with {:ok, d, rest} <- Signature.parse(tokens, false),
+         {:ok, link, rest} <- link(rest),
+         {:ok, rest} <- Parsed.expect(rest, :do, :expected_do),
+         {:ok, lines, rest} <- assembly_lines(rest, []) do
+      {:ok, {:asm_function, %Decl{d | private: private, link: link}, {:asm, at, arch, dialect, lines}}, rest}
+    end
+  end
+
+  fn assembly_lines(tokens: Tokens, sink found: [Ast.AsmLine]) :: Parsed([Ast.AsmLine]) do
+    case tokens do
+      [{:asm_line, at, text} | rest] -> assembly_lines(rest, [{at, text} | found])
+      [{:kw, _, :end} | rest] -> {:ok, List.reverse(found), rest}
+      _ -> Parsed.unexpected(tokens, :expected_end)
+    end
+  end
+end

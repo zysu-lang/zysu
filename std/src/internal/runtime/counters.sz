@@ -1,0 +1,149 @@
+mod Counters do
+  var stacks_live: Int = 0
+  var stacks_made: Int = 0
+  var pages_live: Int = 0
+  var idle_sleeps: Int = 0
+  var idle_trims: Int = 0
+  var enabled: Bool = false
+  var wake_requests: Int = 0
+  var wake_calls: Int = 0
+  var wake_misses: Int = 0
+  var poller_signals: Int = 0
+  var wait_calls: Int = 0
+  var wait_fails: Int = 0
+  var park_count: Int = 0
+  var steal_tries: Int = 0
+  var steal_hits: Int = 0
+  var poll_quick: Int = 0
+  var poll_blocking: Int = 0
+  var poll_events: Int = 0
+  var pool_wait_returns: Int = 0
+  var pool_started: Int = 0
+  var pool_peak: Int = 0
+  var pool_left: Int = 0
+  var pool_wakes: Int = 0
+  var pool_sleeps: Int = 0
+  var pool_ticks: Int = 0
+
+  pub fn stack_made() :: :ok do
+    added(static_word_address(stacks_live), 1)
+    added(static_word_address(stacks_made), 1)
+  end
+
+  pub fn stack_released() :: :ok, do: added(static_word_address(stacks_live), -1)
+
+  pub fn page_mapped() :: :ok, do: added(static_word_address(pages_live), 1)
+
+  pub fn page_unmapped() :: :ok, do: added(static_word_address(pages_live), -1)
+
+  pub fn slept() :: :ok, do: added(static_word_address(idle_sleeps), 1)
+
+  pub fn trimmed() :: :ok, do: added(static_word_address(idle_trims), 1)
+
+  pub fn live_stacks() :: Int, do: atomic_load(static_word_address(stacks_live))
+
+  pub fn made_stacks() :: Int, do: atomic_load(static_word_address(stacks_made))
+
+  pub fn live_pages() :: Int, do: atomic_load(static_word_address(pages_live))
+
+  pub fn sleeps() :: Int, do: atomic_load(static_word_address(idle_sleeps))
+
+  pub fn trims() :: Int, do: atomic_load(static_word_address(idle_trims))
+
+  pub fn enable() :: :ok do
+    enabled = true
+    :ok
+  end
+
+  pub fn on?() :: Bool, do: enabled
+
+  pub fn wake_requested() :: :ok, do: if (enabled), do: added(static_word_address(wake_requests), 1), else: :ok
+
+  pub fn wake_called(woke: Bool) :: :ok do
+    if (enabled) do
+      added(static_word_address(wake_calls), 1)
+      if (not woke), do: added(static_word_address(wake_misses), 1)
+    end
+    :ok
+  end
+
+  pub fn waited(failed: Bool) :: :ok do
+    if (enabled) do
+      added(static_word_address(wait_calls), 1)
+      if (failed), do: added(static_word_address(wait_fails), 1)
+    end
+    :ok
+  end
+
+  pub fn parked() :: :ok, do: if (enabled), do: added(static_word_address(park_count), 1), else: :ok
+
+  pub fn stole(hit: Bool) :: :ok do
+    if (enabled) do
+      added(static_word_address(steal_tries), 1)
+      if (hit), do: added(static_word_address(steal_hits), 1)
+    end
+    :ok
+  end
+
+  pub fn polled(blocking: Bool, events: Int) :: :ok do
+    if (enabled) do
+      if (blocking), do: added(static_word_address(poll_blocking), 1), else: added(static_word_address(poll_quick), 1)
+      if (events > 0), do: added(static_word_address(poll_events), events)
+    end
+    :ok
+  end
+
+  pub fn pool_wait_returned() :: :ok, do: if (enabled), do: added(static_word_address(pool_wait_returns), 1), else: :ok
+
+  pub fn pool_thread_started(live: Int) :: :ok do
+    if (enabled) do
+      added(static_word_address(pool_started), 1)
+      raised(static_word_address(pool_peak), live)
+    end
+    :ok
+  end
+
+  pub fn pool_thread_left() :: :ok, do: if (enabled), do: added(static_word_address(pool_left), 1), else: :ok
+
+  pub fn pool_woken() :: :ok, do: if (enabled), do: added(static_word_address(pool_wakes), 1), else: :ok
+
+  pub fn pool_slept() :: :ok, do: if (enabled), do: added(static_word_address(pool_sleeps), 1), else: :ok
+
+  pub fn pool_ticked() :: :ok, do: if (enabled), do: added(static_word_address(pool_ticks), 1), else: :ok
+
+  pub fn value(index: Int) :: Int do
+    cond do
+      index == 0 -> atomic_load(static_word_address(wake_requests))
+      index == 1 -> atomic_load(static_word_address(wake_calls))
+      index == 2 -> atomic_load(static_word_address(wake_misses))
+      index == 3 -> atomic_load(static_word_address(poller_signals))
+      index == 4 -> atomic_load(static_word_address(wait_calls))
+      index == 5 -> atomic_load(static_word_address(wait_fails))
+      index == 6 -> atomic_load(static_word_address(park_count))
+      index == 7 -> atomic_load(static_word_address(steal_tries))
+      index == 8 -> atomic_load(static_word_address(steal_hits))
+      index == 9 -> atomic_load(static_word_address(poll_quick))
+      index == 10 -> atomic_load(static_word_address(poll_blocking))
+      index == 11 -> atomic_load(static_word_address(poll_events))
+      index == 12 -> atomic_load(static_word_address(pool_wait_returns))
+      index == 13 -> atomic_load(static_word_address(pool_started))
+      index == 14 -> atomic_load(static_word_address(pool_peak))
+      index == 15 -> atomic_load(static_word_address(pool_left))
+      index == 16 -> atomic_load(static_word_address(pool_wakes))
+      index == 17 -> atomic_load(static_word_address(pool_sleeps))
+      true -> atomic_load(static_word_address(pool_ticks))
+    end
+  end
+
+  fn raised(word: Pointer(Int), value: Int) :: :ok do
+    let seen = atomic_load(word)
+
+    if (seen < value and atomic_compare_exchange(word, seen, value) != seen), do: raised(word, value), else: :ok
+  end
+
+  fn added(word: Pointer(Int), delta: Int) :: :ok do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, seen + delta) != seen), do: added(word, delta), else: :ok
+  end
+end

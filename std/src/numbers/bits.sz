@@ -1,0 +1,64 @@
+mod Bits do
+  pub fn band(left: Int, right: Int) :: Int, do: left &&& right
+  pub fn bor(left: Int, right: Int) :: Int, do: left ||| right
+  pub fn bxor(left: Int, right: Int) :: Int, do: left ^^^ right
+  pub fn bnot(value: Int) :: Int, do: ~~~value
+  pub fn shl(value: Int, count: Int) :: Int, do: value <<< count
+  pub fn shr(value: Int, count: Int) :: Int, do: value >>> count
+
+  pub fn band(left: Int8, right: Int8) :: Int8, do: left &&& right
+  pub fn bor(left: Int8, right: Int8) :: Int8, do: left ||| right
+  pub fn bxor(left: Int8, right: Int8) :: Int8, do: left ^^^ right
+  pub fn bnot(value: Int8) :: Int8, do: ~~~value
+  pub fn shl(value: Int8, count: Int) :: Int8, do: value <<< count
+  pub fn shr(value: Int8, count: Int) :: Int8, do: value >>> count
+
+  pub fn band(left: Int16, right: Int16) :: Int16, do: left &&& right
+  pub fn bor(left: Int16, right: Int16) :: Int16, do: left ||| right
+  pub fn bxor(left: Int16, right: Int16) :: Int16, do: left ^^^ right
+  pub fn bnot(value: Int16) :: Int16, do: ~~~value
+  pub fn shl(value: Int16, count: Int) :: Int16, do: value <<< count
+  pub fn shr(value: Int16, count: Int) :: Int16, do: value >>> count
+
+  pub fn band(left: Int32, right: Int32) :: Int32, do: left &&& right
+  pub fn bor(left: Int32, right: Int32) :: Int32, do: left ||| right
+  pub fn bxor(left: Int32, right: Int32) :: Int32, do: left ^^^ right
+  pub fn bnot(value: Int32) :: Int32, do: ~~~value
+  pub fn shl(value: Int32, count: Int) :: Int32, do: value <<< count
+  pub fn shr(value: Int32, count: Int) :: Int32, do: value >>> count
+
+  pub fn band(left: Int64, right: Int64) :: Int64, do: left &&& right
+  pub fn bor(left: Int64, right: Int64) :: Int64, do: left ||| right
+  pub fn bxor(left: Int64, right: Int64) :: Int64, do: left ^^^ right
+  pub fn bnot(value: Int64) :: Int64, do: ~~~value
+  pub fn shl(value: Int64, count: Int) :: Int64, do: value <<< count
+  pub fn shr(value: Int64, count: Int) :: Int64, do: value >>> count
+
+  pub fn band(left: UInt8, right: UInt8) :: UInt8, do: left &&& right
+  pub fn bor(left: UInt8, right: UInt8) :: UInt8, do: left ||| right
+  pub fn bxor(left: UInt8, right: UInt8) :: UInt8, do: left ^^^ right
+  pub fn bnot(value: UInt8) :: UInt8, do: ~~~value
+  pub fn shl(value: UInt8, count: Int) :: UInt8, do: value <<< count
+  pub fn shr(value: UInt8, count: Int) :: UInt8, do: value >>> count
+
+  pub fn band(left: UInt16, right: UInt16) :: UInt16, do: left &&& right
+  pub fn bor(left: UInt16, right: UInt16) :: UInt16, do: left ||| right
+  pub fn bxor(left: UInt16, right: UInt16) :: UInt16, do: left ^^^ right
+  pub fn bnot(value: UInt16) :: UInt16, do: ~~~value
+  pub fn shl(value: UInt16, count: Int) :: UInt16, do: value <<< count
+  pub fn shr(value: UInt16, count: Int) :: UInt16, do: value >>> count
+
+  pub fn band(left: UInt32, right: UInt32) :: UInt32, do: left &&& right
+  pub fn bor(left: UInt32, right: UInt32) :: UInt32, do: left ||| right
+  pub fn bxor(left: UInt32, right: UInt32) :: UInt32, do: left ^^^ right
+  pub fn bnot(value: UInt32) :: UInt32, do: ~~~value
+  pub fn shl(value: UInt32, count: Int) :: UInt32, do: value <<< count
+  pub fn shr(value: UInt32, count: Int) :: UInt32, do: value >>> count
+
+  pub fn band(left: UInt64, right: UInt64) :: UInt64, do: left &&& right
+  pub fn bor(left: UInt64, right: UInt64) :: UInt64, do: left ||| right
+  pub fn bxor(left: UInt64, right: UInt64) :: UInt64, do: left ^^^ right
+  pub fn bnot(value: UInt64) :: UInt64, do: ~~~value
+  pub fn shl(value: UInt64, count: Int) :: UInt64, do: value <<< count
+  pub fn shr(value: UInt64, count: Int) :: UInt64, do: value >>> count
+end

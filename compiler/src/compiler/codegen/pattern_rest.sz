@@ -1,0 +1,190 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { BoundNames, Typed }
+from compiler.layout import { Alternatives, LayoutChange }
+from compiler.llvm import { Code, Flow, SpareBlock, Value }
+
+mod PatternRest do
+  # After a nil test `t` has no `?`, but the slot still has the optional type.
+  pub fn released(context: Context, inout code: Code, id: Int, t: Type.T, pat: Typed.Pat) :: :ok do
+    if (Code.lookup(code, id) != nil) do
+      in_box(context, &code, pat, %Operand{value: Variables.load(&code, id), holds: Code.bound_type(code, id, t)})
+      Handover.gone(&code, id)
+    end
+    :ok
+  end
+
+  fn in_box(context: Context, inout code: Code, pat: Typed.Pat, subject: Operand) :: :ok do
+    if (Context.boxed?(context, subject.value.kind, subject.holds) and not box_named?(context, pat)) do
+      let shell = BoxShell.open(&code, subject.value.ref)
+
+      rest(context, &code, pat, opened(context, &code, subject))
+      BoxShell.close(context, &code, shell, subject.holds, [pat])
+    else
+      rest(context, &code, pat, subject)
+    end
+  end
+
+  fn box_named?(context: Context, pat: Typed.Pat) :: Bool do
+    case pat do
+      {:bind, _, t} -> Context.kind(context, t) == "ptr"
+      _ -> false
+    end
+  end
+
+  fn opened(context: Context, inout code: Code, subject: Operand) :: Operand do
+    let content = Address.inline(&code, subject.value, Context.open(context, subject.holds))
+
+    %Operand{subject | value: content}
+  end
+
+  fn rest(context: Context, inout code: Code, pat: Typed.Pat, subject: Operand) :: :ok do
+    let optional = OptionalConversion.optional?(context, subject.holds)
+
+    case pat do
+      {:bind, _, t} -> bound(context, &code, pat, t, subject)
+      {:text_starts, _, _} -> text(context, &code, pat, subject)
+      {:tuple, _, _, _} when optional -> content(context, &code, pat, subject)
+      {:record, _, _, _} when optional -> content(context, &code, pat, subject)
+      {:tuple, _, count, parts} -> tuple(context, &code, parts, count, subject)
+      {:record, _, t, parts} -> shape(context, &code, %PatternShape{alternative: t, parts: parts}, subject)
+      {:list, _, _} when optional -> cells(context, &code, pat, OptionalConversion.present(context, &code, subject))
+      {:list, _, _} -> cells(context, &code, pat, subject)
+      _ -> Drop.drop(context, &code, subject.value, subject.holds)
+    end
+  end
+
+  # The rest is a view of the whole text, so it is copied before the text is freed.
+  fn text(context: Context, inout code: Code, pat: Typed.Pat, subject: Operand) :: :ok do
+    for (id in BoundNames.of(pat)) do
+      BoxShell.kept(context, &code, id)
+    end
+    Drop.drop(context, &code, subject.value, subject.holds)
+  end
+
+  fn bound(context: Context, inout code: Code, pat: Typed.Pat, t: Type.T, subject: Operand) :: :ok do
+    let boxed = Value.pointer?(subject.value) and Context.kind(context, t) != "ptr"
+
+    cond do
+      t == subject.holds ->
+        :ok
+
+      boxed ->
+        let shell = BoxShell.open(&code, subject.value.ref)
+
+        BoxShell.close(context, &code, shell, OptionalConversion.inner(context, subject.holds), [pat])
+
+      LayoutChange.fresh?(context.program, subject.holds, t) ->
+        Drop.drop(context, &code, subject.value, subject.holds)
+
+      true ->
+        :ok
+    end
+  end
+
+  fn content(context: Context, inout code: Code, pat: Typed.Pat, subject: Operand) :: :ok do
+    let inner = OptionalConversion.inner(context, subject.holds)
+
+    if (Value.pointer?(subject.value) and Context.kind(context, inner) != "ptr") do
+      let shell = BoxShell.open(&code, subject.value.ref)
+
+      rest(context, &code, pat, OptionalConversion.present(context, &code, subject))
+      BoxShell.close(context, &code, shell, inner, [pat])
+    else
+      rest(context, &code, pat, OptionalConversion.present(context, &code, subject))
+    end
+  end
+
+  fn tuple(context: Context, inout code: Code, parts: [Typed.PatPlaced], count: Int, subject: Operand) :: :ok do
+    case PatternAlternative.shapes(context, subject.holds, parts, count) do
+      [one] ->
+        shape(context, &code, one, subject)
+
+      many ->
+        for (found in many) do
+          let other = Flow.only_if(&code, Equality.alternative?(context, &code, subject, found.alternative))
+
+          shape(context, &code, found, subject)
+          Flow.meet(&code, other)
+        end
+        :ok
+    end
+  end
+
+  fn shape(context: Context, inout code: Code, found: PatternShape, subject: Operand) :: :ok do
+    let union = Types.head(context.program, subject.holds) == :union
+    let pats = List.map(found.parts, fn pair -> Pair.second(pair) end)
+
+    cond do
+      not union ->
+        parts(context, &code, found.parts, subject)
+
+      Context.boxed?(context, subject.value.kind, subject.holds) ->
+        let shell = BoxShell.open(&code, subject.value.ref)
+
+        shape(context, &code, found, opened(context, &code, subject))
+        BoxShell.close(context, &code, shell, subject.holds, pats)
+
+      Alternatives.enum?(context.program, subject.holds) ->
+        payload(context, &code, found, subject, pats)
+
+      true ->
+        parts(context, &code, found.parts, %Operand{subject | holds: found.alternative})
+    end
+  end
+
+  fn payload(context: Context, inout code: Code, shape: PatternShape, union: Operand, pats: [Typed.Pat]) :: :ok do
+    let alt = shape.alternative
+    let stored = UnionConversion.stored_payload(context, &code, union.value, alt)
+    let found = %Operand{value: stored, holds: alt}
+
+    if (Value.pointer?(stored) and Context.open(context, alt) != "ptr") do
+      let shell = BoxShell.open(&code, stored.ref)
+
+      parts(context, &code, shape.parts, opened(context, &code, found))
+      BoxShell.close(context, &code, shell, alt, pats)
+    else
+      parts(context, &code, shape.parts, found)
+    end
+  end
+
+  fn parts(context: Context, inout code: Code, parts: [Typed.PatPlaced], whole: Operand) :: :ok do
+    for (pair in List.with_index(Context.items(context, whole.holds))) do
+      let {t, index} = pair
+      let found = Address.pinned(context, &code, Fields.part(context, &code, whole, index), t)
+      let part = %Operand{value: found, holds: t}
+
+      case PatternAlternative.at(context, whole.holds, parts, index) do
+        nil -> Drop.drop(context, &code, found, t)
+        {:bind, id, bt} when Context.kind(context, t) == "ptr" -> rest(context, &code, {:bind, id, bt}, part)
+        pat -> in_box(context, &code, pat, part)
+      end
+    end
+    :ok
+  end
+
+  fn cells(context: Context, inout code: Code, pat: Typed.Pat, list: Operand) :: :ok do
+    let item = Lists.item(context, list.holds)
+
+    case pat do
+      {:list, [], more} ->
+        case more do
+          nil -> :ok
+          tail -> rest(context, &code, tail, list)
+        end
+
+      {:list, [first | others], more} ->
+        let shell = BoxShell.open(&code, list.value.ref)
+
+        rest(context, &code, first, %Operand{value: Lists.head(context, &code, shell.block, item), holds: item})
+        let tail = Lists.tail(context, &code, shell.block, item)
+
+        SpareBlock.keep(&code, HeapBlock.spare_cell(context, Lists.node(context, item)), shell.block)
+        cells(context, &code, {:list, others, more}, %Operand{list | value: tail})
+        BoxShell.close_cell(context, &code, shell, list.holds, [pat])
+
+      _ ->
+        :ok
+    end
+  end
+end

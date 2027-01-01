@@ -1,0 +1,89 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Token }
+
+mod AnnotationDeclaration do
+  pub fn parse(at: Int, tokens: Tokens, private: Bool) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:module, _, name} | rest] ->
+        with {:ok, variables, rest} <- TypeDeclaration.variables(rest),
+             {:ok, rest} <- Parsed.expect(rest, :comma, :expected_on_key),
+             {:ok, marker, rest} <- marker(rest),
+             {:ok, rest} <- Parsed.expect_key(rest, "on"),
+             {:ok, places, rest} <- places(rest),
+             {:ok, words, rest} <- Parsed.ended(words(rest, []), :do, :expected_do),
+             {:ok, found, rest} <- Parsed.ended(FieldList.lines(rest), :end, :expected_end),
+             :ok <- all_shown(at, found) do
+          let item = {:annotation, at, private, name, variables, marker, places, words, found.fields, found.defaults}
+
+          {:ok, item, rest}
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_type_name)
+    end
+  end
+
+  # An option cannot be `hidden`: it is written in the source.
+  fn all_shown(at: Int, found: FieldList) :: Parsed.Done do
+    case found.hidden do
+      [] -> :ok
+      [name | _] -> {:error, at, Msg.of(:hidden_option, [name])}
+    end
+  end
+
+  fn marker(tokens: Tokens) :: Parsed(String?) do
+    case tokens do
+      [{:key, _, "key"}, {:atom, _, name}, {:sym, _, :comma} | rest] -> {:ok, name, rest}
+      [{:key, _, "key"}, {:atom, _, _} | rest] -> Parsed.unexpected(rest, :expected_on_key)
+      [{:key, _, "key"} | rest] -> Parsed.unexpected(rest, :expected_annotation_key_atom)
+      _ -> {:ok, nil, tokens}
+    end
+  end
+
+  fn places(tokens: Tokens) :: Parsed([Ast.Place]) do
+    case tokens do
+      [{:atom, at, name} | rest] -> {:ok, [{at, name}], rest}
+      [{:sym, _, :lbracket}, {:sym, _, :rbracket} | rest] -> {:ok, [], rest}
+      [{:sym, _, :lbracket} | rest] -> place_list(rest, [])
+      _ -> Parsed.unexpected(tokens, :expected_place)
+    end
+  end
+
+  fn place_list(tokens: Tokens, found: [Ast.Place]) :: Parsed([Ast.Place]) do
+    case tokens do
+      [{:atom, at, name}, {:sym, _, :comma} | rest] -> place_list(rest, [{at, name} | found])
+      [{:atom, at, name}, {:sym, _, :rbracket} | rest] -> {:ok, List.reverse([{at, name} | found]), rest}
+      _ -> Parsed.unexpected(tokens, :expected_place)
+    end
+  end
+
+  fn words(tokens: Tokens, found: [Ast.Option]) :: Parsed([Ast.Option]) do
+    if (Tokens.at?(tokens, :comma)) do
+      with {:ok, word, rest} <- word(Tokens.skip_lines(Tokens.drop(tokens))) do
+        words(rest, [word | found])
+      end
+    else
+      {:ok, List.reverse(found), tokens}
+    end
+  end
+
+  fn word(tokens: Tokens) :: Parsed(Ast.Option) do
+    case tokens do
+      [{:key, at, name}, {:name, place, value} | rest] -> {:ok, {at, name, {:name, place, value}}, rest}
+
+      [{:key, at, name}, {:kw, place, :kw_true} | rest] -> {:ok, {at, name, {:bool, place, true}}, rest}
+
+      # An option may be called `from`.
+      [{:key, at, name}, {:kw, place, value} | rest] when value != :do ->
+        {:ok, {at, name, {:name, place, Token.show(value)}}, rest}
+
+      [{:key, at, name}, {:module, place, _} | _] ->
+        with {:ok, module, rest} <- ModulePath.parse(Tokens.drop(tokens)) do
+          {:ok, {at, name, {:type_arg, place, {:t_named, place, module, []}}}, rest}
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_annotation_word)
+    end
+  end
+end

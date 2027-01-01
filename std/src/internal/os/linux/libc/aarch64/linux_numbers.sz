@@ -1,0 +1,23 @@
+mod LinuxNumbers do
+  extern "C" do
+    fn getpagesize() :: Int32
+  end
+
+  pub fn page_bytes() :: Int do
+    let bytes: Int = getpagesize()
+
+    bytes
+  end
+
+  pub fn limits() :: Int, do: 261
+
+  pub fn futex() :: Int, do: 98
+
+  pub fn fcntl() :: Int, do: 25
+
+  pub fn io_uring_setup() :: Int, do: 425
+
+  pub fn io_uring_enter() :: Int, do: 426
+
+  pub fn io_uring_register() :: Int, do: 427
+end

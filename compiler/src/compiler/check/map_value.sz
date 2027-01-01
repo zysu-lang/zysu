@@ -1,0 +1,110 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, StandardLibrary, Try, Types }
+
+# A map literal becomes a chain of Map.put, as Map.from_pairs would do, without the list.
+mod MapValue do
+  type Entry = {Typed.E, Typed.E}
+
+  pub fn map(context: Context, scope: Scope, at: Int, pairs: [Ast.Pair]) :: Scope.Value do
+    let wanted = case Context.wanted(context) do
+      {:map, item} -> item
+      _ -> nil
+    end
+
+    if (pairs == [] and wanted == nil) do
+      {:error, at, without_type(context)}
+    else
+      let {id, inside} = Scope.add(scope, "", :never)
+      let first = case wanted do
+        nil -> :never
+        item -> item
+      end
+
+      with {:ok, {entries, item}, next} <- entries(context, inside, pairs, wanted, {[], first}) do
+        {:ok, built(context, id, entries, item), Scope.need(next, needs(context, entries, item))}
+      end
+    end
+  end
+
+  fn without_type(context: Context) :: Msg.T do
+    case Context.wanted(context) do
+      {:record, name, _} -> Msg.of(:empty_map_record, [Mod.short_of(name), Mod.short_of(name)])
+      _ -> Msg.of(:empty_map_type, [])
+    end
+  end
+
+  fn entries(
+    context: Context,
+    scope: Scope,
+    pairs: [Ast.Pair],
+    wanted: Type.T?,
+    done: {[Entry], Type.T}
+  ) :: Scope.Out({[Entry], Type.T}) do
+    let {found, item} = done
+
+    case pairs do
+      [] -> {:ok, {List.reverse(found), item}, scope}
+
+      [{key, value} | rest] ->
+        with {:ok, name, s1} <- Expression.fitting(context, scope, key, :string, :where_map_key),
+             {:ok, given, s2} <- entry(context, s1, value, wanted, item),
+             {:ok, joined} <- joined(context, Ast.at(value), item, Typed.type_of(given)) do
+          entries(context, s2, rest, wanted, {[{name, given} | found], if (wanted == nil), do: joined, else: item})
+        end
+    end
+  end
+
+  fn entry(context: Context, scope: Scope, value: Ast.Expr, wanted: Type.T?, item: Type.T) :: Scope.Value do
+    case wanted do
+      nil -> Expression.check(context, scope, value, if (item == :never), do: nil, else: item)
+      t -> Expression.fitting(context, scope, value, t, :where_map_value)
+    end
+  end
+
+  fn joined(context: Context, at: Int, a: Type.T, b: Type.T) :: Try.T(Type.T) do
+    case Types.join(context.program, a, b) do
+      :unit -> {:error, at, Msg.of(:item_without_value, [])}
+      nil -> {:error, at, Msg.of(:map_types_differ, [Type.show(a), Type.show(b)])}
+      t -> {:ok, t}
+    end
+  end
+
+  fn built(context: Context, id: Int, entries: [Entry], item: Type.T) :: Typed.E do
+    let t = {:map, item}
+    let {empty, _} = library(context, "new", item, [])
+    let puts = List.map(entries, fn entry ->
+      let {put, _} = placed(context, id, entry, item)
+
+      Tree.bound(id, put)
+    end)
+
+    Tree.block(t, [Tree.bound(id, empty)] ++ puts ++ [Tree.name(t, id)])
+  end
+
+  fn needs(context: Context, entries: [Entry], item: Type.T) :: [Need.T] do
+    let {_, empty} = library(context, "new", item, [])
+
+    case entries do
+      [] -> empty
+
+      [first | _] ->
+        let {_, put} = placed(context, 0, first, item)
+
+        empty ++ put
+    end
+  end
+
+  fn placed(context: Context, id: Int, entry: Entry, item: Type.T) :: Need.Made do
+    let {key, value} = entry
+
+    library(context, "put", item, [Tree.name({:map, item}, id), key, Conversion.coerce(context, value, item)])
+  end
+
+  fn library(context: Context, name: String, item: Type.T, args: [Typed.E]) :: Need.Made do
+    let module = StandardLibrary.std_full(context.program, "Map")
+
+    Need.library(context.program, module, name, {:map, item}, args)
+  end
+end

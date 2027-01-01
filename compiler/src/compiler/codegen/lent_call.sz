@@ -1,0 +1,86 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Value }
+
+mod LentCall do
+  pub fn called(context: Context, inout code: Code, callee: Call, args: [Typed.E], outs: [Int]) :: Value do
+    let values = values(context, &code, args, outs)
+
+    Handover.cleared(context, &code, args)
+
+    case Map.get(context.functions, callee.symbol) do
+      nil ->
+        Calls.emitted(context, &code, callee, values)
+
+      f ->
+        let passed = converted(context, &code, List.zip(values, args), outs, f.params)
+
+        Calls.emitted(context, &code, %Call{callee | returns: f.ret}, passed)
+    end
+  end
+
+  pub fn values(context: Context, inout code: Code, args: [Typed.E], outs: [Int]) :: [Value] do
+    let given = Operands.values(context, &code, handed(args, outs))
+
+    with_places(code, args, outs, given)
+  end
+
+  fn handed(args: [Typed.E], outs: [Int]) :: [Typed.E] do
+    case args do
+      [] -> []
+
+      [arg | rest] ->
+        let more = handed(rest, List.drop(outs, 1))
+
+        if (lent(outs) == nil), do: [arg | more], else: more
+    end
+  end
+
+  fn with_places(code: Code, args: [Typed.E], outs: [Int], given: [Value]) :: [Value] do
+    if (args == []) do
+      []
+    else
+      let {value, left} = case lent(outs) do
+        nil -> {Value.first(given), List.drop(given, 1)}
+        id -> {Value.pointer(place(code, id)), given}
+      end
+
+      [value | with_places(code, List.drop(args, 1), List.drop(outs, 1), left)]
+    end
+  end
+
+  pub fn converted(
+    context: Context,
+    inout code: Code,
+    given: [{Value, Typed.E}],
+    outs: [Int],
+    params: [Type.T]
+  ) :: [Value] do
+    case {given, params} do
+      {[{value, arg} | more], [param | rest]} ->
+        let first = case lent(outs) do
+          nil -> Conversion.converted(context, &code, value, Typed.type_of(arg), param)
+          _ -> value
+        end
+
+        [first | converted(context, &code, more, List.drop(outs, 1), rest)]
+
+      _ ->
+        List.map(given, fn pair -> Pair.first(pair) end)
+    end
+  end
+
+  fn lent(outs: [Int]) :: Int? do
+    case outs do
+      [id | _] when id >= 0 -> id
+      _ -> nil
+    end
+  end
+
+  fn place(code: Code, id: Int) :: String do
+    case Code.lookup(code, id) do
+      nil -> "null"
+      variable -> variable.place
+    end
+  end
+end

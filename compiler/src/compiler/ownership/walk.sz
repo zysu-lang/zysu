@@ -1,0 +1,145 @@
+from compiler.work import { Deep }
+from compiler.types import { Type }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+mod Walk do
+  pub type Out = {Typed.E, Scope, Ids.T, Ids.T}
+
+  # Recurses as deep as the expression is nested.
+  pub fn walk(context: Context, scope: Scope, e: Typed.E, use: Use) :: Out do
+    if (Deep.low?()) do
+      Deep.grown({context, scope, e, use}, fn held ->
+        let {inner, around, part, wanted} = held
+
+        walk(inner, around, part, wanted)
+      end)
+    else
+      let {at, _, _} = e
+      let {made, next, gone, temps} = walked(context, scope, e, use)
+
+      {Typed.placed(made, at), next, gone, temps}
+    end
+  end
+
+  fn walked(context: Context, scope: Scope, e: Typed.E, use: Use) :: Out do
+    let {_, t, x} = e
+
+    case x do
+      {:var, id} -> NameUse.name(context, scope, e, id, use)
+
+      {:field, _, _} -> NameUse.part(context, scope, e, use)
+
+      {:item, _, _} -> NameUse.part(context, scope, e, use)
+
+      {:known, _, inner} -> walk(context, scope, inner, use)
+
+      {:block, items} -> Statements.block(context, scope, items, use, Ids.none())
+
+      {:let, _, _} -> Statements.alone(context, scope, e, use)
+
+      {:assign, _, _} -> Statements.alone(context, scope, e, use)
+
+      {:match, _, _} -> Statements.alone(context, scope, e, use)
+
+      {:if, test, yes, no} ->
+        Branches.settled(context, Branches.if_node(context, scope, t, {test, yes, no}, use))
+
+      {:both, left, right} ->
+        Branches.if_node(context, scope, t, {left, right, Typed.new(t, {:bool, false})}, Use.take(use.later))
+
+      {:either, left, right} ->
+        Branches.if_node(context, scope, t, {left, Typed.new(t, {:bool, true}), right}, Use.take(use.later))
+
+      {:case, _, _} -> Branches.settled(context, CaseSubject.case_node(context, scope, e, use))
+
+      {:while, _, _} -> Loops.loop_node(context, scope, e, use.later)
+
+      {:for, _, _, _, _} -> Loops.loop_node(context, scope, e, use.later)
+
+      {:for_range, _, _, _} -> Loops.loop_node(context, scope, e, use.later)
+
+      {:call, _, _} -> Calls.call_node(context, scope, e, use)
+
+      {:call_io, _, _, _} -> Calls.place_call_node(context, scope, e, use)
+
+      {:again, args} -> HandedCall.again(context, scope, args)
+
+      {:last_call, number, last} -> HandedCall.jump(context, scope, number, last)
+
+      {:lambda, _, _, _} -> Lambdas.lambda_node(context, scope, e, use.later, false)
+
+      {:update, _, _, _} -> RecordUpdate.update_node(context, scope, e, use.later)
+
+      {:list, _, nil} -> rebuilt(context, scope, e, use.later, {:all, :take})
+
+      {:list, items, tail} -> list_node(context, scope, t, items ++ Tree.present(tail), use.later)
+
+      {:cast, inner} -> cast_node(context, scope, t, inner, use)
+
+      {:copy, inner} -> walk(context, scope, inner, Use.take(use.later))
+
+      {:load, _, _} -> copied(context, use.role, rebuilt(context, scope, e, use.later, {:all, :keep}))
+
+      {:global, _} -> copied(context, use.role, {e, scope, Ids.none(), Ids.none()})
+
+      {:global_set, name, value} ->
+        global_replaced(context, name, Typed.type_of(value), rebuilt(context, scope, e, use.later, {:all, :take}))
+
+      _ -> rebuilt(context, scope, e, use.later, Role.of_children(context, x))
+    end
+  end
+
+  pub fn rebuilt(context: Context, scope: Scope, e: Typed.E, later: Ids.T, roles: Role.Each) :: Out do
+    let {_, t, x} = e
+    let kids = Tree.children(x)
+
+    if (kids == []) do
+      {e, scope, Ids.none(), Ids.none()}
+    else
+      let {made, next, gone, temps} = Operands.all(context, scope, kids, later, roles)
+
+      {Typed.new(t, Tree.rebuilt(x, made)), next, gone, temps}
+    end
+  end
+
+  pub fn copied(context: Context, role: Role.T, out: Out) :: Out do
+    let {made, scope, gone, temps} = out
+    let t = Typed.type_of(made)
+
+    if (role == :take and not Trivial.by_value?(context.program, t)) do
+      {Typed.new(t, {:copy, made}), scope, gone, temps}
+    else
+      out
+    end
+  end
+
+  fn cast_node(context: Context, scope: Scope, t: Type.T, inner: Typed.E, use: Use) :: Out do
+    let role = Role.inside_cast(context, inner, t, use.role)
+    let {made, next, gone, temps} = walk(context, scope, inner, %Use{use | role: role})
+
+    {Typed.new(t, {:cast, made}), next, gone, temps}
+  end
+
+  fn list_node(context: Context, scope: Scope, t: Type.T, parts: [Typed.E], later: Ids.T) :: Out do
+    let {made, next, gone, temps} = Operands.all(context, scope, parts, later, {:all, :take})
+    let count = List.length(made) - 1
+
+    {Typed.new(t, {:list, List.take(made, count), Tree.nth(made, count)}), next, gone, temps}
+  end
+
+  fn global_replaced(context: Context, name: String, item: Type.T, out: Out) :: Out do
+    let {made, next, gone, temps} = out
+
+    if (Trivial.type?(context.program, item)) do
+      out
+    else
+      let {holder, held} = Scope.holder(next, item)
+      let old = Tree.bound(holder, Typed.new(item, {:global, name}))
+      let freed = Typed.new(:unit, {:drop, holder, item})
+      let t = Typed.type_of(made)
+
+      {Tree.block(t, [old, made, freed, Calls.done(t)]), held, gone, temps}
+    end
+  end
+end

@@ -1,0 +1,129 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Named }
+
+mod Block do
+  pub fn block(context: Context, scope: Scope, items: [Ast.Expr]) :: Scope.Value do
+    steps(context, scope, items, [], [])
+  end
+
+  fn steps(
+    context: Context,
+    scope: Scope,
+    items: [Ast.Expr],
+    sink done: [Typed.E],
+    faults: [Msg.Fault]
+  ) :: Scope.Value do
+    case items do
+      [] -> closed(faults, Tree.unit(), scope)
+
+      [last] ->
+        case Expression.check(context, scope, last) do
+          {:ok, value, next} ->
+            let {ends, left} = answered(value, next)
+
+            closed(faults, Typed.new(Typed.type_of(value), {:block, List.reverse(ends ++ done)}), left)
+
+          {:error, at, message} -> Msg.joined(faults ++ Msg.faults(at, message))
+        end
+
+      [item | rest] ->
+        case Expression.check(context, scope, item, nil) do
+          {:ok, value, next} -> steps(context, next, rest, [value | done], faults ++ ignored(context, item, value))
+
+          {:error, at, message} ->
+            steps(context, doubted(scope, item), rest, done, faults ++ Msg.faults(at, message))
+        end
+    end
+  end
+
+  # A block that ends in a `let` returns the bound value. Answers its last items, last first.
+  fn answered(last: Typed.E, scope: Scope) :: {[Typed.E], Scope} do
+    case last do
+      {_, t, {:let, id, _}} when t != :never -> {[Tree.name(t, id), last], scope}
+
+      {_, t, {:match, pattern, value}} when t != :never ->
+        let {id, next} = Scope.add(scope, "", t)
+
+        {[Tree.name(t, id), Typed.new(t, {:match, pattern, Tree.name(t, id)}), Tree.bound(id, value)], next}
+
+      _ -> {[last], scope}
+    end
+  end
+
+  fn closed(faults: [Msg.Fault], value: Typed.E, scope: Scope) :: Scope.Value do
+    if (faults == []), do: {:ok, value, scope}, else: Msg.joined(faults)
+  end
+
+  pub fn let_go(context: Context, body: Ast.Expr, value: Typed.E) :: Scope.Passed do
+    case ignored(context, last(body), value) do
+      [] -> :ok
+      faults -> Msg.joined(faults)
+    end
+  end
+
+  fn last(body: Ast.Expr) :: Ast.Expr do
+    case body do
+      {:block, _, items} ->
+        case List.last(items) do
+          nil -> body
+          found -> last(found)
+        end
+
+      _ -> body
+    end
+  end
+
+  fn ignored(context: Context, item: Ast.Expr, value: Typed.E) :: [Msg.Fault] do
+    let t = Typed.type_of(value)
+    let used = case item do
+      {:bind, _, _, _, _} -> true
+      {:assign, _, _, _} -> true
+      _ -> not Coverage.failing?(context.program, t)
+    end
+
+    if (used), do: [], else: Msg.faults(Ast.start(item), Msg.of(:error_ignored, [Type.show(t)]))
+  end
+
+  fn doubted(scope: Scope, item: Ast.Expr) :: Scope do
+    let {kind, names} = case item do
+      {:bind, _, kind, pattern, _} -> {kind, List.reverse(names(pattern))}
+      _ -> {:let, []}
+    end
+
+    List.fold(names, scope, fn name, acc ->
+      case Scope.find(acc, name) do
+        nil ->
+          let {id, next} = Scope.add(acc, name, :never)
+          let doubted = Scope.doubt(next, id)
+
+          # The name still is a `var`, so that assigning to it gives no second error.
+          if (kind == :var), do: Scope.variable(doubted, id), else: doubted
+
+        {_, id, _} -> Scope.doubt(acc, id)
+      end
+    end)
+  end
+
+  fn names(pattern: Ast.Pat) :: [String] do
+    case pattern do
+      {:p_name, _, name} -> [name]
+      {:p_prefix, _, _, rest} -> names(rest)
+      {:p_tuple, _, items} -> names(items)
+      {:p_list, _, items, nil} -> names(items)
+      {:p_list, _, items, tail} -> names(items) ++ rest_names(tail)
+      {:p_record, _, _, fields} -> names(Named.values(fields))
+      _ -> []
+    end
+  end
+
+  fn names(patterns: [Ast.Pat]) :: [String], do: List.flat_map(patterns, fn pattern -> names(pattern) end)
+
+  fn rest_names(tail: Ast.Pat?) :: [String] do
+    case tail do
+      nil -> []
+      pattern -> names(pattern)
+    end
+  end
+end

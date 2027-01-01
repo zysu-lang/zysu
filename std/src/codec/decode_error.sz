@@ -1,0 +1,73 @@
+mod DecodeError do
+  pub type Step = {:field, String} | {:index, Int} | {:key, String} | {:variant, String}
+  pub type Kind = :syntax | :data | :read
+
+  # `{:expected, wanted, found}`, `{:out_of_range, number, type}`. `:message` is for anything else, as a sentence.
+  pub type Reason =
+    | :unknown_key
+    | {:missing, String}
+    | {:repeated, String}
+    | {:unknown_variant, String, String}
+    | {:expected, String, String?}
+    | {:out_of_range, String, String}
+    | {:json, JsonFault}
+    | {:toml, TomlFault}
+    | {:message, String}
+
+  pub struct
+    path: [Step] = [],
+    reason: Reason,
+    at: Int = -1,
+    line: Int? = nil,
+    kind: Kind = :data
+
+  pub fn under(sink e: DecodeError, step: Step) :: DecodeError do
+    if (e.kind != :data), do: e, else: %DecodeError{e | path: [step | e.path]}
+  end
+
+  pub fn show(e: DecodeError) :: String do
+    let where = place(e)
+    let told = if (where == ""), do: message(e), else: where <> ": " <> message(e)
+
+    case e.line do
+      nil -> if (e.at < 0), do: told, else: told <> " (octet #{e.at})"
+      line -> told <> " (line #{line})"
+    end
+  end
+
+  # As server.ports[2], or "" for the root.
+  pub fn place(e: DecodeError) :: String do
+    let steps = String.concat(List.map(e.path, fn step -> step_text(step) end))
+
+    if (String.starts_with?(steps, ".")), do: String.slice(steps, 1, String.byte_size(steps) - 1), else: steps
+  end
+
+  pub fn message(e: DecodeError) :: String do
+    case e.reason do
+      :unknown_key -> "unknown key"
+      {:missing, key} -> "missing field " <> key
+      {:repeated, key} -> "duplicate field " <> key
+      {:unknown_variant, name, union} -> "unknown variant \"#{name}\" of #{union}"
+      {:expected, wanted, nil} -> "expected " <> wanted
+      {:expected, wanted, found} -> "expected #{wanted}, found #{found}"
+      {:out_of_range, number, type_name} -> "#{number} does not fit #{type_name}"
+      {:json, fault} -> JsonFault.message(fault)
+      {:toml, fault} -> TomlFault.message(fault)
+      {:message, text} -> text
+    end
+  end
+
+  fn step_text(step: Step) :: String do
+    case step do
+      {:field, name} -> if (plain?(name)), do: "." <> name, else: step_text({:key, name})
+      {:index, i} -> "[#{i}]"
+      {:key, k} -> "[\"" <> k <> "\"]"
+      {:variant, tag} -> "(" <> tag <> ")"
+    end
+  end
+
+  # A name with a space or a dot needs quotes.
+  fn plain?(name: String) :: Bool do
+    name != "" and not List.any?([" ", ".", "[", "]", "\""], fn mark -> String.contains?(name, mark) end)
+  end
+end

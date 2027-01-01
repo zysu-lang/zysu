@@ -1,0 +1,76 @@
+mod Decl do
+  pub struct
+    at: Int,
+    name: String,
+    params: [Ast.Param],
+    ret: Ast.Type?,
+    inbox: Ast.Type? = nil,
+    constraints: [Ast.Constraint] = [],
+    body: Ast.Expr? = nil,
+    private: Bool = false,
+    link: String? = nil,
+    defaults: [Ast.Field] = [],
+    compile: Bool = false,
+    types: [{Int, String}] = [],
+    notes: [Ast.Note] = [],
+    param_notes: [{String, [Ast.Note]}] = [],
+    test: String? = nil
+
+  pub fn place(d: Decl?) :: Int do
+    case d do
+      nil -> 0
+      found -> found.at
+    end
+  end
+
+  pub fn arity(d: Decl) :: Int, do: List.length(d.params) + List.length(d.types)
+
+  pub fn written(d: Decl) :: [Ast.Param], do: merged(d.params, d.types, 0)
+
+  pub fn annotated?(d: Decl) :: Bool, do: d.notes != [] or d.param_notes != []
+
+  pub fn notes_of(d: Decl, param: String) :: [Ast.Note] do
+    case List.find(d.param_notes, fn noted -> named?(noted, param) end) do
+      nil -> []
+      {_, notes} -> notes
+    end
+  end
+
+  # An annotated function may mix its parameters; the positional ones are put first here.
+  pub fn annotated(d: Decl, notes: [Ast.Note]) :: Decl do
+    let noted = %Decl{d | notes: notes}
+
+    if (annotated?(noted) and d.types == []) do
+      let {named, positional} = List.partition(d.params, fn param -> has_default?(d, param) end)
+
+      %Decl{noted | params: positional ++ named}
+    else
+      noted
+    end
+  end
+
+  fn has_default?(d: Decl, param: Ast.Param) :: Bool do
+    let {:param, _, name, _, _} = param
+
+    List.any?(d.defaults, fn default -> named?(default, name) end)
+  end
+
+  fn named?(pair: {String, t}, name: String) :: Bool do
+    let {found, _} = pair
+
+    found == name
+  end
+
+  fn merged(params: [Ast.Param], types: [{Int, String}], index: Int) :: [Ast.Param] do
+    case {types, params} do
+      {[], _} -> params
+
+      {[{place, name} | rest], _} when place == index ->
+        [{:param, 0, name, :type, nil} | merged(params, rest, index + 1)]
+
+      {_, [first | rest]} -> [first | merged(rest, types, index + 1)]
+
+      _ -> []
+    end
+  end
+end

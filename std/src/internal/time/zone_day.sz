@@ -1,0 +1,48 @@
+# The day and time of a clock change in a TZ rule. M3.2.0/2: second Sunday of March at 2:00. J60: day 60, never counting
+# February 29. 59: day 59 from zero, counting it.
+mod ZoneDay do
+  # `first`: day of the year from 0, or the first day of the month, in a common year. `late`: one day later in leap
+  # years. `length`: days of the month, or 0 without a weekday.
+  pub struct
+    first: Int,
+    late: Bool,
+    length: Int = 0,
+    week: Int = 0,
+    weekday: Int = 0,
+    micros: Int = 7200000000
+
+  fn day() :: Int, do: 86400000000
+
+  pub fn julian(number: Int) :: ZoneDay, do: %ZoneDay{first: number - 1, late: number >= 60}
+
+  pub fn counted(number: Int) :: ZoneDay, do: %ZoneDay{first: number, late: false}
+
+  pub fn weekday(month: Int, week: Int, weekday: Int) :: ZoneDay do
+    let first = Civil.days(2001, month, 1)
+    let next = if (month == 12), do: Civil.days(2002, 1, 1), else: Civil.days(2001, month + 1, 1)
+
+    %ZoneDay{first: first - Civil.days(2001, 1, 1), late: month > 2, length: next - first, week: week, weekday: weekday}
+  end
+
+  # In local microseconds since 2000. `start`: the first day of the year, in days since 1970.
+  pub fn moment(change: ZoneDay, start: Int, leap: Bool) :: Int do
+    let base = start + change.first + (if (leap and change.late), do: 1, else: 0)
+
+    (base + (if (change.length == 0), do: 0, else: ahead(change, base, leap)) - 10957) * day() + change.micros
+  end
+
+  # Days from the first of the month. Week 5 is the last one. 1970-01-01 was a Thursday.
+  fn ahead(change: ZoneDay, base: Int, leap: Bool) :: Int do
+    let days = Int.modulo(change.weekday - base - 4, 7) + (change.week - 1) * 7
+    let length = if (leap and change.first == 31), do: 29, else: change.length
+
+    if (days >= length), do: days - 7, else: days
+  end
+
+  # The earliest and latest moment in any year, from its start.
+  pub fn reach(change: ZoneDay) :: {Int, Int} do
+    let first = change.first * day() + change.micros
+
+    {first, first + Int.max(change.length, 1) * day()}
+  end
+end

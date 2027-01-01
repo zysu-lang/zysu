@@ -1,0 +1,59 @@
+# Cycles in a graph of names. Each link has the position where it is written.
+mod Circle do
+  pub struct
+    last: String,
+    at: Int,
+    way: [String]
+
+  pub type Links = %{String => [{String, Int}]}
+
+  type Search = {[String]?, %{String => Bool}}
+
+  # Each cycle once, from its first name in alphabetical order.
+  pub fn all(links: Links) :: [Circle] do
+    List.flat_map(List.sort(Map.keys(links), &String.before?/2), fn start ->
+      let {found, _} = back(links, start, [start], named_by(links, start), Map.new())
+
+      case found do
+        nil -> []
+        way -> if (List.any?(way, fn name -> String.before?(name, start) end)), do: [], else: closed(links, start, way)
+      end
+    end)
+  end
+
+  fn named_by(links: Links, name: String) :: [{String, Int}], do: Map.get_or(links, name, [])
+
+  fn back(links: Links, start: String, way: [String], left: [{String, Int}], sink seen: %{String => Bool}) :: Search do
+    case left do
+      [] -> {nil, seen}
+
+      [{name, _} | _] when name == start -> {way, seen}
+
+      [{name, _} | rest] when Map.has?(seen, name) -> back(links, start, way, rest, seen)
+
+      [{name, _} | rest] ->
+        let {found, more} = back(links, start, [name | way], named_by(links, name), Map.put(seen, name, true))
+
+        if (found == nil), do: back(links, start, way, rest, more), else: {found, more}
+    end
+  end
+
+  fn closed(links: Links, start: String, way: [String]) :: [Circle] do
+    case way do
+      [] -> []
+
+      [last | _] ->
+        let closing = List.filter(named_by(links, last), fn link ->
+          let {name, _} = link
+
+          name == start
+        end)
+
+        List.map(List.take(closing, 1), fn link ->
+          let {_, at} = link
+
+          %Circle{last: last, at: at, way: List.reverse([start | way])}
+        end)
+    end
+  end
+end

@@ -1,0 +1,19 @@
+from std.internal.numbers import { Digits }
+
+# The zones embedded in the program, only if it uses them.
+mod ZoneShelf do
+  # `name` must be valid for ZoneName. In the index each name is followed by its offset (6 digits) and size (5 digits).
+  pub fn read(name: String) :: Binary? do
+    let index = ZoneTable.index()
+
+    case String.index_of(index, "\n#{name} ") do
+      nil ->
+        nil
+
+      found ->
+        let at = found + String.byte_size(name) + 2
+
+        Binary.from_string(String.slice(ZoneTable.data(), Digits.number(index, at, 6), Digits.number(index, at + 7, 5)))
+    end
+  end
+end

@@ -1,0 +1,30 @@
+from compiler.llvm import { Code, Flow, IndexLoop }
+
+mod EntryLoop do
+  pub struct
+    slots: IndexLoop,
+    step: String,
+    index: String
+
+  pub fn open(inout code: Code, map: MapParts) :: EntryLoop do
+    let slot = IndexLoop.counter(&code)
+    let top = Code.label(&code)
+    let inside = Code.label(&code)
+    let busy = Code.label(&code)
+    let step = Code.label(&code)
+    let last = Code.label(&code)
+    let slots = IndexLoop.run(&code, %IndexLoop{slot: slot, top: top, inside: inside, done: last}, map.room)
+    let mark = Code.load(&code, "i8", Code.item(&code, "i8", map.used, slots.index))
+
+    Code.branch(&code, Code.set(&code, "icmp eq i8 #{mark}, 1"), busy, step)
+    Code.start(&code, busy)
+    let index = copy slots.index
+
+    %EntryLoop{slots: slots, step: step, index: index}
+  end
+
+  pub fn close(inout code: Code, loop: EntryLoop) :: :ok do
+    Flow.meet(&code, loop.step)
+    IndexLoop.close(&code, loop.slots)
+  end
+end

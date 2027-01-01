@@ -1,0 +1,17 @@
+mod FileLock do
+  pub fn lock_word(word: Pointer(Int)) :: :ok do
+    if (atomic_compare_exchange(word, 0, 1) != 0) do
+      while (atomic_exchange(word, 2) != 0) do
+        OsWait.wait_word(word, 2)
+      end
+    end
+    :ok
+  end
+
+  pub fn unlock_word(word: Pointer(Int)) :: :ok do
+    if (atomic_exchange(word, 0) == 2) do
+      OsWait.wake_word(word, 1)
+    end
+    :ok
+  end
+end

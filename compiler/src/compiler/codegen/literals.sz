@@ -1,0 +1,38 @@
+from compiler.types import { Numbers, Type }
+from compiler.llvm import { Code, Constants, Value }
+
+mod Literals do
+  pub fn ok(inout code: Code) :: Value, do: %Value{kind: "i32", ref: "#{Constants.atom(&code, "ok")}"}
+
+  pub fn atom(context: Context, inout code: Code, name: String, t: Type.T) :: Value do
+    let number = %Value{kind: "i32", ref: "#{Constants.atom(&code, name)}"}
+
+    Conversion.converted(context, &code, number, {:atom, name}, t)
+  end
+
+  pub fn int(context: Context, negative: Bool, digits: String, t: Type.T) :: Value do
+    let shown = case String.to_int(if (negative), do: "-" <> digits, else: digits) do
+      nil -> digits
+      number -> "#{number}"
+    end
+
+    %Value{kind: Context.kind(context, t), ref: shown}
+  end
+
+  pub fn float(digits: String) :: Value do
+    let shown = "0x" <> hex(Float.bits(Numbers.float(digits)), 16, "")
+
+    %Value{kind: "double", ref: shown}
+  end
+
+  fn hex(bits: UInt64, left: Int, acc: String) :: String do
+    if (left == 0), do: acc, else: hex(bits >>> 4, left - 1, hex_digit(bits &&& 15) <> acc)
+  end
+
+  fn hex_digit(nibble: UInt64) :: String do
+    case UInt64.to_int(nibble) do
+      nil -> "0"
+      n -> String.slice("0123456789ABCDEF", n, 1)
+    end
+  end
+end

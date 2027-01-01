@@ -1,0 +1,78 @@
+from std.internal.os import { Sockets }
+from std.internal.runtime import { Descriptor, Descriptors, FdTable, ProcessIo }
+
+mod TcpListener do
+  pub struct
+    handle: Descriptor,
+    port: Int,
+    # nil when one socket listens on all addresses, IPv4 and IPv6.
+    address: Ip.Address? = nil
+
+  pub fn fd(listener: TcpListener) :: Int, do: Descriptors.fd(listener.handle)
+
+  pub fn accept(listener: TcpListener) :: Result(TcpSocket, NetError) do
+    let entry = Descriptors.entered(listener.handle)
+
+    # A closed listener has no descriptor, and waiting on it would never end.
+    if (Descriptors.inside?(entry)) do
+      let got = ProcessIo.io_accept(Descriptors.number(entry))
+
+      accepted(Descriptors.left(entry, got))
+    else
+      {:error, :closed}
+    end
+  end
+
+  pub fn accept_timeout(listener: TcpListener, ms: Int) :: Result(TcpSocket, NetError) do
+    let entry = Descriptors.entered(listener.handle)
+
+    if (Descriptors.inside?(entry)) do
+      let fd = Descriptors.number(entry)
+      let got = ProcessIo.io_within(fd, ms, fn d -> ProcessIo.io_accept_until(fd, d) end)
+
+      accepted(Descriptors.left(entry, got))
+    else
+      {:error, :closed}
+    end
+  end
+
+  fn accepted(got: Int) :: Result(TcpSocket, NetError) do
+    let fd = FdTable.placed(got)
+
+    if (fd < 0) do
+      {:error, NetError.of(fd)}
+    else
+      let _ = Sockets.no_delay(fd)
+
+      {:ok, %TcpSocket{handle: Descriptors.made(fd), read_ms: 0, write_ms: 0}}
+    end
+  end
+
+  # The shutdown frees the port at once: a cancelled accept may hold the kernel socket for a moment after the close.
+  pub fn close(listener: TcpListener) :: :ok do
+    let _ = Descriptors.closed_as(listener.handle, 1)
+
+    :ok
+  end
+end
+
+mod TcpListeners do
+  pub struct
+    members: [TcpListener],
+    port: Int
+
+  pub fn close(group: TcpListeners) :: :ok do
+    closed_all(group.members)
+  end
+
+  fn closed_all(members: [TcpListener]) :: :ok do
+    case members do
+      [] -> :ok
+
+      [first | rest] ->
+        let _ = TcpListener.close(first)
+
+        closed_all(rest)
+    end
+  end
+end

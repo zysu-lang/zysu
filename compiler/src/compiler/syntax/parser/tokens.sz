@@ -1,0 +1,64 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Token }
+from std.collections import { Slice }
+
+mod Tokens do
+  pub type Tokens = Slice(Token.T)
+
+  pub fn here(tokens: Tokens) :: Int do
+    case tokens do
+      [first | _] -> Token.off(first)
+      [] -> 0
+    end
+  end
+
+  pub fn seen(tokens: Tokens) :: String do
+    case tokens do
+      [{:eof, _} | _] -> Msg.text(:end_of_file, [])
+      [{:nl, _} | _] -> Msg.text(:end_of_line, [])
+      [first | _] -> "'" <> clipped(Token.show(first), 63) <> "'"
+      [] -> Msg.text(:end_of_file, [])
+    end
+  end
+
+  fn clipped(text: String, most: Int) :: String do
+    if (String.byte_size(text) > most), do: String.slice(text, 0, most), else: text
+  end
+
+  pub fn at?(tokens: Tokens, symbol: Token.Symbol) :: Bool do
+    case tokens do
+      [{:sym, _, found} | _] -> found == symbol
+      _ -> false
+    end
+  end
+
+  pub fn at?(tokens: Tokens, word: Token.Keyword) :: Bool do
+    case tokens do
+      [{:kw, _, found} | _] -> found == word
+      _ -> false
+    end
+  end
+
+  pub fn key(tokens: Tokens) :: {Int, String, Tokens}? do
+    case tokens do
+      [{:key, at, name} | rest] -> {at, name, rest}
+      [{:kw_key, at, name} | rest] -> {at, name, rest}
+      _ -> nil
+    end
+  end
+
+  pub fn skip_lines(tokens: Tokens) :: Tokens do
+    case tokens do
+      [{:nl, _} | rest] -> skip_lines(rest)
+      _ -> tokens
+    end
+  end
+
+  pub fn drop(tokens: Tokens) :: Tokens do
+    case tokens do
+      [{:eof, _} | _] -> tokens
+      [_ | rest] -> rest
+      [] -> tokens
+    end
+  end
+end

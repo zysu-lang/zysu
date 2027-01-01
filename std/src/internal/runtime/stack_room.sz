@@ -1,0 +1,75 @@
+from std.internal.os import { CpuStack, CpuTls, OsMemory, OsThreads }
+
+# Runs deep recursion in another stack segment when little stack is left. Call it by hand where the depth is unknown:
+# compiled code does not, and still ends the process on a stack overflow.
+mod StackRoom do
+  # With less than `red` bytes left it runs in a segment of at least `bytes`. Passing `held` avoids a closure.
+  pub fn given(red: Int, bytes: Int, held: a, work: (a) -> t) :: t do
+    if (StackSegments.room() >= red), do: work(held), else: apart(bytes, held, work)
+  end
+
+  # Runs `work(held)` on a stack lent by the worker, for processes that wait long between works. So stack pages are held
+  # per running work and not per process. Runs on this stack when none is available.
+  pub fn lent(held: a, work: (a) -> t) :: t do
+    let segment = StackSegments.lent()
+    let at: Int = segment
+
+    if (at == 0), do: work(held), else: across(segment, held, work)
+  end
+
+  # Runs a long `wait` after returning the stack pages below this point to the system. Too expensive for short waits. If
+  # the process is killed meanwhile, whoever reuses the stack restores it, from what the task recorded.
+  pub fn asleep(wait: () -> t) :: t do
+    let task = CpuTls.task_current()
+    let at: Int = task
+    let limit = if (at == 0 or not StackSegments.whole?(task)), do: 0, else: task[15]
+    let low = limit - OsThreads.margin_bytes()
+    let page = OsMemory.page_size()
+
+    # Leave room for the frames of the system call itself.
+    let here = (limit + StackSegments.room() - asking_bytes()) / page * page
+    let size = if (limit == 0), do: 0, else: here - low
+
+    if (size > 0) do
+      StackSegments.given_away(task, here)
+      OsMemory.put_away(address_pointer(low), size)
+    end
+    let got = wait()
+
+    if (size > 0), do: StackSegments.taken_back(task, low)
+    got
+  end
+
+  fn asking_bytes() :: Int, do: 2048
+
+  pub fn left() :: Int, do: StackSegments.room()
+
+  # The closure sits at the top of the segment, where StackSegments finds it, with the answer below it and then the
+  # stack of the work. It is released when the work returns or fails.
+  fn apart(bytes: Int, held: a, work: (a) -> t) :: t do
+    let answer: Pointer(t) = nil
+
+    across(StackSegments.taken(bytes + under(answer.stride)), held, work)
+  end
+
+  fn under(answer: Int) :: Int, do: (StackSegments.work_bytes() + answer + 15) &&& ~~~15
+
+  fn across(segment: Pointer(Int), held: a, work: (a) -> t) :: t do
+    let layout: Pointer(t) = nil
+    let room = under(layout.stride)
+    let top: Pointer(UInt8) = segment
+    let stack: Pointer(Int) = top - room
+    let answer: Pointer(t) = top - room
+    let words = StackSegments.work_kept(segment, fn ->
+      answer[0] = work(held)
+      :ok
+    end)
+
+    CpuStack.run(words[0], words[1], stack)
+    StackSegments.work_done(segment)
+    let value = Memory.take(answer, 0)
+
+    StackSegments.given(segment)
+    value
+  end
+end

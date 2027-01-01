@@ -1,0 +1,25 @@
+mod QuicCrypto do
+  pub fn available?() :: Bool, do: false
+
+  pub fn hash_size(suite: Int) :: Int, do: if (suite == 2), do: 48, else: 32
+
+  pub fn key_size(suite: Int) :: Int, do: if (suite == 1), do: 16, else: 32
+
+  pub fn extract(_suite: Int, salt: Binary, _secret: Binary) :: Binary, do: salt
+
+  pub fn expand(_suite: Int, prk: Binary, _info: Binary, _size: Int) :: Binary, do: prk
+
+  pub fn aead(_suite: Int, _key: Binary) :: Int, do: 0
+
+  pub fn aead_released(_handle: Int) :: :ok, do: :ok
+
+  pub fn sealed(_handle: Int, _nonce: Binary, _plain: Binary, _ad: Binary) :: Binary?, do: nil
+
+  pub fn opened(_handle: Int, _nonce: Binary, _sealed: Binary, _ad: Binary) :: Binary?, do: nil
+
+  pub fn open(_handle: Int, _nonce: Binary, sink data: Binary, _ad: Binary) :: {Bool, Binary}, do: {false, data}
+
+  pub fn seal(_handle: Int, _nonce: Binary, sink data: Binary, _ad: Binary) :: {Bool, Binary}, do: {false, data}
+
+  pub fn mask(_suite: Int, key: Binary, _sample: Binary) :: Binary, do: key
+end

@@ -1,0 +1,11 @@
+from std.os import { Mailbox }
+from std.net import { UdpSocket }
+
+mod QuicEndpoint do
+  pub struct
+    socket: UdpSocket,
+    port: Int,
+    task: Pid(Quic.Control),
+    accepted: Mailbox(Quic.Accepted),
+    finished: Mailbox(Bool)
+end

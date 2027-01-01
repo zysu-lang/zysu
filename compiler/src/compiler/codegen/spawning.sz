@@ -1,0 +1,27 @@
+from compiler.check import { Body }
+from compiler.ownership import { Cycles }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+mod Spawning do
+  pub fn possible?(p: Program, bodies: [Body], entry: Fun) :: Bool do
+    let calls = List.reduce(bodies, Map.new(), fn b, table ->
+      Map.put(table, b.fun.symbol, List.map(b.calls, fn pair -> Pair.second(pair) end))
+    end)
+    let boot = StandardLibrary.std_symbol(p, "Processes", "run_main")
+
+    reached?(calls, [entry.symbol, boot], Map.new(), StandardLibrary.std_symbol(p, "OsThreads", "launch"))
+  end
+
+  fn reached?(calls: Cycles.Graph, pending: [String], sink seen: %{String => Bool}, target: String) :: Bool do
+    case pending do
+      [] -> false
+
+      [symbol | _] when symbol == target -> true
+
+      [symbol | rest] when Map.has?(seen, symbol) -> reached?(calls, rest, seen, target)
+
+      [symbol | rest] ->
+        reached?(calls, Map.get_or(calls, symbol, []) ++ rest, Map.put(seen, symbol, true), target)
+    end
+  end
+end

@@ -1,0 +1,19 @@
+mod CpuEntries do
+  pub asm(@aarch64.gnu) fn worker_entry() :: Pointer(Int) do
+    adrp x0, _zy_worker_main@PAGE
+    add x0, x0, _zy_worker_main@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn io_worker_entry() :: Pointer(Int) do
+    adrp x0, _zy_io_worker_main@PAGE
+    add x0, x0, _zy_io_worker_main@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn process_entry() :: Pointer(Int) do
+    adrp x0, _zy_process_watch_main@PAGE
+    add x0, x0, _zy_process_watch_main@PAGEOFF
+    ret
+  end
+end

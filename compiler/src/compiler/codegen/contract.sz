@@ -1,0 +1,6 @@
+mod Contract do
+  # The result, or one field of it, is built in place in this parameter.
+  pub struct
+    parameter: Int,
+    field: Int?
+end

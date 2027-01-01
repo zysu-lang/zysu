@@ -1,0 +1,157 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.layout import { Trivial }
+from compiler.llvm import { Code, Flow, Value }
+
+mod Copy do
+  pub fn copy(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    let trivial = Trivial.type?(context.program, t)
+
+    cond do
+      Value.pointer?(value) and Context.by_address?(context, t) ->
+        let place = %Place{at: value.ref, holds: t, kind: Context.held(context, t)}
+
+        if (trivial), do: Address.duplicate(&code, place.at, place.kind), else: duplicated(context, &code, place)
+
+      Value.unit?(value) or trivial ->
+        copy value
+
+      Value.pointer?(value) and one_block?(context, t) ->
+        HeapBlock.retained_if_present(&code, value.ref)
+        copy value
+
+      true ->
+        by_helper(context, &code, value, t)
+    end
+  end
+
+  pub fn copy(context: Context, inout code: Code, origin: Place, to: String) :: :ok do
+    if (Place.trivial?(context, origin)) do
+      Code.store(&code, Code.loaded(&code, origin.kind, origin.at), to)
+    else
+      Code.line(&code, "call void @\"#{HelperFunction.name(&code, :copy, origin)}\"(ptr #{origin.at}, ptr #{to})")
+    end
+  end
+
+  pub fn counted_at(context: Context, inout code: Code, value: Value, t: Type.T, to: String) :: Value do
+    if (context.settings.counting) do
+      counted(context, &code, value, t)
+    else
+      copy(context, &code, %Place{at: value.ref, holds: t, kind: Context.held(context, t)}, to)
+      Value.pointer(to)
+    end
+  end
+
+  pub fn counted(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    if (context.settings.counting and not Trivial.type?(context.program, t)) do
+      let site = List.length(code.made.copy_sites)
+      let before = Code.set(&code, "call i64 @\"#{Context.library(context, "Memory", "copy_started")}\"()")
+
+      code.made.copy_sites = ["#{context.symbol}: #{Type.show(t)}" | code.made.copy_sites]
+      let made = copy(context, &code, value, t)
+      let ended = Context.library(context, "Memory", "copy_ended")
+
+      Code.set(&code, "call i32 @\"#{ended}\"(i64 #{site}, i64 #{before})")
+      made
+    else
+      copy(context, &code, value, t)
+    end
+  end
+
+  fn duplicated(context: Context, inout code: Code, place: Place) :: Value do
+    let slot = Code.arm_slot(&code, "answer", place.kind)
+
+    copy(context, &code, place, slot)
+    Value.pointer(slot)
+  end
+
+  fn by_helper(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    let source = Code.temporary(&code, value.kind)
+    let target = Code.temporary(&code, value.kind)
+
+    Code.store(&code, value, source)
+    copy(context, &code, %Place{at: source, holds: t, kind: value.kind}, target)
+    Code.loaded(&code, value.kind, target)
+  end
+
+  fn one_block?(context: Context, t: Type.T) :: Bool do
+    let counted = case Types.resolve(context.program, t) do
+      {:list, _} -> true
+      {:map, _} -> true
+      _ -> false
+    end
+
+    counted or Context.open(context, t) != "ptr"
+  end
+
+  pub fn contents(context: Context, inout code: Code, origin: Place, to: String) :: :ok do
+    let bits = Code.loaded(&code, origin.kind, origin.at)
+
+    Code.store(&code, bits, to)
+    if (Value.pointer?(bits) and Context.open(context, origin.holds) != "ptr") do
+      HeapBlock.retained_if_present(&code, bits.ref)
+    else
+      case Types.resolve(context.program, origin.holds) do
+        :string -> text(context, &code, bits, to)
+        :binary -> text(context, &code, bits, to)
+        {:list, _} -> HeapBlock.retained_if_present(&code, bits.ref)
+        {:map, _} -> HeapBlock.retained_if_present(&code, bits.ref)
+        {:array, _} -> HeapBlock.retained_if_present(&code, Code.extract(&code, bits, 0))
+        {:fn, _, _} -> function(&code, bits, to)
+        {:record, name, _} when Trivial.resource_unit(name) != "" -> resource(context, &code, to, name)
+        _ -> Contents.each(context, &code, {:copy, to}, origin)
+      end
+    end
+  end
+
+  fn text(context: Context, inout code: Code, bits: Value, to: String) :: :ok do
+    let room = Code.extract(&code, bits, 2)
+    let owned = Code.set(&code, "icmp sgt i64 #{room}, 0")
+    let counted = Code.label(&code)
+    let other = Code.label(&code)
+    let viewed = Code.label(&code)
+    let done = Code.label(&code)
+
+    Code.branch(&code, owned, counted, other)
+    Code.start(&code, counted)
+    HeapBlock.retained(&code, Code.extract(&code, bits, 0))
+    Code.jump(&code, done)
+    Code.start(&code, other)
+    Code.branch(&code, Code.set(&code, "icmp eq i64 #{room}, 0"), viewed, done)
+    Code.start(&code, viewed)
+    Code.store(&code, owned_text(context, &code, bits), to)
+    Flow.meet(&code, done)
+  end
+
+  fn owned_text(context: Context, inout code: Code, view: Value) :: Value do
+    let at = Code.extract(&code, view, 0)
+    let size = Code.extract(&code, view, 1)
+    let owner = Context.library(context, "Memory", "owned_bytes")
+    let bytes = Code.value(&code, "ptr", "call ptr @\"#{owner}\"(ptr #{at}, i64 #{size})")
+    let room = Code.value(&code, "i64", "add i64 #{size}, 1")
+
+    Code.insert(&code, Code.insert(&code, view, bytes, 0), room, 2)
+  end
+
+  fn function(inout code: Code, bits: Value, to: String) :: :ok do
+    let env = Code.extract(&code, bits, 1)
+    let absent = Flow.present(&code, env)
+    let copier = Code.load(&code, "ptr", Code.item(&code, "ptr", env, "1"))
+    let counted = Flow.present(&code, copier)
+    let made = Code.value(&code, "ptr", "call ptr #{copier}(ptr #{env})")
+
+    Code.store(&code, Code.insert(&code, bits, made, 1), to)
+    Code.jump(&code, absent)
+    Code.start(&code, counted)
+    HeapBlock.retained(&code, env)
+    Flow.meet(&code, absent)
+  end
+
+  fn resource(context: Context, inout code: Code, at: String, name: String) :: :ok do
+    let cell = Code.load(&code, "ptr", at)
+    let symbol = Context.library(context, Trivial.resource_unit(name), "retained")
+
+    Code.set(&code, "call i32 @\"#{symbol}\"(ptr #{cell})")
+    :ok
+  end
+end

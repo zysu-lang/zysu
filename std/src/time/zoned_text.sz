@@ -1,0 +1,161 @@
+from std.internal.time import { Era, OffsetText, ZoneName }
+
+# As RFC 9557: 2026-12-25T07:30:00-03:00[America/Sao_Paulo]. Parsing it reads no zone file.
+mod ZonedText do
+  # `:utc` is a Z, which says nothing of the local clocks.
+  pub type Offset = :none | :utc | {:seconds, Int}
+  # `:choose`: there is no offset, and the time happened twice or never. `:differs`: the zone does not have that offset
+  # then, as when a law changed.
+  pub type Instant = {:ok, Timestamptz} | {:choose, Zone.Found} | {:differs, Timestamptz, Zone.Found}
+
+  # The ! of [!Europe/Paris]: who does not know the zone must not fall back to the offset.
+  pub struct
+    local: Timestamp,
+    offset: Offset,
+    zone: String?,
+    critical: Bool
+
+  fn most() :: Int, do: 256
+
+  # nil for an infinity, and for a tag with a !, as [!u-ca=hebrew], since none is supported. Other tags are ignored.
+  pub fn parse(text: String) :: ZonedText? do
+    let {plain, before} = Era.taken(text)
+    let size = String.byte_size(plain)
+    let open = if (size > most()), do: nil, else: String.index_of(plain, "[")
+    let stop = if (open == nil), do: size, else: open
+    let era = if (before), do: " BC", else: ""
+
+    if (size > most()) do
+      nil
+    else
+      case timed(String.slice(plain, 0, stop), era) do
+        nil -> nil
+        {local, offset} -> zoned(local, offset, String.slice(plain, stop, size - stop))
+      end
+    end
+  end
+
+  fn timed(text: String, era: String) :: {Timestamp, Offset}? do
+    let size = String.byte_size(text)
+    let stop = OffsetText.start(text, 11)
+    let written = String.slice(text, stop, size - stop)
+    let local = Timestamp.parse(String.slice(text, 0, stop) <> era)
+    let offset = offset(written)
+
+    if (local == nil or offset == nil), do: nil, else: if (inside?(local)), do: {local, offset}, else: nil
+  end
+
+  # At least two days from the ends of the calendar, so that no offset leads out of it.
+  fn inside?(local: Timestamp) :: Bool do
+    let near = 172800000000
+
+    Timestamp.finite?(local) and Timestamp.of(local.micros - near) != nil and Timestamp.of(local.micros + near) != nil
+  end
+
+  fn offset(written: String) :: Offset? do
+    let seconds = OffsetText.read(written)
+
+    cond do
+      written == "" -> :none
+      seconds == nil -> nil
+      written == "Z" or written == "z" or written == "-00:00" -> :utc
+      true -> {:seconds, seconds}
+    end
+  end
+
+  fn zoned(local: Timestamp, offset: Offset, suffix: String) :: ZonedText? do
+    let bare = %ZonedText{local: local, offset: offset, zone: nil, critical: false}
+
+    case bracketed(suffix) do
+      nil ->
+        if (suffix == ""), do: bare, else: nil
+
+      {inside, rest} ->
+        let critical = String.starts_with?(inside, "!")
+        let name = if (critical), do: String.slice(inside, 1, String.byte_size(inside) - 1), else: inside
+
+        cond do
+          String.contains?(inside, "=") -> if (tags?(suffix)), do: bare, else: nil
+          zone?(name) and tags?(rest) -> %ZonedText{bare | zone: name, critical: critical}
+          true -> nil
+        end
+    end
+  end
+
+  fn bracketed(text: String) :: {String, String}? do
+    case String.index_of(text, "]") do
+      nil ->
+        nil
+
+      stop ->
+        let rest = String.slice(text, stop + 1, String.byte_size(text) - stop - 1)
+
+        if (String.starts_with?(text, "[")), do: {String.slice(text, 1, stop - 1), rest}, else: nil
+    end
+  end
+
+  fn zone?(name: String) :: Bool do
+    ZoneName.good?(name) or (String.byte_size(name) == 6 and OffsetText.read(name) != nil)
+  end
+
+  fn tags?(text: String) :: Bool do
+    case bracketed(text) do
+      nil ->
+        text == ""
+
+      {inside, rest} ->
+        case String.split_once(inside, "=") do
+          {key, value} -> key?(key, 0) and value?(value) and tags?(rest)
+          nil -> false
+        end
+    end
+  end
+
+  # A key that starts with _ is experimental, and is refused.
+  fn key?(key: String, at: Int) :: Bool do
+    let byte = if (at < String.byte_size(key)), do: String.byte_at(key, at), else: 0
+    let later = byte == 95 or byte == 45 or Int.between?(byte, 48, 57)
+
+    if (at > 0 and at == String.byte_size(key)) do
+      true
+    else
+      (Int.between?(byte, 97, 122) or (at > 0 and later)) and key?(key, at + 1)
+    end
+  end
+
+  fn value?(value: String) :: Bool do
+    List.all?(String.split(value, "-"), fn part -> part != "" and plain?(part, 0) end)
+  end
+
+  fn plain?(part: String, at: Int) :: Bool do
+    if (at == String.byte_size(part)) do
+      true
+    else
+      let byte = String.byte_at(part, at)
+      let letter = Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122)
+
+      (letter or Int.between?(byte, 48, 57)) and plain?(part, at + 1)
+    end
+  end
+
+  pub fn instant(text: ZonedText, zone: Zone) :: Instant do
+    case text.offset do
+      :utc -> {:ok, Timestamptz.from_timestamp(text.local)}
+      :none -> unwritten(Zone.instants(zone, text.local))
+      {:seconds, seconds} -> written(text, zone, seconds)
+    end
+  end
+
+  fn unwritten(found: Zone.Found) :: Instant do
+    case found do
+      {:one, at} -> {:ok, at}
+      _ -> {:choose, found}
+    end
+  end
+
+  fn written(text: ZonedText, zone: Zone, seconds: Int) :: Instant do
+    let at = Timestamptz.from_timestamp(Timestamp.add(text.local, Interval.seconds(0 - seconds)))
+
+    if (Zone.to_timestamp(zone, at) == text.local), do: {:ok, at}, else: {:differs, at, Zone.instants(zone, text.local)}
+  end
+end

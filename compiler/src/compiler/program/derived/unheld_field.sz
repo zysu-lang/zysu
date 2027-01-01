@@ -1,0 +1,92 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Impls, Mod, Program }
+from compiler.program.collect import { Collect, Problem }
+
+mod UnheldField do
+  pub fn unheld(p: Program, files: Collect.Files) :: [Problem] do
+    List.flat_map(Target.all(files), fn target ->
+      case {target.derives, Program.get(p, target.module)} do
+        {[{:derive, at, names} | _], m} ->
+          let {_, written} = List.unzip(names)
+
+          Problem.all(target.file, List.flat_map(written, fn name -> of_type(p, m, target, at, name) end))
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn of_type(p: Program, module: Mod?, target: Target, at: Int, written: String) :: [Msg.Fault] do
+    case module do
+      nil -> []
+
+      m ->
+        let type_name = if (target.within), do: target.name, else: Mod.short_of(m.short)
+        let shown = if (target.within), do: m.short <> "." <> type_name, else: m.short
+
+        case Program.protocol_named(p, m, written) do
+          nil -> []
+
+          required ->
+            let held = List.map(variables(m, type_name), fn variable -> {variable, required.name} end)
+
+            List.flat_map(fields(m, type_name), fn field -> of_field(p, shown, at, {required, held}, field) end)
+        end
+    end
+  end
+
+  fn of_field(p: Program, owner: String, at: Int, wanted: {Mod, [Ast.Constraint]}, field: Mod.Field) :: [Msg.Fault] do
+    let {name, t} = field
+    let {required, held} = wanted
+
+    if (atoms?(t) or Impls.holds?(p, {required.name, t}, held)) do
+      []
+    else
+      Msg.faults(at, Msg.of(:derive_field_unheld, [owner <> "." <> name, Type.show(t), required.short]))
+    end
+  end
+
+  fn variables(m: Mod, type_name: String) :: [String] do
+    case Map.get(m.types, type_name) do
+      nil -> m.vars
+      def -> def.vars
+    end
+  end
+
+  fn atoms?(t: Type.T) :: Bool do
+    case t do
+      {:opt, inner} -> atoms?(inner)
+      {:atom, _} -> true
+      {:union, alternatives} -> List.all?(alternatives, &atoms?/1)
+      _ -> false
+    end
+  end
+
+  fn fields(m: Mod, type_name: String) :: [Mod.Field] do
+    case m.fields do
+      nil -> payloads(m, type_name)
+      found -> found
+    end
+  end
+
+  fn payloads(m: Mod, type_name: String) :: [Mod.Field] do
+    case Map.get(m.types, type_name) do
+      nil -> []
+
+      def ->
+        case def.body do
+          {:union, alternatives} -> List.flat_map(alternatives, &payload/1)
+          only -> payload(only)
+        end
+    end
+  end
+
+  fn payload(alternative: Type.T) :: [Mod.Field] do
+    case alternative do
+      {:tuple, [{:atom, tag} | types]} -> List.map(types, fn t -> {tag, t} end)
+      _ -> []
+    end
+  end
+end

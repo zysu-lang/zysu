@@ -1,0 +1,70 @@
+from std.io import { File }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.packages import { Git, Registry, RegistryEntry }
+
+mod Proposal do
+  struct
+    publication: Publication,
+    registry: String,
+    index: String
+
+  pub fn made(p: Publication, commit: String, text: String) :: Compile.Result(String) do
+    let registry = "-C #{Shell.quoted(Registry.place(p.store))} "
+    let index = "GIT_INDEX_FILE=#{Shell.quoted(p.store.scratch <> "/index")} "
+    let proposal = %Proposal{publication: p, registry: registry, index: index}
+
+    with {:ok, blob} <- stored(proposal, text), {:ok, tree} <- tree_with(proposal, blob) do
+      committed(proposal, tree, commit)
+    end
+  end
+
+  fn stored(p: Proposal, text: String) :: Compile.Result(String) do
+    let store = p.publication.store
+    let draft = store.scratch <> "/proposal"
+
+    if (File.write(draft, text) == {:ok, :ok}) do
+      Repository.asked(store, "#{p.registry}hash-object -w --stdin < #{Shell.quoted(draft)}")
+    else
+      {:error, Msg.text(:cannot_write_file, [draft])}
+    end
+  end
+
+  fn tree_with(p: Proposal, blob: String) :: Compile.Result(String) do
+    let file = RegistryEntry.file(Publication.name(p.publication))
+    let added = "update-index --add --cacheinfo #{Shell.quoted("100644,#{blob},#{file}")}"
+
+    with {:ok, _} <- indexed(p, "read-tree " <> p.publication.registry), {:ok, _} <- indexed(p, added) do
+      indexed(p, "write-tree")
+    end
+  end
+
+  fn indexed(p: Proposal, arguments: String) :: Compile.Result(String) do
+    Git.asked_with(p.index, p.registry <> arguments, p.publication.store.scratch)
+  end
+
+  fn committed(p: Proposal, tree: String, commit: String) :: Compile.Result(String) do
+    let store = p.publication.store
+    let title = Shell.quoted(Publication.title(p.publication))
+    let made = "commit-tree -p #{p.publication.registry} -m #{title} #{String.trim(tree)}"
+
+    with {:ok, time} <- Repository.asked(store, "-c log.showSignature=false show -s --format=%ct #{commit}") do
+      let dates = "GIT_AUTHOR_DATE='#{time} +0000' GIT_COMMITTER_DATE='#{time} +0000' "
+
+      case Git.asked_with(dates, "#{author(p.publication)}#{p.registry}#{made}", store.scratch) do
+        {:ok, said} -> {:ok, String.trim(said)}
+        {:error, why} -> {:error, Msg.text(:publish_git, ["commit-tree", why])}
+      end
+    end
+  end
+
+  fn author(p: Publication) :: String do
+    String.concat(List.map(["user.name", "user.email"], fn key ->
+      case Repository.asked(p.store, "config --get " <> key) do
+        {:ok, found} -> "-c #{Shell.quoted("#{key}=#{found}")} "
+        {:error, _} -> ""
+      end
+    end))
+  end
+end

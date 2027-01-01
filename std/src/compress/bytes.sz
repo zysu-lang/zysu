@@ -1,0 +1,107 @@
+from std.internal.runtime import { Intrinsics, Memory }
+
+mod Bytes do
+  pub fn word32(at: Pointer(UInt8)) :: Int do
+    let a: Int = at[0]
+    let b: Int = at[1]
+    let c: Int = at[2]
+    let d: Int = at[3]
+
+    a ||| (b <<< 8) ||| (c <<< 16) ||| (d <<< 24)
+  end
+
+  pub fn put_word32(at: Pointer(UInt8), word: Int) :: :ok do
+    at[0] = UInt8.wrap(word)
+    at[1] = UInt8.wrap(word >>> 8)
+    at[2] = UInt8.wrap(word >>> 16)
+    at[3] = UInt8.wrap(word >>> 24)
+    :ok
+  end
+
+  pub fn word64(at: Pointer(UInt8)) :: Int do
+    let a: Int = at[0]
+    let b: Int = at[1]
+    let c: Int = at[2]
+    let d: Int = at[3]
+    let e: Int = at[4]
+    let f: Int = at[5]
+    let g: Int = at[6]
+    let h: Int = at[7]
+
+    a ||| (b <<< 8) ||| (c <<< 16) ||| (d <<< 24) ||| (e <<< 32) ||| (f <<< 40) ||| (g <<< 48) ||| (h <<< 56)
+  end
+
+  pub fn put_word64(at: Pointer(UInt8), word: Int) :: :ok do
+    at[0] = UInt8.wrap(word)
+    at[1] = UInt8.wrap(word >>> 8)
+    at[2] = UInt8.wrap(word >>> 16)
+    at[3] = UInt8.wrap(word >>> 24)
+    at[4] = UInt8.wrap(word >>> 32)
+    at[5] = UInt8.wrap(word >>> 40)
+    at[6] = UInt8.wrap(word >>> 48)
+    at[7] = UInt8.wrap(word >>> 56)
+    :ok
+  end
+
+  # Copies `count` bytes from `distance` back; source and target may overlap. Always writes at least 32 bytes, and up to
+  # 15 past the end of a longer copy, to save a branch: the caller leaves room.
+  pub fn repeated(target: Pointer(UInt8), distance: Int, count: Int) :: :ok do
+    let source = target - distance
+    var at = 32
+
+    if (distance >= 16) do
+      Intrinsics.copy(target, source, 16)
+      Intrinsics.copy(target + 16, source + 16, 16)
+      while (at < count) do
+        Intrinsics.copy(target + at, source + at, 16)
+        at = at + 16
+      end
+    else
+      patterned(target, source, distance, count)
+    end
+    :ok
+  end
+
+  # Repeats a pattern shorter than 16 bytes. Only `distance` bytes of each 8-byte store are right: the next starts
+  # there.
+  fn patterned(target: Pointer(UInt8), source: Pointer(UInt8), distance: Int, count: Int) :: :ok do
+    if (distance == 1) do
+      Intrinsics.fill(target, source[0], count)
+    else
+      let step = Int.min(distance, 8)
+      var at = 0
+
+      while (at < count) do
+        put_word64(target + at, word64(source + at))
+        at = at + step
+      end
+    end
+    :ok
+  end
+
+  # Makes the value unshared, so that it can be written through its pointer.
+  pub fn owned(sink bytes: Binary) :: Binary, do: Binary.put_from(bytes, 0, source: Binary.new(0))
+
+  pub fn taken(bytes: Binary, at: Int, count: Int) :: Binary do
+    let made = room(count)
+
+    Memory.copy_bytes(made.bytes, bytes.bytes + at, count)
+    made
+  end
+
+  # Uninitialized memory: write before reading.
+  pub fn room(size: Int) :: Binary do
+    let made: Binary = %String{bytes: Memory.allocate(size + 1), size: size, capacity: size + 1}
+    let data = made.bytes
+
+    data[size] = 0
+    made
+  end
+
+  pub fn grown(bytes: Binary, used: Int, size: Int) :: Binary do
+    let made = room(size)
+
+    Memory.copy_bytes(made.bytes, bytes.bytes, used)
+    made
+  end
+end

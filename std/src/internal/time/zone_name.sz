@@ -1,0 +1,26 @@
+# Names become file paths: parts start with a letter or _, so neither ".." nor a leading / is possible.
+mod ZoneName do
+  fn most() :: Int, do: 64
+
+  pub fn good?(name: String) :: Bool do
+    String.byte_size(name) <= most() and parts?(name, 0, true)
+  end
+
+  fn parts?(name: String, at: Int, first: Bool) :: Bool do
+    if (at >= String.byte_size(name)) do
+      not first
+    else
+      let byte = String.byte_at(name, at)
+
+      cond do
+        letter?(byte) or byte == 95 -> parts?(name, at + 1, false)
+        first -> false
+        byte == 47 -> parts?(name, at + 1, true)
+        Int.between?(byte, 48, 57) or byte == 43 or byte == 45 or byte == 46 -> parts?(name, at + 1, false)
+        true -> false
+      end
+    end
+  end
+
+  fn letter?(byte: Int) :: Bool, do: Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122)
+end

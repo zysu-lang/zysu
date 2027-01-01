@@ -1,0 +1,99 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+mod Prelude do
+  fn names() :: [String] do
+    [
+      "List",
+      "Map",
+      "Array",
+      "Result",
+      "String",
+      "Binary",
+      "Bool",
+      "Int",
+      "Float",
+      "Int8",
+      "Int16",
+      "Int32",
+      "Int64",
+      "UInt8",
+      "UInt16",
+      "UInt32",
+      "UInt64",
+      "Processes"
+    ]
+  end
+
+  pub fn modules(p: Program) :: %{String => String} do
+    Map.from_pairs(List.flat_map(names(), fn name ->
+      case Map.get(p.library, name) do
+        nil -> []
+        full -> [{name, full}]
+      end
+    end))
+  end
+
+  # Imports and modules of the package win over std names.
+  pub fn added(
+    p: Program,
+    m: Mod,
+    prelude: [{String, String}],
+    sink aliases: %{String => String}
+  ) :: %{String => String} do
+    case prelude do
+      [] -> aliases
+
+      [{name, full} | rest] ->
+        let taken = Map.has?(aliases, name) or Program.neighbour(p, m, name) != nil
+
+        added(p, m, rest, if (taken), do: aliases, else: Map.put(aliases, name, full))
+    end
+  end
+
+  pub fn picks(p: Program, m: Mod, written: [Mod.Picked]) :: [Mod.Picked] do
+    let known = [
+      {"List", "List"},
+      {"Array", "Array"},
+      {"Map", "Map"},
+      {"Result", "Result"},
+      {"print", "Console"},
+      {"send", "Processes"},
+      {"reply", "Processes"},
+      {"call", "Processes"},
+      {"try_call", "Processes"},
+      {"spawn", "Processes"},
+      {"spawn_link", "Processes"},
+      {"spawn_monitor", "Processes"},
+      {"self", "Processes"},
+      {"exit", "Processes"}
+    ]
+    let brought = List.map(written, fn pick -> local_name(pick) end)
+
+    List.flat_map(known, fn pair ->
+      let {name, unit} = pair
+
+      if (List.member?(brought, name) or List.any?(m.items, fn item -> declares?(item, name) end)) do
+        []
+      else
+        [{name, StandardLibrary.std_full(p, unit), name}]
+      end
+    end)
+  end
+
+  fn local_name(pick: Mod.Picked) :: String do
+    let {local, _, _} = pick
+
+    local
+  end
+
+  fn declares?(item: Ast.Item, name: String) :: Bool do
+    case item do
+      {:function, d} -> d.name == name
+      {:unsupported, d, _} -> d.name == name
+      {:const, c} -> c.name == name
+      {:type, _, _, found, _, _, _} -> found == name
+      _ -> false
+    end
+  end
+end

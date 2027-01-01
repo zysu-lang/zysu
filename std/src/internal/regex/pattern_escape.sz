@@ -1,0 +1,103 @@
+from std.regex import { RegexError }
+from std.internal.regex.CodeRanges import { Run }
+
+# Parses what follows a backslash.
+mod PatternEscape do
+  # Each has the position where it ends. :exact ignores case folding. :class may be negated (true), after case folding.
+  pub type Found =
+    | {:code, Int, Int}
+    | {:exact, [Run], Int}
+    | {:class, [Run], Bool, Int}
+    | {:look, RegexTree.Look, Int}
+    | {:error, RegexError.Reason}
+
+  pub fn read(text: String, at: Int) :: Found do
+    let letter = PatternText.byte(text, at + 1)
+    let stop = at + 2
+
+    case letter do
+      100 -> {:exact, digits(), stop}
+      68 -> {:exact, CodeRanges.negated(digits()), stop}
+      119 -> {:exact, words(), stop}
+      87 -> {:exact, CodeRanges.negated(words()), stop}
+      115 -> {:exact, spaces(), stop}
+      83 -> {:exact, CodeRanges.negated(spaces()), stop}
+      112 -> property(text, stop, false)
+      80 -> property(text, stop, true)
+      120 -> hexadecimal(text, stop)
+      98 -> {:look, :word, stop}
+      66 -> {:look, :not_word, stop}
+      65 -> {:look, :start, stop}
+      122 -> {:look, :stop, stop}
+      _ -> character(letter, stop)
+    end
+  end
+
+  pub fn digits() :: [Run], do: [{48, 57}]
+
+  pub fn words() :: [Run], do: [{48, 57}, {65, 90}, {95, 95}, {97, 122}]
+
+  pub fn spaces() :: [Run], do: [{9, 10}, {12, 13}, {32, 32}]
+
+  fn character(letter: Int, stop: Int) :: Found do
+    let sign = (letter >= 32 and letter < 48) or (letter > 57 and letter < 65) or (letter > 90 and letter < 97) or
+      (letter > 122 and letter < 127)
+
+    cond do
+      sign -> {:code, letter, stop}
+      letter == 97 -> {:code, 7, stop}
+      letter == 102 -> {:code, 12, stop}
+      letter == 110 -> {:code, 10, stop}
+      letter == 114 -> {:code, 13, stop}
+      letter == 116 -> {:code, 9, stop}
+      letter == 118 -> {:code, 11, stop}
+      letter > 48 and letter < 58 -> {:error, :back_reference}
+      true -> {:error, :unknown_escape}
+    end
+  end
+
+  fn property(text: String, at: Int, outside: Bool) :: Found do
+    let braced = PatternText.byte(text, at) == 123
+    let start = if (braced), do: at + 1, else: at
+    let stop = if (braced), do: name_end(text, start), else: Int.min(start + 1, String.byte_size(text))
+
+    if (braced and PatternText.byte(text, stop) != 125) do
+      {:error, :unknown_class}
+    else
+      case UnicodeClasses.named(String.slice(text, start, stop - start)) do
+        nil ->
+          {:error, :unknown_class}
+
+        ranges ->
+          {:class, ranges, outside, if (braced), do: stop + 1, else: stop}
+      end
+    end
+  end
+
+  fn name_end(text: String, start: Int) :: Int do
+    var at = start
+
+    while (name_letter?(PatternText.byte(text, at))) do
+      at = at + 1
+    end
+    at
+  end
+
+  fn name_letter?(letter: Int) :: Bool do
+    (letter >= 65 and letter <= 90) or (letter >= 97 and letter <= 122) or letter == 95
+  end
+
+  fn hexadecimal(text: String, at: Int) :: Found do
+    let braced = PatternText.byte(text, at) == 123
+    let {code, stop} = PatternText.number(text, if (braced), do: at + 1, else: at, 16)
+    let {pair, _} = PatternText.number(String.slice(text, at, Int.min(2, String.byte_size(text) - at)), 0, 16)
+
+    cond do
+      braced and (PatternText.byte(text, stop) != 125 or code < 0) -> {:error, :unknown_escape}
+      braced and (code > CodeRanges.last() or (code >= 55296 and code < 57344)) -> {:error, :unknown_escape}
+      braced -> {:code, code, stop + 1}
+      stop < at + 2 -> {:error, :unknown_escape}
+      true -> {:code, pair, at + 2}
+    end
+  end
+end

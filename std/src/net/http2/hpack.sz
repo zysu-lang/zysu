@@ -1,0 +1,383 @@
+mod HpackTable do
+  pub struct
+    fields: FieldTable,
+    limit: Int,
+    allowed: Int
+end
+
+mod Hpack do
+  pub type Error = :compression | :too_large
+
+  pub fn table(limit: Int) :: HpackTable, do: %HpackTable{fields: %FieldTable{}, limit: limit, allowed: limit}
+
+  fn static_count() :: Int, do: 61
+
+  # An entry larger than the table empties it (RFC 7541 4.4).
+  pub fn added(t: HpackTable, name: String, value: String) :: HpackTable do
+    let size = FieldTable.entry_size(name, value)
+
+    if (size > t.limit) do
+      %HpackTable{t | fields: %FieldTable{}}
+    else
+      %HpackTable{t | fields: FieldTable.added(FieldTable.trimmed(t.fields, t.limit - size), name, value)}
+    end
+  end
+
+  pub fn resized(t: HpackTable, limit: Int) :: HpackTable do
+    %HpackTable{t | fields: FieldTable.trimmed(t.fields, limit), limit: limit}
+  end
+
+  fn entry_at(t: HpackTable, index: Int) :: {String, String}? do
+    cond do
+      index <= 0 -> nil
+      index <= static_count() -> HpackTables.static_entry(index)
+      true -> FieldTable.at(t.fields, index - static_count() - 1)
+    end
+  end
+
+  fn integer_at(data: Binary, i: Int, n: Int) :: {Int, Int}? do
+    if (i >= Binary.size(data)) do
+      nil
+    else
+      let mask = (1 <<< n) - 1
+      let first = byte(data, i) &&& mask
+
+      if (first < mask), do: {first, i + 1}, else: continued(data, i + 1, mask, 0)
+    end
+  end
+
+  fn continued(data: Binary, i: Int, acc: Int, shift: Int) :: {Int, Int}? do
+    cond do
+      i >= Binary.size(data) or shift > 28 -> nil
+
+      true ->
+        let b = byte(data, i)
+        let value = acc + ((b &&& 127) <<< shift)
+
+        cond do
+          value > 2147483647 -> nil
+          (b &&& 128) == 0 -> {value, i + 1}
+          true -> continued(data, i + 1, value, shift + 7)
+        end
+    end
+  end
+
+  pub fn integer(value: Int, n: Int, flags: Int) :: String do
+    let mask = (1 <<< n) - 1
+
+    if (value < mask) do
+      String.from_byte(flags ||| value)
+    else
+      String.from_byte(flags ||| mask) <> continuation(value - mask, [])
+    end
+  end
+
+  fn continuation(v: Int, sink acc: [String]) :: String do
+    if (v < 128) do
+      String.concat(List.reverse([String.from_byte(v) | acc]))
+    else
+      continuation(v >>> 7, [String.from_byte((v &&& 127) ||| 128) | acc])
+    end
+  end
+
+  fn string_at(data: Binary, i: Int) :: {String, Int}? do
+    if (i >= Binary.size(data)) do
+      nil
+    else
+      let huffman = (byte(data, i) &&& 128) != 0
+
+      case integer_at(data, i, 7) do
+        nil -> nil
+
+        {length, start} ->
+          if (start + length > Binary.size(data)) do
+            nil
+          else
+            let raw = text_of(Binary.slice(data, start, length))
+
+            if (huffman) do
+              case huffman_decoded(raw) do
+                nil -> nil
+                text -> {text, start + length}
+              end
+            else
+              {raw, start + length}
+            end
+          end
+      end
+    end
+  end
+
+  pub fn literal(text: String) :: String do
+    let coded = huffman_encoded(text)
+
+    if (String.byte_size(coded) <= String.byte_size(text)) do
+      integer(String.byte_size(coded), 7, 128) <> coded
+    else
+      integer(String.byte_size(text), 7, 0) <> text
+    end
+  end
+
+  pub fn huffman_encoded(text: String) :: String, do: huffman_from(text, 0, 0, 0, [])
+
+  fn huffman_from(text: String, i: Int, bits: Int, count: Int, sink acc: [String]) :: String do
+    cond do
+      count >= 8 ->
+        let b = (bits >>> (count - 8)) &&& 255
+
+        huffman_from(text, i, bits &&& ((1 <<< (count - 8)) - 1), count - 8, [String.from_byte(b) | acc])
+
+      i < String.byte_size(text) ->
+        let c = String.byte_at(text, i)
+        let code = hex(HpackTables.codes(), c * 10, 8)
+        let length = hex(HpackTables.codes(), c * 10 + 8, 2)
+
+        huffman_from(text, i + 1, (bits <<< length) ||| code, count + length, acc)
+
+      count > 0 ->
+        let b = ((bits <<< (8 - count)) ||| ((1 <<< (8 - count)) - 1)) &&& 255
+
+        String.concat(List.reverse([String.from_byte(b) | acc]))
+
+      true -> String.concat(List.reverse(acc))
+    end
+  end
+
+  pub fn huffman_decoded(coded: String) :: String? do
+    decoding(coded, 0, 7, 0, 0, [])
+  end
+
+  fn decoding(coded: String, i: Int, bit: Int, code: Int, length: Int, sink acc: [String]) :: String? do
+    if (i >= String.byte_size(coded)) do
+      if (length > 7 or code != (1 <<< length) - 1), do: nil, else: String.concat(List.reverse(acc))
+    else
+      let b = (String.byte_at(coded, i) >>> bit) &&& 1
+      let next_i = if (bit == 0), do: i + 1, else: i
+      let next_bit = if (bit == 0), do: 7, else: bit - 1
+      let c = (code <<< 1) ||| b
+      let n = length + 1
+
+      if (n > 30) do
+        nil
+      else
+        let table = HpackTables.lengths_table()
+        let first = hex(table, (n - 1) * 14, 8)
+        let count = hex(table, (n - 1) * 14 + 8, 3)
+
+        if (count > 0 and c >= first and c - first < count) do
+          let symbol = hex(HpackTables.symbols(), (hex(table, (n - 1) * 14 + 11, 3) + c - first) * 3, 3)
+
+          if (symbol == 256) do
+            nil
+          else
+            decoding(coded, next_i, next_bit, 0, 0, [String.from_byte(symbol) | acc])
+          end
+        else
+          decoding(coded, next_i, next_bit, c, n, acc)
+        end
+      end
+    end
+  end
+
+  pub fn decoded(
+    t: HpackTable,
+    block: Binary,
+    max_list: Int,
+    max_fields: Int
+  ) :: {:ok, [{String, String}], HpackTable} | {:error, Error} do
+    fields_from(t, block, 0, [], 0, max_list, max_fields, true)
+  end
+
+  fn fields_from(
+    t: HpackTable,
+    block: Binary,
+    i: Int,
+    sink acc: [{String, String}],
+    total: Int,
+    max_list: Int,
+    max_fields: Int,
+    at_start: Bool
+  ) :: {:ok, [{String, String}], HpackTable} | {:error, Error} do
+    if (i >= Binary.size(block)) do
+      {:ok, List.reverse(acc), t}
+    else
+      let b = byte(block, i)
+
+      cond do
+        (b &&& 128) != 0 ->
+          case integer_at(block, i, 7) do
+            nil -> {:error, :compression}
+
+            {index, next} ->
+              case entry_at(t, index) do
+                nil -> {:error, :compression}
+                pair -> field_added(t, block, next, acc, total, max_list, max_fields, pair)
+              end
+          end
+
+        (b &&& 224) == 32 ->
+          if (not at_start) do
+            {:error, :compression}
+          else
+            case integer_at(block, i, 5) do
+              nil -> {:error, :compression}
+
+              {size, next} ->
+                if (size > t.allowed) do
+                  {:error, :compression}
+                else
+                  fields_from(resized(t, size), block, next, acc, total, max_list, max_fields, true)
+                end
+            end
+          end
+
+        true ->
+          let incremental = (b &&& 192) == 64
+          let prefix = if (incremental), do: 6, else: 4
+
+          case integer_at(block, i, prefix) do
+            nil -> {:error, :compression}
+
+            {index, after_index} ->
+              let named = if (index == 0) do
+                case string_at(block, after_index) do
+                  nil -> nil
+                  {n, after_name} -> {n, after_name}
+                end
+              else
+                case entry_at(t, index) do
+                  nil -> nil
+                  pair -> {first_of(pair), after_index}
+                end
+              end
+
+              case named do
+                nil -> {:error, :compression}
+
+                {name, after_name} ->
+                  case string_at(block, after_name) do
+                    nil -> {:error, :compression}
+
+                    {value, next} ->
+                      let grown = if (incremental), do: added(t, name, value), else: t
+
+                      field_added(grown, block, next, acc, total, max_list, max_fields, {name, value})
+                  end
+              end
+          end
+      end
+    end
+  end
+
+  fn field_added(
+    t: HpackTable,
+    block: Binary,
+    next: Int,
+    sink acc: [{String, String}],
+    total: Int,
+    max_list: Int,
+    max_fields: Int,
+    pair: {String, String}
+  ) :: {:ok, [{String, String}], HpackTable} | {:error, Error} do
+    let {name, value} = pair
+    let grown = total + FieldTable.entry_size(name, value)
+
+    if ((max_list > 0 and grown > max_list) or (max_fields > 0 and List.length(acc) >= max_fields)) do
+      {:error, :too_large}
+    else
+      fields_from(t, block, next, [pair | acc], grown, max_list, max_fields, false)
+    end
+  end
+
+  pub fn encoded(t: HpackTable, fields: [{String, String}]) :: {Binary, HpackTable} do
+    let {pieces, table} = List.reduce(fields, {[], t}, fn f, state -> encoded_field(f, state) end)
+
+    {Binary.from_string(String.concat(List.reverse(pieces))), table}
+  end
+
+  pub fn size_update(size: Int) :: String, do: integer(size, 5, 32)
+
+  fn encoded_field(field: {String, String}, state: {[String], HpackTable}) :: {[String], HpackTable} do
+    let {acc, t} = state
+    let {name, value} = field
+    let sensitive = name == "authorization" or name == "cookie" or name == "set-cookie" or name == "proxy-authorization"
+
+    case full_match(t, name, value) do
+      nil ->
+        let name_index = name_match(t, name)
+
+        if (sensitive) do
+          let head = if (name_index > 0), do: integer(name_index, 4, 16), else: String.from_byte(16) <> literal(name)
+
+          {[head <> literal(value) | acc], t}
+        else
+          let head = if (name_index > 0), do: integer(name_index, 6, 64), else: String.from_byte(64) <> literal(name)
+
+          {[head <> literal(value) | acc], added(t, name, value)}
+        end
+
+      index -> {[integer(index, 7, 128) | acc], t}
+    end
+  end
+
+  fn full_match(t: HpackTable, name: String, value: String) :: Int? do
+    let fixed = HpackTables.static_full(name, value)
+
+    if (fixed > 0) do
+      fixed
+    else
+      let at = FieldTable.position(t.fields, fn p -> first_of(p) == name and second_of(p) == value end)
+
+      if (at < 0), do: nil, else: static_count() + at + 1
+    end
+  end
+
+  fn name_match(t: HpackTable, name: String) :: Int do
+    let fixed = HpackTables.static_name(name)
+
+    if (fixed > 0) do
+      fixed
+    else
+      let at = FieldTable.position(t.fields, fn p -> first_of(p) == name end)
+
+      if (at < 0), do: 0, else: static_count() + at + 1
+    end
+  end
+
+  fn first_of(p: {String, String}) :: String do
+    let {a, _} = p
+
+    a
+  end
+
+  fn second_of(p: {String, String}) :: String do
+    let {_, b} = p
+
+    b
+  end
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn hex(t: String, at: Int, width: Int) :: Int, do: hex_from(t, at, width, 0)
+
+  fn hex_from(t: String, at: Int, left: Int, acc: Int) :: Int do
+    if (left <= 0) do
+      acc
+    else
+      let c = String.byte_at(t, at)
+      let v = if (c <= 57), do: c - 48, else: c - 87
+
+      hex_from(t, at + 1, left - 1, acc * 16 + v)
+    end
+  end
+end

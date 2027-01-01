@@ -1,0 +1,161 @@
+from compiler.types import { Type }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+# Nothing runs after a tail call, so what this function owns must be moved into it or released before.
+mod HandedCall do
+  # The index of a call in its body, the callee, and the parameters it must take so that nothing is left to release.
+  pub type Wish = {Int, String, [Int]}
+
+  # Used in place of a parameter index: the result must be owned, not borrowed from an argument.
+  pub fn result() :: Int, do: -1
+
+  pub fn again(context: Context, scope: Scope, args: [Typed.E]) :: Walk.Out do
+    let roles = Role.of_call(context, scope.self)
+    let unsafe = lent_locals(context, scope, args, roles, 0)
+    let wanting = %Scope{scope | wants: Ids.union(Ids.from_list(unsafe), scope.wants)}
+
+    handed(context, wanting, args, roles, {:never, fn names: [Typed.E] -> {:again, names} end})
+  end
+
+  pub fn jump(context: Context, scope: Scope, number: Int, last: Typed.E) :: Walk.Out do
+    let {_, t, x} = last
+    let roles = Role.of_children(context, x)
+
+    case x do
+      {:call, symbol, given} ->
+        let args = Calls.fitted_arguments(context, symbol, given)
+        let wanting = wishing(context, scope, {number, symbol}, args, roles)
+
+        handed(context, wanting, args, roles, {t, fn names: [Typed.E] -> {:call, symbol, names} end})
+
+      {:call_io, symbol, args, outs} ->
+        let wanting = wishing(context, scope, {number, symbol}, args, roles)
+
+        handed(context, wanting, args, roles, {t, fn names: [Typed.E] -> {:call_io, symbol, names, outs} end})
+
+      _ -> Walk.walk(context, scope, last, Use.take(scope.inouts))
+    end
+  end
+
+  fn wishing(context: Context, scope: Scope, called: {Int, String}, args: [Typed.E], roles: Role.Each) :: Scope do
+    let {number, symbol} = called
+
+    case wished(context, scope, symbol, args, roles) do
+      [] -> scope
+      slots -> %Scope{scope | wishes: [{number, symbol, slots} | scope.wishes]}
+    end
+  end
+
+  fn wished(context: Context, scope: Scope, symbol: String, args: [Typed.E], roles: Role.Each) :: [Int] do
+    let lends = if (Map.has?(context.lends, symbol)), do: [result()], else: []
+
+    lends ++ made_here(context, scope, args, roles, 0) ++ lent_locals(context, scope, args, roles, 0)
+  end
+
+  fn made_here(context: Context, scope: Scope, args: [Typed.E], roles: Role.Each, i: Int) :: [Int] do
+    case args do
+      [] ->
+        []
+
+      [arg | rest] ->
+        let more = made_here(context, scope, rest, Role.next(roles), i + 1)
+        let read = Role.now(roles) == :keep and not Role.place?(roles)
+
+        if (read and Borrow.makes_value?(context, scope, arg)), do: [i | more], else: more
+    end
+  end
+
+  fn handed(
+    context: Context,
+    scope: Scope,
+    args: [Typed.E],
+    roles: Role.Each,
+    end_with: {Type.T, ([Typed.E]) -> Typed.X}
+  ) :: Walk.Out do
+    let {t, ending} = end_with
+    let {made, walked, gone, temps} = Operands.all(context, scope, args, scope.inouts, roles)
+    let {lets, names, next} = Temporaries.held(walked, made, [], [])
+    let used = Ids.union(FreeNames.reached_by_all(scope, args), temps)
+    let dead = LastUse.dying(context, next, used, gone, Ids.none())
+    let last = Typed.new(t, ending(given(context, args, names, roles)))
+
+    {
+      Tree.block(t, moved_last(values(args, lets, roles)) ++ LastUse.drop_nodes(next, dead) ++ [last]),
+      next,
+      Ids.union(gone, dead),
+      Ids.none()
+    }
+  end
+
+  # Orders the assignments of temporaries. A name that is moved whole may still be read by the others, so it goes last.
+  pub fn moved_last(values: [{Typed.E, Typed.E}]) :: [Typed.E] do
+    let {moved, others} = List.partition(values, fn pair -> moved_whole?(pair) end)
+    let {_, ordered} = List.unzip(others ++ moved)
+
+    ordered
+  end
+
+  # The arguments with their temporaries. An `inout` argument is passed on as it is.
+  fn values(args: [Typed.E], lets: [Typed.E], roles: Role.Each) :: [{Typed.E, Typed.E}] do
+    case {args, lets} do
+      {[arg | rest], [bound | more]} ->
+        let others = values(rest, more, Role.next(roles))
+
+        if (Role.place?(roles)), do: others, else: [{arg, bound} | others]
+
+      _ -> []
+    end
+  end
+
+  fn given(context: Context, args: [Typed.E], names: [Typed.E], roles: Role.Each) :: [Typed.E] do
+    case {args, names} do
+      {[arg | others], [name | rest]} ->
+        let mine = cond do
+          Role.place?(roles) -> arg
+          Role.now(roles) == :take -> Temporaries.moved(context, name)
+          true -> name
+        end
+
+        [mine | given(context, others, rest, Role.next(roles))]
+
+      _ -> []
+    end
+  end
+
+  fn lent_locals(context: Context, scope: Scope, args: [Typed.E], roles: Role.Each, i: Int) :: [Int] do
+    case args do
+      [] ->
+        []
+
+      [arg | rest] ->
+        let more = lent_locals(context, scope, rest, Role.next(roles), i + 1)
+        let dies = not Ids.empty?(Ids.minus(Borrow.owners(context, scope, arg), scope.inouts))
+        let changes = Borrow.changing_root(context, scope, arg) != nil or
+          Operands.changed?(context, scope, arg, rest, Role.outs(roles))
+        let risky = Role.now(roles) == :keep and not Role.place?(roles) and
+          not Trivial.type?(context.program, Typed.type_of(arg)) and Borrow.borrowed?(context, scope, arg) and
+          (dies or changes)
+
+        if (risky), do: [i | more], else: more
+    end
+  end
+
+  fn moved_whole?(pair: {Typed.E, Typed.E}) :: Bool do
+    case pair do
+      {arg, {_, _, {:let, _, value}}} -> Borrow.whole_name(arg) != nil and taken?(value)
+      _ -> false
+    end
+  end
+
+  fn taken?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:take_var, _} -> true
+      {:cast, inner} -> taken?(inner)
+      {:block, [{_, _, {:release_rest, _, _, _}}, last]} -> taken?(last)
+      _ -> false
+    end
+  end
+end

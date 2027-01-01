@@ -1,0 +1,59 @@
+from std.internal.regex import { Slots }
+
+mod Match do
+  # `start` is a byte offset, and so are the start and the end of each group in `slots`.
+  pub struct
+    text: String,
+    start: Int,
+    slots: Array(Int),
+    names: [{String, Int}]
+
+  pub fn of(whole: String, slots: Array(Int), names: [{String, Int}]) :: Match do
+    let start = Slots.start(slots)
+
+    %Match{text: String.slice(whole, start, Slots.stop(slots) - start), start: start, slots: slots, names: names}
+  end
+
+  pub fn stop(match: Match) :: Int, do: match.start + String.byte_size(match.text)
+
+  # By name, or by number from 1. 0 is the whole match. nil when the group did not match or does not exist.
+  pub fn group(match: Match, index: Int) :: String? do
+    case place(match, index) do
+      nil -> nil
+      {start, size} -> String.slice(match.text, start - match.start, size)
+    end
+  end
+
+  pub fn group(match: Match, name: String) :: String? do
+    case number(match.names, name) do
+      nil -> nil
+      index -> group(match, index)
+    end
+  end
+
+  # {start, size} in bytes, in the text that was searched.
+  pub fn place(match: Match, index: Int) :: {Int, Int}? do
+    case {Array.get(match.slots, index * 2), Array.get(match.slots, index * 2 + 1)} do
+      {start, stop} when start != nil and stop != nil and start >= 0 and index >= 0 -> {start, stop - start}
+      _ -> nil
+    end
+  end
+
+  pub fn place(match: Match, name: String) :: {Int, Int}? do
+    case number(match.names, name) do
+      nil -> nil
+      index -> place(match, index)
+    end
+  end
+
+  pub fn groups(match: Match) :: [String?] do
+    List.map(List.range(1, Array.length(match.slots) / 2), fn index -> group(match, index) end)
+  end
+
+  fn number(names: [{String, Int}], name: String) :: Int? do
+    case names do
+      [] -> nil
+      [{first, index} | rest] -> if (first == name), do: index, else: number(rest, name)
+    end
+  end
+end

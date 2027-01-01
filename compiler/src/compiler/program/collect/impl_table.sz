@@ -1,0 +1,155 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Lines }
+from compiler.program import { Impl, ImplOverlap, Impls, Mod, Program, Try, TypeVariables }
+
+mod ImplTable do
+  # Overlaps are checked after the table is complete, because a `when` may depend on other implementations.
+  pub fn filled(sink p: Program, found: [Problem]) :: Collect.Result do
+    let {all, faults} = filled(p, p.names, found)
+    let overlaps = List.flat_map(Map.values(all.impls), fn impls -> overlaps(all, ordered(all, impls), []) end)
+
+    {all, faults ++ overlaps}
+  end
+
+  fn filled(sink p: Program, names: [String], found: [Problem]) :: Collect.Result do
+    case names do
+      [] -> {p, found}
+
+      [name | rest] ->
+        case Program.get(p, name) do
+          nil -> filled(p, rest, found)
+
+          m ->
+            let {made, faults} = entry(p, m)
+
+            filled(added(p, made), rest, found ++ Problem.all(m.file, faults))
+        end
+    end
+  end
+
+  fn added(sink p: Program, made: Impl?) :: Program do
+    case made do
+      nil -> p
+
+      entry ->
+        let known = Program.impls_of(p, entry.proto_name)
+
+        %Program{p | impls: Map.put(p.impls, entry.proto_name, known ++ [entry])}
+    end
+  end
+
+  fn entry(p: Program, m: Mod) :: {Impl?, [Msg.Fault]} do
+    case m.role do
+      {:impl, at, protocol_name, target, written} when Program.get(p, protocol_name) != nil ->
+        let read = Try.then(TypeReference.open(p, m, target), Constraint.resolved(p, m, at, written))
+
+        case read do
+          {:error, where, message} -> {nil, Msg.faults(where, message)}
+
+          {:ok, {t, constraints}} ->
+            let {fills, faults} = AnnotationSlot.filled(p, m, at, protocol_name, t)
+            let made = %Impl{
+              proto_name: protocol_name,
+              target: t,
+              module: m.name,
+              file: m.file,
+              at: at,
+              constraints: constraints,
+              fills: fills
+            }
+            let refused = Try.done_faults(allowed(made))
+
+            {if (refused == []), do: made, else: nil, faults ++ refused}
+        end
+
+      _ -> {nil, []}
+    end
+  end
+
+  fn allowed(made: Impl) :: Try.Done do
+    let names = TypeVariables.vars_of([made.target], [])
+    let {limited, _} = List.unzip(made.constraints)
+
+    case List.find(limited, fn name -> not List.member?(names, name) end) do
+      nil -> :ok
+      name -> {:error, made.at, Msg.of(:constraint_var_missing, [name, made.module])}
+    end
+  end
+
+  # The protocol's own package first, so that an overlap is reported in the program and not in the library.
+  fn ordered(p: Program, impls: [Impl]) :: [Impl] do
+    let {near, far} = List.partition(impls, fn made -> package(p, made.module) == package(p, made.proto_name) end)
+
+    near ++ far
+  end
+
+  fn package(p: Program, name: String) :: String do
+    case Program.get(p, name) do
+      nil -> ""
+      m -> m.package
+    end
+  end
+
+  fn overlaps(p: Program, impls: [Impl], before: [Impl]) :: [Problem] do
+    case impls do
+      [] -> []
+
+      [made | rest] ->
+        let found = case first_overlap(p, made, before) do
+          nil -> []
+          message -> Problem.at(made.file, made.at, message)
+        end
+
+        found ++ overlaps(p, rest, before ++ [made])
+    end
+  end
+
+  fn first_overlap(p: Program, made: Impl, before: [Impl]) :: Msg.T? do
+    case before do
+      [] -> nil
+
+      [other | rest] ->
+        case ImplOverlap.common(p, made, other) do
+          :none -> first_overlap(p, made, rest)
+          found -> refused(p, [Impls.shown(made), Impls.shown(other)], found)
+        end
+    end
+  end
+
+  fn refused(p: Program, both: [String], found: ImplOverlap.Common) :: Msg.T do
+    case found do
+      {:some, t, wanted} when wanted != [] -> Msg.of(:impl_overlap_held, both ++ [Type.show(t), had(p, wanted)])
+      :unknown -> Msg.of(:impl_overlap_unknown, both)
+      _ -> Msg.of(:impl_overlap, both)
+    end
+  end
+
+  fn had(p: Program, wanted: [Impls.Wanted]) :: String do
+    let reasons = List.uniq(List.flat_map(wanted, fn one -> reasons(p, one, []) end))
+
+    String.join(reasons, Msg.text(:and_also, []))
+  end
+
+  # If a type has a protocol through its parts, the reason names the parts.
+  fn reasons(p: Program, wanted: Impls.Wanted, above: [Impls.Wanted]) :: [String] do
+    let {protocol_name, t} = wanted
+    let shown = Msg.text(:impl_had, [Type.show(t), Mod.short_of(protocol_name)])
+
+    case Impls.find(p, wanted, []) do
+      nil -> [shown]
+
+      {found, _} when found.constraints == [] or List.member?(above, wanted) ->
+        ["#{shown} (#{found.file}:#{line(p, found)})"]
+
+      {found, env} -> List.flat_map(Impls.asked(found, env), fn inner -> reasons(p, inner, [wanted | above]) end)
+    end
+  end
+
+  fn line(p: Program, found: Impl) :: Int do
+    case Map.get(p.texts, found.file) do
+      nil -> 1
+      text -> Lines.line_at(Lines.new(text), found.at)
+    end
+  end
+end

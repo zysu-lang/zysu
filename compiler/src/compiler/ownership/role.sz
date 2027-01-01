@@ -1,0 +1,90 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.layout import { LayoutChange }
+
+mod Role do
+  pub type T = :take | :keep
+  pub type Each =
+    | {:all, T}
+    | {:then, T, T}
+    | {:modes, [ParameterMode.T]}
+    | {:io, [ParameterMode.T], [Int]}
+    | {:last, T, Int}
+    | {:listed, [T]}
+
+  pub fn of_call(context: Context, symbol: String) :: Each, do: {:modes, ParameterModes.of(context.modes, symbol)}
+
+  pub fn of_children(context: Context, x: Typed.X) :: Each do
+    case x do
+      {:call, symbol, _} -> of_call(context, symbol)
+      {:call_io, symbol, _, outs} -> {:io, ParameterModes.of(context.modes, symbol), outs}
+      {:apply, _, _} -> {:then, :keep, :take}
+      {:concat, _, _} -> {:listed, [:take, :keep]}
+      {:store, _, _, _} -> {:listed, [:keep, :keep, :take]}
+      _ -> {:all, if (stores?(x)), do: :take, else: :keep}
+    end
+  end
+
+  # A cast to another layout takes the value. The role is tested first because comparing types is slower.
+  pub fn inside_cast(context: Context, inner: Typed.E, t: Type.T, role: T) :: T do
+    if (role == :take or LayoutChange.fresh?(context.program, Typed.type_of(inner), t)), do: :take, else: :keep
+  end
+
+  pub fn now(roles: Each) :: T do
+    case roles do
+      {:all, role} -> role
+      {:then, role, _} -> role
+      {:modes, modes} -> of_mode(modes)
+      {:io, modes, _} -> if (place?(roles)), do: :keep, else: of_mode(modes)
+      {:last, role, left} -> if (left == 1), do: role, else: :keep
+      {:listed, [role | _]} -> role
+      {:listed, []} -> :keep
+    end
+  end
+
+  pub fn next(roles: Each) :: Each do
+    case roles do
+      {:all, _} -> roles
+      {:then, _, rest} -> {:all, rest}
+      {:modes, modes} -> {:modes, List.drop(modes, 1)}
+      {:io, modes, outs} -> {:io, List.drop(modes, 1), List.drop(outs, 1)}
+      {:last, role, left} -> {:last, role, left - 1}
+      {:listed, listed} -> {:listed, List.drop(listed, 1)}
+    end
+  end
+
+  pub fn outs(roles: Each) :: [Int] do
+    case roles do
+      {:io, _, found} -> found
+      _ -> []
+    end
+  end
+
+  pub fn place?(roles: Each) :: Bool do
+    case roles do
+      {:io, _, [id | _]} -> id >= 0
+      {:modes, modes} -> ParameterMode.at(modes, 0) == :changed
+      _ -> false
+    end
+  end
+
+  fn stores?(x: Typed.X) :: Bool do
+    case x do
+      {:tuple, _, _} -> true
+      {:record, _, _, _, _} -> true
+      {:update, _, _, _} -> true
+      {:list, _, _} -> true
+      {:map_data, _} -> true
+      {:array, _} -> true
+      {:list_concat, _, _} -> true
+      {:assign, _, _} -> true
+      {:global_set, _, _} -> true
+      {:copy, _} -> true
+      {:native, :hole_cons, _} -> true
+      {:native, :hole_fill, _} -> true
+      _ -> false
+    end
+  end
+
+  fn of_mode(modes: [ParameterMode.T]) :: T, do: if (ParameterMode.at(modes, 0) == :sunk), do: :take, else: :keep
+end

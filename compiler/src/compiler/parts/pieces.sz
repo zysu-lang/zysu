@@ -1,0 +1,73 @@
+# Splits large modules so that a changed function only recompiles its own piece. The piece comes from the hash of the
+# function name, halving the hash range while a half has too many functions. Adding or removing a function affects one
+# piece, or splits or joins two; moving it in the file changes nothing else.
+mod Pieces do
+  type Hashed = {Int, Definition}
+
+  # ThinLTO optimizes across pieces, so small pieces do not make the program slower.
+  fn most_functions() :: Int, do: 40
+
+  # std is not split: programs never change it, and its loops are faster when LLVM sees it whole.
+  pub fn cut(owned: [Definition]) :: [Definition] do
+    let owners = List.group_by(owned, fn definition -> definition.owner end)
+    let named = List.flat_map(Map.pairs(owners), fn pair ->
+      let {owner, mine} = pair
+
+      if (large?(owner, mine)), do: halves(owner, "", List.map(mine, &hashed/1)), else: []
+    end)
+
+    if (named == []) do
+      owned
+    else
+      let pieces = Map.from_pairs(named)
+
+      List.map(owned, fn one -> %Definition{one | owner: Map.get_or(pieces, one.symbol, one.owner)} end)
+    end
+  end
+
+  fn large?(owner: String, mine: [Definition]) :: Bool do
+    List.length(mine) > most_functions() and owner != "entry" and not String.starts_with?(owner, "std_") and
+      not List.any?(mine, fn one -> one.native end)
+  end
+
+  fn hashed(one: Definition) :: Hashed, do: {Hash.number(family(one.symbol)), one}
+
+  fn halves(owner: String, path: String, mine: [Hashed]) :: [{String, String}] do
+    let most_cuts = 20
+
+    if (List.length(mine) <= most_functions() or String.byte_size(path) == most_cuts) do
+      let piece = piece(owner, path)
+
+      List.map(mine, fn hashed ->
+        let {_, one} = hashed
+
+        {one.symbol, piece}
+      end)
+    else
+      let {low, high} = List.partition(mine, fn hashed ->
+        let {hash, _} = hashed
+
+        ((hash >>> String.byte_size(path)) &&& 1) == 0
+      end)
+
+      halves(owner, path <> "0", low) ++ halves(owner, path <> "1", high)
+    end
+  end
+
+  # Generic instances keep the `.i` suffix at the end.
+  fn piece(owner: String, path: String) :: String do
+    case String.strip_suffix(owner, ".i") do
+      nil -> "#{owner}~#{path}"
+      module -> "#{module}~#{path}.i"
+    end
+  end
+
+  # A function and its lambdas stay together: MODULE.NAME.NUMBER, plus .i.TYPES for an instance.
+  fn family(symbol: String) :: String do
+    case String.split(symbol, ".") do
+      [module, name, number, "i", types | _] -> String.join([module, name, number, types], ".")
+      [module, name, number | _] -> String.join([module, name, number], ".")
+      _ -> symbol
+    end
+  end
+end

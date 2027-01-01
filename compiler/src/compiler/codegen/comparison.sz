@@ -1,0 +1,76 @@
+from compiler.syntax import { Ast }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Flow, Value }
+
+mod Comparison do
+  pub fn whole(inout code: Code, op: Ast.Op, signed: Bool, a: Value, b: Value) :: Value do
+    let order = if (signed), do: "s", else: "u"
+    let test = case op do
+      :lt -> order <> "lt"
+      :le -> order <> "le"
+      :gt -> order <> "gt"
+      :ge -> order <> "ge"
+      :ne -> "ne"
+      _ -> "eq"
+    end
+
+    Code.value(&code, "i1", "icmp #{test} #{Value.show(a)}, #{b.ref}")
+  end
+
+  pub fn float(inout code: Code, op: Ast.Op, a: Value, b: Value) :: Value do
+    let test = case op do
+      :lt -> "olt"
+      :le -> "ole"
+      :gt -> "ogt"
+      :ge -> "oge"
+      :ne -> "une"
+      _ -> "oeq"
+    end
+
+    Code.value(&code, "i1", "fcmp #{test} #{Value.show(a)}, #{b.ref}")
+  end
+
+  pub fn flipped(inout code: Code, flag: String) :: Value, do: Code.value(&code, "i1", "xor i1 #{flag}, true")
+
+  pub fn lazy(context: Context, inout code: Code, op: :both | :either, a: Typed.E, b: Typed.E) :: Value do
+    let place = Code.slot(&code, "i1")
+    let first = Expression.value(context, &code, a)
+    let more = Code.label(&code)
+    let done = Code.label(&code)
+
+    Code.store(&code, first, place)
+    case op do
+      :both -> Code.branch(&code, first.ref, more, done)
+      :either -> Code.branch(&code, first.ref, done, more)
+    end
+    Code.start(&code, more)
+    Code.store(&code, Expression.value(context, &code, b), place)
+    Flow.meet(&code, done)
+    Code.loaded(&code, "i1", place)
+  end
+
+  pub fn texts(inout code: Code, symbol: String, a: Value, b: Value) :: Value do
+    let place = Code.slot(&code, "i1")
+    let size = Code.extract(&code, a, 1)
+    let other_size = Code.extract(&code, b, 1)
+    let same_size = Code.set(&code, "icmp eq i64 #{size}, #{other_size}")
+
+    Code.store(&code, Value.flag(false), place)
+    let more = Code.label(&code)
+    let slow = Code.label(&code)
+    let done = Code.label(&code)
+
+    Code.branch(&code, same_size, more, done)
+    Code.start(&code, more)
+    let bytes = Code.extract(&code, a, 0)
+    let other_bytes = Code.extract(&code, b, 0)
+    let same_bytes = Code.set(&code, "icmp eq ptr #{bytes}, #{other_bytes}")
+
+    Code.store(&code, Value.flag(true), place)
+    Code.branch(&code, same_bytes, done, slow)
+    Code.start(&code, slow)
+    Code.store(&code, Code.value(&code, "i1", "call i1 @\"#{symbol}\"(#{Value.show([a, b])})"), place)
+    Flow.meet(&code, done)
+    Code.loaded(&code, "i1", place)
+  end
+end

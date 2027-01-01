@@ -1,0 +1,78 @@
+from compiler.syntax import { Ast, ConstDecl, Decl }
+
+mod DeclarationText do
+  pub fn show(d: Decl) :: String, do: "(" <> inside(d) <> ")"
+
+  pub fn inside(d: Decl) :: String do
+    AnnotationText.all(d.notes) <> visibility(d) <> "fn " <> d.name <> " (" <> noted_params(d) <> ")" <>
+      returned(d) <> constraints(d.constraints) <> Show.prefixed(" ", d.body, &ExpressionText.show/1) <> link(d)
+  end
+
+  pub fn inside(d: Decl, block: Ast.Asm) :: String do
+    let {:asm, _, arch, dialect, lines} = block
+
+    visibility(d) <> "asm(@" <> arch <> "." <> dialect <> ") fn " <> d.name <> " (" <> params(d) <> ")" <>
+      Show.prefixed(" :: ", d.ret, &TypeText.short/1) <> link(d) <> Show.spaced(lines, &assembly_line/1)
+  end
+
+  pub fn signature(d: Decl) :: String do
+    visibility(d) <> "fn " <> d.name <> "(" <> params(d) <> ")" <> returned(d) <> constraints(d.constraints)
+  end
+
+  pub fn signature(c: ConstDecl) :: String do
+    (if (c.private), do: "", else: "pub ") <> "const " <> c.name <> Show.prefixed(": ", c.written, &TypeText.short/1)
+  end
+
+  fn visibility(d: Decl) :: String do
+    (if (d.private), do: "", else: "pub ") <> if (d.compile), do: "compile ", else: ""
+  end
+
+  fn returned(d: Decl) :: String do
+    Show.prefixed(" :: ", d.ret, &TypeText.short/1) <> Show.prefixed(" receives ", d.inbox, &TypeText.short/1)
+  end
+
+  fn link(d: Decl) :: String, do: Show.prefixed(" as ", d.link, fn name -> "\"" <> name <> "\"" end)
+
+  fn assembly_line(line: Ast.AsmLine) :: String do
+    let {_, text} = line
+
+    "[" <> text <> "]"
+  end
+
+  fn params(d: Decl) :: String, do: Show.joined(Decl.written(d), ", ", &param/1)
+
+  fn noted_params(d: Decl) :: String do
+    Show.joined(Decl.written(d), ", ", fn written ->
+      let {:param, _, name, _, _} = written
+
+      AnnotationText.all(Decl.notes_of(d, name)) <> param(written)
+    end)
+  end
+
+  fn param(param: Ast.Param) :: String do
+    let {:param, _, name, passed, t} = param
+
+    mode(passed) <> name <> Show.prefixed(": ", t, &TypeText.short/1)
+  end
+
+  fn mode(mode: Ast.Mode) :: String do
+    case mode do
+      :borrow -> ""
+      :sink -> "sink "
+      :inout -> "inout "
+      :shared -> "shared "
+      :const -> "const "
+      :type -> "type "
+    end
+  end
+
+  pub fn constraints(items: [Ast.Constraint]) :: String do
+    if (items == []), do: "", else: " when" <> Show.spaced(items, &constraint/1)
+  end
+
+  fn constraint(constraint: Ast.Constraint) :: String do
+    let {variable, required} = constraint
+
+    variable <> ": " <> required
+  end
+end

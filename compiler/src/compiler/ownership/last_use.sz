@@ -1,0 +1,84 @@
+from compiler.check import { Typed }
+
+mod LastUse do
+  pub fn movable?(scope: Scope, id: Int, later: Ids.T) :: Bool do
+    (Ids.has?(scope.owned, id) or Ids.has?(scope.inouts, id)) and not Ids.has?(later, id) and
+      not Scope.borrower?(scope, id)
+  end
+
+  pub fn dying(context: Context, scope: Scope, candidates: Ids.T, gone: Ids.T, later: Ids.T) :: Ids.T do
+    let held = Ids.minus(Ids.minus(Ids.minus(Ids.common(candidates, scope.owned), scope.inouts), gone), later)
+
+    still_dying(context, scope, held, Ids.none())
+  end
+
+  pub fn test_released(context: Context, walked: Walk.Out) :: {Typed.E, Scope} do
+    let {test, scope, _, temporaries} = walked
+
+    case drop_nodes(scope, dying(context, scope, temporaries, Ids.none(), Ids.none())) do
+      [] ->
+        {test, scope}
+
+      drops ->
+        let t = Typed.type_of(test)
+        let {answer, next} = Scope.fresh(scope)
+        let items = [Typed.new(:unit, {:let, answer, test})] ++ drops ++ [Typed.new(t, {:var, answer})]
+
+        {Typed.new(t, {:block, items}), Scope.typing(next, answer, t)}
+    end
+  end
+
+  pub fn drop_nodes(scope: Scope, ids: Ids.T) :: [Typed.E] do
+    case Ids.lowest(ids) do
+      nil -> []
+      id -> [drop_node(scope, id) | drop_nodes(scope, Ids.removed(ids, id))]
+    end
+  end
+
+  pub fn drop_node(scope: Scope, id: Int) :: Typed.E, do: Typed.new(:unit, {:drop, id, Scope.known_type(scope, id)})
+
+  pub fn moving?(scope: Scope, value: Typed.E, later: Ids.T) :: Bool do
+    case Borrow.whole_name(value) do
+      nil -> false
+      id -> owned_and_unused?(scope, id, later) and not Ids.has?(scope.inouts, id)
+    end
+  end
+
+  # The part that this name stands for, if neither it nor the whole value is used later.
+  pub fn free_part(scope: Scope, id: Int, later: Ids.T) :: Scope.Part? do
+    case Scope.part_of(scope, id) do
+      nil -> nil
+
+      part ->
+        let {_, whole, _, _} = part
+        let free = owned_and_unused?(scope, whole, later) and not Ids.has?(scope.inouts, whole)
+
+        if (free and not Ids.has?(later, id)), do: part, else: nil
+    end
+  end
+
+  # The owner of an alias, if neither is used later.
+  pub fn free_owner(scope: Scope, id: Int, later: Ids.T) :: Int? do
+    case Scope.whole_owner(scope, id) do
+      nil -> nil
+      owner -> if (owned_and_unused?(scope, owner, later) and not Ids.has?(later, id)), do: owner, else: nil
+    end
+  end
+
+  # A lambda with borrowed captures cannot be moved: it is copied, and the copy owns its captures.
+  fn owned_and_unused?(scope: Scope, id: Int, later: Ids.T) :: Bool do
+    Ids.has?(scope.owned, id) and not Ids.has?(later, id) and not Scope.borrower?(scope, id)
+  end
+
+  fn still_dying(context: Context, scope: Scope, ids: Ids.T, sink acc: Ids.T) :: Ids.T do
+    case Ids.lowest(ids) do
+      nil ->
+        acc
+
+      id ->
+        let found = if (Scope.trivial?(context, scope, id)), do: acc, else: Ids.added(acc, id)
+
+        still_dying(context, scope, Ids.removed(ids, id), found)
+    end
+  end
+end

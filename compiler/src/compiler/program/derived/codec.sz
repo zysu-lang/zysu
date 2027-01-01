@@ -1,0 +1,105 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Named, Program, Try, Types }
+
+mod Codec do
+  pub struct
+    p: Program,
+    m: Mod,
+    at: Int,
+    encodes: Bool,
+    written: String,
+    helper: String,
+    variable: String,
+    failure: String
+
+  pub fn of(p: Program, m: Mod, at: Int, name: Ast.Place) :: Try.T(Codec) do
+    let {place, written} = name
+
+    case found(p, m, at, written) do
+      nil -> {:error, place, Msg.of(:derive_unknown, [written])}
+      codec -> {:ok, codec}
+    end
+  end
+
+  fn found(p: Program, m: Mod, at: Int, written: String) :: Codec? do
+    case Program.protocol_named(p, m, written) do
+      nil -> nil
+
+      required ->
+        if (required.name == "std.codec.Encode" or required.name == "std.codec.Decode") do
+          let work = String.lower(required.short)
+          let contract = List.find(Ast.functions(required.items), fn d -> d.name == work end)
+          let blank = %Codec{
+            p: p,
+            m: m,
+            at: at,
+            encodes: work == "encode",
+            written: written,
+            helper: "",
+            variable: "",
+            failure: ""
+          }
+
+          with_contract(blank, required, contract)
+        else
+          nil
+        end
+    end
+  end
+
+  fn with_contract(blank: Codec, required: Mod, contract: Decl?) :: Codec? do
+    case contract do
+      nil -> nil
+
+      d ->
+        case d.constraints do
+          [] -> nil
+
+          [{variable, written} | _] ->
+            let failure = failure(blank.p, required, d)
+
+            with_helper(%Codec{blank | variable: variable, failure: failure}, required, written)
+        end
+    end
+  end
+
+  fn with_helper(blank: Codec, required: Mod, written: String) :: Codec? do
+    case Program.protocol_named(blank.p, required, written) do
+      nil -> nil
+      m -> %Codec{blank | helper: m.name}
+    end
+  end
+
+  fn failure(p: Program, required: Mod, d: Decl) :: String do
+    case d.ret do
+      {:t_named, _, _, [_, {:t_named, _, written, []}]} ->
+        case Program.record_module(p, required, written) do
+          nil -> written
+          m -> m.name
+        end
+
+      _ -> ""
+    end
+  end
+
+  pub fn optional?(c: Codec, field: String) :: Bool do
+    case c.m.fields do
+      nil -> false
+
+      fields ->
+        case Named.find(fields, field) do
+          nil -> false
+          t -> optional_type?(c.p, t)
+        end
+    end
+  end
+
+  fn optional_type?(p: Program, t: Type.T) :: Bool do
+    case Types.canonical(p, t) do
+      {:opt, _} -> true
+      _ -> false
+    end
+  end
+end

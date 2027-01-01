@@ -1,0 +1,124 @@
+from compiler.messages import { Msg }
+from compiler.syntax.lexer import { WordName }
+from compiler.syntax import { OtherLanguage, Token }
+
+mod Parsed do
+  pub type Parsed(t) = {:ok, t, Tokens} | {:error, Int, Msg.T}
+  pub type Name = {:ok, Int, String, Tokens} | {:error, Int, Msg.T}
+  pub type Many(t) = {t, [Msg.Fault], Tokens}
+  pub type Checked(t) = {:ok, t} | {:error, Int, Msg.T}
+  pub type Done = :ok | {:error, Int, Msg.T}
+
+  pub fn unexpected(tokens: Tokens, wanted: Msg.Key) :: {:error, Int, Msg.T} do
+    unexpected(tokens, Msg.text(wanted, []))
+  end
+
+  pub fn unexpected(tokens: Tokens, wanted: String) :: {:error, Int, Msg.T} do
+    case instead(tokens) do
+      nil -> {:error, Tokens.here(tokens), Msg.of(:expected_found, [wanted, Tokens.seen(tokens)])}
+      message -> {:error, Tokens.here(tokens), message}
+    end
+  end
+
+  fn instead(tokens: Tokens) :: Msg.T? do
+    case tokens do
+      [{:name, _, word} | _] -> instead(word)
+      [{:module, _, word} | _] -> instead(word)
+      _ -> nil
+    end
+  end
+
+  pub fn instead(word: String) :: Msg.T? do
+    case OtherLanguage.word(word) do
+      nil -> nil
+      ours -> Msg.of(:no_word, [word, ours])
+    end
+  end
+
+  pub fn reserved(at: Int, word: String) :: {:error, Int, Msg.T}, do: {:error, at, Msg.of(:reserved_word, [word])}
+
+  pub fn expect(tokens: Tokens, symbol: Token.Symbol, wanted: Msg.Key) :: Checked(Tokens) do
+    if (Tokens.at?(tokens, symbol)), do: {:ok, Tokens.drop(tokens)}, else: unexpected(tokens, wanted)
+  end
+
+  pub fn expect(tokens: Tokens, symbol: Token.Symbol, wanted: String) :: Checked(Tokens) do
+    if (Tokens.at?(tokens, symbol)), do: {:ok, Tokens.drop(tokens)}, else: unexpected(tokens, wanted)
+  end
+
+  pub fn expect(tokens: Tokens, word: Token.Keyword, wanted: Msg.Key) :: Checked(Tokens) do
+    if (Tokens.at?(tokens, word)), do: {:ok, Tokens.drop(tokens)}, else: unexpected(tokens, wanted)
+  end
+
+  pub fn expect_key(tokens: Tokens, name: String) :: Checked(Tokens) do
+    case Tokens.key(tokens) do
+      {_, found, rest} ->
+        if (found == name), do: {:ok, rest}, else: unexpected(tokens, Msg.text(:expected_key, [name]))
+
+      nil -> unexpected(tokens, Msg.text(:expected_key, [name]))
+    end
+  end
+
+  pub fn name(tokens: Tokens, wanted: Msg.Key) :: Name do
+    case tokens do
+      [{:name, at, text} | rest] -> {:ok, at, text, rest}
+      [{:kw, at, word} | _] -> reserved(at, Token.show(word))
+      _ -> unexpected(tokens, wanted)
+    end
+  end
+
+  # A function name, in its declaration or after a dot. Most keywords are allowed there: see `WordName`.
+  pub fn function_name(tokens: Tokens, wanted: Msg.Key) :: Name do
+    case tokens do
+      [{:kw, at, word} | _] when not WordName.nameable?(word) ->
+        {:error, at, Msg.of(:word_never_name, [Token.show(word)])}
+
+      _ -> name(tokens, wanted)
+    end
+  end
+
+  pub fn ended(found: Parsed(t), close: Token.Symbol, wanted: Msg.Key) :: Parsed(t) do
+    with {:ok, value, rest} <- found, {:ok, rest} <- expect(rest, close, wanted) do
+      {:ok, value, rest}
+    end
+  end
+
+  pub fn ended(found: Parsed(t), close: Token.Keyword, wanted: Msg.Key) :: Parsed(t) do
+    with {:ok, value, rest} <- found, {:ok, rest} <- expect(rest, close, wanted) do
+      {:ok, value, rest}
+    end
+  end
+
+  pub fn separated(tokens: Tokens, item: (Tokens) -> Parsed(t)) :: Parsed([t]), do: separated(tokens, item, [])
+
+  fn separated(tokens: Tokens, item: (Tokens) -> Parsed(t), found: [t]) :: Parsed([t]) do
+    with {:ok, one, rest} <- item(tokens) do
+      if (Tokens.at?(rest, :comma)) do
+        separated(Tokens.drop(rest), item, [one | found])
+      else
+        {:ok, List.reverse([one | found]), rest}
+      end
+    end
+  end
+
+  pub fn enclosed(tokens: Tokens, close: Token.Symbol, wanted: Msg.Key, item: (Tokens) -> Parsed(t)) :: Parsed([t]) do
+    if (Tokens.at?(tokens, close)) do
+      {:ok, [], Tokens.drop(tokens)}
+    else
+      ended(separated(tokens, item), close, wanted)
+    end
+  end
+
+  pub fn optional(tokens: Tokens, mark: Token.Symbol, item: (Tokens) -> Parsed(t)) :: Parsed(t?) do
+    if (Tokens.at?(tokens, mark)), do: present(item(Tokens.drop(tokens))), else: {:ok, nil, tokens}
+  end
+
+  pub fn optional(tokens: Tokens, mark: Token.Keyword, item: (Tokens) -> Parsed(t)) :: Parsed(t?) do
+    if (Tokens.at?(tokens, mark)), do: present(item(Tokens.drop(tokens))), else: {:ok, nil, tokens}
+  end
+
+  fn present(found: Parsed(t)) :: Parsed(t?) do
+    with {:ok, value, rest} <- found do
+      {:ok, value, rest}
+    end
+  end
+end

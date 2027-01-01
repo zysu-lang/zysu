@@ -1,0 +1,7 @@
+mod NamedSlot do
+  pub struct
+    name: String,
+    kind: String,
+    place: String,
+    bytes: Int = 0
+end

@@ -1,0 +1,52 @@
+from std.io import { File }
+from builder.system import { Shell }
+
+mod Macho do
+  pub fn linked(l: Linker, t: Toolchain) :: Shell.Done do
+    if (l.lto == :none), do: linked_once(l, t), else: linked_twice(l, t)
+  end
+
+  fn linked_once(l: Linker, t: Toolchain) :: Shell.Done do
+    with {:ok, lines} <- LineObject.made(l, t, l.objects, "") do
+      passed(%Linker{l | objects: l.objects ++ lines}, t, [])
+    end
+  end
+
+  # LLD 23 drops the unwind entries of functions from its own LTO, so failures would not free memory. The first link
+  # only writes the LTO objects and says which functions it keeps; the second links those objects.
+  fn linked_twice(l: Linker, t: Toolchain) :: Shell.Done do
+    let folder = l.scratch <> "/lto"
+    let first = %Linker{l | out: l.scratch <> "/unused"}
+
+    with :ok <- passed(first, t, ["-object_path_lto", folder | optimized(l)]),
+         {:ok, lines} <- LineObject.made(l, t, made_in(folder), first.out) do
+      passed(%Linker{l | objects: l.native ++ made_in(folder) ++ lines}, t, [])
+    end
+  end
+
+  fn made_in(folder: String) :: [String] do
+    case File.ls(folder) do
+      {:ok, names} -> List.map(List.sort(names, &String.before?/2), fn name -> "#{folder}/#{name}" end)
+      {:error, _} -> []
+    end
+  end
+
+  # -S: otherwise the executable has the paths of the objects, which change between builds.
+  fn passed(l: Linker, t: Toolchain, more: [String]) :: Shell.Done do
+    let system = ["-platform_version", "macos", l.sdk.minimum, l.sdk.version, "-syslibroot", l.sdk.path]
+    let undefined = List.flat_map(l.weak, fn symbol -> ["-U", symbol] end)
+    let stripped = if (l.lto == :full and l.profile == :small), do: ["-S", "-x"], else: ["-S"]
+    let flags = ["-demangle", "-dead_strip", "--threads=#{l.jobs}", "-o", l.out, "-arch", "arm64"]
+    let all = flags ++ system ++ undefined ++ stripped ++ more ++ l.objects ++ l.libraries ++ ["-lm", "-lSystem"]
+
+    Toolchain.linked(t, "macho", all)
+  end
+
+  fn optimized(l: Linker) :: [String] do
+    case l.profile do
+      :max -> ["-mcpu", l.cpu, "--lto-O3"]
+      :small -> ["-mcpu", l.cpu, "--lto-O2"]
+      _ -> ["-mcpu", l.cpu, "--lto-O2", "--thinlto-jobs=#{l.jobs}", "-cache_path_lto", l.cache]
+    end
+  end
+end

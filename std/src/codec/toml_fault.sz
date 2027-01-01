@@ -1,0 +1,63 @@
+mod TomlFault do
+  pub type Feature =
+    | :arrays_of_tables | :dates | :dotted_keys | :floats | :inline_tables | :multi_line_strings | :other_bases
+
+  pub type TomlFault =
+    | :key_expected
+    | :value_expected
+    | :digit_expected
+    | {:equals_expected, String}
+    | :list_open
+    | :nesting_limit
+    | :string_open
+    | :table_name_open
+    | :text_after_value
+    | :character_in_value
+    | :character_in_number
+    | :leading_zeros
+    | :integer_range
+    | :escape_unknown
+    | :escape_digits
+    | :escape_scalar
+    | {:key_twice, String}
+    | {:table_twice, String}
+    | {:not_a_table, String}
+    | {:unsupported, Feature}
+
+  pub fn message(fault: TomlFault) :: String do
+    case fault do
+      :key_expected -> "expected a key"
+      :value_expected -> "expected a value"
+      :digit_expected -> "expected a digit"
+      {:equals_expected, key} -> "expected = after the key " <> key
+      :list_open -> "expected , or ] in a list"
+      :nesting_limit -> "TOML nesting limit exceeded"
+      :string_open -> "unterminated string"
+      :table_name_open -> "expected ] at the end of the table name"
+      :text_after_value -> "unexpected text after the value"
+      :character_in_value -> "unexpected character in a value"
+      :character_in_number -> "unexpected character in a number"
+      :leading_zeros -> "leading zeros are not allowed in an integer"
+      :integer_range -> "integer out of range"
+      :escape_unknown -> "unsupported escape in a string"
+      :escape_digits -> "\\u needs 4 and \\U needs 8 hexadecimal digits"
+      :escape_scalar -> "the escape is not a Unicode scalar value"
+      {:key_twice, key} -> "key #{key} is defined twice"
+      {:table_twice, name} -> "table [#{name}] is defined twice"
+      {:not_a_table, name} -> name <> " is not a table"
+      {:unsupported, feature} -> named(feature) <> " are not supported"
+    end
+  end
+
+  fn named(feature: Feature) :: String do
+    case feature do
+      :arrays_of_tables -> "arrays of tables"
+      :dates -> "dates"
+      :dotted_keys -> "dotted keys"
+      :floats -> "floats"
+      :inline_tables -> "inline tables"
+      :multi_line_strings -> "multi-line strings"
+      :other_bases -> "hexadecimal, octal and binary integers"
+    end
+  end
+end

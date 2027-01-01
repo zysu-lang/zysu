@@ -1,0 +1,175 @@
+# One BLAKE3 compression over four independent blocks, with SSE2.
+mod Blake3Lanes do
+  # `room` has 16 rows of four words, one word per block, with the input state; the first 8 rows become the output. The
+  # 512 bytes after them are scratch. Blocks are `stride` bytes apart.
+  pub asm(@x86_64.att) fn step(room: Pointer(UInt32), bytes: Pointer(UInt8), stride: Int) :: :ok do
+    .macro zy_blake3_mix a, b, c, d, x, y
+    movdqu (448 + 16 * \b)(%rdi), %xmm0
+    movdqu (448 + 16 * \c)(%rdi), %xmm1
+    movdqu (256 + 16 * \x)(%rdi), %xmm2
+    paddd %xmm2, %xmm\a
+    paddd %xmm0, %xmm\a
+    pxor %xmm\a, %xmm\d
+    pshuflw $0xb1, %xmm\d, %xmm\d
+    pshufhw $0xb1, %xmm\d, %xmm\d
+    paddd %xmm\d, %xmm1
+    pxor %xmm1, %xmm0
+    movdqa %xmm0, %xmm2
+    psrld $12, %xmm0
+    pslld $20, %xmm2
+    por %xmm2, %xmm0
+    movdqu (256 + 16 * \y)(%rdi), %xmm2
+    paddd %xmm2, %xmm\a
+    paddd %xmm0, %xmm\a
+    pxor %xmm\a, %xmm\d
+    movdqa %xmm\d, %xmm2
+    psrld $8, %xmm\d
+    pslld $24, %xmm2
+    por %xmm2, %xmm\d
+    paddd %xmm\d, %xmm1
+    pxor %xmm1, %xmm0
+    movdqa %xmm0, %xmm2
+    psrld $7, %xmm0
+    pslld $25, %xmm2
+    por %xmm2, %xmm0
+    movdqu %xmm0, (448 + 16 * \b)(%rdi)
+    movdqu %xmm1, (448 + 16 * \c)(%rdi)
+    .endm
+    .macro zy_blake3_turned at
+    movdqu \at(%rsi), %xmm0
+    movdqu \at(%rax), %xmm1
+    movdqu \at(%rcx), %xmm2
+    movdqu \at(%rdx), %xmm3
+    movdqa %xmm0, %xmm4
+    punpckldq %xmm1, %xmm0
+    punpckhdq %xmm1, %xmm4
+    movdqa %xmm2, %xmm5
+    punpckldq %xmm3, %xmm2
+    punpckhdq %xmm3, %xmm5
+    movdqa %xmm0, %xmm1
+    punpcklqdq %xmm2, %xmm0
+    punpckhqdq %xmm2, %xmm1
+    movdqa %xmm4, %xmm3
+    punpcklqdq %xmm5, %xmm4
+    punpckhqdq %xmm5, %xmm3
+    movdqu %xmm0, (256 + 4 * \at)(%rdi)
+    movdqu %xmm1, (272 + 4 * \at)(%rdi)
+    movdqu %xmm4, (288 + 4 * \at)(%rdi)
+    movdqu %xmm3, (304 + 4 * \at)(%rdi)
+    .endm
+    leaq (%rsi,%rdx), %rax
+    leaq (%rax,%rdx), %rcx
+    addq %rcx, %rdx
+    zy_blake3_turned 0
+    zy_blake3_turned 16
+    zy_blake3_turned 32
+    zy_blake3_turned 48
+    movdqu 0(%rdi), %xmm8
+    movdqu 192(%rdi), %xmm12
+    movdqu 16(%rdi), %xmm9
+    movdqu 208(%rdi), %xmm13
+    movdqu 32(%rdi), %xmm10
+    movdqu 224(%rdi), %xmm14
+    movdqu 48(%rdi), %xmm11
+    movdqu 240(%rdi), %xmm15
+    movdqu 64(%rdi), %xmm0
+    movdqu %xmm0, 512(%rdi)
+    movdqu 80(%rdi), %xmm0
+    movdqu %xmm0, 528(%rdi)
+    movdqu 96(%rdi), %xmm0
+    movdqu %xmm0, 544(%rdi)
+    movdqu 112(%rdi), %xmm0
+    movdqu %xmm0, 560(%rdi)
+    movdqu 128(%rdi), %xmm0
+    movdqu %xmm0, 576(%rdi)
+    movdqu 144(%rdi), %xmm0
+    movdqu %xmm0, 592(%rdi)
+    movdqu 160(%rdi), %xmm0
+    movdqu %xmm0, 608(%rdi)
+    movdqu 176(%rdi), %xmm0
+    movdqu %xmm0, 624(%rdi)
+    zy_blake3_mix 8, 4, 8, 12, 0, 1
+    zy_blake3_mix 9, 5, 9, 13, 2, 3
+    zy_blake3_mix 10, 6, 10, 14, 4, 5
+    zy_blake3_mix 11, 7, 11, 15, 6, 7
+    zy_blake3_mix 8, 5, 10, 15, 8, 9
+    zy_blake3_mix 9, 6, 11, 12, 10, 11
+    zy_blake3_mix 10, 7, 8, 13, 12, 13
+    zy_blake3_mix 11, 4, 9, 14, 14, 15
+    zy_blake3_mix 8, 4, 8, 12, 2, 6
+    zy_blake3_mix 9, 5, 9, 13, 3, 10
+    zy_blake3_mix 10, 6, 10, 14, 7, 0
+    zy_blake3_mix 11, 7, 11, 15, 4, 13
+    zy_blake3_mix 8, 5, 10, 15, 1, 11
+    zy_blake3_mix 9, 6, 11, 12, 12, 5
+    zy_blake3_mix 10, 7, 8, 13, 9, 14
+    zy_blake3_mix 11, 4, 9, 14, 15, 8
+    zy_blake3_mix 8, 4, 8, 12, 3, 4
+    zy_blake3_mix 9, 5, 9, 13, 10, 12
+    zy_blake3_mix 10, 6, 10, 14, 13, 2
+    zy_blake3_mix 11, 7, 11, 15, 7, 14
+    zy_blake3_mix 8, 5, 10, 15, 6, 5
+    zy_blake3_mix 9, 6, 11, 12, 9, 0
+    zy_blake3_mix 10, 7, 8, 13, 11, 15
+    zy_blake3_mix 11, 4, 9, 14, 8, 1
+    zy_blake3_mix 8, 4, 8, 12, 10, 7
+    zy_blake3_mix 9, 5, 9, 13, 12, 9
+    zy_blake3_mix 10, 6, 10, 14, 14, 3
+    zy_blake3_mix 11, 7, 11, 15, 13, 15
+    zy_blake3_mix 8, 5, 10, 15, 4, 0
+    zy_blake3_mix 9, 6, 11, 12, 11, 2
+    zy_blake3_mix 10, 7, 8, 13, 5, 8
+    zy_blake3_mix 11, 4, 9, 14, 1, 6
+    zy_blake3_mix 8, 4, 8, 12, 12, 13
+    zy_blake3_mix 9, 5, 9, 13, 9, 11
+    zy_blake3_mix 10, 6, 10, 14, 15, 10
+    zy_blake3_mix 11, 7, 11, 15, 14, 8
+    zy_blake3_mix 8, 5, 10, 15, 7, 2
+    zy_blake3_mix 9, 6, 11, 12, 5, 3
+    zy_blake3_mix 10, 7, 8, 13, 0, 1
+    zy_blake3_mix 11, 4, 9, 14, 6, 4
+    zy_blake3_mix 8, 4, 8, 12, 9, 14
+    zy_blake3_mix 9, 5, 9, 13, 11, 5
+    zy_blake3_mix 10, 6, 10, 14, 8, 12
+    zy_blake3_mix 11, 7, 11, 15, 15, 1
+    zy_blake3_mix 8, 5, 10, 15, 13, 3
+    zy_blake3_mix 9, 6, 11, 12, 0, 10
+    zy_blake3_mix 10, 7, 8, 13, 2, 6
+    zy_blake3_mix 11, 4, 9, 14, 4, 7
+    zy_blake3_mix 8, 4, 8, 12, 11, 15
+    zy_blake3_mix 9, 5, 9, 13, 5, 0
+    zy_blake3_mix 10, 6, 10, 14, 1, 9
+    zy_blake3_mix 11, 7, 11, 15, 8, 6
+    zy_blake3_mix 8, 5, 10, 15, 14, 10
+    zy_blake3_mix 9, 6, 11, 12, 2, 12
+    zy_blake3_mix 10, 7, 8, 13, 3, 4
+    zy_blake3_mix 11, 4, 9, 14, 7, 13
+    movdqu 576(%rdi), %xmm0
+    pxor %xmm0, %xmm8
+    movdqu %xmm8, 0(%rdi)
+    movdqu 512(%rdi), %xmm0
+    pxor %xmm12, %xmm0
+    movdqu %xmm0, 64(%rdi)
+    movdqu 592(%rdi), %xmm0
+    pxor %xmm0, %xmm9
+    movdqu %xmm9, 16(%rdi)
+    movdqu 528(%rdi), %xmm0
+    pxor %xmm13, %xmm0
+    movdqu %xmm0, 80(%rdi)
+    movdqu 608(%rdi), %xmm0
+    pxor %xmm0, %xmm10
+    movdqu %xmm10, 32(%rdi)
+    movdqu 544(%rdi), %xmm0
+    pxor %xmm14, %xmm0
+    movdqu %xmm0, 96(%rdi)
+    movdqu 624(%rdi), %xmm0
+    pxor %xmm0, %xmm11
+    movdqu %xmm11, 48(%rdi)
+    movdqu 560(%rdi), %xmm0
+    pxor %xmm15, %xmm0
+    movdqu %xmm0, 112(%rdi)
+    .purgem zy_blake3_mix
+    .purgem zy_blake3_turned
+    ret
+  end
+end

@@ -1,0 +1,66 @@
+from compiler.program import { Fun }
+from compiler.layout import { Shape }
+from compiler.llvm import { FieldKinds }
+
+mod ReturnPlace do
+  pub fn by_address?(context: Context, symbol: String) :: Bool do
+    case Map.get(context.functions, symbol) do
+      nil -> false
+      f -> by_address?(context, f)
+    end
+  end
+
+  # Values that do not fit in registers use a slot of the caller. LLVM would use a new slot for each call.
+  pub fn by_address?(context: Context, f: Fun) :: Bool do
+    Shape.by_address?(context.program, f.ret) or
+      not in_registers?(Shape.of(context.program, f.ret), context.settings.registers)
+  end
+
+  pub fn returned(context: Context, f: Fun) :: String do
+    let kind = Context.kind(context, f.ret)
+
+    if (kind == "{}" or by_address?(context, f)), do: "void", else: kind
+  end
+
+  fn too_many() :: Int, do: 99
+
+  pub fn in_registers?(kind: String, most: {Int, Int}) :: Bool do
+    let {ints, floats} = registers(kind)
+    let {most_ints, most_floats} = most
+
+    ints <= most_ints and floats <= most_floats
+  end
+
+  fn registers(kind: String) :: {Int, Int} do
+    cond do
+      kind == "{}" -> {0, 0}
+      kind == "%zy.text" or kind == "%zy.array" -> {3, 0}
+      kind == "%zy.fn" -> {2, 0}
+      kind == "double" -> {0, 1}
+      String.starts_with?(kind, "{") -> all_registers(FieldKinds.all(kind))
+      String.starts_with?(kind, "[") -> repeated_registers(FieldKinds.repeated(kind))
+      true -> {1, 0}
+    end
+  end
+
+  fn all_registers(kinds: [String]) :: {Int, Int} do
+    List.reduce(kinds, {0, 0}, fn kind, total ->
+      let {ints, floats} = registers(kind)
+      let {all_ints, all_floats} = total
+
+      {all_ints + ints, all_floats + floats}
+    end)
+  end
+
+  fn repeated_registers(content: {Int, String}?) :: {Int, Int} do
+    case content do
+      nil ->
+        {too_many(), too_many()}
+
+      {count, item} ->
+        let {ints, floats} = registers(item)
+
+        {count * ints, count * floats}
+    end
+  end
+end

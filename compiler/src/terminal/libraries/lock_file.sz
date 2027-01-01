@@ -1,0 +1,21 @@
+from std.io import { File }
+from builder.packages import { Lock }
+
+mod LockFile do
+  pub fn text() :: String? do
+    case File.read(Lock.file()) do
+      {:ok, text} -> text
+      {:error, _} -> nil
+    end
+  end
+
+  pub fn restored(before: String?) :: :ok do
+    if (text() != before) do
+      let _ = case before do
+        nil -> File.rm(Lock.file())
+        text -> File.write(Lock.file(), text)
+      end
+    end
+    :ok
+  end
+end

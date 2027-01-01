@@ -1,0 +1,167 @@
+from std.codec import { Encode }
+from std.internal.os import { OsClock }
+from std.os import { Isolated, Processes }
+from std.internal.codec import { LogEncoder }
+from std.internal.runtime import { LogPlace }
+
+# The log of a program and its libraries, on standard error by default. A line is written before the call returns. Log
+# an event, a record with a fixed name, for anything that somebody will search or count:
+#
+#     @event("cell.no_answer", message: "the cell did not answer")
+#     struct CellSilent do
+#       cell: String
+#       derive Encode
+#     end
+#
+#     Log.error(%CellSilent{cell: id})
+#
+# `hidden` fields are never logged, at any depth. Without `@event` the name comes from the type: `cell_silent`.
+mod Log do
+  pub type Level = :debug | :info | :warning | :error
+
+  # `:text` may hold anything a stranger wrote. `:word` is chosen by the program or has a fixed form, as a date. `:map`
+  # is a record, and `:keyed` a map, whose keys may come from anybody.
+  pub type Value =
+    | {:text, String}
+    | {:word, String}
+    | {:int, Int}
+    | {:float, Float}
+    | {:bool, Bool}
+    | {:list, [Value]}
+    | {:map, [{String, Value}]}
+    | {:keyed, [{String, Value}]}
+    | :null
+
+  pub type Fields = [{String, Value}]
+
+  pub type Sight = :shown | :personal | :secret
+
+  # `:personal` is data of a person, and `:shown` is not. A `:secret` field is never logged, like a `hidden` one.
+  pub annotation Seen, key: :seen, on: :field, first: how do
+    how: :unsaid | :shown | :personal | :secret = :unsaid
+  end
+
+  # `event` is "" for a line that is only a message, and `message` is "" for an event that has none.
+  pub struct Record do
+    # Nanoseconds since 1970.
+    at: Int
+    level: Level
+    event: String
+    message: String
+    fields: Fields
+    about: Fields = []
+    # The `Processes.trace_as` of the process that logged this, or 0.
+    mark: Int = 0
+    # The fields with `@seen`, by path: `cell`, `login.name`, or `others.name` for every item of a list.
+    seen: [{String, Sight}] = []
+  end
+
+  pub type Form = :text | :json
+
+  pub annotation Event, key: :event, on: :struct, first: name do
+    name: String = ""
+    # The sentence for people. Keep it constant: what varies goes in the fields.
+    message: String = ""
+  end
+
+  # Call it at the start of `main`. An option that is left out goes back to its default. `records` gets each line as
+  # data, and `place` the level and the text. With both, only `records` is used. The process that logs waits for them,
+  # and they must not log. If one fails, the line goes to standard error. `about` tells what is known of a
+  # `Processes.trace_as` number.
+  pub fn configure(
+    least: Level = :info,
+    place: ((Level, String) -> :ok)? = nil,
+    form: Form = :text,
+    records: ((Record) -> :ok)? = nil,
+    about: ((Int) -> Fields)? = nil
+  ) :: :ok do
+    let to: LogPlace.Place? = case {records, place, form} do
+      {given, _, _} when given != nil -> given
+      {_, given, _} when given != nil -> fn record -> given(record.level, LogText.line(record)) end
+      {_, _, :json} -> fn record -> Console.error(LogText.json(record)) end
+      _ when about != nil -> fn record -> Console.error(LogText.line(record)) end
+      _ -> nil
+    end
+
+    LogPlace.set(rank(least), if (to == nil or about == nil), do: to, else: knowing(to, about))
+  end
+
+  # If `about` fails, the line goes out without it.
+  fn knowing(to: LogPlace.Place, about: (Int) -> Fields) :: LogPlace.Place do
+    fn record ->
+      if (record.mark == 0) do
+        to(record)
+      else
+        let {known, _} = Isolated.run(-1, :ok, fn _ -> about(record.mark) end)
+
+        case known do
+          {:done, fields} -> to(%Record{record | about: fields})
+          _ -> to(record)
+        end
+      end
+    end
+  end
+
+  pub fn debug(told: t) :: :ok when t: Encode, do: event(:debug, told)
+
+  pub fn info(told: t) :: :ok when t: Encode, do: event(:info, told)
+
+  pub fn warning(told: t) :: :ok when t: Encode, do: event(:warning, told)
+
+  pub fn error(told: t) :: :ok when t: Encode, do: event(:error, told)
+
+  # Always one line, even if the text has line breaks.
+  pub fn line(level: Level, text: String) :: :ok, do: told(level, "", text, [])
+
+  fn event(level: Level, one: t) :: :ok when t: Encode do
+    if (LogPlace.told?(rank(level))) do
+      var e = LogEncoder.new()
+
+      Encode.encode(one, &e)
+      written(%Record{at: 0, level: level, event: e.event, message: e.message, fields: e.done, seen: e.seen})
+    else
+      :ok
+    end
+  end
+
+  # For fields only known at run time. Nothing is checked or hidden here: prefer an event with its own type.
+  pub fn told(level: Level, event: String, message: String, fields: Fields) :: :ok do
+    if (LogPlace.told?(rank(level))) do
+      written(%Record{at: 0, level: level, event: event, message: message, fields: fields})
+    else
+      :ok
+    end
+  end
+
+  fn written(given: Record) :: :ok do
+    let place = LogPlace.kept()
+
+    if (place == nil) do
+      Console.error(LogText.line(given))
+    else
+      placed(place, %Record{given | at: OsClock.wall_ns(), mark: Processes.trace_mark()})
+    end
+  end
+
+  fn placed(place: LogPlace.Place, record: Record) :: :ok do
+    let {outcome, _} = Isolated.run(-1, :ok, fn _ -> place(record) end)
+
+    case outcome do
+      {:done, _} ->
+        :ok
+
+      why ->
+        Console.error(LogText.line(record))
+        Console.error("the place of the log failed: #{why}")
+    end
+  end
+
+  fn rank(level: Level) :: Int do
+    case level do
+      :debug -> 0
+      :info -> 1
+      :warning -> 2
+      :error -> 3
+    end
+  end
+end

@@ -1,0 +1,3978 @@
+from std.io import { Console }
+from std.internal.os import { CpuContext, CpuTls, OsClock, OsCpus, OsMemory, OsThreads, OsWait }
+from std.internal.runtime import {
+  Caught,
+  Counters,
+  CpuQuota,
+  FdTable,
+  Intrinsics,
+  Memory,
+  ProcessCore,
+  ProcessIo,
+  Runtime,
+  SchedulerCore,
+  StackGuard,
+  Tasks
+}
+
+mod Processes do
+  pub type Task = () -> :ok
+
+  pub type ExitReason =
+    | :normal
+    | :noproc
+    | :cancelled
+    | :timeout
+    | :killed
+    | :shutdown
+    | :overflow
+    | :div_by_zero
+    | :out_of_bounds
+    | :stack_overflow
+    | :heap_limit
+    | :out_of_memory
+    | :no_match
+    | {:exit, Int}
+
+  pub type Taken(t) = {:value, t} | :empty
+
+  var scheduler: Pointer(Int) = nil
+  var worker_slots: Pointer(Pointer(Int)) = nil
+  var worker_count: Int = 0
+  var cgroup_cpus: Int = -1
+  var gate: Pointer(Int) = nil
+  var wake: Pointer(Int) = nil
+  var drain_event: Pointer(Int) = nil
+  var drain_waiters: Int = 0
+  var exit_cell: Pointer(Int) = nil
+  var boot_pending: Bool = false
+  var boot_entry: (List(String)) -> :ok = fn _ -> :ok end
+  var boot_count: Int = 0
+  var boot_values: Pointer(Pointer(UInt8)) = nil
+  var boot_state: Pointer(Int) = nil
+  var boot_generation: Int = 0
+  var boot_code: Int = 0
+  var boot_done: Int = 0
+  var grave: Pointer(Int) = nil
+  var grave_new: Int = 0
+  var state_arena: Pointer(Int) = nil
+  var next_index: Int = 1
+  var generation_floor: Int = 1
+  var retired_list: Pointer(Int) = nil
+  var live: Int = 0
+  var stopping: Int = 0
+
+  # How many threads the system refused, and when they were last asked for.
+  var workers_missing: Int = 0
+  var workers_asked_at: Int = 0
+  var no_thread: Bool = false
+  var watching: Bool = false
+  var chaos: Bool = false
+  var chaos_ticks: Int = 0
+  var marker: Pointer(Int) = nil
+  var gone_mark: Pointer(Int) = nil
+
+  pub fn boot() :: Bool do
+    if (watching or not dead?(scheduler)) do
+      true
+    else
+      watching = true
+      FdTable.prepared()
+      chaos = requested("ZYSU_PROCESS_CHAOS")
+      if (requested("ZYSU_COUNTERS")), do: Counters.enable()
+      let made = SchedulerCore.create()
+      let locked = barrier()
+      let awake = barrier()
+      let token = barrier()
+      let gone_token = barrier()
+
+      if (dead?(made) or dead?(locked) or dead?(awake) or dead?(token) or dead?(gone_token)) do
+        watching = false
+        false
+      else
+        scheduler = made
+        pid_root()
+        SchedulerCore.producer_busy(made, true)
+        SchedulerCore.set_groups(poller_groups())
+        SchedulerCore.set_seats(OsCpus.available())
+        hooked_failures()
+        hooked_timers()
+        hooked_exits()
+        hooked_refusals()
+        gate = locked
+        wake = awake
+        drain_event = SchedulerCore.event_create(made)
+        marker = token
+        gone_mark = gone_token
+        ProcessIo.ring_start(made)
+        let started = launch(made)
+
+        watching = false
+        started
+      end
+    end
+  end
+
+  fn pid_root() :: :ok do
+    if (dead?(state_arena)) do
+      # 512 MB of addresses, mostly never touched. Linux refuses a plain mapping of this size on a small machine.
+      let arena: Pointer(Int) = OsMemory.map_stack(states_limit() * state_bytes())
+      let at: Int = arena
+
+      if (at == -1) do
+        Runtime.out_of_memory()
+      end
+      state_arena = arena
+    end
+    next_index = 1
+    grave = nil
+    grave_new = 0
+    :ok
+  end
+
+  fn requested(name: String) :: Bool do
+    let text = Runtime.c_text(name)
+    let found = OsMemory.env(text)
+
+    Runtime.c_done(text, name)
+    if (dead?(found)) do
+      false
+    else
+      let bytes: Pointer(UInt8) = found
+      let first: Int = bytes[0]
+
+      first != 48
+    end
+  end
+
+  fn shuffle() :: :ok do
+    if (chaos) do
+      let ticks = static_word_address(chaos_ticks)
+      let tick = ProcessCore.load_relaxed(ticks) + 1
+
+      ProcessCore.store_relaxed(ticks, tick)
+      if ((tick &&& 3) == 0) do
+        Tasks.yield()
+      end
+    end
+    :ok
+  end
+
+  fn barrier() :: Pointer(Int) do
+    let raw = OsMemory.allocate(8)
+
+    if (dead?(raw)) do
+      nil
+    else
+      Intrinsics.fill(raw, 0, 8)
+      let signed: Pointer(Int) = raw
+
+      signed
+    end
+  end
+
+  fn launch(sched: Pointer(Int)) :: Bool do
+    let count = worker_target()
+    let slots_raw = OsMemory.allocate(count * 8)
+
+    if (dead?(slots_raw)) do
+      false
+    else
+      let slots: Pointer(Pointer(Int)) = slots_raw
+
+      worker_slots = slots
+      worker_count = 0
+      started(sched, slots, count)
+      no_thread = worker_count == 0
+      worker_count > 0
+    end
+  end
+
+  # A running worker asks again later for the `workers_missing` threads that the system refused.
+  fn started(sched: Pointer(Int), slots: Pointer(Pointer(Int)), remaining: Int) :: :ok do
+    if (remaining > 0 and worker_started?(sched, slots)) do
+      started(sched, slots, remaining - 1)
+    else
+      ProcessCore.store_release(static_word_address(workers_missing), remaining)
+    end
+  end
+
+  fn worker_started?(sched: Pointer(Int), slots: Pointer(Pointer(Int))) :: Bool do
+    let stack = OsThreads.stack(32)
+
+    if (dead?(stack)) do
+      false
+    else
+      let words: Pointer(Pointer(Int)) = stack
+
+      words[0] = sched
+      if (OsThreads.launch(stack, OsThreads.process_entry())) do
+        slots[worker_count] = stack
+        worker_count = worker_count + 1
+        true
+      else
+        OsThreads.release_stack(stack, 32)
+        false
+      end
+    end
+  end
+
+  # At most one thread per second, by one worker at a time. `joined` waits for this worker before it reads
+  # `worker_count` again, so it sees the new one.
+  fn missing_started(sched: Pointer(Int)) :: :ok do
+    let word = static_word_address(workers_asked_at)
+    let seen = ProcessCore.load(word)
+    let now = OsClock.monotonic_ns()
+
+    if (now - seen > 1000000000 and ProcessCore.compare(word, seen, now + 60000000000) == seen) do
+      let missing = ProcessCore.load(static_word_address(workers_missing))
+
+      if (missing > 0 and not stopping?() and worker_started?(sched, worker_slots)) do
+        ProcessCore.store_release(static_word_address(workers_missing), missing - 1)
+      end
+      ProcessCore.store_release(word, now)
+    end
+    :ok
+  end
+
+  fn boot_refused() :: Never do
+    if (no_thread) do
+      Runtime.stop_told(95, "zysu: stopped: the system gives no thread for the processes (raise ulimit -u)\n")
+    else
+      Runtime.stop_told(95, "zysu: stopped: the system gives no memory for its scheduler\n")
+    end
+  end
+
+  fn poller_groups() :: Int do
+    let given = requested_number("ZYSU_POLLER_GROUPS")
+
+    if (given >= 1), do: given, else: (worker_target() + 3) / 4
+  end
+
+  fn worker_target() :: Int do
+    let ceiling = worker_ceiling()
+    let given = requested_number("ZYSU_PROCESS_WORKERS")
+    let wanted = if (given >= 1), do: given, else: CpuQuota.tightest(ceiling, cgroup_limit())
+
+    if (wanted < 1) do
+      1
+    else
+      if (wanted > ceiling) do ceiling else wanted end
+    end
+  end
+
+  fn cgroup_limit() :: Int do
+    if (cgroup_cpus < 0) do
+      cgroup_cpus = OsCpus.quota()
+    end
+    cgroup_cpus
+  end
+
+  fn worker_ceiling() :: Int do
+    let available = OsCpus.available()
+    let host = OsCpus.host()
+    let capped = if (host >= 1 and host < available) do host else available end
+    let fitted = if (capped > 63), do: 63, else: capped
+
+    if (fitted < 1) do 1 else fitted end
+  end
+
+  fn requested_number(name: String) :: Int do
+    let text = Runtime.c_text(name)
+    let found = OsMemory.env(text)
+
+    Runtime.c_done(text, name)
+    if (dead?(found)) do
+      0
+    else
+      digits(found, 0, 0)
+    end
+  end
+
+  fn digits(text: Pointer(UInt8), i: Int, acc: Int) :: Int do
+    let byte: Int = text[i]
+
+    if (byte < 48 or byte > 57 or i > 3) do
+      acc
+    else
+      digits(text, i + 1, acc * 10 + (byte - 48))
+    end
+  end
+
+  fn watch_main(given: Pointer(Int)) :: :ok as "zy_process_watch_main" do
+    StackGuard.thread_prepared()
+    SchedulerCore.worker_stack_set(given)
+    worked(given)
+    let flag: Pointer(Int) = given + 2
+
+    ProcessCore.swap(flag, 1)
+    Memory.finish_worker()
+  end
+
+  fn worked(given: Pointer(Int)) :: :ok do
+    let words: Pointer(Pointer(Int)) = given
+    let sched = words[0]
+    let slot = slot_for_worker(sched, 0)
+
+    if (dead?(slot)) do
+      :ok
+    else
+      observing(sched, slot)
+      SchedulerCore.release_worker_slot(sched, slot)
+    end
+  end
+
+  # A worker needs file descriptors, and the program may have used them all: this one keeps asking while others work.
+  # With no worker at all nobody would ever free one, so the program stops.
+  fn slot_for_worker(sched: Pointer(Int), tries: Int) :: Pointer(Int) do
+    let slot = SchedulerCore.claim_worker_slot(sched)
+
+    if (not dead?(slot)) do
+      slot
+    else
+      if (stopping?()) do
+        nil
+      else
+        if (tries >= 100 and not SchedulerCore.any_worker?(sched)) do
+          Runtime.stop_told(95, "zysu: stopped: no worker started, for no more files may be open (raise ulimit -n)\n")
+        end
+        stop_awaited(if (tries < 100), do: 10, else: 100)
+        slot_for_worker(sched, tries + 1)
+      end
+    end
+  end
+
+  fn stop_awaited(ms: Int) :: :ok do
+    let limit = Memory.allocate(16)
+    let span: Pointer(Int) = limit
+    let zero: UInt32 = 0
+
+    span[0] = 0
+    span[1] = ms * 1000000
+    let _ = OsWait.wait_word_for(static_word_address(stopping), zero, span)
+
+    Memory.release(limit, 16)
+  end
+
+  fn stopping?() :: Bool, do: ProcessCore.load_acquire(static_word_address(stopping)) != 0
+
+  fn observing(sched: Pointer(Int), slot: Pointer(Int)) :: :ok do
+    if (stopping?()) do
+      let quiet = SchedulerCore.run_ready_slot(sched, slot)
+
+      if (quiet != 0) do
+        observing(sched, slot)
+      else
+        :ok
+      end
+    else
+      let _ = SchedulerCore.run_ready_slot(sched, slot)
+
+      if (ProcessCore.load_relaxed(static_word_address(workers_missing)) > 0), do: missing_started(sched)
+      if (not stopping?()) do
+        SchedulerCore.rested(sched, slot)
+      end
+      observing(sched, slot)
+    end
+  end
+
+  fn signal_drain() :: :ok do
+    advance_wake(wake)
+    ProcessCore.wake_all(wake)
+    :ok
+  end
+
+  fn advance_wake(word: Pointer(Int)) :: :ok do
+    let seen = ProcessCore.load(word)
+    let next = (seen + 1) &&& 4294967295
+
+    if (ProcessCore.compare(word, seen, next) != seen) do
+      advance_wake(word)
+    end
+    :ok
+  end
+
+  fn lock_state(state: Pointer(Pointer(Int))) :: :ok do
+    let word: Pointer(Int) = state + 6
+
+    if (ProcessCore.compare(word, 0, 1) != 0) do
+      while (ProcessCore.swap(word, 2) != 0) do
+        ProcessCore.rest(word, 2)
+      end
+    end
+    :ok
+  end
+
+  fn unlock_state(state: Pointer(Pointer(Int))) :: :ok do
+    let word: Pointer(Int) = state + 6
+
+    if (ProcessCore.swap(word, 0) == 2) do
+      let _ = ProcessCore.wake_one(word)
+    end
+    :ok
+  end
+
+  fn raised(word: Pointer(Int)) :: :ok do
+    let seen = ProcessCore.load(word)
+
+    if (ProcessCore.compare(word, seen, seen + 1) != seen), do: raised(word), else: :ok
+  end
+
+  fn lowered(word: Pointer(Int)) :: Int do
+    let seen = ProcessCore.load(word)
+
+    if (ProcessCore.compare(word, seen, seen - 1) != seen), do: lowered(word), else: seen - 1
+  end
+
+  fn buried(state: Pointer(Pointer(Int))) :: Int do
+    let state_word: Pointer(Int) = state
+
+    queued_grave(state_word)
+    lowered(static_word_address(live))
+  end
+
+  # A lock-free push in one step: a worker paused in the middle must not hide the states that end after it.
+  fn queued_grave(node: Pointer(Int)) :: :ok do
+    let top: Pointer(Int) = static_word_address(grave_new)
+    let seen = ProcessCore.load(top)
+    let at: Int = node
+    let _ = ProcessCore.swap(node + 3, seen)
+
+    if (ProcessCore.compare(top, seen, at) != seen), do: queued_grave(node), else: :ok
+  end
+
+  fn next_grave(node: Pointer(Int)) :: Pointer(Int), do: ProcessCore.word_at(ProcessCore.load(node + 3))
+
+  fn exhumed() :: Pointer(Pointer(Int)) do
+    take_the_gate()
+    let found = ready_grave(4)
+
+    leave_the_gate()
+    let state: Pointer(Pointer(Int)) = found
+
+    if (not dead?(found) and ProcessCore.load(found + 13) >= last_generation()) do
+      retired(state)
+    else
+      state
+    end
+  end
+
+  fn ready_grave(tries: Int) :: Pointer(Int) do
+    let found = popped_grave()
+
+    cond do
+      dead?(found) -> nil
+
+      ProcessCore.load(found + 14) == 1 -> found
+
+      tries <= 1 ->
+        queued_grave(found)
+        nil
+
+      true ->
+        queued_grave(found)
+        ready_grave(tries - 1)
+    end
+  end
+
+  # Needs the gate. `grave` is private to this side, oldest first. When empty, it takes all of `grave_new`, reversed.
+  fn popped_grave() :: Pointer(Int) do
+    if (dead?(grave)) do
+      grave = turned(ProcessCore.word_at(ProcessCore.swap(static_word_address(grave_new), 0)), nil)
+    end
+    let head = grave
+
+    if (not dead?(head)) do
+      grave = next_grave(head)
+    end
+    head
+  end
+
+  fn turned(left: Pointer(Int), done: Pointer(Int)) :: Pointer(Int) do
+    if (dead?(left)) do
+      done
+    else
+      let next = next_grave(left)
+      let behind: Int = done
+      let _ = ProcessCore.swap(left + 3, behind)
+
+      turned(next, left)
+    end
+  end
+
+  fn same?(a: Pointer(Int), b: Pointer(Int)) :: Bool do
+    let x: Int = a
+    let y: Int = b
+
+    x == y
+  end
+
+  fn retired(state: Pointer(Pointer(Int))) :: Pointer(Pointer(Int)) do
+    take_the_gate()
+    state[3] = retired_list
+    let word: Pointer(Int) = state
+
+    retired_list = word
+    leave_the_gate()
+    exhumed()
+  end
+
+  fn state_bytes() :: Int, do: 128
+
+  fn pid_of(state: Pointer(Pointer(Int))) :: Pointer(Never) do
+    let words: Pointer(Int) = state
+    let pid: Pointer(Never) = ProcessCore.word_at((words[15] <<< 40) ||| words[13])
+
+    pid
+  end
+
+  fn last_generation() :: Int, do: 1099511627775
+
+  fn state_of(pid: Pointer(t)) :: Pointer(Pointer(Int)) do
+    let at: Int = pid
+
+    state_at(at >>> 40)
+  end
+
+  fn indexed() :: Pointer(Pointer(Int)) do
+    take_the_gate()
+    let index = next_index
+
+    if (index >= states_limit()) do
+      leave_the_gate()
+      Runtime.output_direct(2, "zysu: there are 4194304 processes and mailboxes, and no program may have more\n")
+      Runtime.out_of_memory()
+    end
+    let state = state_at(index)
+    let words: Pointer(Int) = state
+
+    words[15] = index
+    words[13] = generation_floor
+    let counter: Pointer(Int) = static_word_address(next_index)
+    let _ = ProcessCore.swap(counter, index + 1)
+
+    leave_the_gate()
+    state
+  end
+
+  fn states_limit() :: Int, do: 4194304
+
+  fn key_of(pid: Pointer(t)) :: Int do
+    let at: Int = pid
+
+    at
+  end
+
+  fn state_at(index: Int) :: Pointer(Pointer(Int)) do
+    let base: Pointer(Int) = state_arena
+    let state: Pointer(Pointer(Int)) = base + index * 16
+
+    state
+  end
+
+  fn generation_of(pid: Pointer(t)) :: Int do
+    let at: Int = pid
+
+    at &&& last_generation()
+  end
+
+  fn current?(state: Pointer(Pointer(Int)), generation: Int) :: Bool do
+    let words: Pointer(Int) = state
+
+    words[13] == generation
+  end
+
+  fn take_the_gate() :: :ok do
+    if (ProcessCore.compare(gate, 0, 1) != 0) do
+      while (ProcessCore.swap(gate, 2) != 0) do
+        ProcessCore.rest(gate, 2)
+      end
+    end
+    :ok
+  end
+
+  fn leave_the_gate() :: :ok do
+    if (ProcessCore.swap(gate, 0) == 2) do
+      let _ = ProcessCore.wake_all(gate)
+    end
+    :ok
+  end
+
+  fn dead?(given: Pointer(t)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+
+  # These pids only identify a process. To send it messages use `spawn`.
+  pub fn launch_task(shared task: Task) :: AnyPid do
+    started(prepared(task), 0)
+  end
+
+  # `stack` is how many bytes of stack the task may use. 0 is the default size.
+  pub fn launch_task(shared task: Task, stack: Int) :: AnyPid do
+    started(prepared(task), stack)
+  end
+
+  pub fn launch_monitored(shared task: Task, me: Pid(m), notice: (AnyPid, ExitReason) -> m) :: AnyPid do
+    launch_monitored(task, me, notice, 0)
+  end
+
+  pub fn launch_monitored(shared task: Task, me: Pid(m), notice: (AnyPid, ExitReason) -> m, stack: Int) :: AnyPid do
+    let raw = prepared(task)
+
+    monitor(pid_of(raw), me, notice)
+    started(raw, stack)
+  end
+
+  pub fn launch_linked(shared task: Task, me: Pid(m)) :: AnyPid do
+    let raw = prepared(task)
+
+    link(pid_of(raw), me)
+    started(raw, 0)
+  end
+
+  pub fn launch_linked(shared task: Task, me: Pid(m), stack: Int) :: AnyPid do
+    let raw = prepared(task)
+
+    link(pid_of(raw), me)
+    started(raw, stack)
+  end
+
+  # It leaks unless `mailbox_closed` is called, even if the process ends. Prefer `Mailbox`.
+  pub fn mailbox() :: Pointer(Never), do: pid_of(state_without_task())
+
+  fn state_without_task() :: Pointer(Pointer(Int)) do
+    if (not boot()), do: boot_refused()
+    let reused = exhumed()
+    let raw = if (dead?(reused)), do: fresh_state(), else: renewed(reused)
+    let slot: Pointer(Task) = raw[4]
+    let idle: Task = fn -> :ok end
+
+    slot[0] = idle
+    let room: Pointer(UInt8) = raw[4]
+
+    Intrinsics.fill(room + slot_span(), 0, 128)
+    raw
+  end
+
+  pub fn mailbox_closed(key: Int) :: :ok, do: closed_with(key, 1)
+
+  fn closed_with(key: Int, code: Int) :: :ok do
+    let state = state_at(key >>> 40)
+    let words: Pointer(Int) = state
+
+    lock_state(state)
+    let open = alive?(state) and current?(state, key &&& last_generation())
+    let watchers = if (open), do: ProcessCore.word_at(words[8]), else: nil
+    let watching = if (open), do: watching_taken(state), else: nil
+
+    if (open) do
+      ProcessCore.store_relaxed(words + 5, gone_word())
+      words[7] = code
+      words[8] = 0
+    end
+    unlock_state(state)
+    if (open) do
+      callers_told(state)
+      told(watchers, state, code)
+      unwatched(watching)
+      unread_dropped(state)
+      let _ = ProcessCore.swap(words + 14, 1)
+
+      queued_grave(words)
+    end
+    :ok
+  end
+
+  pub fn pid_key(pid: Pid(t)) :: Int, do: key_of(pid)
+
+  pub fn pid_from(key: Int) :: Pointer(Never) do
+    let pid: Pointer(Never) = ProcessCore.word_at(key)
+
+    pid
+  end
+
+  pub fn exited(code: Int) :: Never, do: ended_with({:exit, code})
+
+  pub fn exited(code: Int, name: String) :: Never, do: exited(code, name, "")
+
+  pub fn raised(code: Int, name: String, detail: String) :: Never do
+    let line = if (detail == ""), do: name, else: "#{name}: #{String.replace(detail, "\n", " ")}"
+
+    exited(code, name, detail, Runtime.told_failure(line))
+  end
+
+  pub fn exited(code: Int, name: String, detail: String) :: Never, do: exited(code, name, detail, "")
+
+  # `told` is the text that `Runtime.told_failure` kept.
+  pub fn exited(code: Int, name: String, detail: String, sink told: String) :: Never do
+    let _ = reason_kept({:exit, code})
+    let task = CpuTls.task_current()
+
+    if (not dead?(task)) do
+      let home = ProcessIo.home_of(task)
+      let note: Int = Runtime.note(name, detail, "")
+
+      words_dropped(home)
+      words_cell(home)[0] = note
+    end
+
+    Runtime.ended_saying(name, detail, told)
+  end
+
+  pub fn ended_with(reason: ExitReason) :: Never do
+    let _ = reason_kept(reason)
+
+    Runtime.ended()
+  end
+
+  pub fn ended_with(reason: ExitReason, sink told: String) :: Never do
+    let _ = reason_kept(reason)
+
+    Runtime.ended(told)
+  end
+
+  pub fn listened() :: :ok do
+    ProcessIo.words_cell(ProcessIo.home_of(CpuTls.task_current()))[0] = 1
+    :ok
+  end
+
+  # Sets the exit reason, unless a signal set one first.
+  fn reason_kept(reason: ExitReason) :: :ok do
+    let task = CpuTls.task_current()
+
+    if (dead?(task)) do
+      Runtime.stop_told(94, "zysu: stopped: only a process may do what was asked outside of one\n")
+    end
+    let words: Pointer(Int) = ProcessIo.home_of(task)
+
+    if (ProcessCore.load(words + 9) == 0) do
+      let _ = ProcessCore.swap(words + 9, reason_code(reason))
+    end
+    :ok
+  end
+
+  fn task_noted(state: Pointer(Pointer(Int)), task: Pointer(Int)) :: :ok do
+    let slot: Pointer(UInt8) = state[4]
+    let room: Pointer(Pointer(Int)) = slot + slot_span()
+
+    lock_state(state)
+    room[15] = task
+    unlock_state(state)
+  end
+
+  # Once the process has ended, this word links its state in the grave list.
+  fn trace_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int) do
+    let words: Pointer(Int) = raw
+
+    words + 3
+  end
+
+  # Names the work of this process with a number, as a request, for logs and traces. Gives the number from before. 0 is
+  # none. A new process inherits it: one that outlives the request should start with `trace_as(0)`. A message does not
+  # carry it: send `trace_mark()` in it, and use `trace_with` where the work is done.
+  pub fn trace_as(mark: Int) :: Int do
+    let home = ProcessIo.home()
+
+    if (dead?(home)) do
+      0
+    else
+      let cell = trace_cell(flat_cells(home))
+      let before = cell[0]
+
+      cell[0] = mark
+      before
+    end
+  end
+
+  pub fn trace_mark() :: Int do
+    let home = ProcessIo.home()
+
+    if (dead?(home)), do: 0, else: trace_cell(flat_cells(home))[0]
+  end
+
+  pub fn trace_with(mark: Int, work: () -> t) :: t do
+    let before = trace_as(mark)
+    let made = work()
+    let _ = trace_as(before)
+
+    made
+  end
+
+  fn running_task(state: Pointer(Pointer(Int))) :: Pointer(Int) do
+    let slot: Pointer(UInt8) = state[4]
+
+    if (dead?(slot)) do
+      nil
+    else
+      let room: Pointer(Pointer(Int)) = slot + slot_span()
+
+      room[15]
+    end
+  end
+
+  fn prepared(shared task: Task) :: Pointer(Pointer(Int)) do
+    if (not boot()), do: boot_refused()
+    let reused = exhumed()
+    let raw = if (dead?(reused)), do: fresh_state(), else: renewed(reused)
+
+    if (boot_pending) do
+      boot_pending = false
+      let boot_words: Pointer(Int) = raw
+
+      boot_state = boot_words
+      boot_generation = boot_words[13]
+    end
+    let slot: Pointer(Task) = raw[4]
+    let user = user_cell(raw)
+
+    trace_cell(raw)[0] = trace_mark()
+    user[0] = task
+    let wrapper: Task = fn -> wrapper_task() end
+
+    slot[0] = wrapper
+    raw
+  end
+
+  fn wrapper_task() :: :ok do
+    let task = CpuTls.task_current()
+    let raw = ProcessIo.home_of(task)
+
+    task_noted(raw, task)
+    ran(raw)
+    finishing(raw, 1)
+    sealed(raw)
+    :ok
+  end
+
+  fn ran(raw: Pointer(Pointer(Int))) :: :ok do
+    let user = user_cell(raw)
+    let task = user[0]
+
+    task()
+    user_dropped(raw)
+  end
+
+  fn user_dropped(raw: Pointer(Pointer(Int))) :: :ok do
+    let user = user_cell(raw)
+
+    Memory.discard(user, 0)
+    let idle: Task = fn -> :ok end
+
+    user[0] = idle
+  end
+
+  fn user_cell(raw: Pointer(Pointer(Int))) :: Pointer(Task) do
+    let slot: Pointer(UInt8) = raw[4]
+    let user: Pointer(Task) = slot + slot_span() + 128
+
+    user
+  end
+
+  fn slot_bytes() :: Int do
+    let empty: Pointer(Task) = nil
+
+    slot_span() + 128 + empty.stride + 96
+  end
+
+  # The mailbox of another state in which this process waits, or 0. A signal must wake it there too.
+  fn waited_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int) do
+    let cell: Pointer(Int) = user_cell(raw) + 1
+
+    cell
+  end
+
+  fn call_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: waited_cell(raw) + 1
+
+  # Four words for the wheel, the wanted deadline (0 is none), and the state, for who finds the record in a wheel.
+  fn limit_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: call_cell(raw) + 1
+
+  # The list of the watches of this process, as their watcher.
+  fn watching_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: limit_cell(raw) + 6
+
+  # The list of reply cells whose callers wait for this process.
+  fn callers_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: watching_cell(raw) + 1
+
+  fn words_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: ProcessIo.words_cell(raw)
+
+  fn note_in(raw: Pointer(Pointer(Int))) :: Pointer(String) do
+    let word = words_cell(raw)[0]
+
+    let note: Pointer(String) = ProcessCore.word_at(if (word == 1), do: 0, else: word)
+
+    note
+  end
+
+  fn words_dropped(raw: Pointer(Pointer(Int))) :: :ok do
+    let note = note_in(raw)
+
+    words_cell(raw)[0] = 0
+    Runtime.note_gone(note)
+  end
+
+  # What the process gave to `raise`, or two empty texts. Only valid inside the notice of a monitor.
+  pub fn last_words(who: AnyPid) :: {String, String} do
+    let state = state_at(key_of(who) >>> 40)
+    let note = note_in(state)
+    let at: Int = note
+
+    if (at == 0), do: {"", ""}, else: {note[0], note[1]}
+  end
+
+  # A block made on first use, which stays with the state: a limit as in `limit_cell`, and then `apart_cell`.
+  fn apart_room_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: callers_cell(raw) + 1
+
+  fn apart_room_bytes() :: Int, do: 56
+
+  fn apart_limit_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: ProcessCore.word_at(apart_room_cell(raw)[0])
+
+  # The block of the innermost isolated work, or 0.
+  fn apart_cell(raw: Pointer(Pointer(Int))) :: Pointer(Int), do: apart_limit_cell(raw) + 6
+
+  fn apart_room_made(raw: Pointer(Pointer(Int))) :: :ok do
+    if (apart_room_cell(raw)[0] == 0) do
+      let room: Pointer(Int) = Memory.allocate(apart_room_bytes())
+      let at: Int = room
+
+      limit_made(raw, room)
+      room[6] = 0
+      lock_state(raw)
+      apart_room_cell(raw)[0] = at
+      unlock_state(raw)
+    end
+    :ok
+  end
+
+  fn fresh_state() :: Pointer(Pointer(Int)) do
+    let slot: Pointer(Task) = Memory.allocate(slot_bytes())
+    let raw = indexed()
+
+    if (dead?(slot)) do
+      Runtime.out_of_memory()
+    end
+    raw[6] = nil
+    sweep_state(raw)
+    let event = SchedulerCore.event_create(scheduler)
+
+    if (dead?(event)) do
+      Runtime.out_of_memory()
+    end
+    raw[0] = event
+    let state_word: Pointer(Int) = raw
+    let slot_words = flat_cells(word_of_slot(slot))
+
+    slot_words[2] = state_word
+    raw[4] = word_of_slot(slot)
+    ProcessCore.store_relaxed(waited_cell(raw), 0)
+    ProcessCore.store_relaxed(call_cell(raw), 0)
+    limit_made(raw, limit_cell(raw))
+    ProcessCore.store_relaxed(apart_room_cell(raw), 0)
+    ProcessCore.store_relaxed(watching_cell(raw), 0)
+    ProcessCore.store_relaxed(callers_cell(raw), 0)
+    ProcessCore.store_relaxed(words_cell(raw), 0)
+    let user = user_cell(raw)
+    let idle: Task = fn -> :ok end
+
+    user[0] = idle
+    raw
+  end
+
+  fn limit_made(raw: Pointer(Pointer(Int)), cell: Pointer(Int)) :: :ok do
+    let bytes: Pointer(UInt8) = cell
+    let state_word: Pointer(Int) = raw
+
+    Intrinsics.fill(bytes, 0, 40)
+    flat_cells(cell)[5] = state_word
+    :ok
+  end
+
+  fn renewed(raw: Pointer(Pointer(Int))) :: Pointer(Pointer(Int)) do
+    let words: Pointer(Int) = raw
+    let slot: Pointer(Task) = raw[4]
+
+    Memory.discard(slot, 0)
+    user_dropped(raw)
+    words_dropped(raw)
+    let trap = raw[10]
+
+    lock_state(raw)
+    words[13] = words[13] + 1
+    let event = raw[0]
+
+    sweep_state(raw)
+    raw[0] = event
+    raw[4] = word_of_slot(slot)
+    unlock_state(raw)
+    dropped_trap(trap)
+    raw
+  end
+
+  fn started(raw: Pointer(Pointer(Int)), stack: Int) :: Pointer(Never) do
+    # Read the pid first: the task may end, and its state be reused, before the spawn returns.
+    let pid = pid_of(raw)
+    let slot: Pointer(UInt8) = raw[4]
+
+    raised(static_word_address(live))
+    if (not SchedulerCore.spawn_task_in(scheduler, slot, slot + slot_span(), stack)) do
+      Runtime.stop_told(95, "zysu: stopped: a process could not be put in the queue\n")
+    end
+    pid
+  end
+
+  fn slot_span() :: Int do
+    let empty: Pointer(Task) = nil
+
+    empty.stride + 8
+  end
+
+  fn word_of_slot(slot: Pointer(Task)) :: Pointer(Int) do
+    let flat: Pointer(Int) = slot
+
+    flat
+  end
+
+  fn flat_cells(wide: Pointer(Int)) :: Pointer(Pointer(Int)) do
+    let words: Pointer(Pointer(Int)) = wide
+
+    words
+  end
+
+  fn sweep_state(state: Pointer(Pointer(Int))) :: :ok do
+    state[0] = nil
+    state[1] = nil
+    state[2] = nil
+    state[3] = nil
+    state[4] = nil
+    marked(state)
+    state[7] = nil
+    state[8] = nil
+    state[9] = nil
+    state[10] = nil
+    state[11] = nil
+    state[12] = nil
+    state[14] = nil
+    :ok
+  end
+
+  # Atomic because `guarded` reads the mark without the lock.
+  fn marked(state: Pointer(Pointer(Int))) :: :ok do
+    let words: Pointer(Int) = state
+    let mark: Int = marker
+
+    ProcessCore.store_relaxed(words + 5, mark)
+  end
+
+  fn alive?(state: Pointer(Pointer(Int))) :: Bool do
+    let mark = state[5]
+
+    mark == marker
+  end
+
+  fn finished?(state: Pointer(Pointer(Int))) :: Bool do
+    state[5] == gone_mark
+  end
+
+  fn gone_word() :: Int do
+    let at: Int = gone_mark
+
+    at
+  end
+
+  fn guarded(state: Pointer(Pointer(Int)), site: Int) :: :ok do
+    let words: Pointer(Int) = state
+    let mark = ProcessCore.word_at(ProcessCore.load_relaxed(words + 5))
+
+    if (mark != marker and mark != gone_mark) do
+      Console.write("[bad state at #{site}]\n")
+      Runtime.stop(site)
+    end
+    :ok
+  end
+
+  pub fn workers() :: Int do
+    worker_count
+  end
+
+  pub fn my_cpu() :: Int do
+    OsCpus.current()
+  end
+
+  pub fn worker_index() :: Int do
+    let task = CpuTls.task_current()
+
+    if (dead?(task)) do
+      -1
+    else
+      let words: Pointer(Pointer(Int)) = task
+      let spot = words[9]
+
+      spot_index(spot, 0)
+    end
+  end
+
+  fn spot_index(spot: Pointer(Int), i: Int) :: Int do
+    if (i >= worker_count) do
+      -1
+    else
+      let slots = worker_slots
+      let stack = slots[i]
+      let here: Int = spot
+      let top: Int = stack
+      let low = top - 266208
+
+      if (here >= low and here < top) do
+        i
+      else
+        spot_index(spot, i + 1)
+      end
+    end
+  end
+
+  pub fn self_handle() :: Pointer(Never) do
+    let task = CpuTls.task_current()
+
+    if (dead?(task)) do
+      nil
+    else
+      pid_of(ProcessIo.home_of(task))
+    end
+  end
+
+  pub fn deliver(to: Pid(t), sink msg: t) :: :ok do
+    post(to, msg)
+  end
+
+  pub type ReplyResult(t) = {:ok, t} | {:error, ExitReason}
+
+  # Reply cells live in tables that never move until the processes stop. A Reply is the place of a cell and its
+  # generation in one word. The first word of a cell has its generation and state, changed together: 0 free, 1 a caller
+  # waits, 2 the answer is being written, 3 it is there. To answer, the cell must have the generation of the Reply and
+  # be in state 1. The caller moves it to the next generation when it leaves, so a late or repeated answer is dropped
+  # and never touches freed memory.
+  var reply_tables: Int = 0
+  var reply_made: Int = 0
+  var reply_outside: Int = 0
+  var reply_growing: Int = 0
+  var reply_floor: Int = 1
+
+  fn reply_table_cells() :: Int, do: 1024
+
+  fn reply_tables_most() :: Int, do: 4096
+
+  # 128 bytes, aligned, so that two calls never share a cache line, nor a pair of lines of 64 that is fetched together.
+  fn reply_table_bytes() :: Int, do: (reply_table_cells() + 1) * 128
+
+  # The cells of each table, then the block of each as allocated, then the top of the free stack on its own cache line.
+  fn reply_root_bytes() :: Int, do: (reply_tables_most() * 2 + 32) * 8
+
+  fn reply_root() :: Pointer(Int), do: ProcessCore.word_at(ProcessCore.load(static_word_address(reply_tables)))
+
+  fn reply_pile(root: Pointer(Int)) :: Pointer(Int), do: root + reply_tables_most() * 2 + 16
+
+  fn reply_address(block: Pointer(UInt8)) :: Int do
+    let at: Int = block
+
+    at
+  end
+
+  fn reply_cell_at(index: Int) :: Pointer(Int) do
+    let tables = ProcessCore.word_at(ProcessCore.load_relaxed(static_word_address(reply_tables)))
+    let first = ProcessCore.word_at(ProcessCore.load_relaxed(tables + (index >>> 10)))
+
+    first + (index &&& 1023) * 16
+  end
+
+  # A lock-free stack, with a counter in the top against ABA. Gives a place from 1, 0 when it is empty, -1 to try again.
+  fn reply_pop_tried() :: Int do
+    let root = reply_root()
+
+    if (dead?(root)), do: 0, else: reply_pop_from(reply_pile(root))
+  end
+
+  fn reply_pop_from(pile: Pointer(Int)) :: Int do
+    let head = ProcessCore.load(pile)
+    let top = head &&& 16777215
+
+    if (top == 0) do
+      0
+    else
+      let next = ProcessCore.load(reply_cell_at(top - 1) + 4)
+      let turned = ((((head >>> 24) + 1) &&& 274877906943) <<< 24) ||| next
+
+      if (ProcessCore.compare(pile, head, turned) == head), do: top, else: -1
+    end
+  end
+
+  fn reply_cell_popped() :: Int do
+    var top = reply_pop_tried()
+
+    while (top < 0) do
+      top = reply_pop_tried()
+    end
+    top
+  end
+
+  fn reply_push_tried(place: Int) :: Bool do
+    let pile = reply_pile(reply_root())
+    let head = ProcessCore.load(pile)
+    let turned = ((((head >>> 24) + 1) &&& 274877906943) <<< 24) ||| place
+
+    ProcessCore.store_release(reply_cell_at(place - 1) + 4, head &&& 16777215)
+    ProcessCore.compare(pile, head, turned) == head
+  end
+
+  fn reply_cell_freed(place: Int) :: :ok do
+    while (not reply_push_tried(place)) do
+      OsThreads.relax()
+    end
+    :ok
+  end
+
+  # Allocates before the lock: a process that runs out of memory must not leave it locked.
+  fn reply_cells_made() :: :ok do
+    let table = Memory.zeroed(reply_table_bytes())
+    let first = ProcessCore.load(static_word_address(reply_tables)) == 0
+    let tables = if (first), do: Memory.zeroed(reply_root_bytes()), else: nil
+    let used = reply_table_added(table, tables)
+
+    if (not dead?(tables) and (used &&& 1) == 0) do
+      Memory.release(tables, reply_root_bytes())
+    end
+    if ((used &&& 2) == 0) do
+      Memory.release(table, reply_table_bytes())
+    end
+    if ((used &&& 6) == 0) do
+      Runtime.out_of_memory()
+    end
+    :ok
+  end
+
+  fn reply_table_added(table: Pointer(UInt8), tables: Pointer(UInt8)) :: Int do
+    reply_grow_locked()
+    reply_grow_unlocked(reply_table_placed(table, tables))
+  end
+
+  fn reply_grow_locked() :: :ok do
+    while (ProcessCore.compare(static_word_address(reply_growing), 0, 1) != 0) do
+      OsThreads.relax()
+    end
+    :ok
+  end
+
+  fn reply_grow_unlocked(used: Int) :: Int do
+    let _ = ProcessCore.swap(static_word_address(reply_growing), 0)
+
+    used
+  end
+
+  # Needs the lock. Bits: 1 the root was used, 2 the table was used, 4 somebody else already added cells.
+  fn reply_table_placed(table: Pointer(UInt8), tables: Pointer(UInt8)) :: Int do
+    let root = reply_root()
+    let first = dead?(root)
+    let made = ProcessCore.load(static_word_address(reply_made))
+    let empty = first or (ProcessCore.load(reply_pile(root)) &&& 16777215) == 0
+    let room = made < reply_table_cells() * reply_tables_most() and (not first or not dead?(tables))
+
+    cond do
+      not empty ->
+        4
+
+      not room ->
+        0
+
+      true ->
+        if (first) do
+          ProcessCore.store_release(static_word_address(reply_tables), reply_address(tables))
+        end
+        reply_table_linked(table, made)
+        if (first), do: 3, else: 2
+    end
+  end
+
+  fn reply_table_linked(table: Pointer(UInt8), made: Int) :: :ok do
+    let tables = reply_root()
+    let cells = ProcessCore.word_at(((reply_address(table) + 127) >>> 7) <<< 7)
+
+    reply_cells_marked(cells, made)
+    ProcessCore.store_release(tables + reply_tables_most() + (made >>> 10), reply_address(table))
+    ProcessCore.store_release(tables + (made >>> 10), reply_spot(cells))
+    ProcessCore.store_release(static_word_address(reply_made), made + reply_table_cells())
+    reply_cells_offered(made + reply_table_cells(), made)
+  end
+
+  # The first generation is above any from before the last stop, so an old Reply finds no call.
+  fn reply_cells_marked(cells: Pointer(Int), made: Int) :: :ok do
+    let first = ProcessCore.load(static_word_address(reply_floor)) <<< 3
+    var i = 0
+
+    while (i < reply_table_cells()) do
+      cells[i * 16] = first
+      cells[i * 16 + 5] = made + i + 1
+      i = i + 1
+    end
+    :ok
+  end
+
+  # Cells at the start of a 16 KB page are not used: stacks start there too, and compete for the same cache sets.
+  fn reply_cells_offered(last: Int, before: Int) :: :ok do
+    var place = last
+
+    while (place > before) do
+      if ((reply_spot(reply_cell_at(place - 1)) &&& 16383) >= 256) do
+        reply_cell_freed(place)
+      end
+      place = place - 1
+    end
+    :ok
+  end
+
+  # A call made while another one is being built finds the kept cell in use, and takes one more, tied to it.
+  fn reply_cell_mine() :: Pointer(Int) do
+    let kept = reply_cell_kept()
+    let cell: Pointer(Int) = if (dead?(kept)), do: nil, else: ProcessCore.word_at(kept[0])
+
+    if (dead?(scheduler)) do
+      Runtime.stop_told(94, "zysu: stopped: only a process may do what was asked outside of one\n")
+    end
+    cond do
+      dead?(kept) -> reply_cell_outside()
+      dead?(cell) -> reply_cell_opened(reply_cell_given(reply_cell_fresh(), kept))
+      (ProcessCore.load_relaxed(cell) &&& 7) == 0 -> reply_cell_opened(cell)
+      true -> reply_cell_opened(reply_cell_tied(reply_cell_fresh(), cell))
+    end
+  end
+
+  # For a thread that runs no process: one shared cell, or one of the pool when it is in use. Clearing the key after the
+  # exchange is safe, because no Reply of this generation exists yet.
+  fn reply_cell_outside() :: Pointer(Int) do
+    let cell: Pointer(Int) = ProcessCore.word_at(ProcessCore.load_acquire(static_word_address(reply_outside)))
+    let seen = if (dead?(cell)), do: 1, else: ProcessCore.load_relaxed(cell)
+    let free = (seen &&& 7) == 0 and (seen >>> 3) < last_generation()
+
+    if (free and ProcessCore.compare(cell, seen, seen ||| 1) == seen) do
+      ProcessCore.store_relaxed(cell + 3, 0)
+      cell
+    else
+      reply_cell_shared(reply_cell_opened(reply_cell_fresh()))
+    end
+  end
+
+  fn reply_cell_shared(cell: Pointer(Int)) :: Pointer(Int) do
+    let _ = ProcessCore.compare(static_word_address(reply_outside), 0, reply_spot(cell))
+
+    cell
+  end
+
+  fn reply_cell_kept() :: Pointer(Int) do
+    let task = CpuTls.task_current()
+
+    if (dead?(task)), do: nil, else: call_cell(ProcessIo.home_of(task))
+  end
+
+  fn reply_spot(cell: Pointer(Int)) :: Int do
+    let at: Int = cell
+
+    at
+  end
+
+  fn reply_cell_fresh() :: Pointer(Int) do
+    var place = reply_cell_popped()
+
+    while (place == 0) do
+      reply_cells_made()
+      place = reply_cell_popped()
+    end
+    reply_cell_at(place - 1)
+  end
+
+  fn reply_cell_given(cell: Pointer(Int), kept: Pointer(Int)) :: Pointer(Int) do
+    cell[8] = 0
+    kept[0] = reply_spot(cell)
+    cell
+  end
+
+  # Newest first. All of them go back if the process ends in the middle of nested calls.
+  fn reply_cell_tied(cell: Pointer(Int), kept: Pointer(Int)) :: Pointer(Int) do
+    cell[8] = kept[8]
+    kept[8] = reply_spot(cell)
+    cell
+  end
+
+  fn reply_cell_untied(cell: Pointer(Int), place: Pointer(Int)) :: :ok do
+    let kept: Pointer(Int) = if (dead?(place)), do: nil, else: ProcessCore.word_at(place[0])
+
+    if (not dead?(kept) and kept[8] == reply_spot(cell)) do
+      kept[8] = cell[8]
+    end
+    :ok
+  end
+
+  fn reply_cell_opened(cell: Pointer(Int)) :: Pointer(Int) do
+    let generation = ProcessCore.load_relaxed(cell) >>> 3
+
+    ProcessCore.store_relaxed(cell + 3, 0)
+    ProcessCore.store_release(cell, (generation <<< 3) ||| 1)
+    cell
+  end
+
+  fn reply_handle(cell: Pointer(Int)) :: Int do
+    (cell[5] <<< 40) ||| (ProcessCore.load_relaxed(cell) >>> 3)
+  end
+
+  fn reply_cell_returned(cell: Pointer(Int)) :: :ok do
+    let generation = (ProcessCore.load_relaxed(cell) >>> 3) + 1
+
+    ProcessCore.store_release(cell, generation <<< 3)
+    reply_cell_left(cell, generation)
+  end
+
+  # A cell that used its last generation is retired.
+  fn reply_cell_left(cell: Pointer(Int), generation: Int) :: :ok do
+    let kept = reply_cell_kept()
+    let place = if (dead?(kept)), do: static_word_address(reply_outside), else: kept
+    let mine = ProcessCore.load_relaxed(place) == reply_spot(cell)
+
+    cond do
+      mine and generation >= last_generation() ->
+        let _ = ProcessCore.compare(place, reply_spot(cell), 0)
+
+        :ok
+
+      mine ->
+        :ok
+
+      true ->
+        reply_cell_untied(cell, kept)
+        if (generation < last_generation()), do: reply_cell_freed(cell[5]), else: :ok
+    end
+  end
+
+  fn reply_cell_parted(state: Pointer(Pointer(Int))) :: :ok do
+    let slot: Pointer(UInt8) = state[4]
+    let kept: Pointer(Int) = if (dead?(slot)), do: nil, else: call_cell(state)
+    var at = if (dead?(kept)), do: 0, else: kept[0]
+
+    if (at != 0) do
+      kept[0] = 0
+    end
+    while (at != 0) do
+      let cell = ProcessCore.word_at(at)
+      let next = cell[8]
+
+      cell[8] = 0
+      reply_cell_gone(cell)
+      at = next
+    end
+    :ok
+  end
+
+  # The process may have ended after its Reply went out: an answer, even one still being written, must be dropped here.
+  fn reply_cell_gone(cell: Pointer(Int)) :: :ok do
+    reply_cell_unlisted(cell)
+    let seen = ProcessCore.load_acquire(cell)
+    let next = (seen >>> 3) + 1
+    let idle = (seen &&& 7) == 0 or ((seen &&& 7) == 1 and ProcessCore.compare(cell, seen, next <<< 3) == seen)
+
+    if (not idle) do
+      answer_written(cell)
+      reply_answer_dropped(cell)
+      ProcessCore.store_release(cell, next <<< 3)
+    end
+    if (next < last_generation()) do
+      reply_cell_freed(cell[5])
+    end
+    :ok
+  end
+
+  # Only the caller knows the type, so it leaves this in the cell before the Reply goes out. It captures nothing, so it
+  # is two words without an allocation.
+  type ReplyDrop = (Int, Int) -> :ok
+
+  fn reply_cell_typed(cell: Pointer(Int), _probe: Pointer(t)) :: Pointer(Int) do
+    let drops: Pointer(ReplyDrop) = cell + 6
+
+    drops[0] = fn block, span ->
+      let typed: Pointer(t) = ProcessCore.pointer_of(block)
+      let raw: Pointer(UInt8) = typed
+
+      Memory.discard(typed, 0)
+      Memory.release(raw, span)
+    end
+    cell
+  end
+
+  fn reply_answer_dropped(cell: Pointer(Int)) :: :ok do
+    let drops: Pointer(ReplyDrop) = cell + 6
+    let drop = drops[0]
+
+    drop(cell[1], cell[2])
+  end
+
+  # True if no answer is being written, and then the cell already has the next generation.
+  fn reply_cell_closed?(cell: Pointer(Int)) :: Bool do
+    let generation = ProcessCore.load_relaxed(cell) >>> 3
+    let open = (generation <<< 3) ||| 1
+    let closed = ProcessCore.compare(cell, open, (generation + 1) <<< 3) == open
+
+    if (closed) do
+      reply_cell_left(cell, generation + 1)
+    end
+    closed
+  end
+
+  fn reply_cell_entered?(handle: Int) :: Bool do
+    let place = handle >>> 40
+    let open = ((handle &&& 1099511627775) <<< 3) ||| 1
+
+    place > 0 and place <= ProcessCore.load_acquire(static_word_address(reply_made)) and
+      ProcessCore.compare(reply_cell_at(place - 1), open, open + 1) == open
+  end
+
+  # Who answers publishes the answer and then reads the key of the waiter. The waiter writes its key and then reads the
+  # state. All of it is in one total order, so one of them always sees the other and no wake is lost.
+  fn reply_cell_answered(cell: Pointer(Int), handle: Int) :: :ok do
+    let _ = ProcessCore.swap(cell, ((handle &&& 1099511627775) <<< 3) ||| 3)
+
+    caller_woken(cell)
+  end
+
+  pub fn called(build: (Reply(t)) -> m, target: Pid(m), ms: Int, probe: Pointer(t)) :: t do
+    let cell = reply_cell_typed(reply_cell_mine(), probe)
+    let answer: Reply(t) = ProcessCore.word_at(reply_handle(cell))
+
+    call_posted(target, build(answer), cell)
+    let answered = waiting(cell, target, deadline_for(ms), probe)
+
+    limit_dropped()
+    case answered do
+      {:ok, value} -> value
+      {:error, why} -> ended_with(why)
+    end
+  end
+
+  pub fn tried(build: (Reply(t)) -> m, target: Pid(m), ms: Int, probe: Pointer(t)) :: ReplyResult(t) do
+    let cell = reply_cell_typed(reply_cell_mine(), probe)
+    let answer: Reply(t) = ProcessCore.word_at(reply_handle(cell))
+
+    call_posted(target, build(answer), cell)
+    let answered = waiting(cell, target, deadline_for(ms), probe)
+
+    limit_dropped()
+    answered
+  end
+
+  fn call_posted(to: Pid(t), sink msg: t, cell: Pointer(Int)) :: :ok do
+    if (dead?(to)), do: :ok, else: delivering(to, msg, cell, nil)
+  end
+
+  # Allocates before it enters the cell: after that the caller counts on the answer.
+  pub fn replied_to(sink answer: Reply(t), sink value: t) :: :ok do
+    let place: Pointer(Int) = answer
+    let handle: Int = place
+    let probe: Pointer(t) = nil
+    let span = probe.stride + 8
+    let raw = Memory.allocate(span)
+
+    Memory.share(value)
+    if (not reply_cell_entered?(handle)) do
+      Memory.release(raw, span)
+    else
+      let cell = reply_cell_at((handle >>> 40) - 1)
+      let typed: Pointer(t) = raw
+
+      reply_cell_unlisted(cell)
+      typed[0] = value
+      cell[1] = reply_address(raw)
+      cell[2] = span
+      reply_cell_answered(cell, handle)
+    end
+    :ok
+  end
+
+  fn deadline_for(ms: Int) :: Int do
+    if (ms < 0), do: 0, else: SchedulerCore.limit_in(Int.max(1, ms))
+  end
+
+  type CallSeen = :answer | :nothing | {:gone, ExitReason}
+
+  # The waiter writes its key and then looks for the answer and for the end of the target, which both write before they
+  # look for the key. So no wake is lost.
+  fn waiting(cell: Pointer(Int), target: Pid(x), deadline: Int, probe: Pointer(t)) :: ReplyResult(t) do
+    let task = CpuTls.task_current()
+
+    if (dead?(task)) do
+      waiting_outside(cell, target, deadline, probe)
+    else
+      let me: Pid(Int) = self_handle()
+      let mine = state_of(me)
+      let event: Pointer(Int) = mine[0]
+      let observed = SchedulerCore.event_observe(event)
+
+      cond do
+        (ProcessCore.load_acquire(cell) &&& 7) == 3 ->
+          reply_taken(cell, probe)
+
+        told_to_end?(mine) ->
+          reply_left(cell, probe)
+          ProcessIo.pending_exit()
+          {:error, :killed}
+
+        true ->
+          let _ = ProcessCore.swap(cell + 3, key_of(me))
+
+          case call_seen(cell, target, deadline) do
+            :answer ->
+              waiting(cell, target, deadline, probe)
+
+            {:gone, why} ->
+              given_up(cell, target, deadline, probe, why)
+
+            :nothing ->
+              if (deadline != 0) do
+                limit_wanted(mine, deadline)
+              end
+              CpuTls.task_set(nil)
+              SchedulerCore.event_wait(task, event, observed)
+              CpuTls.task_set(task)
+              waiting(cell, target, deadline, probe)
+          end
+      end
+    end
+  end
+
+  fn call_seen(cell: Pointer(Int), target: Pid(x), deadline: Int) :: CallSeen do
+    if ((ProcessCore.load(cell) &&& 7) == 3) do
+      :answer
+    else
+      case exit_reason(target) do
+        nil -> if (deadline != 0 and SchedulerCore.now_ms() >= deadline), do: {:gone, :timeout}, else: :nothing
+        why -> {:gone, why}
+      end
+    end
+  end
+
+  # Sleeps on the key itself, set to 1. Who answers or ends clears it and wakes the thread.
+  fn waiting_outside(cell: Pointer(Int), target: Pid(x), deadline: Int, probe: Pointer(t)) :: ReplyResult(t) do
+    if ((ProcessCore.load_acquire(cell) &&& 7) == 3) do
+      reply_taken(cell, probe)
+    else
+      let _ = ProcessCore.swap(cell + 3, 1)
+
+      case call_seen(cell, target, deadline) do
+        :answer ->
+          waiting_outside(cell, target, deadline, probe)
+
+        {:gone, why} ->
+          given_up(cell, target, deadline, probe, why)
+
+        :nothing ->
+          outside_slept(cell, deadline)
+          waiting_outside(cell, target, deadline, probe)
+      end
+    end
+  end
+
+  fn outside_slept(cell: Pointer(Int), deadline: Int) :: :ok do
+    if (deadline == 0) do
+      let _ = ProcessCore.rest(cell + 3, 1)
+
+      :ok
+    else
+      let left = Int.max(1, deadline - SchedulerCore.now_ms())
+      let span = cell + 12
+
+      span[0] = left / 1000
+      span[1] = (left - left / 1000 * 1000) * 1000000
+      let _ = OsWait.wait_word_for(cell + 3, 1, span)
+
+      :ok
+    end
+  end
+
+  fn caller_woken(cell: Pointer(Int)) :: :ok do
+    let waiter = ProcessCore.load(cell + 3)
+
+    cond do
+      waiter == 0 ->
+        :ok
+
+      waiter == 1 ->
+        let _ = ProcessCore.compare(cell + 3, 1, 0)
+        let _ = ProcessCore.wake_all(cell + 3)
+
+        :ok
+
+      true ->
+        deadline_passed(waiter)
+    end
+  end
+
+  # Needs the lock of the mailbox. Words 9 and 10 link the callers of a process, and 11 is its key, or 0: they change
+  # only under its lock.
+  fn caller_listed(state: Pointer(Pointer(Int)), key: Int, caller: Pointer(Int)) :: :ok do
+    let words: Pointer(Int) = state
+
+    if (not dead?(caller) and words[7] == 0) do
+      chain_in(callers_cell(state), caller, 9)
+      ProcessCore.store_release(caller + 11, key)
+    end
+    :ok
+  end
+
+  fn reply_cell_unlisted(cell: Pointer(Int)) :: :ok do
+    let key = ProcessCore.load(cell + 11)
+
+    if (key != 0) do
+      let target = state_at(key >>> 40)
+
+      lock_state(target)
+      if (ProcessCore.load(cell + 11) == key) do
+        chain_out(cell, 9)
+        ProcessCore.store_release(cell + 11, 0)
+      end
+      unlock_state(target)
+    end
+    :ok
+  end
+
+  # Wakes each caller, which then finds the process gone. No lock is held during a wake.
+  fn callers_told(state: Pointer(Pointer(Int))) :: :ok do
+    lock_state(state)
+    let cell = if (dead?(state[4])), do: nil, else: ProcessCore.word_at(callers_cell(state)[0])
+
+    if (not dead?(cell)) do
+      chain_out(cell, 9)
+      ProcessCore.store_release(cell + 11, 0)
+    end
+    unlock_state(state)
+    if (dead?(cell)) do
+      :ok
+    else
+      caller_woken(cell)
+      callers_told(state)
+    end
+  end
+
+  fn told_to_end?(state: Pointer(Pointer(Int))) :: Bool do
+    let words: Pointer(Int) = state
+
+    ProcessCore.load(words + 9) != 0
+  end
+
+  fn reply_taken(cell: Pointer(Int), _probe: Pointer(t)) :: ReplyResult(t) do
+    let block: Pointer(t) = ProcessCore.pointer_of(cell[1])
+    let span = cell[2]
+    let value: t = Memory.take(block, 0)
+    let raw: Pointer(UInt8) = block
+
+    Memory.release(raw, span)
+    reply_cell_returned(cell)
+    {:ok, value}
+  end
+
+  # The target may answer and then end between the two looks of the caller. So give up only after the cell is closed: if
+  # that fails, the answer is there or on its way.
+  fn given_up(
+    cell: Pointer(Int),
+    target: Pid(x),
+    deadline: Int,
+    probe: Pointer(t),
+    why: ExitReason
+  ) :: ReplyResult(t) do
+    reply_cell_unlisted(cell)
+    if (reply_cell_closed?(cell)) do
+      {:error, why}
+    else
+      answer_written(cell)
+      waiting(cell, target, deadline, probe)
+    end
+  end
+
+  fn answer_written(cell: Pointer(Int)) :: :ok do
+    while ((ProcessCore.load_acquire(cell) &&& 7) == 2) do
+      Tasks.yield()
+    end
+    :ok
+  end
+
+  fn reply_left(cell: Pointer(Int), probe: Pointer(t)) :: :ok do
+    reply_cell_unlisted(cell)
+    if (not reply_cell_closed?(cell)) do
+      answer_written(cell)
+      let _ = reply_taken(cell, probe)
+    end
+    :ok
+  end
+
+  fn reply_cells_released() :: :ok do
+    let tables = ProcessCore.swap(static_word_address(reply_tables), 0)
+    let made = ProcessCore.swap(static_word_address(reply_made), 0)
+    let _ = ProcessCore.swap(static_word_address(reply_outside), 0)
+
+    if (tables != 0) do
+      let floor = reply_generation_unused(ProcessCore.word_at(tables), made)
+
+      ProcessCore.store_release(static_word_address(reply_floor), floor)
+      reply_tables_released(ProcessCore.word_at(tables) + reply_tables_most(), made / reply_table_cells())
+      Memory.release(ProcessCore.pointer_of(tables), reply_root_bytes())
+    end
+    :ok
+  end
+
+  fn reply_generation_unused(tables: Pointer(Int), made: Int) :: Int do
+    var floor = ProcessCore.load(static_word_address(reply_floor))
+    var index = 0
+
+    while (index < made) do
+      let cell = ProcessCore.word_at(tables[index >>> 10]) + (index &&& 1023) * 16
+      let generation = ProcessCore.load(cell) >>> 3
+
+      if (generation >= floor) do
+        floor = generation + 1
+      end
+      index = index + 1
+    end
+    floor
+  end
+
+  fn reply_tables_released(tables: Pointer(Int), count: Int) :: :ok do
+    var i = 0
+
+    while (i < count) do
+      Memory.release(ProcessCore.pointer_of(tables[i]), reply_table_bytes())
+      i = i + 1
+    end
+    :ok
+  end
+
+  pub fn post(to: Pid(t), shared msg: t) :: :ok do
+    if (dead?(to)) do
+      :ok
+    else
+      delivering(to, msg, nil, nil)
+    end
+  end
+
+  type TakenNotice = () -> :ok
+
+  # Also sends `notice` to `who` when `to` takes the message. If `to` ends first none is sent: use `monitor` for that.
+  pub fn post_noted(to: Pid(t), shared msg: t, who: Pid(n), shared notice: n) :: :ok do
+    if (dead?(to)) do
+      :ok
+    else
+      let empty: Pointer(TakenNotice) = nil
+      let held: Pointer(TakenNotice) = Memory.allocate(empty.stride)
+      let told: TakenNotice = fn -> post(who, notice) end
+
+      # The process that takes the message calls and drops this function.
+      Memory.share(told)
+      held[0] = told
+      let note: Pointer(Int) = held
+
+      delivering(to, msg, nil, note)
+    end
+  end
+
+  # A message to send later with `post_written`, which allocates nothing. Use the result exactly once, in `post_written`
+  # or `drop_written`. It has two words: the message cell, and the function that drops messages.
+  pub fn written(to: Pid(t), shared msg: t) :: Pointer(Int) do
+    if (dead?(to)) do
+      nil
+    else
+      let probe: Pointer(t) = nil
+
+      guarded(state_of(to), 96)
+      let cell = Memory.allocate(probe.stride + 8)
+      let typed: Pointer(t) = cell
+
+      typed[0] = msg
+      let link = flat_cells_from(typed + 1)
+
+      link[0] = 0
+      let letter: Pointer(Int) = Memory.allocate(16)
+      let at: Int = cell
+      let drops: Int = mail_dropper(probe)
+
+      letter[0] = at
+      letter[1] = drops
+      letter
+    end
+  end
+
+  pub fn post_written(to: Pid(t), letter: Pointer(Int)) :: :ok do
+    if (not dead?(letter)) do
+      let typed: Pointer(t) = ProcessCore.word_at(letter[0])
+      let dropper = ProcessCore.word_at(letter[1])
+      let raw: Pointer(UInt8) = letter
+
+      Memory.release(raw, 16)
+      let _ = queued_mail(to, typed, dropper, nil)
+    end
+    :ok
+  end
+
+  pub fn drop_written(_to: Pid(t), letter: Pointer(Int)) :: :ok do
+    if (not dead?(letter)) do
+      let cell = ProcessCore.word_at(letter[0])
+      let typed: Pointer(t) = cell
+      let raw: Pointer(UInt8) = letter
+      let _ = mail_dropped(cell, typed)
+
+      dropper_released(ProcessCore.word_at(letter[1]))
+      Memory.release(raw, 16)
+    end
+    :ok
+  end
+
+  # Makes the current or the next `take` give `:empty` early, after the messages already there. A `receive` without a
+  # limit ignores it.
+  pub fn wake_up(to: Pid(t)) :: :ok do
+    if (not dead?(to)) do
+      let probe: Pointer(t) = nil
+
+      guarded(state_of(to), 96)
+      let typed: Pointer(t) = Memory.allocate(probe.stride + 8)
+      let link = flat_cells_from(typed + 1)
+
+      link[0] = 2
+      if (not queued_mail(to, typed, nil, nil)) do
+        let _ = queued_mail(to, typed, mail_dropper(probe), nil)
+      end
+    end
+    :ok
+  end
+
+  # Allocates before the lock, since a process without memory ends here. `caller` is the reply cell of a call, or nil.
+  fn delivering(to: Pid(t), shared msg: t, caller: Pointer(Int), note: Pointer(Int)) :: :ok do
+    let probe: Pointer(t) = nil
+
+    guarded(state_of(to), 96)
+    let noted = not dead?(note)
+    let cell = Memory.allocate(probe.stride + (if (noted), do: 16, else: 8))
+    let typed: Pointer(t) = cell
+
+    typed[0] = msg
+    let link = flat_cells_from(typed + 1)
+
+    link[0] = if (noted), do: 1, else: 0
+    if (noted) do
+      let note_at: Int = note
+
+      link[1] = note_at
+    end
+    if (not queued_mail(to, typed, nil, caller)) do
+      let dropper = mail_dropper(probe)
+      let _ = queued_mail(to, typed, dropper, caller)
+    end
+    :ok
+  end
+
+  # False when the mailbox still needs a `dropper` and none was given: call it again with one.
+  fn queued_mail(to: Pid(t), cell: Pointer(t), dropper: Pointer(Int), caller: Pointer(Int)) :: Bool do
+    let state = state_of(to)
+
+    lock_state(state)
+    let closed = finished?(state) or not current?(state, generation_of(to))
+
+    cond do
+      closed ->
+        unlock_state(state)
+        let word: Pointer(Int) = cell
+        let _ = mail_dropped(word, cell)
+
+        dropper_released(dropper)
+        true
+
+      dead?(state[12]) and dead?(dropper) ->
+        unlock_state(state)
+        false
+
+      dead?(state[12]) ->
+        state[12] = dropper
+        caller_listed(state, key_of(to), caller)
+        appended_mail(state, cell)
+        true
+
+      true ->
+        caller_listed(state, key_of(to), caller)
+        appended_mail(state, cell)
+        dropper_released(dropper)
+        true
+    end
+  end
+
+  # Called with the lock, and releases it.
+  fn appended_mail(state: Pointer(Pointer(Int)), cell: Pointer(t)) :: :ok do
+    let head = state[1]
+    let word: Pointer(Int) = cell
+
+    if (dead?(head)) do
+      state[1] = word
+    else
+      let tail: Pointer(t) = last_of(state[2])
+      let tail_link = flat_cells_from(tail + 1)
+      let at: Int = word
+
+      tail_link[0] = tail_link[0] ||| at
+    end
+    state[2] = word
+    let event: Pointer(Int) = state[0]
+
+    unlock_state(state)
+    shuffle()
+    let _ = SchedulerCore.event_handoff(event)
+
+    :ok
+  end
+
+  pub type MailDrop = (Pointer(Int)) -> Pointer(Int)
+
+  fn mail_dropper(probe: Pointer(t)) :: Pointer(Int) do
+    let empty: Pointer(MailDrop) = nil
+    let held: Pointer(MailDrop) = Memory.allocate(empty.stride)
+
+    held[0] = fn cell -> mail_dropped(cell, probe) end
+    let word: Pointer(Int) = held
+
+    word
+  end
+
+  fn dropper_released(held: Pointer(Int)) :: :ok do
+    if (not dead?(held)) do
+      let drops: Pointer(MailDrop) = held
+
+      Memory.discard(drops, 0)
+      let raw: Pointer(UInt8) = held
+
+      Memory.release(raw, drops.stride)
+    end
+    :ok
+  end
+
+  fn mail_dropped(cell: Pointer(Int), probe: Pointer(t)) :: Pointer(Int) do
+    let typed: Pointer(t) = cell
+    let next = next_cell(typed)
+    let note = note_of(typed)
+
+    if (marks_of(typed) != 2) do
+      Memory.discard(typed, 0)
+    end
+    note_released(note)
+    let raw: Pointer(UInt8) = cell
+
+    Memory.release(raw, probe.stride + (if (dead?(note)), do: 8, else: 16))
+    next
+  end
+
+  fn next_cell(cell: Pointer(t)) :: Pointer(Int) do
+    let link = flat_cells_from(cell + 1)
+
+    ProcessCore.word_at(link[0] &&& -4)
+  end
+
+  # The two low bits of the link: 0 a plain message, 1 one with a note, 2 a wake, whose message is empty.
+  fn marks_of(cell: Pointer(t)) :: Int do
+    let link = flat_cells_from(cell + 1)
+
+    link[0] &&& 3
+  end
+
+  fn note_of(cell: Pointer(t)) :: Pointer(Int) do
+    let link = flat_cells_from(cell + 1)
+
+    if ((link[0] &&& 1) == 0), do: nil, else: ProcessCore.word_at(link[1])
+  end
+
+  # Call it without the lock: the function sends a message.
+  fn note_told(note: Pointer(Int)) :: :ok do
+    if (not dead?(note)) do
+      let held: Pointer(TakenNotice) = note
+      let told = held[0]
+
+      told()
+    end
+    note_released(note)
+  end
+
+  fn note_released(note: Pointer(Int)) :: :ok do
+    if (not dead?(note)) do
+      let held: Pointer(TakenNotice) = note
+
+      Memory.discard(held, 0)
+      let raw: Pointer(UInt8) = note
+
+      Memory.release(raw, held.stride)
+    end
+    :ok
+  end
+
+  fn unread_dropped(state: Pointer(Pointer(Int))) :: :ok do
+    lock_state(state)
+    let head = state[1]
+    let held = state[12]
+
+    state[1] = nil
+    state[2] = nil
+    state[12] = nil
+    unlock_state(state)
+    if (not dead?(held)) do
+      let drops: Pointer(MailDrop) = held
+      let drop = drops[0]
+
+      dropped_cells(head, drop)
+    end
+    dropper_released(held)
+  end
+
+  fn dropped_cells(cell: Pointer(Int), drop: MailDrop) :: :ok do
+    if (dead?(cell)) do
+      :ok
+    else
+      dropped_cells(drop(cell), drop)
+    end
+  end
+
+  fn last_of(head: Pointer(Int)) :: Pointer(t) do
+    let typed: Pointer(t) = head
+
+    typed
+  end
+
+  pub fn take(who: Pid(t), wait: Int) :: Taken(t) do
+    ProcessIo.pending_exit()
+    if (dead?(who)) do
+      :empty
+    else
+      let deadline = if (wait <= 0), do: Int.max(wait, -1), else: SchedulerCore.limit_in(wait)
+      let taken = taking(who, deadline)
+
+      if (wait > 0) do
+        limit_dropped()
+      end
+      taken
+    end
+  end
+
+  fn taking(who: Pid(t), deadline: Int) :: Taken(t) do
+    let state = state_of(who)
+
+    guarded(state, 97)
+    lock_state(state)
+    let ended = finished?(state) or not current?(state, generation_of(who))
+    let head = if (ended), do: nil, else: state[1]
+
+    if (dead?(head)) do
+      let event: Pointer(Int) = state[0]
+      let observed = SchedulerCore.event_observe(event)
+
+      unlock_state(state)
+      if (ended or dead?(event)) do
+        :empty
+      else
+        waits_in(who)
+        ProcessIo.pending_exit()
+        if (deadline >= 0 and SchedulerCore.now_ms() >= deadline) do
+          :empty
+        else
+          slept(event, observed, deadline)
+          taking(who, deadline)
+        end
+      end
+    else
+      let typed: Pointer(t) = head
+
+      if (marks_of(typed) == 0) do
+        let message = collect(state, typed, 8)
+
+        unlock_state(state)
+        shuffle()
+        boxed(message)
+      else
+        rare_taken(state, typed)
+      end
+    end
+  end
+
+  fn rare_taken(state: Pointer(Pointer(Int)), cell: Pointer(t)) :: Taken(t) do
+    if (marks_of(cell) == 2) do
+      unlinked_mail(state, next_cell(cell))
+      unlock_state(state)
+      Memory.release(ProcessCore.pointer_of(cell_address(cell)), cell.stride + 8)
+      :empty
+    else
+      let note = note_of(cell)
+      let message = collect(state, cell, 16)
+
+      unlock_state(state)
+      note_told(note)
+      shuffle()
+      boxed(message)
+    end
+  end
+
+  fn unlinked_mail(state: Pointer(Pointer(Int)), next: Pointer(Int)) :: :ok do
+    state[1] = next
+    if (dead?(next)) do
+      state[2] = nil
+    end
+    :ok
+  end
+
+  fn cell_address(cell: Pointer(t)) :: Int do
+    let at: Int = cell
+
+    at
+  end
+
+  fn slept(event: Pointer(Int), observed: Int, deadline: Int) :: :ok do
+    let task = CpuTls.task_current()
+
+    if (deadline >= 0) do
+      limit_wanted(ProcessIo.home_of(task), deadline)
+    end
+    CpuTls.task_set(nil)
+    SchedulerCore.event_wait(task, event, observed)
+    CpuTls.task_set(task)
+    ProcessIo.pending_exit()
+  end
+
+  # Under the lock that a signal takes: either the signal sees this mailbox, or this process sees the signal.
+  fn waits_in(who: Pid(t)) :: :ok do
+    let home = ProcessIo.home_of(CpuTls.task_current())
+
+    if (not dead?(home) and home != state_of(who)) do
+      lock_state(home)
+      ProcessCore.store_relaxed(waited_cell(home), key_of(who))
+      unlock_state(home)
+    end
+    :ok
+  end
+
+  # The state may be reused by now. Then its new owner only wakes up for nothing.
+  fn woken_in(waited: Int) :: :ok do
+    if (waited != 0) do
+      let state = state_at(waited >>> 40)
+
+      lock_state(state)
+      let event = state[0]
+
+      unlock_state(state)
+      if (not dead?(event)) do
+        SchedulerCore.event_notify(event)
+      end
+    end
+    :ok
+  end
+
+  fn collect(state: Pointer(Pointer(Int)), cell: Pointer(t), after_it: Int) :: t do
+    let span = cell.stride + after_it
+    let next = next_cell(cell)
+    let message: t = Memory.take(cell, 0)
+
+    unlinked_mail(state, next)
+    let raw: Pointer(UInt8) = cell
+
+    Memory.release(raw, span)
+    message
+  end
+
+  fn flat_cells_from(cell: Pointer(t)) :: Pointer(Int) do
+    let words: Pointer(Int) = cell
+
+    words
+  end
+
+  fn boxed(message: t) :: Taken(t) do
+    let sealed_box: Taken(t) = {:value, message}
+
+    sealed_box
+  end
+
+  pub fn await(who: Pid(t)) :: t do
+    keeping(who)
+  end
+
+  fn keeping(who: Pid(t)) :: t do
+    case take(who, -1) do
+      {:value, message} -> message
+      :empty -> keeping(who)
+    end
+  end
+
+  # Does not unwind the stack: the caller must have released everything. Others use `ended_with`.
+  fn end_process(reason: ExitReason) :: Never do
+    let task = CpuTls.task_current()
+
+    if (dead?(task)) do
+      Runtime.stop_told(94, "zysu: stopped: only a process may do what was asked outside of one\n")
+    end
+    let home = ProcessIo.home_of(task)
+
+    user_dropped(home)
+    finishing(home, reason_code(reason))
+    sealed(home)
+    ending(task)
+  end
+
+  pub fn exit_reason(who: Pid(t)) :: ExitReason? do
+    if (dead?(who)) do
+      nil
+    else
+      let state = state_of(who)
+      let words: Pointer(Int) = state
+
+      lock_state(state)
+      let code = if (current?(state, generation_of(who))), do: words[7], else: 2
+
+      unlock_state(state)
+      if (code == 0), do: nil, else: reason_of(code)
+    end
+  end
+
+  pub type Notice = (ExitReason) -> :ok
+
+  pub type Trap = (AnyPid, ExitReason) -> :ok
+
+  # A watch ties a watcher to a target. It is one block in two lists, each under the lock of its process. Whoever ends
+  # first takes it out of both, and then it is freed.
+  #
+  # Words: 0 and 1 link the watchers, 2 the function of a monitor or the process to end, 3 the kind (1 monitor, 2 tie),
+  # 4 the key of the watcher, 5 and 6 link what it watches, 7 the key of the target, 8 the lists that it left (1
+  # watchers, 2 watched).
+  fn watch_bytes() :: Int, do: 72
+
+  # The word `at` of a block is the next one, and `at + 1` the address of the word that points to it.
+  fn chain_in(head: Pointer(Int), block: Pointer(Int), at: Int) :: :ok do
+    let first = ProcessCore.word_at(head[0])
+    let block_at: Int = block
+    let head_at: Int = head
+    let link_at: Int = block + at
+
+    block[at] = head[0]
+    block[at + 1] = head_at
+    if (not dead?(first)) do
+      first[at + 1] = link_at
+    end
+    head[0] = block_at
+    :ok
+  end
+
+  fn chain_out(block: Pointer(Int), at: Int) :: :ok do
+    let next = ProcessCore.word_at(block[at])
+    let back = ProcessCore.word_at(block[at + 1])
+
+    back[0] = block[at]
+    if (not dead?(next)) do
+      next[at + 1] = block[at + 1]
+    end
+    block[at] = 0
+    block[at + 1] = 0
+    :ok
+  end
+
+  # True when it left its last list: that caller must free it.
+  fn watch_out(block: Pointer(Int), lists: Int) :: Bool do
+    let seen = ProcessCore.load(block + 8)
+
+    if (ProcessCore.compare(block + 8, seen, seen ||| lists) != seen) do
+      watch_out(block, lists)
+    else
+      (seen ||| lists) == 3
+    end
+  end
+
+  fn notice_dropped(block: Pointer(Int)) :: :ok do
+    let held: Pointer(Notice) = ProcessCore.pointer_of(block[2])
+    let raw: Pointer(UInt8) = held
+
+    Memory.discard(held, 0)
+    Memory.release(raw, notice_span())
+  end
+
+  # `side` 1 is the watchers, 2 is what is watched. The function of a monitor that leaves a living target is dropped
+  # here, because it will never be called.
+  fn watch_left(block: Pointer(Int), side: Int) :: :ok do
+    let key = if (side == 1), do: block[4], else: block[7]
+    let at = if (side == 1), do: 5, else: 0
+    let other = state_at(key >>> 40)
+    let words: Pointer(Int) = other
+
+    lock_state(other)
+    let there = current?(other, key &&& last_generation()) and words[7] == 0 and block[at + 1] != 0
+
+    if (there) do
+      chain_out(block, at)
+    end
+    let over = watch_out(block, if (there), do: 3, else: side)
+
+    unlock_state(other)
+    if (there and side == 2 and block[3] == 1) do
+      notice_dropped(block)
+    end
+    if (over) do
+      let raw: Pointer(UInt8) = block
+
+      Memory.release(raw, watch_bytes())
+    end
+    :ok
+  end
+
+  fn finishing(state: Pointer(Pointer(Int)), code: Int) :: :ok do
+    let words: Pointer(Int) = state
+
+    lock_state(state)
+    let watchers = ProcessCore.word_at(words[8])
+    let watching = watching_taken(state)
+
+    words[7] = code
+    words[8] = 0
+    unlock_state(state)
+    callers_told(state)
+    told(watchers, state, code)
+    unwatched(watching)
+  end
+
+  fn watching_taken(state: Pointer(Pointer(Int))) :: Pointer(Int) do
+    if (dead?(state[4])) do
+      nil
+    else
+      let head = watching_cell(state)
+      let first = ProcessCore.word_at(head[0])
+
+      head[0] = 0
+      first
+    end
+  end
+
+  fn told(block: Pointer(Int), origin: Pointer(Pointer(Int)), code: Int) :: :ok do
+    if (dead?(block)) do
+      :ok
+    else
+      let next = ProcessCore.word_at(block[0])
+
+      if (block[3] == 1) do
+        let held: Pointer(Notice) = ProcessCore.pointer_of(block[2])
+        let notice = held[0]
+
+        notice(reason_of(code))
+        notice_dropped(block)
+      else
+        if (code != 1) do
+          signalled(ProcessCore.word_at(block[2]), pid_of(origin), code, false)
+        end
+      end
+      watch_left(block, 1)
+      told(next, origin, code)
+    end
+  end
+
+  fn unwatched(block: Pointer(Int)) :: :ok do
+    if (dead?(block)) do
+      :ok
+    else
+      let next = ProcessCore.word_at(block[5])
+
+      watch_left(block, 2)
+      unwatched(next)
+    end
+  end
+
+  fn notice_span() :: Int do
+    let empty: Pointer(Notice) = nil
+
+    empty.stride
+  end
+
+  fn trap_span() :: Int do
+    let empty: Pointer(Trap) = nil
+
+    empty.stride
+  end
+
+  # `watcher` is the key of the process to tell or to end. False when the target has already ended.
+  fn watched(state: Pointer(Pointer(Int)), generation: Int, kind: Int, payload: Pointer(Int), watcher: Int) :: Bool do
+    let block: Pointer(Int) = Memory.zeroed(watch_bytes())
+    let words: Pointer(Int) = state
+    let payload_at: Int = payload
+
+    if (dead?(block)) do
+      Runtime.out_of_memory()
+    end
+    block[2] = payload_at
+    block[3] = kind
+    block[4] = watcher
+    block[7] = (words[15] <<< 40) ||| generation
+    lock_state(state)
+    let ended = words[7] != 0 or not current?(state, generation)
+
+    if (not ended) do
+      chain_in(words + 8, block, 0)
+    end
+    unlock_state(state)
+    if (ended) do
+      let raw: Pointer(UInt8) = block
+
+      Memory.release(raw, watch_bytes())
+    else
+      watch_joined(block)
+    end
+    not ended
+  end
+
+  # The target may have ended meanwhile, and left the block to this call. The watcher may have ended too.
+  fn watch_joined(block: Pointer(Int)) :: :ok do
+    let key = block[4]
+    let watcher = state_at(key >>> 40)
+    let words: Pointer(Int) = watcher
+
+    lock_state(watcher)
+    let alive = current?(watcher, key &&& last_generation()) and words[7] == 0 and not dead?(watcher[4])
+    let told = (ProcessCore.load(block + 8) &&& 1) != 0
+
+    if (alive and not told) do
+      chain_in(watching_cell(watcher), block, 5)
+    end
+    unlock_state(watcher)
+    cond do
+      told -> watch_gone(block, 2)
+      alive -> :ok
+      true -> watch_left(block, 2)
+    end
+  end
+
+  fn watch_gone(block: Pointer(Int), lists: Int) :: :ok do
+    if (watch_out(block, lists)) do
+      let raw: Pointer(UInt8) = block
+
+      Memory.release(raw, watch_bytes())
+    end
+    :ok
+  end
+
+  fn code_of(state: Pointer(Pointer(Int)), generation: Int) :: Int do
+    let words: Pointer(Int) = state
+
+    lock_state(state)
+    let code = if (current?(state, generation)), do: words[7], else: 2
+
+    unlock_state(state)
+    code
+  end
+
+  pub fn monitor(target: Pid(x), me: Pid(m), notice: (AnyPid, ExitReason) -> m) :: :ok do
+    let other: AnyPid = target
+
+    if (not noticed_by(target, key_of(me), fn reason -> post(me, notice(other, reason)) end)) do
+      post(me, notice(other, :noproc))
+    end
+    :ok
+  end
+
+  # Runs when `target` ends, or now if it has, in the process that ends: it should only send a message.
+  pub fn on_exit(target: Pid(x), shared tell: () -> :ok) :: :ok do
+    let me: Pid(Int) = self_handle()
+
+    if (not noticed_by(target, key_of(me), fn _ -> tell() end)), do: tell(), else: :ok
+  end
+
+  # Runs in this process as its last act, whatever the reason: it should only send a message or start a process.
+  pub fn at_end(shared tell: (ExitReason) -> :ok) :: :ok do
+    let me: Pid(Int) = self_handle()
+    let _ = noticed_by(me, key_of(me), tell)
+
+    :ok
+  end
+
+  fn noticed_by(target: Pid(x), watcher: Int, shared noticed: Notice) :: Bool do
+    let state = state_of(target)
+
+    guarded(state, 99)
+    let held: Pointer(Notice) = Memory.allocate(notice_span())
+
+    if (dead?(held)) do
+      Runtime.out_of_memory()
+    end
+
+    Memory.share(noticed)
+    held[0] = noticed
+    let payload: Pointer(Int) = held
+    let there = watched(state, generation_of(target), 1, payload, watcher)
+
+    if (not there) do
+      Memory.discard(held, 0)
+      let raw: Pointer(UInt8) = held
+
+      Memory.release(raw, notice_span())
+    end
+    there
+  end
+
+  # Searches what this process watches: the watchers of `target` may be many more.
+  pub fn demonitor(target: Pid(x)) :: :ok do
+    let me: Pid(Int) = self_handle()
+
+    guarded(state_of(target), 99)
+    if (not dead?(me)) do
+      let mine = state_of(me)
+
+      lock_state(mine)
+      let block = monitor_of(ProcessCore.word_at(watching_cell(mine)[0]), key_of(target))
+
+      if (not dead?(block)) do
+        chain_out(block, 5)
+      end
+      unlock_state(mine)
+      if (not dead?(block)) do
+        watch_left(block, 2)
+      end
+    end
+    :ok
+  end
+
+  fn monitor_of(block: Pointer(Int), target: Int) :: Pointer(Int) do
+    cond do
+      dead?(block) -> nil
+      block[3] == 1 and block[7] == target -> block
+      true -> monitor_of(ProcessCore.word_at(block[5]), target)
+    end
+  end
+
+  pub fn link(a: Pid(x), b: Pid(y)) :: :ok do
+    let left = state_of(a)
+    let right = state_of(b)
+
+    guarded(left, 99)
+    guarded(right, 99)
+    let left_word: Pointer(Int) = a
+    let right_word: Pointer(Int) = b
+    let left_open = watched(left, generation_of(a), 2, right_word, key_of(b))
+    let right_open = watched(right, generation_of(b), 2, left_word, key_of(a))
+
+    if (not left_open) do
+      let code = code_of(left, generation_of(a))
+
+      if (code != 1), do: signalled(right_word, left_word, code, false)
+    end
+    if (not right_open) do
+      let code = code_of(right, generation_of(b))
+
+      if (code != 1), do: signalled(left_word, right_word, code, false)
+    end
+    :ok
+  end
+
+  pub fn tie(child: Pid(x), owner: Pid(y)) :: :ok do
+    let state = state_of(owner)
+
+    guarded(state, 99)
+    let child_word: Pointer(Int) = child
+    let owner_word: Pointer(Int) = owner
+
+    if (not watched(state, generation_of(owner), 2, child_word, key_of(child))) do
+      let code = code_of(state, generation_of(owner))
+
+      if (code != 1), do: signalled(child_word, owner_word, code, false)
+    end
+    :ok
+  end
+
+  pub fn trap_exits(me: Pid(m), notice: (AnyPid, ExitReason) -> m) :: :ok do
+    let state = state_of(me)
+    let trap: Trap = fn origin, reason -> post(me, notice(origin, reason)) end
+
+    guarded(state, 99)
+    let held: Pointer(Trap) = Memory.allocate(trap_span())
+
+    if (dead?(held)) do
+      Runtime.out_of_memory()
+    end
+    # Every process that sends an exit signal calls and drops this function.
+    Memory.share(trap)
+    held[0] = trap
+    let payload: Pointer(Int) = held
+
+    lock_state(state)
+    let old = state[10]
+
+    state[10] = payload
+    unlock_state(state)
+    dropped_trap(old)
+  end
+
+  fn kept_trap(cell: Pointer(Int)) :: Trap do
+    let held: Pointer(Trap) = cell
+
+    held[0]
+  end
+
+  fn nil_trap() :: Trap, do: fn _, _ -> :ok end
+
+  fn dropped_trap(cell: Pointer(Int)) :: :ok do
+    if (not dead?(cell)) do
+      let held: Pointer(Trap) = cell
+
+      Memory.discard(held, 0)
+      let raw: Pointer(UInt8) = cell
+
+      Memory.release(raw, trap_span())
+    end
+    :ok
+  end
+
+  pub fn exit_signal(target: Pid(x), reason: ExitReason) :: :ok do
+    let word: Pointer(Int) = target
+    let task = CpuTls.task_current()
+    let origin: Pointer(Int) = if (dead?(task)), do: nil, else: pid_word(ProcessIo.home_of(task))
+
+    signalled(word, origin, reason_code(reason), false)
+  end
+
+  pub fn kill(target: Pid(x)) :: :ok do
+    let word: Pointer(Int) = target
+    let task = CpuTls.task_current()
+    let origin: Pointer(Int) = if (dead?(task)), do: nil, else: pid_word(ProcessIo.home_of(task))
+
+    signalled(word, origin, reason_code(:killed), true)
+  end
+
+  fn pid_word(state: Pointer(Pointer(Int))) :: Pointer(Int) do
+    let word: Pointer(Int) = pid_of(state)
+
+    word
+  end
+
+  fn signalled(target: Pointer(Int), origin: Pointer(Int), code: Int, force: Bool) :: :ok do
+    let state = state_of(target)
+    let words: Pointer(Int) = state
+
+    guarded(state, 99)
+    lock_state(state)
+    let ended = words[7] != 0 or not current?(state, generation_of(target))
+    let trap = if (ended or force), do: nil, else: state[10]
+    let quiet = code == 1 and dead?(trap)
+    let post_it = not ended and not dead?(trap)
+
+    if (not ended and not post_it and not quiet and (force or ProcessCore.load(words + 9) == 0)) do
+      ProcessCore.store_release(words + 9, code)
+      state[11] = origin
+    end
+    let notice = if (post_it), do: kept_trap(trap), else: nil_trap()
+    let event: Pointer(Int) = state[0]
+    let waited = if (ended), do: 0, else: ProcessCore.load_relaxed(waited_cell(state))
+    let apart = if (ended or post_it or quiet), do: 0, else: apart_inside(state)
+
+    if (not ended and not post_it and not quiet) do
+      let running = running_task(state)
+
+      if (not dead?(running)) do
+        SchedulerCore.io_cancel(running)
+      end
+      ProcessIo.pool_wake()
+    end
+    unlock_state(state)
+    if (post_it) do
+      let sender: AnyPid = origin
+
+      notice(sender, reason_of(code))
+    else
+      if (not ended and not quiet) do
+        let _ = SchedulerCore.event_handoff(event)
+
+        woken_in(waited)
+      end
+    end
+    if (apart != 0), do: signalled(ProcessCore.word_at(apart), origin, code, true), else: :ok
+  end
+
+  # An isolated work has a state, so a pid, a mailbox and links, but no task: it uses the task and the stack of the
+  # process outside. A task belongs to one state at a time, its home.
+  #
+  # Words of the block, all but 8 under the lock of the state outside:
+  #   0: the pid of the work. 1: the pid outside. 2: the block of the work around this one, or 0.
+  #   3: the deadline in ns, or the time left while the state outside has a task, or -1 without a limit.
+  #   4: whether the state outside has a task. 6: whether somebody waits for it.
+  #   5: 1 when the limit passed, 2 when the work owns the task alone since then.
+  #   7: the code of the failure that destroyed what was kept. 10: whether it is in the block.
+  #   8: how many still need the block. 11: its size.
+  #   9: 1 when a new process may take over from a late work, 2 when it only drops what was kept.
+  pub fn apart_words() :: Int, do: 12
+
+  fn apart_grace_ms() :: Int, do: 100
+
+  # Needs the lock of the state. 0 when no work has its task.
+  fn apart_inside(state: Pointer(Pointer(Int))) :: Int do
+    let at = if (dead?(state[4]) or apart_room_cell(state)[0] == 0), do: 0, else: apart_cell(state)[0]
+
+    if (at == 0) do
+      0
+    else
+      let block = ProcessCore.word_at(at)
+
+      if (block[4] == 0), do: block[0], else: 0
+    end
+  end
+
+  # Needs the lock of `source`.
+  fn task_moved(task: Pointer(Int), source: Pointer(Pointer(Int)), to: Pointer(Pointer(Int))) :: :ok do
+    let left: Pointer(UInt8) = source[4]
+    let left_room: Pointer(Pointer(Int)) = left + slot_span()
+
+    left_room[15] = nil
+    flat_cells(task)[11] = to[4]
+  end
+
+  # Needs the lock of `state`.
+  fn task_had(state: Pointer(Pointer(Int)), task: Pointer(Int)) :: :ok do
+    let slot: Pointer(UInt8) = state[4]
+    let room: Pointer(Pointer(Int)) = slot + slot_span()
+
+    room[15] = task
+    :ok
+  end
+
+  # A signal that was already pending goes to the work too. `ms` is negative for no limit.
+  pub fn apart_begun(block: Pointer(Int), ms: Int) :: :ok do
+    let block_at: Int = block
+
+    ProcessIo.pending_exit()
+    let task = CpuTls.task_current()
+
+    if (dead?(task)) do
+      Runtime.stop_told(94, "zysu: stopped: only a process may do what was asked outside of one\n")
+    end
+    let outer = ProcessIo.home_of(task)
+    let outer_words: Pointer(Int) = outer
+    let inner = state_without_task()
+    let inner_words: Pointer(Int) = inner
+
+    block[0] = key_of(pid_of(inner))
+    block[1] = key_of(pid_of(outer))
+    block[3] = -1
+    block[4] = 0
+    block[5] = 0
+    block[6] = 0
+    block[7] = 0
+    block[8] = 1
+    apart_room_made(outer)
+    task_had(inner, task)
+    lock_state(outer)
+    block[2] = apart_cell(outer)[0]
+    apart_cell(outer)[0] = block_at
+    task_moved(task, outer, inner)
+    inner_words[9] = ProcessCore.load(outer_words + 9)
+    trace_cell(inner)[0] = trace_cell(outer)[0]
+    if (ms >= 0) do
+      apart_limited(outer, block, Int.min(ms, 1099511627776) * 1000000)
+    end
+    unlock_state(outer)
+    if (ms >= 0), do: SchedulerCore.limit_runs(), else: :ok
+  end
+
+  # Needs the lock of the state. `left` is in ns: a work may leave and enter thousands of times, and ms would add up.
+  fn apart_limited(outer: Pointer(Pointer(Int)), block: Pointer(Int), left: Int) :: :ok do
+    let cell = apart_limit_cell(outer)
+    let time = OsClock.monotonic_ns() + left
+    let deadline = SchedulerCore.limit_at(time)
+    let _ = ProcessCore.swap(cell + 4, deadline)
+
+    block[3] = time
+    if (not limit_placed(cell, nil, deadline)) do
+      Console.write("[no wheel for a limit]\n")
+      Runtime.stop(93)
+    end
+    :ok
+  end
+
+  # `apart_over` means that the process outside must end too, with `apart_failed_on`. Any other number is a reason code.
+  pub fn apart_done() :: Int, do: 0
+
+  pub fn apart_too_late() :: Int, do: -1
+
+  pub fn apart_over() :: Int, do: -2
+
+  pub fn apart_reason(code: Int) :: ExitReason, do: reason_of(code)
+
+  # The work failed while its task was with the process outside, or with a late work inside this one.
+  fn apart_ended_elsewhere(
+    block: Pointer(Int),
+    failure: Int,
+    home: Pointer(Pointer(Int)),
+    outer: Pointer(Pointer(Int))
+  ) :: Int do
+    let words: Pointer(Int) = home
+    let outer_words: Pointer(Int) = outer
+
+    if (same?(words, outer_words)) do
+      let event: Pointer(Int) = outer[0]
+
+      lock_state(outer)
+      apart_cell(outer)[0] = block[2]
+      let waiting = block[6] != 0
+
+      unlock_state(outer)
+      if (waiting) do
+        SchedulerCore.event_notify(event)
+      end
+    end
+    closed_apart(block[0], failure_code(failure, home))
+    apart_over()
+  end
+
+  # `failure` is 0, or the code from `Caught`. The caller still owns the block.
+  pub fn apart_ended(block: Pointer(Int), failure: Int) :: Int do
+    let task = CpuTls.task_current()
+    let home = ProcessIo.home_of(task)
+    let _words: Pointer(Int) = home
+    let outer = state_at(block[1] >>> 40)
+    let outer_words: Pointer(Int) = outer
+
+    if (key_of(pid_of(home)) != block[0]) do
+      apart_ended_elsewhere(block, failure, home, outer)
+    else
+      if (not apart_left?(block, outer)) do
+        apart_over()
+      else
+        apart_cell(outer)[0] = block[2]
+        ProcessCore.store_relaxed(apart_limit_cell(outer) + 4, 0)
+
+        # From here a late signal of the limit finds the work without a task, and cannot stop the process outside.
+        lock_state(home)
+        task_moved(task, home, outer)
+        unlock_state(home)
+        task_had(outer, task)
+        if (block[7] != 0 and outer_words[9] == 0) do
+          ProcessCore.store_release(outer_words + 9, block[7])
+        end
+        let over = outer_words[9] != 0
+        let late = block[5] != 0
+        let own = if (failure == 0), do: 1, else: failure_code(failure, home)
+
+        unlock_state(outer)
+        closed_apart(block[0], if (late), do: reason_code(:killed), else: own)
+        cond do
+          over -> apart_over()
+          late -> apart_too_late()
+          failure == 0 -> apart_done()
+          true -> own
+        end
+      end
+    end
+  end
+
+  # Takes the lock of the state outside, and keeps it. False, without the lock, when the work owns the task alone.
+  fn apart_left?(block: Pointer(Int), outer: Pointer(Pointer(Int))) :: Bool do
+    lock_state(outer)
+    cond do
+      block[5] == 2 ->
+        unlock_state(outer)
+        false
+
+      block[4] != 0 ->
+        let task = CpuTls.task_current()
+        let event: Pointer(Int) = outer[0]
+        let observed = SchedulerCore.event_observe(event)
+
+        block[6] = 1
+        unlock_state(outer)
+        CpuTls.task_set(nil)
+        SchedulerCore.event_wait(task, event, observed)
+        CpuTls.task_set(task)
+        apart_left?(block, outer)
+
+      true ->
+        true
+    end
+  end
+
+  fn failure_code(failure: Int, home: Pointer(Pointer(Int))) :: Int do
+    let words: Pointer(Int) = home
+    let told = ProcessCore.load(words + 9)
+
+    cond do
+      failure == 1 -> reason_code(:overflow)
+      failure == 2 -> reason_code(:div_by_zero)
+      failure == 3 -> reason_code(:no_match)
+      failure == 4 -> reason_code(:out_of_bounds)
+      failure == 5 -> reason_code(:out_of_memory)
+      failure == 6 -> reason_code(:stack_overflow)
+      told != 0 -> told
+      true -> reason_code(:killed)
+    end
+  end
+
+  fn closed_apart(key: Int, code: Int) :: :ok do
+    let state = state_at(key >>> 40)
+
+    reply_cell_parted(state)
+    lock_state(state)
+    limit_ended(state)
+    unlock_state(state)
+    closed_with(key, code)
+  end
+
+  pub fn apart_failed_on(failure: Int) :: Never do
+    let words: Pointer(Int) = ProcessIo.home_of(CpuTls.task_current())
+
+    if (failure == 0 or failure == 100 or ProcessCore.load(words + 9) != 0), do: Runtime.ended(), else: :ok
+    Runtime.failed_on(failure)
+  end
+
+  # True for the last one that needed the block, which must free it.
+  pub fn apart_unneeded(block: Pointer(Int)) :: Bool, do: lowered(block + 8) == 0
+
+  # Needs the lock of the state outside, and releases it. Stops the limit of the work.
+  fn apart_lent(
+    block: Pointer(Int),
+    outer: Pointer(Pointer(Int)),
+    home: Pointer(Pointer(Int)),
+    task: Pointer(Int)
+  ) :: Int do
+    let _ = ProcessCore.swap(apart_limit_cell(outer) + 4, 0)
+    let home_at: Int = home
+
+    block[3] = if (block[3] < 0), do: -1, else: Int.max(block[3] - OsClock.monotonic_ns(), 0)
+    block[4] = 1
+    lock_state(home)
+    task_moved(task, home, outer)
+    unlock_state(home)
+    task_had(outer, task)
+    unlock_state(outer)
+    home_at
+  end
+
+  # Gives the home of the task, for `apart_entered`. Waits if another process is there, and exits with `:noproc` if the
+  # work has ended.
+  pub fn apart_outside(block: Pointer(Int), inner: Int, outside: Int) :: Int do
+    ProcessIo.pending_exit()
+    let task = CpuTls.task_current()
+    let home = ProcessIo.home_of(task)
+    let words: Pointer(Int) = home
+    let outer = state_at(outside >>> 40)
+
+    lock_state(outer)
+    let place = if (current?(outer, outside &&& last_generation()) and not dead?(outer[4])) do
+      apart_place(apart_cell(outer)[0], block, inner, true)
+    else
+      0
+    end
+
+    cond do
+      key_of(pid_of(home)) == inner and ProcessCore.load(words + 9) != 0 ->
+        unlock_state(outer)
+        Runtime.ended()
+
+      place == 0 or (place == 1 and block[5] != 0) ->
+        unlock_state(outer)
+        ended_with(:noproc)
+
+      place == 2 ->
+        let event: Pointer(Int) = outer[0]
+        let observed = SchedulerCore.event_observe(event)
+
+        block[6] = 1
+        unlock_state(outer)
+        waits_in(pid_of(outer))
+        ProcessIo.pending_exit()
+        slept(event, observed, -1)
+        apart_outside(block, inner, outside)
+
+      true -> apart_lent(block, outer, home, task)
+    end
+  end
+
+  pub fn apart_home(inner: Int) :: Int do
+    let words: Pointer(Int) = state_at(inner >>> 40)
+    let at: Int = words
+
+    at
+  end
+
+  # Needs the lock of the state outside. 0: the work has ended. 1: it has the task. 2: the state outside has one.
+  fn apart_place(at: Int, block: Pointer(Int), inner: Int, first: Bool) :: Int do
+    let here = ProcessCore.word_at(at)
+
+    cond do
+      at == 0 -> 0
+      not same?(here, block) -> apart_place(here[2], block, inner, false)
+      here[0] != inner -> 0
+      not first or here[4] != 0 -> 2
+      true -> 1
+    end
+  end
+
+  # With no time left the work is late right here: if it stays inside for less than 1 us each time, the wheel would
+  # never catch it. A `failure` destroyed what was kept, so both sides end.
+  pub fn apart_entered(block: Pointer(Int), outside: Int, home_at: Int, failure: Int) :: :ok do
+    let task = CpuTls.task_current()
+    let outer = state_at(outside >>> 40)
+    let home = flat_cells(ProcessCore.word_at(home_at))
+
+    lock_state(outer)
+    task_moved(task, outer, home)
+    lock_state(home)
+    task_had(home, task)
+    unlock_state(home)
+    let event: Pointer(Int) = outer[0]
+    let waiting = block[6] != 0
+    let inner = block[0]
+    let outer_words: Pointer(Int) = outer
+    let told = ProcessCore.load(outer_words + 9)
+
+    block[4] = 0
+    if (failure != 0) do
+      block[7] = failure_code(failure, outer)
+    end
+    if (block[3] == 0) do
+      let _ = apart_late(outer, nil)
+
+      :ok
+    else
+      if (block[3] > 0) do
+        apart_limited(outer, block, block[3])
+      end
+      unlock_state(outer)
+    end
+    if (waiting) do
+      SchedulerCore.event_notify(event)
+    end
+
+    # A signal that came while the state outside had a task now goes to the work.
+    cond do
+      told != 0 -> signalled(ProcessCore.word_at(inner), nil, told, true)
+      failure != 0 -> signalled(ProcessCore.word_at(inner), nil, reason_code(:killed), true)
+      true -> :ok
+    end
+  end
+
+  # Needs the lock of the state outside, and releases it. First the work is told to end. If it is still there after the
+  # grace, it never waits: it keeps the task, and a new process takes the place outside.
+  fn apart_late(outer: Pointer(Pointer(Int)), leader: Pointer(Int)) :: Int do
+    let block = ProcessCore.word_at(apart_cell(outer)[0])
+    let cell = apart_limit_cell(outer)
+    let inner = block[0]
+    let outer_words: Pointer(Int) = outer
+    let first = block[5] == 0
+    let again = first and block[9] != 0 and not same?(outer_words, boot_state)
+    let deadline = if (again), do: SchedulerCore.now_ms() + apart_grace_ms(), else: 0
+
+    ProcessCore.store_relaxed(cell + 4, deadline)
+    if (first) do
+      block[5] = 1
+      if (again) do
+        let _ = limit_placed(cell, leader, deadline)
+      end
+      unlock_state(outer)
+      signalled(ProcessCore.word_at(inner), nil, reason_code(:killed), true)
+    else
+      made_alone(state_at(inner >>> 40), outer)
+      apart_cell(outer)[0] = 0
+      block[5] = 2
+      block[8] = 2
+      unlock_state(outer)
+      raised(static_word_address(live))
+      let _ = launch_task(fn -> taken_place(block) end)
+
+      :ok
+    end
+    1
+  end
+
+  # Swaps the functions of the two states, so the work ends when the function of the task returns.
+  fn made_alone(inner: Pointer(Pointer(Int)), outer: Pointer(Pointer(Int))) :: :ok do
+    let mine: Pointer(Int) = user_cell(inner)
+    let other: Pointer(Int) = user_cell(outer)
+    let empty: Pointer(Task) = nil
+
+    for (i in 0..(empty.stride / 8 - 1)) do
+      let word = mine[i]
+
+      mine[i] = other[i]
+      other[i] = word
+    end
+    :ok
+  end
+
+  pub type Rescue = () -> :ok
+
+  pub fn apart_rescue(block: Pointer(Int)) :: Pointer(Rescue) do
+    let place: Pointer(Rescue) = block + apart_words()
+
+    place
+  end
+
+  # Runs in a new process, as the one outside, until that one ends.
+  fn taken_place(block: Pointer(Int)) :: :ok do
+    let task = CpuTls.task_current()
+    let own = ProcessIo.home_of(task)
+    let outer = state_at(block[1] >>> 40)
+    let words: Pointer(Int) = outer
+    let rescue = apart_rescue(block)
+
+    lock_state(outer)
+    task_had(outer, task)
+    flat_cells(task)[11] = outer[4]
+    let told = ProcessCore.load(words + 9) != 0
+
+    unlock_state(outer)
+    if (told) do
+      block[9] = 2
+    end
+    let failure = Caught.run(rescue)
+    let code = if (failure == 0 and not told), do: 1, else: failure_code(failure, outer)
+
+    lock_state(outer)
+    task_moved(task, outer, own)
+    unlock_state(outer)
+    user_dropped(outer)
+    finishing(outer, code)
+    sealed(outer, nil)
+    let _ = ProcessCore.swap(words + 14, 1)
+
+    if (apart_unneeded(block)), do: apart_block_gone(block), else: :ok
+  end
+
+  # What was kept must be gone already.
+  pub fn apart_block_gone(block: Pointer(Int)) :: :ok do
+    let raw: Pointer(UInt8) = block
+
+    Memory.discard(apart_rescue(block), 0)
+    Memory.release(raw, block[11])
+  end
+
+  fn reason_code(reason: ExitReason) :: Int do
+    case reason do
+      :normal -> 1
+      :noproc -> 2
+      :overflow -> 3
+      :div_by_zero -> 4
+      :out_of_bounds -> 5
+      :stack_overflow -> 6
+      :heap_limit -> 7
+      :out_of_memory -> 8
+      :no_match -> 9
+      :cancelled -> 10
+      :timeout -> 11
+      :killed -> 12
+      :shutdown -> 13
+      {:exit, n} -> 100 + n
+    end
+  end
+
+  fn reason_of(code: Int) :: ExitReason do
+    cond do
+      code == 1 -> :normal
+      code == 2 -> :noproc
+      code == 3 -> :overflow
+      code == 4 -> :div_by_zero
+      code == 5 -> :out_of_bounds
+      code == 6 -> :stack_overflow
+      code == 7 -> :heap_limit
+      code == 8 -> :out_of_memory
+      code == 9 -> :no_match
+      code == 10 -> :cancelled
+      code == 11 -> :timeout
+      code == 12 -> :killed
+      code == 13 -> :shutdown
+      true -> {:exit, code - 100}
+    end
+  end
+
+  var failure_cell: Pointer(Int) = nil
+
+  fn hooked_failures() :: :ok do
+    let cell = Memory.allocate(16)
+
+    if (not dead?(cell)) do
+      let hooks: Pointer((String) -> :ok) = cell
+
+      hooks[0] = fn reason -> task_failed(reason) end
+      let words: Pointer(Int) = cell
+
+      failure_cell = words
+      Runtime.hook_failures(words)
+    end
+    :ok
+  end
+
+  var timer_cell: Pointer(Int) = nil
+
+  fn hooked_timers() :: :ok do
+    let cell = Memory.allocate(16)
+
+    if (not dead?(cell)) do
+      let hooks: Pointer(SchedulerCore.TimerHook) = cell
+
+      hooks[0] = fn record, leader -> limit_passed(record, leader) end
+      let words: Pointer(Int) = cell
+
+      timer_cell = words
+      SchedulerCore.hook_timers(words)
+    end
+    :ok
+  end
+
+  fn unhooked_timers() :: :ok do
+    let words = timer_cell
+
+    if (not dead?(words)) do
+      let hooks: Pointer(SchedulerCore.TimerHook) = words
+
+      SchedulerCore.hook_timers(nil)
+      timer_cell = nil
+      Memory.discard(hooks, 0)
+      let raw: Pointer(UInt8) = words
+
+      Memory.release(raw, 16)
+    end
+    :ok
+  end
+
+  fn deadline_passed(key: Int) :: :ok do
+    let state = state_at(key >>> 40)
+
+    lock_state(state)
+    let live = alive?(state) and not finished?(state) and current?(state, key &&& 1099511627775)
+    let event: Pointer(Int) = if (live), do: state[0], else: nil
+
+    unlock_state(state)
+    if (not dead?(event)) do
+      SchedulerCore.event_notify(event)
+    end
+    :ok
+  end
+
+  # Writes the deadline and then looks at the timer record: one that fires sooner stays, so most waits cost only this.
+  # Who fires it takes it out and then reads the deadline, so no limit is lost.
+  fn limit_wanted(home: Pointer(Pointer(Int)), deadline: Int) :: :ok do
+    let cell = limit_cell(home)
+    let _ = ProcessCore.swap(cell + 4, deadline)
+    let placed = ProcessCore.load(cell + 2)
+
+    if (placed == 0 or deadline < placed) do
+      lock_state(home)
+      let kept = limit_placed(cell, nil, deadline)
+
+      unlock_state(home)
+      if (not kept) do
+        Console.write("[no wheel for a limit]\n")
+        Runtime.stop(93)
+      end
+    end
+    :ok
+  end
+
+  # Needs the lock of the state. `leader` is the worker that owns the wheel, or nil for the current one.
+  fn limit_placed(cell: Pointer(Int), leader: Pointer(Int), deadline: Int) :: Bool do
+    let placed = ProcessCore.load(cell + 2)
+
+    cond do
+      placed != 0 and placed <= deadline ->
+        true
+
+      dead?(leader) ->
+        SchedulerCore.timer_set(cell, deadline)
+
+      true ->
+        SchedulerCore.timer_set_in(leader, cell, deadline)
+        true
+    end
+  end
+
+  # Leaves the record in the wheel for the next wait. If it fires with no deadline set, it wakes nobody.
+  fn limit_dropped() :: :ok do
+    let task = CpuTls.task_current()
+
+    if (not dead?(task)) do
+      ProcessCore.store_relaxed(limit_cell(ProcessIo.home_of(task)) + 4, 0)
+    end
+    :ok
+  end
+
+  # Needs the lock of the state. The state may be reused, so its records must leave the wheels now.
+  fn limit_ended(state: Pointer(Pointer(Int))) :: :ok do
+    limit_gone(limit_cell(state))
+    if (apart_room_cell(state)[0] != 0), do: limit_gone(apart_limit_cell(state)), else: :ok
+  end
+
+  fn limit_gone(cell: Pointer(Int)) :: :ok do
+    ProcessCore.store_relaxed(cell + 4, 0)
+    SchedulerCore.timer_clear(cell)
+  end
+
+  # The record is in no wheel now. It goes back if the process waits for longer.
+  fn limit_passed(cell: Pointer(Int), leader: Pointer(Int)) :: Int do
+    let home = flat_cells(flat_cells(cell)[5])
+
+    lock_state(home)
+    let wanted = ProcessCore.load(cell + 4)
+    let due = wanted != 0 and wanted <= SchedulerCore.now_ms()
+
+    if (wanted != 0 and not due) do
+      let _ = limit_placed(cell, leader, wanted)
+    end
+    if (due and same?(cell, apart_limit_cell(home))), do: apart_late(home, leader), else: wait_late(home, due)
+  end
+
+  # Called with the lock of the state, and releases it.
+  fn wait_late(home: Pointer(Pointer(Int)), due: Bool) :: Int do
+    let event: Pointer(Int) = if (due), do: home[0], else: nil
+    let waited = if (due), do: ProcessCore.load_relaxed(waited_cell(home)), else: 0
+
+    unlock_state(home)
+    if (not dead?(event)) do
+      SchedulerCore.event_notify(event)
+    end
+    woken_in(waited)
+    if (due), do: 1, else: 0
+  end
+
+  # The timer records in the wheels. 0 when every process has ended and every socket is closed.
+  pub fn limits_waiting() :: Int do
+    if (dead?(scheduler)), do: 0, else: SchedulerCore.timers_live(scheduler)
+  end
+
+  fn unhooked_failures() :: :ok do
+    let words = failure_cell
+
+    if (not dead?(words)) do
+      Runtime.hook_failures(nil)
+      failure_cell = nil
+      let hooks: Pointer((String) -> :ok) = words
+
+      Memory.discard(hooks, 0)
+      let raw: Pointer(UInt8) = words
+
+      Memory.release(raw, 16)
+    end
+    :ok
+  end
+
+  fn hooked_exits() :: :ok do
+    let cell = Memory.allocate(16)
+
+    if (not dead?(cell)) do
+      let hooks: Pointer((Pointer(Int)) -> :ok) = cell
+
+      hooks[0] = fn note -> task_ended(note) end
+      let words: Pointer(Int) = cell
+
+      exit_cell = words
+      SchedulerCore.hook_exits(words)
+    end
+    :ok
+  end
+
+  fn unhooked_exits() :: :ok do
+    let words = exit_cell
+
+    if (not dead?(words)) do
+      SchedulerCore.hook_exits(nil)
+      exit_cell = nil
+      let hooks: Pointer((Pointer(Int)) -> :ok) = words
+
+      Memory.discard(hooks, 0)
+      let raw: Pointer(UInt8) = words
+
+      Memory.release(raw, 16)
+    end
+    :ok
+  end
+
+  var refusal_cell: Pointer(Int) = nil
+
+  fn hooked_refusals() :: :ok do
+    let cell = Memory.allocate(16)
+    let hooks: Pointer((Pointer(Int)) -> :ok) = cell
+
+    hooks[0] = fn slot -> task_refused(slot) end
+    let words: Pointer(Int) = cell
+
+    refusal_cell = words
+    SchedulerCore.hook_refusals(words)
+  end
+
+  fn unhooked_refusals() :: :ok do
+    let hooks: Pointer((Pointer(Int)) -> :ok) = refusal_cell
+    let raw: Pointer(UInt8) = refusal_cell
+
+    SchedulerCore.hook_refusals(nil)
+    refusal_cell = nil
+    if (not dead?(raw)) do
+      Memory.discard(hooks, 0)
+      Memory.release(raw, 16)
+    end
+    :ok
+  end
+
+  fn task_ended(note: Pointer(Int)) :: :ok do
+    let words = note - 14
+    let boot = not dead?(boot_state) and same?(words, boot_state) and words[13] == boot_generation
+
+    if (boot) do
+      boot_code = words[7]
+    end
+    let _ = ProcessCore.swap(note, 1)
+
+    if (boot) do
+      ProcessCore.store_release(static_word_address(boot_done), 1)
+      let _ = ProcessCore.wake_all(static_word_address(boot_done))
+    end
+    :ok
+  end
+
+  fn task_failed(reason: String) :: :ok do
+    let words = ProcessIo.home()
+
+    if (dead?(words)) do
+      :ok
+    else
+      let pending = ProcessCore.load(words + 9)
+
+      # Without memory the others cannot be told of this end, and would wait for ever: the whole program ends.
+      if (reason != "out_of_memory" or words[7] == 0) do
+        end_process(if (reason == "#" and pending != 0), do: reason_of(pending), else: reason_named(reason))
+      end
+      :ok
+    end
+  end
+
+  fn task_refused(slot: Pointer(Int)) :: :ok do
+    let home: Pointer(Pointer(Int)) = flat_cells(slot)[2]
+    let words: Pointer(Int) = home
+
+    Runtime.end_told("out_of_memory")
+    user_dropped(home)
+    finishing(home, reason_code(:out_of_memory))
+    sealed(home)
+    task_ended(words + 14)
+  end
+
+  fn reason_named(reason: String) :: ExitReason do
+    cond do
+      reason == "overflow" -> :overflow
+      reason == "div_by_zero" -> :div_by_zero
+      reason == "out_of_bounds" -> :out_of_bounds
+      reason == "no_match" -> :no_match
+      reason == "out_of_memory" -> :out_of_memory
+      reason == "stack_overflow" -> :stack_overflow
+      true -> {:exit, 0}
+    end
+  end
+
+  fn ending(task: Pointer(Int)) :: Never do
+    SchedulerCore.exit_task(task)
+    ProcessCore.halt()
+  end
+
+  # The reply cells go first: they may wait for an answer being written, and after `note_exit` the task must not wait.
+  fn sealed(state: Pointer(Pointer(Int))) :: :ok, do: sealed(state, CpuTls.task_current())
+
+  fn sealed(state: Pointer(Pointer(Int)), task: Pointer(Int)) :: :ok do
+    guarded(state, 98)
+    reply_cell_parted(state)
+    if (not dead?(task)) do
+      let words: Pointer(Int) = state
+
+      SchedulerCore.note_exit(task, words + 14)
+    end
+    lock_state(state)
+    let already = finished?(state)
+
+    if (not already) do
+      let words: Pointer(Int) = state
+
+      ProcessCore.store_relaxed(words + 5, gone_word())
+    end
+    let slot: Pointer(UInt8) = state[4]
+
+    if (not dead?(slot)) do
+      let room: Pointer(Pointer(Int)) = slot + slot_span()
+
+      room[15] = nil
+      limit_ended(state)
+    end
+    unlock_state(state)
+    if (not already) do
+      unread_dropped(state)
+    end
+    let left = if (already), do: ProcessCore.load(static_word_address(live)), else: buried(state)
+    let waiting = ProcessCore.load(static_word_address(drain_waiters))
+
+    if (waiting > 0 and left <= waiting and not dead?(drain_event)) do
+      let _ = SchedulerCore.event_handoff(drain_event)
+    end
+    shuffle()
+    if (left == 0) do
+      signal_drain()
+    end
+    :ok
+  end
+
+  fn joined(index: Int) :: :ok do
+    if (index >= worker_count) do
+      :ok
+    else
+      let slots = worker_slots
+      let stack = slots[index]
+
+      OsThreads.join(stack)
+      joined(index + 1)
+    end
+  end
+
+  # Only after the workers are joined.
+  fn graves_released() :: :ok do
+    let ended = ProcessCore.word_at(ProcessCore.swap(static_word_address(grave_new), 0))
+
+    generation_floor = highest_generation(grave, generation_floor)
+    generation_floor = highest_generation(ended, generation_floor)
+    generation_floor = highest_generation(retired_list, generation_floor)
+    released(grave)
+    released(ended)
+    released(retired_list)
+    retired_list = nil
+    :ok
+  end
+
+  fn highest_generation(head: Pointer(Int), highest: Int) :: Int do
+    if (dead?(head)) do
+      highest
+    else
+      let words: Pointer(Pointer(Int)) = head
+      let ints: Pointer(Int) = head
+      let seen = if (ints[13] >= highest), do: ints[13] + 1, else: highest
+
+      highest_generation(words[3], seen)
+    end
+  end
+
+  fn released_chunks() :: :ok do
+    next_index = 1
+    :ok
+  end
+
+  fn released(head: Pointer(Int)) :: :ok do
+    if (dead?(head)) do
+      :ok
+    else
+      let words: Pointer(Pointer(Int)) = head
+      let next = words[3]
+      let slot = words[4]
+      let event = words[0]
+
+      if (not dead?(event)) do
+        let _ = SchedulerCore.event_destroy(event)
+      end
+      dropped_trap(words[10])
+      if (not dead?(slot)) do
+        let task: Pointer(Task) = slot
+
+        SchedulerCore.timer_clear(limit_cell(words))
+        if (apart_room_cell(words)[0] != 0) do
+          let room: Pointer(UInt8) = apart_limit_cell(words)
+
+          SchedulerCore.timer_clear(apart_limit_cell(words))
+          Memory.release(room, apart_room_bytes())
+        end
+        Memory.discard(task, 0)
+        let freed: Pointer(UInt8) = slot
+        let user: Pointer(Task) = freed + slot_span() + 128
+
+        words_dropped(words)
+        Memory.discard(user, 0)
+        Memory.release(freed, slot_bytes())
+      end
+      released(next)
+    end
+  end
+
+  fn counted(names: [String], index: Int) :: :ok do
+    case names do
+      [] -> Runtime.output(2, "\n")
+
+      [name | rest] ->
+        Runtime.output(2, " #{name}=#{Counters.value(index)}")
+        counted(rest, index + 1)
+    end
+  end
+
+  fn live_now() :: Int, do: ProcessCore.load_acquire(static_word_address(live))
+
+  pub fn stop() :: Bool do
+    if (not dead?(CpuTls.task_current())) do
+      true
+    else
+      stop_now()
+    end
+  end
+
+  fn stop_now() :: Bool do
+    let ready = live_now() == 0
+
+    if (not ready) do
+      false
+    else
+      if (Counters.on?()) do
+        Runtime.output(2, "zysu counters:")
+        counted(
+          [
+            "wake_requests",
+            "wake_calls",
+            "wake_misses",
+            "poller_signals",
+            "wait_calls",
+            "wait_fails",
+            "parks",
+            "steal_tries",
+            "steal_hits",
+            "polls_quick",
+            "polls_blocking",
+            "poll_events",
+            "pool_wait_returns",
+            "pool_threads_started",
+            "pool_threads_peak",
+            "pool_threads_left",
+            "pool_wakes",
+            "pool_sleeps",
+            "pool_monitor_ticks"
+          ],
+          0
+        )
+      end
+      ProcessCore.store_release(static_word_address(stopping), 1)
+      ProcessCore.wake_all(static_word_address(stopping))
+      SchedulerCore.producer_busy(scheduler, false)
+      SchedulerCore.close_idle(scheduler)
+      joined(0)
+      graves_released()
+      released_chunks()
+      unhooked_failures()
+      unhooked_timers()
+      unhooked_exits()
+      unhooked_refusals()
+      ProcessIo.ring_stop()
+      ProcessIo.wake_closed()
+      if (not dead?(drain_event)) do
+        let _ = SchedulerCore.event_destroy(drain_event)
+      end
+      drain_event = nil
+      drain_waiters = 0
+      SchedulerCore.destroy(scheduler)
+      reply_cells_released()
+      let slots_raw: Pointer(UInt8) = worker_slots
+
+      if (not dead?(slots_raw)) do
+        OsMemory.release(slots_raw)
+      end
+      worker_slots = nil
+      let gate_raw: Pointer(UInt8) = gate
+
+      OsMemory.release(gate_raw)
+      let wake_raw: Pointer(UInt8) = wake
+
+      OsMemory.release(wake_raw)
+      scheduler = nil
+      worker_slots = nil
+      worker_count = 0
+      gate = nil
+      wake = nil
+      grave = nil
+      grave_new = 0
+      live = 0
+      stopping = 0
+      boot_pending = false
+      boot_state = nil
+      boot_generation = 0
+      boot_code = 0
+      boot_done = 0
+      true
+    end
+  end
+
+  pub fn run_main(entry: (List(String)) -> :ok, count: Int, values: Pointer(Pointer(UInt8))) :: Int do
+    StackGuard.main_prepared()
+    boot_pending = true
+    boot_entry = entry
+    boot_count = count
+    boot_values = values
+    boot_state = nil
+    boot_generation = 0
+    boot_code = 0
+    boot_done = 0
+    let task = fn -> started_main() end
+    let _ = started(prepared(task), CpuContext.main_task_bytes())
+
+    wait_boot()
+    let code = boot_code
+
+    if (Memory.checking?()) do
+      Memory.cut_off(live_now())
+      all_ended(5000)
+    end
+    let _ = stop()
+
+    exit_code(code)
+  end
+
+  # Only to count leaks. Gives up after about 5 s, because a process that waits in C does not end.
+  fn all_ended(tries: Int) :: :ok do
+    if (tries > 0 and live_now() > 0) do
+      for (index in 1..(next_index - 1)) do
+        let state = state_at(index)
+
+        if (alive?(state)), do: signalled(pid_word(state), nil, reason_code(:killed), true)
+      end
+      SchedulerCore.producer_busy(scheduler, false)
+      rested_one_ms()
+      SchedulerCore.producer_busy(scheduler, true)
+      all_ended(tries - 1)
+    end
+    :ok
+  end
+
+  fn rested_one_ms() :: :ok do
+    let limit = Memory.allocate(16)
+    let span: Pointer(Int) = limit
+
+    span[0] = 0
+    span[1] = 1000000
+    let _ = OsWait.wait_word_for(wake, ProcessCore.load32(wake), span)
+
+    Memory.release(limit, 16)
+  end
+
+  fn started_main() :: :ok do
+    let entry = boot_entry
+    let args = Runtime.arguments(boot_count, boot_values)
+
+    Memory.reset_copies()
+    entry(args)
+  end
+
+  fn wait_boot() :: :ok do
+    if (ProcessCore.load_acquire(static_word_address(boot_done)) != 0) do
+      :ok
+    else
+      let zero: UInt32 = 0
+      let _ = ProcessCore.rest(static_word_address(boot_done), zero)
+
+      wait_boot()
+    end
+  end
+
+  fn exit_code(code: Int) :: Int do
+    if (code == 1), do: 0, else: 1
+  end
+
+  pub fn main_process?() :: Bool do
+    let task = CpuTls.task_current()
+
+    if (dead?(task)) do
+      true
+    else
+      let home: Pointer(Int) = ProcessIo.home_of(task)
+
+      not dead?(boot_state) and same?(home, boot_state)
+    end
+  end
+
+  pub fn drain() :: :ok do
+    if (dead?(drain_event)) do
+      :ok
+    else
+      let task = CpuTls.task_current()
+
+      if (dead?(task)) do
+        drain_root()
+      else
+        drain_task(task)
+      end
+    end
+  end
+
+  fn drain_root() :: :ok do
+    let seen = ProcessCore.load32(wake)
+
+    take_the_gate()
+    let remaining = live_now()
+
+    leave_the_gate()
+    if (remaining == 0) do
+      :ok
+    else
+      SchedulerCore.producer_busy(scheduler, false)
+      ProcessCore.rest(wake, seen)
+      SchedulerCore.producer_busy(scheduler, true)
+      drain_root()
+    end
+  end
+
+  fn drain_task(task: Pointer(Int)) :: :ok do
+    raised(static_word_address(drain_waiters))
+    let observed = SchedulerCore.event_observe(drain_event)
+
+    take_the_gate()
+    let count = live_now()
+    let remaining = if (count > 1), do: count - 1, else: 0
+
+    leave_the_gate()
+    if (remaining == 0) do
+      let _ = lowered(static_word_address(drain_waiters))
+
+      :ok
+    else
+      SchedulerCore.producer_busy(scheduler, false)
+      CpuTls.task_set(nil)
+      SchedulerCore.event_wait(task, drain_event, observed)
+      CpuTls.task_set(task)
+      SchedulerCore.producer_busy(scheduler, true)
+      let _ = lowered(static_word_address(drain_waiters))
+
+      drain_task(task)
+    end
+  end
+
+  # Every file can call these by name, without an import. A function of the module with the same name wins. All but
+  # `self` and `exit` also work without parentheses. The compiler builds each call in place: these bodies never run.
+
+  # If the process has ended the message is dropped, without an error.
+  pub fn send(to: Pid(m), sink message: m) :: :ok, do: deliver(to, message)
+
+  pub fn reply(sink asker: Reply(t), sink value: t) :: :ok, do: replied_to(asker, value)
+
+  # Sends the message that `build` makes with the Reply, and waits for the answer. Ends this process after `timeout` ms.
+  pub fn call(to: Pid(m), build: (Reply(t)) -> m, timeout: Int = 5000) :: t do
+    let probe: Pointer(t) = nil
+
+    called(build, to, timeout, probe)
+  end
+
+  # As `call`, but gives the reason instead of ending.
+  pub fn try_call(to: Pid(m), build: (Reply(t)) -> m, timeout: Int = 5000) :: ReplyResult(t) do
+    let probe: Pointer(t) = nil
+
+    tried(build, to, timeout, probe)
+  end
+
+  # `stack` is how many bytes of stack the process may use. 0 is the default size.
+  pub fn spawn(shared body: () -> :ok, stack: Int = 0) :: Pid(m), do: pid_from(pid_key(launch_task(body, stack)))
+
+  # As `spawn`, and if one of the two fails the other one ends too.
+  pub fn spawn_link(shared body: () -> :ok, stack: Int = 0) :: Pid(m) do
+    let me: AnyPid = self_handle()
+
+    pid_from(pid_key(launch_linked(body, me, stack)))
+  end
+
+  # As `spawn`, and this process gets `{:DOWN, pid, reason}` when the other one ends.
+  pub fn spawn_monitor(shared body: () -> :ok, stack: Int = 0) :: Pid(m) do
+    let me: Pid({:DOWN, AnyPid, ExitReason}) = self_handle()
+
+    pid_from(pid_key(launch_monitored(body, me, fn pid, reason -> {:DOWN, pid, reason} end, stack)))
+  end
+
+  pub fn self() :: Pid(m), do: self_handle()
+
+  pub fn exit(_reason: t) :: Never, do: exited(1)
+end

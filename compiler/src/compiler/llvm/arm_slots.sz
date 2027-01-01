@@ -1,0 +1,79 @@
+# Shares stack slots for large values between the arms of a branch, since only one arm runs. Slots used before an arm,
+# by its pattern or guard, are not shared, because another arm may follow.
+mod ArmSlots do
+  pub struct
+    free: [NamedSlot] = [],
+    used: [NamedSlot] = [],
+    # For each open branch, innermost first: the slots of the arms already written.
+    branches: [[NamedSlot]] = []
+
+  # The same kind, or else the smallest slot that fits: callers only use the address.
+  pub fn found(slots: ArmSlots, kind: String) :: NamedSlot? do
+    case List.find(slots.free, fn slot -> slot.kind == kind end) do
+      nil when large?(kind) ->
+        let bytes = AllocaSize.of_kind(kind)
+        let wide = List.filter(slots.free, fn slot -> large?(slot.kind) and slot.bytes >= bytes end)
+
+        List.first(List.sort_by(wide, fn slot -> slot.bytes end))
+
+      same -> same
+    end
+  end
+
+  pub fn large?(kind: String) :: Bool, do: String.starts_with?(kind, "{")
+
+  # A pattern writes its slots between two arms and the next arm reads them, so earlier arms must not free them.
+  pub fn taken(sink slots: ArmSlots, slot: NamedSlot) :: ArmSlots do
+    let left = case slots.branches do
+      [] -> []
+      [done | around] -> [without(done, [slot]) | around]
+    end
+
+    %ArmSlots{free: without(slots.free, [slot]), used: [slot | slots.used], branches: left}
+  end
+
+  pub fn opened(sink slots: ArmSlots) :: ArmSlots, do: %ArmSlots{slots | branches: [[] | slots.branches]}
+
+  # The next function of a fused group. Jumps copy large parameters to their own slots, so all earlier slots are free.
+  pub fn next(slots: ArmSlots) :: ArmSlots do
+    %ArmSlots{free: slots.used ++ without(slots.free, slots.used)}
+  end
+
+  pub fn entered(slots: ArmSlots) :: ArmSlots do
+    let done = innermost(slots)
+
+    %ArmSlots{slots | free: done ++ without(slots.free, done), used: []}
+  end
+
+  pub fn left(sink slots: ArmSlots, around: ArmSlots) :: ArmSlots do
+    let all = slots.used ++ without(innermost(slots), slots.used)
+
+    %ArmSlots{slots | free: around.free, used: around.used, branches: [all | List.drop(slots.branches, 1)]}
+  end
+
+  # The result may live in a slot of any arm, so none of them is free after the branch.
+  pub fn closed(sink slots: ArmSlots) :: ArmSlots do
+    let done = innermost(slots)
+
+    %ArmSlots{
+      free: without(slots.free, done),
+      used: done ++ without(slots.used, done),
+      branches: List.drop(slots.branches, 1)
+    }
+  end
+
+  fn innermost(slots: ArmSlots) :: [NamedSlot] do
+    case slots.branches do
+      [] -> []
+      [done | _] -> done
+    end
+  end
+
+  fn without(slots: [NamedSlot], others: [NamedSlot]) :: [NamedSlot] do
+    if (others == []) do
+      slots
+    else
+      List.filter(slots, fn slot -> not List.any?(others, fn other -> other.place == slot.place end) end)
+    end
+  end
+end

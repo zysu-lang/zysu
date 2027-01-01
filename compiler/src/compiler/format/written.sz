@@ -1,0 +1,137 @@
+from compiler.syntax import { Token }
+from compiler.syntax.lexer import { Lexer, Reading, WordName }
+
+# The tokens of a source, used to compare two sources. It does not use `Piece`, so that defects there are found here.
+
+mod Written do
+  type Entry = {Token.T, String, [String]}
+
+  pub type Texts = {[String], [String]}
+
+  # Leaves out what the formatter may change: line breaks, `do`/`end`, and a leading bar. The tree covers those.
+  pub fn of(source: String) :: Lexer.Checked(Texts) do
+    let size = String.byte_size(source)
+    let lexer = %Lexer{text: source, size: size, keywords: Token.keywords(), symbols: Token.symbols()}
+
+    with {:ok, scanned} <- Lexer.scan(lexer, Reading.new()) do
+      let tokens = WordName.settled(scanned)
+
+      let before = {{:nl, 0}, "", comment_in(String.slice(source, 0, Token.off(Array.at(tokens, 0))))}
+      let {imports, others} = parted([before | entries(source, tokens, 0)], [], [])
+
+      {:ok, {List.sort(imports, &String.before?/2), others}}
+    end
+  end
+
+  fn entries(source: String, tokens: Array(Token.T), i: Int) :: [Entry] do
+    case Array.get(tokens, i + 1) do
+      nil -> []
+
+      next ->
+        let token = Array.at(tokens, i)
+        let start = Token.off(token)
+
+        [entry(token, String.slice(source, start, Token.off(next) - start)) | entries(source, tokens, i + 1)]
+    end
+  end
+
+  # Only spaces and a comment can follow a token. Inside a string everything is text.
+  fn entry(token: Token.T, written: String) :: Entry do
+    case token do
+      {:str_text, _, _} -> {token, written, []}
+
+      {:asm_line, _, _} -> {token, String.trim(written), []}
+
+      {:interp_start, _} -> {token, "", comment_in(String.slice(written, 2, String.byte_size(written) - 2))}
+
+      _ ->
+        let code = case String.index_of(written, "#") do
+          nil -> copy written
+          at -> String.slice(written, 0, at)
+        end
+
+        {token, String.trim(code), comment_in(written)}
+    end
+  end
+
+  fn comment_in(written: String) :: [String] do
+    case String.index_of(written, "#") do
+      nil -> []
+      at -> [String.trim(String.slice(written, at, String.byte_size(written) - at))]
+    end
+  end
+
+  fn parted(entries: [Entry], sink imports: [String], sink others: [String]) :: Texts do
+    case entries do
+      [] -> {imports, List.reverse(others)}
+
+      [{{:nl, _}, _, comment}, {{:kw, at, word}, text, more} | rest] when word == :from or word == :import ->
+        let {written, below} = imported([{{:kw, at, word}, text, more} | rest], 0, [])
+
+        parted(below, [written | imports], List.reverse_onto(comment, others))
+
+      [{{:sym, _, :assign}, text, comment} | rest] ->
+        parted(without_bar(rest), imports, List.reverse_onto([text | comment], others))
+
+      [first | rest] -> parted(rest, imports, List.reverse_onto(texts(first, rest), others))
+    end
+  end
+
+  fn without_bar(entries: [Entry]) :: [Entry] do
+    case entries do
+      [{{:nl, at}, text, comment} | rest] -> [{{:nl, at}, text, comment} | without_bar(rest)]
+      [{{:sym, at, :bar}, _, comment} | rest] -> [{{:nl, at}, "", comment} | rest]
+      _ -> entries
+    end
+  end
+
+  fn imported(entries: [Entry], braces: Int, sink found: [String]) :: {String, [Entry]} do
+    case entries do
+      [{token, text, comment} | rest] when braces > 0 or not line?(token) ->
+        let texts = if (line?(token)), do: comment, else: [text | comment]
+
+        imported(rest, braces + brace_depth(token), List.reverse_onto(texts, found))
+
+      _ -> {String.join(List.reverse(found), " "), entries}
+    end
+  end
+
+  fn line?(token: Token.T) :: Bool do
+    case token do
+      {:nl, _} -> true
+      _ -> false
+    end
+  end
+
+  fn brace_depth(token: Token.T) :: Int do
+    case token do
+      {:sym, _, :lbrace} -> 1
+      {:sym, _, :rbrace} -> -1
+      _ -> 0
+    end
+  end
+
+  fn texts(entry: Entry, rest: [Entry]) :: [String] do
+    let {token, text, comment} = entry
+
+    if (free?(token, rest)), do: comment, else: [text | comment]
+  end
+
+  fn free?(token: Token.T, rest: [Entry]) :: Bool do
+    case token do
+      {:nl, _} -> true
+      {:kw, _, word} -> word == :do or word == :else or word == :end
+      {:kw_key, _, name} -> name == "do" or name == "else"
+      {:sym, _, :comma} -> answer_next?(rest)
+      _ -> false
+    end
+  end
+
+  fn answer_next?(rest: [Entry]) :: Bool do
+    case rest do
+      [{{:nl, _}, _, _} | more] -> answer_next?(more)
+      [{{:kw_key, _, name}, _, _} | _] -> name == "do" or name == "else"
+      _ -> false
+    end
+  end
+end

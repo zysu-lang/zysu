@@ -1,0 +1,16 @@
+from std.text.Toml import { Value }
+from compiler.check import { Value }
+
+mod TomlSection do
+  pub struct
+    file: String,
+    name: String = "",
+    entries: %{String => Value}
+
+  pub fn plain(section: TomlSection, key: String) :: String do
+    case Map.get(section.entries, key) do
+      {:text, found} -> found
+      _ -> ""
+    end
+  end
+end

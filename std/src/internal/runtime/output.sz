@@ -1,0 +1,450 @@
+from std.internal.arch import { CpuSpin }
+from std.internal.os import { CpuTls, FdKind, OsClock, OsConsole, OsMemory, OsThreads, OsWait, Syscalls }
+
+# Output of `print`. Each text is given to the system before `print` returns, so not even kill -9 loses it, and it is
+# never mixed with others.
+#
+# Files: one write per text is enough, as the system does not mix writes to the same open file.
+#
+# Pipes, sockets and terminals: only writes up to PIPE_BUF are atomic. Checking for room and writing happen under a
+# thread lock, never held while waiting for the reader.
+#
+# Long texts, and any text without room, take the turn: the others sleep until it ends. If then only short texts wait,
+# all wake at once, because passing the turn one by one would leave the output idle.
+mod Output do
+  var lanes: Int = 0
+
+  pub fn write(file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let table = lanes_table()
+
+    if (file < 0 or file > 2 or null?(table)) do
+      unlaned(file, bytes, count)
+    else
+      let own = table + file * 16
+      let known = described(own, file)
+      let sent = if (known and atomic_load_acquire(own + 4) == 2) do
+        filed_whole(table, own, file, bytes, count, 0)
+      else
+        in_lane(table + lane_of(table, file) * 16, own, file, bytes, count)
+      end
+      let task = CpuTls.task_current()
+
+      if (not null?(task)), do: SchedulerCore.printed(task)
+      sent
+    end
+  end
+
+  # A short write to a file means a full disk or a size limit.
+  fn filed_whole(
+    table: Pointer(Int),
+    own: Pointer(Int),
+    file: Int,
+    bytes: Pointer(UInt8),
+    count: Int,
+    done: Int
+  ) :: Int do
+    if (done >= count) do
+      done
+    else
+      let n = filed(table + 15, own, file, bytes + done, count - done)
+
+      if (n <= 0), do: if (done > 0), do: done, else: n, else: filed_whole(table, own, file, bytes, count, done + n)
+    end
+  end
+
+  fn in_lane(lane: Pointer(Int), own: Pointer(Int), file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    locked(lane)
+    if (lane[1] == 1) do
+      unlocked(lane)
+      if (waited(lane, count, Memory.allocate(32))) do
+        in_turn(lane, own, file, bytes, count)
+      else
+        in_lane(lane, own, file, bytes, count)
+      end
+    else
+      if (count <= FdKind.pipe_chunk() and writable?(own, file)) do
+        let given = OsConsole.write(file, bytes, count)
+
+        unlocked(lane)
+        given
+      else
+        lane[1] = 1
+        lane[8] = address_of(CpuTls.task_current())
+        unlocked(lane)
+        in_turn(lane, own, file, bytes, count)
+      end
+    end
+  end
+
+  fn in_turn(lane: Pointer(Int), own: Pointer(Int), file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let done = owned(own, file, bytes, count, 0)
+
+    left(lane)
+    done
+  end
+
+  pub fn direct(file: Int, bytes: Pointer(UInt8), count: Int) :: Int, do: OsConsole.write(file, bytes, count)
+
+  pub fn abandoned() :: :ok do
+    let table = address_words(atomic_load_acquire(static_word_address(lanes)))
+    let task = address_of(CpuTls.task_current())
+
+    if (task != 0 and not null?(table)) do
+      for (file in 0..2) do
+        if (held?(table + file * 16, task)), do: left(table + file * 16)
+      end
+    end
+    :ok
+  end
+
+  fn held?(lane: Pointer(Int), task: Int) :: Bool do
+    locked(lane)
+    unlocked(lane, lane[1] == 1 and lane[8] == task)
+  end
+
+  fn unlaned(file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    if (null?(CpuTls.task_current())), do: OsConsole.write(file, bytes, count), else: pooled(file, bytes, count)
+  end
+
+  fn lanes_table() :: Pointer(Int) do
+    let word = static_word_address(lanes)
+    let known = atomic_load_acquire(word)
+
+    if (known != 0) do
+      address_words(known)
+    else
+      let made = OsMemory.allocate(384)
+
+      if (null_bytes?(made)) do
+        nil
+      else
+        Intrinsics.fill(made, 0, 384)
+        let at: Int = made
+
+        if (atomic_compare_exchange(word, 0, at) == 0) do
+          address_words(at)
+        else
+          OsMemory.release(made)
+          address_words(atomic_load_acquire(word))
+        end
+      end
+    end
+  end
+
+  fn lane_of(table: Pointer(Int), file: Int) :: Int do
+    let mine = described(table + file * 16, file)
+
+    if (file == 2 and mine) do
+      let out = table + 16
+      let theirs = described(out, 1)
+
+      if (
+        theirs and
+        atomic_load_acquire(out + 5) == atomic_load_acquire(table + 32 + 5) and
+        atomic_load_acquire(out + 6) == atomic_load_acquire(table + 32 + 6)
+      ) do
+        1
+      else
+        2
+      end
+    else
+      file
+    end
+  end
+
+  fn described(lane: Pointer(Int), file: Int) :: Bool do
+    if (atomic_load_acquire(lane + 4) != 0) do
+      atomic_load_acquire(lane + 4) == 1 or atomic_load_acquire(lane + 4) == 2
+    else
+      let raw = Memory.allocate(24)
+      let into: Pointer(Int) = raw
+      let found = FdKind.described(file, into)
+      let kind = if (found), do: into[0], else: 3
+      let _ = atomic_store_release(lane + 5, if (found), do: into[1], else: 0 - 1 - file)
+      let _ = atomic_store_release(lane + 6, if (found), do: into[2], else: 0 - 1 - file)
+      let _ = atomic_store_release(lane + 4, kind)
+
+      Memory.release(raw, 24)
+      found
+    end
+  end
+
+  fn owned(own: Pointer(Int), file: Int, bytes: Pointer(UInt8), count: Int, done: Int) :: Int do
+    if (done >= count) do
+      done
+    else
+      let n = streamed(own, file, bytes + done, count - done)
+
+      if (n <= 0), do: if (done > 0), do: done, else: n, else: owned(own, file, bytes, count, done + n)
+    end
+  end
+
+  fn streamed(own: Pointer(Int), file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let task = CpuTls.task_current()
+
+    if (null?(task) or writable?(own, file)) do
+      let piece = FdKind.pipe_chunk()
+
+      OsConsole.write(file, bytes, if (null?(task) or count < piece), do: count, else: piece)
+    else
+      case SchedulerCore.ring_op(8, file, bytes, count, 0, nil) do
+        nil -> pooled(file, bytes, count)
+        -4 -> 0 + streamed(own, file, bytes, count)
+        -125 -> pooled(file, bytes, count)
+        sent -> sent
+      end
+    end
+  end
+
+  fn writable?(own: Pointer(Int), file: Int) :: Bool do
+    let record: Pointer(UInt8) = address_bytes(address_of(own + 9))
+    let words: Pointer(Int) = own + 9
+
+    words[0] = file + (4 <<< 32)
+    let ready = Syscalls.fd_wait_for(record, 0)
+    let revents: Int = record[6]
+
+    if (ready > 0 and (revents &&& 32) != 0) do
+      let _ = atomic_store_release(own + 4, 2)
+    end
+    ready > 0 and (revents &&& 60) != 0
+  end
+
+  # A slow disk may block a worker, so one always stays out: if all others are writing (`inside`), a pool thread writes.
+  # A single worker uses the pool after a write of over 1 ms.
+  fn filed(inside: Pointer(Int), own: Pointer(Int), file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let task = CpuTls.task_current()
+    let workers = if (null?(task)), do: 0, else: SchedulerCore.workers_of(task)
+
+    cond do
+      workers == 0 ->
+        OsConsole.write(file, bytes, count)
+
+      workers == 1 ->
+        if (atomic_load_acquire(own + 7) != 0) do
+          let at: Int = bytes
+          let words: Int = own
+
+          Blocking.perform(fn -> timed(address_words(words), file, address_bytes(at), count) end)
+        else
+          timed(own, file, bytes, count)
+        end
+
+      let_in?(inside, workers - 1, 2000) ->
+        let sent = OsConsole.write(file, bytes, count)
+
+        left_file(inside)
+        sent
+
+      true ->
+        pooled(file, bytes, count)
+    end
+  end
+
+  # Spins briefly: file writes last microseconds, and handing one to another thread costs more.
+  fn let_in?(inside: Pointer(Int), most: Int, left: Int) :: Bool do
+    let seen = atomic_load_relaxed(inside)
+
+    cond do
+      seen < most and atomic_compare_exchange(inside, seen, seen + 1) == seen ->
+        true
+
+      left <= 0 ->
+        false
+
+      true ->
+        CpuSpin.pause()
+        let_in?(inside, most, left - 1)
+    end
+  end
+
+  fn left_file(inside: Pointer(Int)) :: :ok do
+    let seen = atomic_load_relaxed(inside)
+
+    if (atomic_compare_exchange(inside, seen, seen - 1) != seen), do: left_file(inside), else: :ok
+  end
+
+  fn timed(own: Pointer(Int), file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let started = OsClock.monotonic_ns()
+    let sent = OsConsole.write(file, bytes, count)
+    let slow = if (OsClock.monotonic_ns() - started > slow_ns()), do: 1, else: 0
+    let _ = atomic_store_release(own + 7, slow)
+
+    sent
+  end
+
+  fn slow_ns() :: Int, do: 1000000
+
+  fn pooled(file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let at: Int = bytes
+
+    Blocking.perform(fn -> OsConsole.write(file, address_bytes(at), count) end)
+  end
+
+  # Allocates with the lane unlocked, because a process without memory ends there. true: it has the turn; false: try
+  # again. Record: next, task, whether it may go on, and the text size, replaced by the answer.
+  fn waited(lane: Pointer(Int), count: Int, raw: Pointer(UInt8)) :: Bool do
+    locked(lane)
+    if (lane[1] == 0) do
+      unlocked(lane)
+      Memory.release(raw, 32)
+      false
+    else
+      let at: Int = raw
+      let record: Pointer(Int) = raw
+      let task = CpuTls.task_current()
+
+      record[0] = 0
+      record[1] = address_of(task)
+      record[3] = count
+      let _ = atomic_exchange(record + 2, 0)
+
+      if (lane[3] == 0) do
+        lane[2] = at
+      else
+        let tail = address_words(lane[3])
+
+        tail[0] = at
+      end
+      lane[3] = at
+      if (count > FdKind.pipe_chunk()) do
+        lane[10] = lane[10] + 1
+      end
+      unlocked(lane)
+      if (null?(task)) do
+        spun(record + 2)
+      else
+        CpuTls.task_set(nil)
+        SchedulerCore.park_io(task, record + 2, 0)
+        CpuTls.task_set(task)
+      end
+      let turn = record[3] == 1
+
+      Memory.release(raw, 32)
+      turn
+    end
+  end
+
+  fn spun(token: Pointer(Int)) :: :ok do
+    if (atomic_load_acquire(token) == 0) do
+      OsThreads.relax()
+      spun(token)
+    end
+    :ok
+  end
+
+  # Passes the turn in order of arrival while a long text waits.
+  fn left(lane: Pointer(Int)) :: :ok do
+    locked(lane)
+    let first = lane[2]
+
+    if (lane[10] == 0) do
+      lane[1] = 0
+      lane[2] = 0
+      lane[3] = 0
+      lane[8] = 0
+      unlocked(lane)
+      all_woken(first)
+    else
+      let record = address_words(first)
+
+      lane[2] = record[0]
+      lane[8] = record[1]
+      if (lane[2] == 0) do
+        lane[3] = 0
+      end
+      if (record[3] > FdKind.pipe_chunk()) do
+        lane[10] = lane[10] - 1
+      end
+      unlocked(lane)
+      woken(record, true)
+    end
+  end
+
+  fn all_woken(at: Int) :: :ok do
+    if (at != 0) do
+      let record = address_words(at)
+      let next = record[0]
+
+      woken(record, false)
+      all_woken(next)
+    else
+      :ok
+    end
+  end
+
+  # The record is gone as soon as word 2 is 1.
+  fn woken(record: Pointer(Int), turn: Bool) :: :ok do
+    let task = address_words(record[1])
+
+    record[3] = if (turn), do: 1, else: 0
+    if (null?(task)) do
+      let _ = atomic_exchange(record + 2, 1)
+
+      :ok
+    else
+      SchedulerCore.complete_io(task, record + 2)
+    end
+  end
+
+  # 0 free, 1 taken, 2 taken and others may sleep. Held only for a check and a write that does not block.
+  fn locked(lane: Pointer(Int)) :: :ok do
+    if (atomic_compare_exchange(lane, 0, 1) != 0 and not turned(lane, 40)), do: slept(lane), else: :ok
+  end
+
+  fn turned(lane: Pointer(Int), left: Int) :: Bool do
+    CpuSpin.pause()
+    cond do
+      left <= 0 -> false
+      atomic_load_relaxed(lane) == 0 and atomic_compare_exchange(lane, 0, 1) == 0 -> true
+      true -> turned(lane, left - 1)
+    end
+  end
+
+  fn slept(lane: Pointer(Int)) :: :ok do
+    if (atomic_exchange(lane, 2) != 0) do
+      let _ = OsWait.wait_word(lane, 2)
+
+      slept(lane)
+    else
+      :ok
+    end
+  end
+
+  fn unlocked(lane: Pointer(Int), answer: Bool) :: Bool do
+    unlocked(lane)
+    answer
+  end
+
+  fn unlocked(lane: Pointer(Int)) :: :ok do
+    if (atomic_exchange(lane, 0) == 2) do
+      let _ = OsWait.wake_word(lane, 1)
+
+      :ok
+    else
+      :ok
+    end
+  end
+
+  fn address_bytes(at: Int) :: Pointer(UInt8), do: address_pointer(at)
+
+  fn address_words(at: Int) :: Pointer(Int) do
+    let words: Pointer(Int) = address_pointer(at)
+
+    words
+  end
+
+  fn address_of(given: Pointer(Int)) :: Int do
+    let at: Int = given
+
+    at
+  end
+
+  fn null?(given: Pointer(Int)) :: Bool, do: address_of(given) == 0
+
+  fn null_bytes?(given: Pointer(UInt8)) :: Bool do
+    let at: Int = given
+
+    at == 0
+  end
+end

@@ -1,0 +1,46 @@
+from compiler.syntax import { Ast, Decl }
+
+mod Function do
+  pub fn parse(tokens: Tokens, private: Bool, in_impl: Bool) :: Parsed(Decl) do
+    with {:ok, d, rest} <- Signature.parse(tokens, in_impl),
+         {:ok, link, rest} <- Foreign.link(rest),
+         {:ok, body, rest} <- body(rest) do
+      {:ok, %Decl{d | body: body, private: private, link: link}, rest}
+    end
+  end
+
+  fn body(tokens: Tokens) :: Parsed(Ast.Expr) do
+    if (Tokens.at?(tokens, :do)) do
+      Statement.do_block(tokens)
+    else
+      with {:ok, rest} <- Parsed.expect(tokens, :comma, :expected_do_or_short),
+           {:ok, after_key} <- Parsed.expect_key(rest, "do"),
+           {:ok, value, more} <- Expression.parse(after_key) do
+        {:ok, {:block, Tokens.here(rest), [value]}, more}
+      end
+    end
+  end
+
+  pub fn item(tokens: Tokens, private: Bool, notes: [Ast.Note]) :: Parsed(Ast.Item) do
+    with {:ok, d, rest} <- parse(tokens, private, false) do
+      {:ok, {:function, Decl.annotated(d, notes)}, rest}
+    end
+  end
+
+  pub fn compiled_item(tokens: Tokens, private: Bool) :: Parsed(Ast.Item) do
+    with {:ok, d, rest} <- parse(tokens, private, false) do
+      {:ok, {:function, %Decl{d | compile: true}}, rest}
+    end
+  end
+
+  pub fn unsupported_item(tokens: Tokens) :: Parsed(Ast.Item) do
+    with {:ok, d, rest} <- Signature.parse(tokens, false),
+         {:ok, rest} <- Parsed.expect(rest, :comma, :expected_because),
+         {:ok, rest} <- Parsed.expect_key(rest, "because") do
+      case rest do
+        [{:str_start, _}, {:str_text, _, why}, {:str_end, _} | more] -> {:ok, {:unsupported, d, why}, more}
+        _ -> Parsed.unexpected(rest, :expected_reason_text)
+      end
+    end
+  end
+end

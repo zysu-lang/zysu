@@ -1,0 +1,117 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.check import { Body, Tree, Typed }
+from compiler.ownership import { Cycles, LastCalls }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+# Warns about tail calls in a cycle that cannot be jumps, because something must happen after them: the stack grows.
+mod GrowingCalls do
+  type Last = {Int, String, Bool}
+
+  pub fn found(p: Program, bodies: [Body]) :: [Warnings.Warning] do
+    let own = List.filter(bodies, fn b -> not StandardLibrary.in_std?(b.fun.module) and b.fun.decl != nil end)
+    let functions = Map.from_pairs(List.map(own, fn b -> {b.fun.symbol, b.fun} end))
+    let calls = List.filter(List.map(own, fn b -> {b, last_calls(functions, b)} end), fn pair ->
+      let {_, found} = pair
+
+      found != []
+    end)
+    let wrong = List.any?(calls, fn pair ->
+      let {b, found} = pair
+
+      List.any?(found, fn last -> reason(p, functions, b, last) != nil end)
+    end)
+
+    if (wrong), do: told(p, functions, calls), else: []
+  end
+
+  fn told(p: Program, functions: %{String => Fun}, calls: [{Body, [Last]}]) :: [Warnings.Warning] do
+    let graph = Map.from_pairs(List.map(calls, fn pair ->
+      let {b, found} = pair
+      let symbols = List.map(found, fn last ->
+        let {_, symbol, _} = last
+
+        symbol
+      end)
+
+      {b.fun.symbol, symbols}
+    end))
+    let cycles = Map.from_pairs(List.flat_map(List.with_index(Cycles.of(graph)), fn pair ->
+      let {members, number} = pair
+
+      List.map(members, fn symbol -> {symbol, number} end)
+    end))
+
+    List.uniq(List.flat_map(calls, fn pair ->
+      let {b, found} = pair
+      let cycle = Map.get(cycles, b.fun.symbol)
+      let inside = List.filter(found, fn last ->
+        let {_, symbol, _} = last
+
+        cycle != nil and Map.get(cycles, symbol) == cycle
+      end)
+
+      List.flat_map(inside, fn last -> warning(p, b, last, reason(p, functions, b, last)) end)
+    end))
+  end
+
+  fn warning(p: Program, b: Body, last: Last, reason: Msg.T?) :: [Warnings.Warning] do
+    let {at, _, _} = last
+
+    let text = case reason do
+      nil -> ""
+      found -> Msg.text(found)
+    end
+
+    case Program.get(p, b.fun.module) do
+      nil -> []
+      m -> if (text == ""), do: [], else: [{m.file, at, text}]
+    end
+  end
+
+  fn reason(p: Program, functions: %{String => Fun}, b: Body, last: Last) :: Msg.T? do
+    let {_, symbol, changes} = last
+
+    case Map.get(functions, symbol) do
+      nil -> nil
+
+      f ->
+        cond do
+          changes -> Msg.of(:call_keeps_name, [b.fun.name, f.name])
+          LastCalls.jumps?(p, f, b.fun.ret) -> nil
+          not LastCalls.jumpable?(f) -> nil
+          true -> Msg.of(:call_keeps_result, [b.fun.name, f.name, Type.show(f.ret), Type.show(b.fun.ret)])
+        end
+    end
+  end
+
+  fn last_calls(functions: %{String => Fun}, b: Body) :: [Last] do
+    let inouts = LastCalls.inouts(b)
+
+    List.filter(List.flat_map(ends(b.code), fn last ->
+      let {at, _, x} = last
+
+      case x do
+        {:call, symbol, _} -> [{at, symbol, false}]
+        {:call_io, symbol, _, outs} -> [{at, symbol, not LastCalls.handed_on?(outs, inouts)}]
+        _ -> []
+      end
+    end), fn last ->
+      let {_, symbol, _} = last
+
+      Map.has?(functions, symbol)
+    end)
+  end
+
+  fn ends(e: Typed.E) :: [Typed.E] do
+    let {_, _, x} = e
+
+    case x do
+      {:cast, inner} -> ends(inner)
+      {:both, _, last} -> ends(last)
+      {:either, _, last} -> ends(last)
+      {:with, _, _, code, other} -> List.flat_map([code | Tree.present(other)], &ends/1)
+      _ -> if (Tree.branching?(x)), do: List.flat_map(Tree.results(x), &ends/1), else: [e]
+    end
+  end
+end

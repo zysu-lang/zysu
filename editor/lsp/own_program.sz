@@ -1,0 +1,30 @@
+from std.io import { File }
+from builder.system import { Native }
+
+# Notices when an install replaces this executable: from then on its errors are those of an old version.
+mod OwnProgram do
+  pub struct
+    path: String,
+    size: Int,
+    modified_ns: Int
+
+  # Nil when the system cannot say: then it never counts as old.
+  pub fn now() :: OwnProgram? do
+    let path = Native.executable()
+
+    if (path == nil), do: nil, else: at(path)
+  end
+
+  fn at(path: String) :: OwnProgram? do
+    case File.info(path) do
+      {:ok, info} -> %OwnProgram{path: path, size: info.size, modified_ns: info.modified_ns}
+      {:error, _} -> nil
+    end
+  end
+
+  pub fn replaced?(started: OwnProgram?) :: Bool do
+    let found = if (started == nil), do: nil, else: at(started.path)
+
+    found != nil and found != started
+  end
+end

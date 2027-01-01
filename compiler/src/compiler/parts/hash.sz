@@ -1,0 +1,32 @@
+mod Hash do
+  pub fn hashed(text: String) :: String, do: digits(mixed(text, 0, 1469598103934665603), 16, 4, "")
+
+  pub fn number(text: String) :: Int, do: mixed(text, 0, 1469598103934665603)
+
+  # 64 bits in 11 characters, for names repeated many times.
+  pub fn short(text: String) :: String, do: digits(mixed(text, 0, 1469598103934665603), 11, 6, "")
+
+  fn mixed(text: String, at: Int, hash: Int) :: Int do
+    if (at == String.byte_size(text)) do
+      hash
+    else
+      let a = hash ^^^ String.byte_at(text, at)
+      let b = a ^^^ (a <<< 13)
+      let c = b ^^^ (b >>> 7)
+
+      mixed(text, at + 1, c ^^^ (c <<< 17))
+    end
+  end
+
+  fn digits(value: Int, count: Int, bits: Int, acc: String) :: String do
+    if (count == 0) do
+      acc
+    else
+      let digit = String.slice(alphabet(), value &&& ((1 <<< bits) - 1), 1)
+
+      digits(value >>> bits, count - 1, bits, digit <> acc)
+    end
+  end
+
+  fn alphabet() :: String, do: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$"
+end

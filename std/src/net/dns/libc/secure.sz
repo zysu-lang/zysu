@@ -1,0 +1,78 @@
+from std.net import { IoDeadline, Tcp, TcpSocket }
+from std.net.tls import { Tls, TlsConfig, TlsStream }
+
+mod DnsSecure do
+  pub fn available?() :: Bool, do: true
+
+  pub fn config(roots: Binary?) :: TlsConfig? do
+    case Tls.client() do
+      {:error, _} -> nil
+
+      {:ok, base} ->
+        case roots do
+          nil -> base
+
+          pem ->
+            case Tls.with_roots(base, pem) do
+              {:ok, rooted} -> rooted
+
+              {:error, _} ->
+                Tls.release(base)
+                nil
+            end
+        end
+    end
+  end
+
+  pub fn config_for(roots: Binary?, protocols: [String]) :: TlsConfig? do
+    case config(roots) do
+      nil -> nil
+
+      made ->
+        case Tls.with_alpn(made, protocols) do
+          {:ok, done} -> done
+          {:error, _} -> made
+        end
+    end
+  end
+
+  pub fn release(config: TlsConfig) :: :ok, do: Tls.release(config)
+
+  pub fn stream(server: DnsServer, auth_name: String, config: TlsConfig, timeout_ms: Int) :: DnsStream? do
+    case Tcp.connect_to(server.address, server.port, timeout_ms) do
+      {:error, _} -> nil
+
+      {:ok, socket} ->
+        case Tls.connect(socket, auth_name, config) do
+          {:error, _} -> nil
+          {:ok, stream} -> wrapped(stream)
+        end
+    end
+  end
+
+  fn wrapped(stream: TlsStream) :: DnsStream do
+    let fd = TcpSocket.fd(stream.socket)
+
+    %DnsStream{
+      put: fn data ->
+        case Tls.write_bytes(stream, data) do
+          {:ok, _} -> true
+          {:error, _} -> false
+        end
+      end,
+      take: fn max, ms ->
+        let {got, fired} = IoDeadline.read_guarded(fd, ms, fn -> Tls.read(stream, max) end)
+
+        if (fired) do
+          :timeout
+        else
+          case got do
+            {:ok, data} -> {:ok, data}
+            {:error, _} -> :failed
+          end
+        end
+      end,
+      close: fn -> Tls.close(stream) end
+    }
+  end
+end

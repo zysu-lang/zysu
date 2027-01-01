@@ -1,0 +1,236 @@
+from compiler.types import { Type }
+from compiler.program import { Assignable, Program, Types }
+
+mod LayoutChange do
+  type Seen = [{Type.T, Type.T}]
+
+  pub fn same_box?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    let wanted = without_nil(p, target)
+
+    Shape.indirect?(p, wanted) and Types.canonical(p, without_nil(p, source)) == Types.canonical(p, wanted)
+  end
+
+  pub fn deep?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    var seen: Seen = []
+
+    deep?(p, source, target, &seen)
+  end
+
+  fn deep?(p: Program, source: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    let a = Types.resolve(p, source)
+    let b = Types.resolve(p, target)
+
+    cond do
+      a == b or a == :nothing or a == :never or compared?(&seen, source, target) -> false
+      Alternatives.enum?(p, source) != Alternatives.enum?(p, target) and not optional?(a) and not optional?(b) -> true
+      reordered?(p, source, target) or refilled?(p, source, target, &seen) -> true
+      optional?(a) or optional?(b) -> deep?(p, without_nil(p, source), without_nil(p, target), &seen)
+      true -> any_deep?(p, List.zip(Shape.items(p, source), Shape.items(p, target)), &seen)
+    end
+  end
+
+  fn compared?(inout seen: Seen, source: Type.T, target: Type.T) :: Bool do
+    let known = List.member?(seen, {source, target})
+
+    if (not known) do
+      seen = [{source, target} | seen]
+    end
+    known
+  end
+
+  pub fn adapt?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    var seen: Seen = []
+
+    adapt?(p, source, target, &seen)
+  end
+
+  pub fn rearray?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    var seen: Seen = []
+
+    rearray?(p, source, target, &seen)
+  end
+
+  pub fn fresh?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    var seen: Seen = []
+
+    fresh_at(p, source, target, &seen)
+  end
+
+  pub fn relist?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    var seen: Seen = []
+
+    relist?(p, source, target, &seen)
+  end
+
+  pub fn remap?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    var seen: Seen = []
+
+    remap?(p, source, target, &seen)
+  end
+
+  fn refilled?(p: Program, source: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    relist?(p, source, target, &seen) or rearray?(p, source, target, &seen) or remap?(p, source, target, &seen) or
+      adapt?(p, source, target, &seen)
+  end
+
+  pub fn reordered?(p: Program, source: Type.T, target: Type.T) :: Bool do
+    Alternatives.enum?(p, source) and Alternatives.enum?(p, target) and
+      Alternatives.of(p, source) != Alternatives.of(p, target)
+  end
+
+  pub fn alternative(p: Program, target: Type.T, source: Type.T) :: Int do
+    let alts = Alternatives.of(p, target)
+
+    case List.index_of(alts, source) do
+      nil -> assignable(p, alts, source, 0)
+      found -> found
+    end
+  end
+
+  fn optional?(resolved: Type.T) :: Bool do
+    case resolved do
+      {:opt, _} -> true
+      _ -> false
+    end
+  end
+
+  fn without_nil(p: Program, t: Type.T) :: Type.T do
+    case Types.resolve(p, t) do
+      {:opt, inner} -> inner
+      _ -> t
+    end
+  end
+
+  fn any_deep?(p: Program, pairs: Seen, inout seen: Seen) :: Bool do
+    case pairs do
+      [] -> false
+      [{source, target} | rest] -> deep?(p, source, target, &seen) or any_deep?(p, rest, &seen)
+    end
+  end
+
+  fn adapt?(p: Program, source: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    case {Types.resolve(p, source), Types.resolve(p, target)} do
+      {{:fn, sp, sr}, {:fn, tp, tr}} ->
+        let same_result = not deep?(p, sr, tr, &seen) and Shape.of(p, sr) == Shape.of(p, tr)
+        let same_parameters = not any_deep?(p, List.zip(tp, sp), &seen) and not kinds_differ?(p, sp, tp)
+
+        List.length(sp) == List.length(tp) and not (same_result and same_parameters)
+
+      _ -> false
+    end
+  end
+
+  fn kinds_differ?(p: Program, first: [Type.T], second: [Type.T]) :: Bool do
+    List.map(first, fn t -> Shape.held(p, t) end) != List.map(second, fn t -> Shape.held(p, t) end)
+  end
+
+  fn rearray?(p: Program, source: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    case {Types.resolve(p, source), Types.resolve(p, target)} do
+      {{:array, a}, {:array, b}} -> items_differ?(p, a, b, &seen)
+      _ -> false
+    end
+  end
+
+  fn relist?(p: Program, source: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    case {Types.resolve(p, source), Types.resolve(p, target)} do
+      {{:list, a}, {:list, b}} -> items_differ?(p, a, b, &seen)
+      _ -> false
+    end
+  end
+
+  fn remap?(p: Program, source: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    case {Types.resolve(p, source), Types.resolve(p, target)} do
+      {{:map, a}, {:map, b}} -> items_differ?(p, a, b, &seen)
+      _ -> false
+    end
+  end
+
+  fn items_differ?(p: Program, a: Type.T, b: Type.T, inout seen: Seen) :: Bool do
+    Types.resolve(p, a) != Types.resolve(p, b) and Types.head(p, a) != :never and (
+      Shape.held(p, a) != Shape.held(p, b) or
+      Alternatives.enum?(p, a) or
+      Alternatives.enum?(p, b) or
+      deep?(p, a, b, &seen)
+    )
+  end
+
+  fn fresh_at(p: Program, source: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    let a = Types.resolve(p, source)
+    let b = Types.resolve(p, target)
+
+    cond do
+      a == b or compared?(&seen, source, target) -> false
+      Shape.indirect?(p, target) -> not same_box?(p, source, target)
+      same_box?(p, source, target) -> false
+      relist?(p, source, target) or rearray?(p, source, target) or remap?(p, source, target) -> true
+      adapt?(p, source, target) -> true
+      boxed_into?(p, a, b) -> true
+      true -> nested_fresh?(p, a, b, target, &seen)
+    end
+  end
+
+  fn nested_fresh?(p: Program, a: Type.T, b: Type.T, target: Type.T, inout seen: Seen) :: Bool do
+    case {a, b} do
+      {{:opt, inner}, {:opt, other}} -> fresh_at(p, inner, other, &seen)
+
+      {{:opt, _}, _} -> false
+
+      {{:union, _}, _} ->
+        let one_of = Alternatives.enum?(p, target)
+
+        any_fresh?(p, List.map(kept(p, a, target), fn alt ->
+          {alt, if (one_of), do: matching(p, target, alt), else: target}
+        end), &seen)
+
+      {_, {:opt, other}} -> fresh_at(p, a, other, &seen)
+
+      {_, {:union, _}} ->
+        let alt = matching(p, target, a)
+
+        Alternatives.enum?(p, target) and (boxed?(p, alt) or fresh_at(p, a, alt, &seen))
+
+      _ ->
+        let pairs = List.zip(Shape.items(p, a), Shape.items(p, b))
+
+        List.any?(pairs, fn pair -> reboxed?(p, pair) end) or any_fresh?(p, pairs, &seen)
+    end
+  end
+
+  # Alternatives that the target lacks were excluded by narrowing.
+  fn kept(p: Program, union: Type.T, target: Type.T) :: [Type.T] do
+    List.filter(Alternatives.of(p, union), fn alt -> Assignable.assignable?(p, alt, target) end)
+  end
+
+  fn matching(p: Program, target: Type.T, source: Type.T) :: Type.T do
+    Shape.nth(Alternatives.of(p, target), alternative(p, target, source))
+  end
+
+  fn any_fresh?(p: Program, pairs: Seen, inout seen: Seen) :: Bool do
+    case pairs do
+      [] -> false
+      [{source, target} | rest] -> fresh_at(p, source, target, &seen) or any_fresh?(p, rest, &seen)
+    end
+  end
+
+  fn boxed_into?(p: Program, a: Type.T, b: Type.T) :: Bool do
+    case b do
+      {:opt, _} -> a != :nothing and Shape.of(p, b) == "ptr" and Shape.of(p, a) != "ptr"
+      _ -> false
+    end
+  end
+
+  fn reboxed?(p: Program, pair: {Type.T, Type.T}) :: Bool do
+    let {source, target} = pair
+
+    (boxed?(p, source) or boxed?(p, target)) and Types.canonical(p, source) != Types.canonical(p, target)
+  end
+
+  fn boxed?(p: Program, t: Type.T) :: Bool, do: Shape.inner(p, t) == "ptr" and Shape.open(p, t) != "ptr"
+
+  fn assignable(p: Program, alts: [Type.T], source: Type.T, i: Int) :: Int do
+    case alts do
+      [] -> 0
+      [alt | rest] -> if (Assignable.assignable?(p, source, alt)), do: i, else: assignable(p, rest, source, i + 1)
+    end
+  end
+end

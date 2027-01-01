@@ -1,0 +1,137 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { StandardLibrary }
+from compiler.program.collect import { FunctionSymbol }
+
+mod NativeCall do
+  pub fn operation(name: String) :: Typed.Native? do
+    case name do
+      "threads_possible" -> :threads_possible
+      "sanitizing_threads?" -> :sanitizing_threads
+      "sanitizing_address?" -> :sanitizing_address
+      "cold" -> :cold
+      "hot" -> :hot
+      "address_pointer" -> :address_pointer
+      "atomic_load" -> :atomic_load
+      "atomic_load_acquire" -> :atomic_load_acquire
+      "atomic_load_relaxed" -> :atomic_load_relaxed
+      "atomic_store_release" -> :atomic_store_release
+      "atomic_store_relaxed" -> :atomic_store_relaxed
+      "atomic_load_u32" -> :atomic_load_u32
+      "atomic_store_release_u32" -> :atomic_store_release_u32
+      "atomic_and" -> :atomic_and
+      "atomic_or" -> :atomic_or
+      "atomic_exchange" -> :atomic_exchange
+      "atomic_compare_exchange" -> :atomic_compare_exchange
+      "syscall0" -> :syscall0
+      "syscall3" -> :syscall3
+      "syscall6" -> :syscall6
+      "syscall_map" -> :syscall_map
+      "syscall_unmap" -> :syscall_unmap
+      "syscall_protect" -> :syscall_protect
+      "syscall_futex" -> :futex
+      _ -> nil
+    end
+  end
+
+  fn params(operation: Typed.Native) :: [Type.T] do
+    let word = {:pointer, :int}
+    let bytes = {:pointer, {:sized, 8, false}}
+
+    case operation do
+      :atomic_load -> [word]
+      :atomic_load_acquire -> [word]
+      :atomic_load_relaxed -> [word]
+      :atomic_store_release -> [word, :int]
+      :atomic_store_relaxed -> [word, :int]
+      :atomic_load_u32 -> [{:pointer, {:sized, 32, false}}]
+      :atomic_store_release_u32 -> [{:pointer, {:sized, 32, false}}, {:sized, 32, false}]
+      :atomic_and -> [word, :int]
+      :atomic_or -> [word, :int]
+      :atomic_exchange -> [word, :int]
+      :atomic_compare_exchange -> [word, :int, :int]
+      :syscall0 -> [:int]
+      :syscall3 -> [:int, :int, bytes, :int]
+      :syscall6 -> [:int, :int, :int, :int, :int, :int, :int]
+      :syscall_map -> [:int, bytes, :int, :int, :int, :int, :int]
+      :syscall_unmap -> [:int, bytes, :int]
+      :syscall_protect -> [:int, bytes, :int, :int]
+      :futex -> [:int, {:pointer, {:sized, 32, false}}, :int, :int, bytes]
+      :trap -> []
+      :threads_possible -> []
+      :sanitizing_threads -> []
+      :sanitizing_address -> []
+      :cold -> []
+      :hot -> []
+      :address_pointer -> [:int]
+      :hole_root -> []
+      :hole_cons -> []
+      :hole_fill -> []
+      :hole_take -> []
+    end
+  end
+
+  pub fn static_word_address(context: Context, scope: Scope, at: Int, args: [Ast.Expr]) :: Scope.Value do
+    case args do
+      [{:name, where, name}] ->
+        with {:ok, t} <- GlobalVariable.type_of(context, where, name) do
+          if (Context.resolve(context, t) == :int and Scope.find(scope, name) == nil) do
+            let symbol = FunctionSymbol.global_symbol(context.module.name, name)
+
+            {:ok, Typed.new({:pointer, :int}, {:global_address, symbol}), scope}
+          else
+            {:error, at, Msg.of(:native_static_word, [])}
+          end
+        end
+
+      _ -> {:error, at, Msg.of(:native_static_word, [])}
+    end
+  end
+
+  pub fn native_call(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    operation: Typed.Native,
+    args: [Ast.Expr]
+  ) :: Scope.Value do
+    let params = params(operation)
+    let internal = StandardLibrary.internal?(context.module.package)
+    let hint = operation == :hot or operation == :cold
+
+    cond do
+      not Context.in_std?(context) or not (internal or hint) -> {:error, at, Msg.of(:native_only_std, [])}
+
+      operation == :syscall6 and not (internal and context.module.short == "CpuSyscalls") ->
+        {:error, at, Msg.of(:native_kernel_only, [])}
+
+      List.length(params) != List.length(args) ->
+        let counts = ["#{List.length(params)}", "#{List.length(args)}"]
+
+        {:error, at, Msg.of(:argument_count, counts ++ [Type.shown(params, ", ")])}
+
+      true ->
+        with {:ok, values, next} <- Arguments.applied(context, scope, args, params) do
+          {:ok, Typed.new(result(operation), {:native, operation, values}), next}
+        end
+    end
+  end
+
+  fn result(operation: Typed.Native) :: Type.T do
+    case operation do
+      :atomic_load_u32 -> {:sized, 32, false}
+      :atomic_store_release -> {:atom, "ok"}
+      :atomic_store_release_u32 -> {:atom, "ok"}
+      :atomic_store_relaxed -> {:atom, "ok"}
+      :syscall_map -> {:pointer, {:sized, 8, false}}
+      :threads_possible -> :bool
+      :sanitizing_threads -> :bool
+      :sanitizing_address -> :bool
+      :cold -> {:atom, "ok"}
+      :hot -> {:atom, "ok"}
+      :address_pointer -> {:pointer, {:sized, 8, false}}
+      _ -> :int
+    end
+  end
+end

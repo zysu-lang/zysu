@@ -1,0 +1,63 @@
+from std.internal.os import { CpuTls, CpuUnwind, OsConsole, OsProcess, OsThreads, TraceIo }
+
+mod StackGuard do
+  var installed: Int = 0
+  var room: Int = 0
+
+  fn alternate_bytes() :: Int, do: 65536
+
+  pub fn thread_prepared() :: :ok do
+    let stack = TraceIo.map_scratch(alternate_bytes())
+    let at: Int = stack
+
+    if (at != 0) do
+      let words: Pointer(Int) = stack
+
+      if (CpuUnwind.alternate_set(stack, alternate_bytes(), words)) do
+        if (atomic_compare_exchange(static_word_address(installed), 0, 1) == 0) do
+          let page = TraceIo.map_scratch(4096)
+          let page_at: Int = page
+
+          atomic_exchange(static_word_address(room), page_at)
+          let words_room: Pointer(Int) = page
+          let {first, second} = CpuUnwind.fault_signals()
+          let _ = CpuUnwind.handler_set(first, CpuUnwind.fault_entry(), words_room)
+          let _ = CpuUnwind.handler_set(second, CpuUnwind.fault_entry(), words_room + 16)
+        end
+      end
+    end
+    :ok
+  end
+
+  pub fn main_prepared() :: :ok do
+    OsThreads.main_prepared()
+    CpuTls.limit_key_made()
+    CpuTls.thread_limit_set(OsThreads.main_limit())
+    if (sanitizing_address?()) do
+      let {bottom, size} = OsThreads.main_bounds()
+
+      CpuTls.sanitizer_bounds_set(bottom, size)
+    end
+    thread_prepared()
+  end
+
+  fn fault(_signal: Int32, info: Pointer(UInt8), context: Pointer(UInt8)) :: :ok as "zy_stack_fault" do
+    let address = CpuUnwind.fault_address(info, context)
+    let stack = CpuUnwind.context_stack(context)
+
+    if (address > stack - 65536 and address < stack + 4096) do
+      let text = "process ended with :stack_overflow (the stack guard was hit; the program ends)\n"
+      let _ = OsConsole.write(2, text.bytes, text.size)
+
+      OsProcess.exit(1)
+    else
+      let page: Pointer(Int) = address_pointer(atomic_load(static_word_address(room)) + 256)
+      let {first, second} = CpuUnwind.fault_signals()
+      let _ = CpuUnwind.handler_set(first, 0, page)
+      let _ = CpuUnwind.handler_set(second, 0, page + 16)
+
+      :ok
+    end
+    :ok
+  end
+end

@@ -1,0 +1,10 @@
+# The zlib format (RFC 1950), which HTTP calls `deflate`. The functions are as in `Gzip`.
+mod Zlib do
+  pub fn compress(bytes: Binary) :: Binary, do: Compressor.whole(:zlib, bytes)
+
+  pub fn decompress(bytes: Binary, max: Int) :: Result(Binary, CompressError), do: Decompressor.whole(:zlib, bytes, max)
+
+  pub fn compressor() :: Compressor, do: Compressor.new(:zlib)
+
+  pub fn decompressor(max: Int) :: Decompressor, do: Decompressor.new(:zlib, max)
+end

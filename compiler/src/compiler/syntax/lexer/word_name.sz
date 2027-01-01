@@ -1,0 +1,115 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Token }
+from std.collections import { Slice }
+
+# Turns a keyword into a name where only a name may be: after a dot, as in `Chat.with(who)`, and in a declaration, `fn
+# with(`. Later phases see a plain name there.
+mod WordName do
+  pub fn settled(sink tokens: Array(Token.T)) :: Array(Token.T), do: settled(tokens, 1)
+
+  fn settled(sink tokens: Array(Token.T), i: Int) :: Array(Token.T) do
+    if (i >= Array.length(tokens)) do
+      tokens
+    else
+      case Array.at(tokens, i) do
+        {:kw, at, word} ->
+          let text = Token.show(word)
+          let named = nameable?(word) and named?(tokens, i, at, at + String.byte_size(text))
+
+          settled(if (named), do: Array.set(tokens, i, {:name, at, text}), else: tokens, i + 1)
+
+        _ -> settled(tokens, i + 1)
+      end
+    end
+  end
+
+  fn named?(tokens: Array(Token.T), i: Int, at: Int, stop: Int) :: Bool do
+    case {Array.at(tokens, i - 1), Array.get(tokens, i + 1)} do
+      {{:sym, dot, :dot}, _} -> dot + 1 == at
+      {{:kw, _, :fn}, {:sym, open, :lparen}} -> open == stop
+      _ -> false
+    end
+  end
+
+  # Words that open, close or join blocks, or are values, are never names: errors about unclosed blocks depend on them.
+  pub fn nameable?(word: Token.Keyword) :: Bool do
+    not List.member?(
+      [:do, :end, :fn, :if, :else, :case, :cond, :when, :in, :and, :or, :not, :kw_true, :kw_false, :kw_nil],
+      word
+    )
+  end
+
+  # `with(who, 5)` in a module that declares `with` is an error: it reads as the keyword, but the function may be meant.
+  pub fn unclear(tokens: Slice(Token.T)) :: [Msg.Fault] do
+    let all = Slice.to_array(tokens)
+
+    if (declares?(all, 0)), do: parts(all, 0, "Main", 0, []), else: []
+  end
+
+  fn declares?(tokens: Array(Token.T), i: Int) :: Bool do
+    if (i >= Array.length(tokens)), do: false, else: own_name(tokens, i) != nil or declares?(tokens, i + 1)
+  end
+
+  fn own_name(tokens: Array(Token.T), i: Int) :: String? do
+    case {Array.at(tokens, i), Array.get(tokens, i + 1)} do
+      {{:kw, _, :fn}, {:name, _, name}} -> if (Map.has?(Token.keywords(), name)), do: name, else: nil
+      _ -> nil
+    end
+  end
+
+  fn parts(tokens: Array(Token.T), start: Int, name: String, i: Int, sink found: [Msg.Fault]) :: [Msg.Fault] do
+    case Array.get(tokens, i) do
+      nil -> List.reverse(inside(tokens, start, i, name, found))
+
+      {:kw, _, word} when i > start and (word == :mod or word == :protocol or word == :impl) ->
+        let next = case Array.get(tokens, i + 1) do
+          {:module, _, given} -> given
+          _ -> name
+        end
+
+        parts(tokens, i, next, i + 1, inside(tokens, start, i, name, found))
+
+      _ -> parts(tokens, start, named_at(tokens, start, name), i + 1, found)
+    end
+  end
+
+  fn named_at(tokens: Array(Token.T), start: Int, name: String) :: String do
+    case {Array.at(tokens, start), Array.get(tokens, start + 1)} do
+      {{:kw, _, :mod}, {:module, _, given}} -> given
+      _ -> name
+    end
+  end
+
+  fn inside(tokens: Array(Token.T), start: Int, stop: Int, module: String, sink found: [Msg.Fault]) :: [Msg.Fault] do
+    let own = List.flat_map(List.range(start, stop), fn i ->
+      let name = own_name(tokens, i)
+
+      if (name == nil), do: [], else: [name]
+    end)
+
+    if (own == []) do
+      found
+    else
+      List.reduce(List.range(start, stop), found, fn i, all ->
+        case {Array.at(tokens, i), Array.get(tokens, i + 1)} do
+          {{:kw, at, word}, {:sym, open, :lparen}} ->
+            let text = Token.show(word)
+            let called = open == at + String.byte_size(text) and List.member?(own, text)
+
+            if (called), do: [{at, :word_or_function, [text, module, example(word)]} | all], else: all
+
+          _ -> all
+        end
+      end)
+    end
+  end
+
+  fn example(word: Token.Keyword) :: String do
+    case word do
+      :for -> "for (item in items) do"
+      :while -> "while (test) do"
+      :with -> "with {:ok, value} <- ..."
+      _ -> Token.show(word)
+    end
+  end
+end

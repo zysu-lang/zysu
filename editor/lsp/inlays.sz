@@ -1,0 +1,119 @@
+from compiler.types import { Type }
+from compiler.check import { Scope }
+import std.collections.Slice as slices
+from compiler.syntax.lexer import { Lexer }
+
+mod Inlays do
+  pub type Window = {Position, Position}
+  pub type Hint = {Int, Type.T}
+
+  pub fn requested(range: Protocol.Range?) :: Window? do
+    case range do
+      nil ->
+        nil
+
+      found ->
+        let first = found.start
+        let last = found.stop
+
+        if (valid(first) and valid(last) and not before(last, first)) do
+          {first, last}
+        else
+          nil
+        end
+    end
+  end
+
+  fn valid(p: Position) :: Bool, do: p.line >= 0 and p.character >= 0
+
+  fn before(a: Position, b: Position) :: Bool do
+    a.line < b.line or (a.line == b.line and a.character < b.character)
+  end
+
+  pub fn render(src: String, toks: Lexer.Tokens, hints: [Scope.Hint], range: Window) :: [InlayHint] do
+    let ordered = List.sort_by(located(toks, slices.length(toks), hints, []), fn item -> offset_of(item) end)
+
+    encoded(src, ordered, range, Place.start(), nil, [])
+  end
+
+  fn offset_of(item: Hint) :: Int do
+    let {at, _} = item
+
+    at
+  end
+
+  fn located(toks: Lexer.Tokens, count: Int, hints: [Scope.Hint], acc: [Hint]) :: [Hint] do
+    case hints do
+      [] -> acc
+
+      [{:binding, at, size, t} | rest] -> located(toks, count, rest, [{at + size, t} | acc])
+
+      [{:use, _, _, _} | rest] -> located(toks, count, rest, acc)
+
+      [{:call, at, t} | rest] ->
+        let first = Place.token_index(toks, at, 0, count)
+        let dest = opening(toks, first + 1, count)
+
+        case dest do
+          nil -> located(toks, count, rest, acc)
+          end_at -> located(toks, count, rest, [{end_at, t} | acc])
+        end
+    end
+  end
+
+  fn opening(toks: Lexer.Tokens, index: Int, count: Int) :: Int? do
+    if (index >= count) do
+      nil
+    else
+      case slices.at(toks, index) do
+        {:sym, _, :lparen} -> closing(toks, index + 1, count, 1)
+        {:sym, _, :dot} -> opening(toks, index + 1, count)
+        {:module, _, _} -> opening(toks, index + 1, count)
+        {:name, _, _} -> opening(toks, index + 1, count)
+        _ -> nil
+      end
+    end
+  end
+
+  fn closing(toks: Lexer.Tokens, index: Int, count: Int, depth: Int) :: Int? do
+    if (index >= count) do
+      nil
+    else
+      case slices.at(toks, index) do
+        {:sym, at, :rparen} when depth == 1 -> at + 1
+        {:sym, _, :rparen} -> closing(toks, index + 1, count, depth - 1)
+        {:sym, _, :lparen} -> closing(toks, index + 1, count, depth + 1)
+        _ -> closing(toks, index + 1, count, depth)
+      end
+    end
+  end
+
+  fn encoded(
+    src: String,
+    hints: [Hint],
+    range: Window,
+    source: Place.T,
+    previous: Int?,
+    acc: [InlayHint]
+  ) :: [InlayHint] do
+    case hints do
+      [] ->
+        List.reverse(acc)
+
+      [{at, t} | rest] ->
+        let place = Place.move(src, source, at)
+        let {_, line, col} = place
+        let {first, last} = range
+        let here = %Position{line: line, character: col}
+        let inside = not before(here, first) and before(here, last)
+
+        if (inside and at != previous and t != :unit and t != :never) do
+          let hint = %InlayHint{position: here, label: ": " <> Type.show(t), kind: 1}
+
+          encoded(src, rest, range, place, at, [hint | acc])
+        else
+          encoded(src, rest, range, place, previous, acc)
+        end
+    end
+  end
+end

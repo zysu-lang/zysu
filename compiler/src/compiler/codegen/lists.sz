@@ -1,0 +1,128 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { Tree, Typed }
+from compiler.llvm import { CellLoop, Code, SpareBlock, Value }
+
+mod Lists do
+  pub fn item(context: Context, t: Type.T) :: Type.T do
+    case Types.resolve(context.program, t) do
+      {:list, item} -> item
+      {:opt, inner} -> item(context, inner)
+      _ -> :never
+    end
+  end
+
+  pub fn node(context: Context, item: Type.T) :: String, do: "{ #{Context.held(context, item)}, ptr }"
+
+  pub fn head(context: Context, inout code: Code, cell: String, item: Type.T) :: Value do
+    let at = Code.field(&code, node(context, item), cell, 0)
+
+    if (Context.by_address?(context, item)) do
+      Address.duplicate(&code, at, Context.held(context, item))
+    else
+      Code.loaded(&code, Context.kind(context, item), at)
+    end
+  end
+
+  pub fn head_place(context: Context, inout code: Code, cell: String, item: Type.T) :: Place do
+    let at = Code.field(&code, node(context, item), cell, 0)
+
+    %Place{at: at, holds: item, kind: Context.held(context, item)}
+  end
+
+  pub fn tail(context: Context, inout code: Code, cell: String, item: Type.T) :: Value do
+    Code.loaded(&code, "ptr", Code.field(&code, node(context, item), cell, 1))
+  end
+
+  pub fn list(context: Context, inout code: Code, items: [Typed.E], rest: Typed.E?, t: Type.T) :: Value do
+    case if (rest == nil), do: FixedList.of(context, &code, items, t), else: nil do
+      nil -> built(context, &code, items, rest, t)
+      found -> found
+    end
+  end
+
+  fn built(context: Context, inout code: Code, items: [Typed.E], rest: Typed.E?, t: Type.T) :: Value do
+    let given = items ++ Tree.present(rest)
+    let values = Operands.values(context, &code, given)
+    let item = item(context, t)
+    var cells = case rest do
+      nil -> Value.pointer("null")
+
+      more ->
+        let last = Value.first(List.drop(values, List.length(items)))
+
+        Conversion.converted(context, &code, last, Typed.type_of(more), t)
+    end
+
+    for (pair in List.reverse(List.zip(values, items))) do
+      let {value, e} = pair
+      let made = Conversion.converted(context, &code, value, Typed.type_of(e), item)
+
+      cells = cell(context, &code, made, item, cells.ref)
+    end
+    Handover.cleared(context, &code, given)
+    cells
+  end
+
+  pub fn joined(context: Context, inout code: Code, a: Typed.E, b: Typed.E, t: Type.T) :: Value do
+    let values = Operands.values(context, &code, [a, b])
+
+    Handover.cleared(context, &code, [a, b])
+    let first = Conversion.converted(context, &code, Value.first(values), Typed.type_of(a), t)
+    let second = Conversion.converted(context, &code, Value.first(List.drop(values, 1)), Typed.type_of(b), t)
+    let backwards = pushed(context, &code, %Operand{value: first, holds: t}, "null", :copied)
+
+    Drop.drop(context, &code, first, t)
+    pushed(context, &code, %Operand{value: backwards, holds: t}, second.ref, :moved)
+  end
+
+  pub fn appended(context: Context, inout code: Code, hole: String, items: [Value], item: Type.T) :: Value do
+    var last = hole
+
+    for (value in items) do
+      let made = cell(context, &code, value, item, "null")
+
+      Code.store(&code, made, last)
+      last = Code.field(&code, node(context, item), made.ref, 1)
+    end
+    Value.pointer(last)
+  end
+
+  fn pushed(context: Context, inout code: Code, list: Operand, onto: String, items: :copied | :moved) :: Value do
+    let item = item(context, list.holds)
+    let kind = Context.held(context, item)
+    let node = node(context, item)
+    let cursor = Code.slot(&code, "ptr")
+    let made = Code.slot(&code, "ptr")
+
+    Code.store(&code, list.value, cursor)
+    Code.store(&code, Value.pointer(onto), made)
+    let loop = CellLoop.open(&code, cursor)
+    let found = Code.loaded(&code, kind, Code.field(&code, node, loop.cell, 0))
+    let before = Code.load(&code, "ptr", made)
+    let value = if (items == :copied), do: Copy.copy(context, &code, found, item), else: copy found
+
+    Code.store(&code, cell(context, &code, value, item, before), made)
+    let next = tail(context, &code, loop.cell, item)
+    let size = Code.size_of(&code, node)
+    let freed = Code.temp(&code)
+
+    if (items == :moved) do
+      Code.set(&code, freed, HeapBlock.free_text(context, loop.cell, size))
+    end
+    Code.store(&code, next, cursor)
+    CellLoop.close(&code, loop)
+    Code.loaded(&code, "ptr", made)
+  end
+
+  fn cell(context: Context, inout code: Code, head: Value, item: Type.T, tail: String) :: Value do
+    let node = node(context, item)
+    let spare = HeapBlock.spare_cell(context, node)
+    let cell = SpareBlock.reused(&code, spare.key, spare.size, Context.allocator(context))
+    let first = Code.field(&code, node, cell, 0)
+
+    Address.put(context, &code, head, %Place{at: first, holds: item, kind: Context.held(context, item)})
+    Code.store(&code, Value.pointer(tail), Code.field(&code, node, cell, 1))
+    Value.pointer(cell)
+  end
+end

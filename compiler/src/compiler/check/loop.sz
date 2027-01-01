@@ -1,0 +1,94 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod Loop do
+  pub fn while_loop(context: Context, scope: Scope, test: Ast.Expr, body: Ast.Expr) :: Scope.Value do
+    let plain = Context.wanting(context, nil)
+    let turn = fn start: Scope -> once(plain, start, test, body) end
+
+    with {:ok, {flag, value}, done} <- steady(Scope.open(scope), turn),
+         {:ok, _, _} <- turn(Scope.open(%Scope{done | gone: Scope.also(done.lost, done.gone)})) do
+      {:ok, Typed.new({:atom, "ok"}, {:while, flag, value}), Scope.settle(done)}
+    end
+  end
+
+  # Nil knowledge only holds in every turn if the body keeps it, so the body is checked again until nothing more is
+  # lost.
+  fn steady(scope: Scope, turn: (Scope) -> Scope.Out(t)) :: Scope.Out(t) do
+    with {:ok, made, done} <- turn(scope) do
+      let left = %Scope{scope | present: Presence.common(scope.present, done.present)}
+
+      if (left.present == scope.present) do
+        {:ok, made, %Scope{done | present: left.present}}
+      else
+        steady(left, turn)
+      end
+    end
+  end
+
+  # The body is checked twice: the second pass finds values consumed by the first. The test runs last, so what it
+  # assigns is unknown after the loop.
+  fn once(context: Context, scope: Scope, test: Ast.Expr, body: Ast.Expr) :: Scope.Out({Typed.E, Typed.E}) do
+    with {:ok, flag, s1} <- Expression.test(context, scope, test, :where_while_condition),
+         {:ok, value, s2} <- Branch.branch(context, Presence.learned(s1, scope, test, true), body),
+         :ok <- Block.let_go(context, body, value) do
+      {:ok, {flag, Tree.discarded(value)}, %Scope{s2 | present: Scope.unwritten(s1, scope, s2.present)}}
+    end
+  end
+
+  pub fn for_loop(context: Context, scope: Scope, at: Int, source: Ast.Expr, each: {String, Ast.Expr}) :: Scope.Value do
+    let {name, body} = each
+    let plain = Context.wanting(context, nil)
+
+    with {:ok, items, next} <- Expression.value(plain, scope, source) do
+      let t = Context.resolve(context, items)
+      let item: Type.T? = case t do
+        {:list, found} -> found
+        {:array, found} -> found
+        :range -> :int
+        _ -> nil
+      end
+
+      case item do
+        nil -> {:error, at, Msg.of(:for_needs_collection, [Type.show(Typed.type_of(items))])}
+
+        found ->
+          with {:ok, {id, value}, done} <- repeated(plain, Scope.sourced(next, scope), {{at, name}, found}, body) do
+            let array = t == {:array, found}
+            let shape = if (t == :range), do: {:for_range, id, items, value}, else: {:for, id, array, items, value}
+
+            {:ok, Typed.new({:atom, "ok"}, shape), done}
+          end
+      end
+    end
+  end
+
+  fn repeated(
+    context: Context,
+    scope: Scope,
+    variable: {NewName.Written, Type.T},
+    body: Ast.Expr
+  ) :: Scope.Out({Int, Typed.E}) do
+    let {name, item} = variable
+
+    with {:ok, id, inside} <- NewName.added(context, Scope.open(scope), name, item),
+         {:ok, value, done} <- steady(NewName.shown(inside, name, item), fn start ->
+           Branch.branch(context, start, body)
+         end),
+         :ok <- Block.let_go(context, body, value),
+         {:ok, _, _} <- Branch.branch(context, next_turn(inside, done), body) do
+      {:ok, {id, Tree.discarded(value)}, Scope.settle(%Scope{Scope.leave(done, scope) | present: done.present})}
+    end
+  end
+
+  # Values consumed in one turn are missing in the next; names bound in the body are new.
+  fn next_turn(inside: Scope, done: Scope) :: Scope do
+    %Scope{
+      inside | next: done.next,
+      gone: Scope.also(done.lost, inside.gone),
+      present: done.present,
+      written: done.written
+    }
+  end
+end

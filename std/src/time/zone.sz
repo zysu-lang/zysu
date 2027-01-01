@@ -1,0 +1,160 @@
+from std.os import { Process }
+from std.internal.runtime import { Runtime }
+from std.internal.time import { OffsetText, Tzif, ZoneFiles, ZoneKind, ZoneName, ZoneRules, ZoneShelf, ZoneTable }
+
+# The clocks of a place, with every change of offset. Find it once and keep it: it never reloads.
+#
+#     with {:ok, zone} <- Zone.find("America/Sao_Paulo"), do: {:ok, Zone.show(zone, Timestamptz.now())}
+mod Zone do
+  pub type Result(t) = {:ok, t} | {:error, ZoneError}
+  # A local time happens twice when clocks go back, and is skipped when they go forward. The first instant of a skipped
+  # one reads it with the offset after the change, and the second with the offset before.
+  pub type Found = {:one, Timestamptz} | {:twice, Timestamptz, Timestamptz} | {:skipped, Timestamptz, Timestamptz}
+  pub type Pick = :earlier | :later | :compatible
+
+  pub struct
+    name: String,
+    rules: ZoneRules
+
+  # From the system, unless ZYSU_ZONES is `system`, `embedded` or an absolute path. A program that calls this carries
+  # the embedded table, about 230 KB: one that only calls `system` does not.
+  pub fn find(name: String, most_bytes: Int = 65536) :: Result(Zone) do
+    case Process.env("ZYSU_ZONES") do
+      nil -> system(name, most_bytes: most_bytes)
+      "system" -> system(name, most_bytes: most_bytes)
+      "embedded" -> embedded(name)
+      "/" <> rest -> system(name, folder: "/" <> rest, most_bytes: most_bytes)
+      other -> {:error, {:bad_setting, other}}
+    end
+  end
+
+  # From the files of the system. Ignores ZYSU_ZONES. A file larger than `most_bytes` is an error.
+  pub fn system(name: String, folder: String = "/usr/share/zoneinfo", most_bytes: Int = 65536) :: Result(Zone) do
+    if (ZoneName.good?(name)) do
+      case ZoneFiles.read(folder, name, most_bytes) do
+        {:ok, bytes} -> read(name, bytes, most_bytes)
+        {:error, why} -> {:error, why}
+      end
+    else
+      {:error, :bad_name}
+    end
+  end
+
+  # From the table inside the program, the same on every computer. Only a new zysu updates it.
+  pub fn embedded(name: String) :: Result(Zone) do
+    if (ZoneName.good?(name)) do
+      case ZoneShelf.read(name) do
+        nil -> {:error, :unknown_zone}
+        bytes -> read(name, bytes, Binary.size(bytes))
+      end
+    else
+      {:error, :bad_name}
+    end
+  end
+
+  pub fn embedded_version() :: String, do: ZoneTable.version()
+
+  pub fn parse(name: String, bytes: Binary, most_bytes: Int = 65536) :: Result(Zone) do
+    if (ZoneName.good?(name)), do: read(name, bytes, most_bytes), else: {:error, :bad_name}
+  end
+
+  fn read(name: String, bytes: Binary, most: Int) :: Result(Zone) do
+    case if (Binary.size(bytes) > most), do: {:error, :too_large}, else: Tzif.read(bytes) do
+      {:ok, rules} -> {:ok, %Zone{name: name, rules: rules}}
+      {:error, fault} -> {:error, {:bad_file, fault}}
+    end
+  end
+
+  pub fn utc() :: Zone do
+    %Zone{name: "UTC", rules: ZoneRules.steady(%ZoneKind{offset: 0, summer: false, short: "UTC"})}
+  end
+
+  pub fn name(zone: Zone) :: String, do: zone.name
+
+  # nil for an infinity.
+  pub fn offset(zone: Zone, at: Timestamptz) :: ZoneOffset? do
+    if (Timestamptz.finite?(at)) do
+      let {_, _, kind} = ZoneRules.span(zone.rules, at.micros)
+
+      %ZoneOffset{seconds: kind.offset / 1000000, summer: kind.summer, short: kind.short}
+    else
+      nil
+    end
+  end
+
+  # Fails outside the range of a Timestamp.
+  pub fn to_timestamp(zone: Zone, at: Timestamptz) :: Timestamp do
+    if (Timestamptz.finite?(at)) do
+      let local = Timestamp.of(at.micros + ZoneRules.offset(zone.rules, at.micros))
+
+      if (local == nil), do: Runtime.bad_argument(), else: local
+    else
+      %Timestamp{micros: at.micros}
+    end
+  end
+
+  # The instants when clocks there show `local`. Fails outside the range of a Timestamp.
+  pub fn instants(zone: Zone, local: Timestamp) :: Found, do: instants_after(zone, local, 0)
+
+  fn instants_after(zone: Zone, local: Timestamp, micros: Int) :: Found do
+    if (Timestamp.finite?(local)) do
+      case ZoneRules.instants(zone.rules, local.micros) do
+        {:one, at} -> {:one, known(at + micros)}
+        {:twice, first, second} -> {:twice, known(first + micros), known(second + micros)}
+        {:skipped, earlier, later, _} -> {:skipped, known(earlier + micros), known(later + micros)}
+      end
+    else
+      {:one, %Timestamptz{micros: local.micros}}
+    end
+  end
+
+  fn known(micros: Int) :: Timestamptz do
+    if (Timestamp.of(micros) == nil), do: Runtime.bad_argument(), else: %Timestamptz{micros: micros}
+  end
+
+  # `:compatible` is the first of two and the later of a skipped time, as java.time. PostgreSQL does `:later`.
+  pub fn pick(found: Found, which: Pick) :: Timestamptz do
+    case found do
+      {:one, at} -> at
+      {:twice, first, second} -> if (which == :later), do: second, else: first
+      {:skipped, earlier, later} -> if (which == :earlier), do: earlier, else: later
+    end
+  end
+
+  # Months and days follow the local calendar: near a change of clocks a day and 24 hours are not the same.
+  pub fn add(zone: Zone, at: Timestamptz, much: Interval) :: Found do
+    if (much.months == 0 and much.days == 0) do
+      {:one, Timestamptz.add(at, much)}
+    else
+      let moved = Timestamp.add(to_timestamp(zone, at), %Interval{much | micros: 0})
+
+      instants_after(zone, moved, much.micros)
+    end
+  end
+
+  # Not 00:00 when clocks jump over it. nil for a day that the place skipped, as 2011-12-30 in Pacific/Apia.
+  pub fn start_of_day(zone: Zone, date: Date) :: Timestamptz? do
+    let midnight = Timestamp.new(date, %Time{micros: 0})
+
+    if (Date.finite?(date)) do
+      case ZoneRules.instants(zone.rules, midnight.micros) do
+        {:one, at} -> known(at)
+        {:twice, first, _} -> known(first)
+        {:skipped, _, _, change} -> of_day(zone, date, known(change))
+      end
+    else
+      %Timestamptz{micros: midnight.micros}
+    end
+  end
+
+  fn of_day(zone: Zone, date: Date, at: Timestamptz) :: Timestamptz? do
+    if (Timestamp.date(to_timestamp(zone, at)) == date), do: at, else: nil
+  end
+
+  # As RFC 9557. Old offsets may have seconds, -03:06:28, which the RFC does not allow but `ZonedText.parse` reads.
+  pub fn show(zone: Zone, at: Timestamptz) :: String do
+    let ahead = if (Timestamptz.finite?(at)), do: ZoneRules.offset(zone.rules, at.micros) / 1000000, else: 0
+
+    Timestamp.shown(to_timestamp(zone, at), "#{OffsetText.show(ahead)}[#{zone.name}]")
+  end
+end

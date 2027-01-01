@@ -1,0 +1,26 @@
+from std.codec import { Decode, DecodeError, Decoder }
+
+mod WrittenDependency do
+  pub type WrittenDependency = {:versions, String} | {:table, WrittenOrigin}
+end
+
+impl Decode, for: WrittenDependency do
+  pub fn decode(inout d) do
+    case Decoder.kind(d) do
+      :string ->
+        with {:ok, versions} <- Decoder.string(&d) do
+          {:ok, {:versions, versions}}
+        end
+
+      :map ->
+        let origin: Result(WrittenOrigin, DecodeError) = Decode.decode(&d)
+
+        with {:ok, found} <- origin do
+          {:ok, {:table, found}}
+        end
+
+      _ ->
+        {:error, Decoder.error_for(d, {:expected, "a version or a table", nil})}
+    end
+  end
+end

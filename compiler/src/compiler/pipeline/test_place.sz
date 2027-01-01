@@ -1,0 +1,15 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+
+# A `test` outside tests/ would never run.
+mod TestPlace do
+  pub fn wrong(items: [Ast.Item]) :: [Msg.Fault] do
+    List.flat_map(items, fn item ->
+      case item do
+        {:module, _, _, inner, _} -> wrong(inner)
+        {:function, %Decl{at: at, test: name}} when name != nil -> Msg.faults(at, Msg.of(:test_outside, []))
+        _ -> []
+      end
+    end)
+  end
+end

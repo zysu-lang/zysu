@@ -1,0 +1,53 @@
+from std.internal.crypto import { StreamCrypto }
+from std.internal.runtime import { Descriptor, Descriptors, Runtime }
+
+# Seals data that does not fit in memory, in segments. `StreamOpener` opens it.
+#
+#   let sealer = StreamSealer.new(key, context: Binary.from_string("backup of monday"))
+#   File.write_to(file, StreamSealer.write(sealer, first))
+#   File.write_to(file, StreamSealer.write(sealer, second))
+#   File.write_to(file, StreamSealer.finish(sealer))
+#
+# The format is AES256-GCM-HKDF streaming of Tink: 40 bytes, and 16 more per segment. One key is good for 2^64 streams.
+#
+# `segment` is the sealed segment size, from 57 to 2147483647. It is not stored, so the opener must know it. A stream
+# has at most 2^32 - 1 segments: 4 PiB at the default size. One segment is kept in memory.
+#
+# Copies of a sealer share its state. Concurrent writes, a write after `finish` and too many segments raise.
+mod StreamSealer do
+  pub struct held: Descriptor
+
+  pub fn new(key: StreamKey, context: Binary? = nil, segment: Int = 1048576) :: StreamSealer do
+    if (not StreamCrypto.good_segment?(segment)) do
+      Runtime.bad_argument()
+    end
+    let ad = if (context == nil), do: Binary.new(0), else: context
+    let made = StreamCrypto.sealing(Descriptors.value(key.held), segment, ad)
+
+    %StreamSealer{held: Descriptors.holding(made, fn sealing -> StreamCrypto.sealing_released(sealing) end)}
+  end
+
+  # Returns the segments that are complete, maybe none. Append them to the output.
+  pub fn write(sealer: StreamSealer, data: Binary) :: Binary do
+    let entry = entered(sealer)
+    let made = StreamCrypto.written(Descriptors.value(sealer.held), data)
+    let _ = Descriptors.left(entry, 0)
+
+    made
+  end
+
+  # Returns the last segment. Without it the stream does not open to the end.
+  pub fn finish(sealer: StreamSealer) :: Binary do
+    let entry = entered(sealer)
+    let made = StreamCrypto.finished(Descriptors.value(sealer.held))
+    let _ = Descriptors.left(entry, 0)
+
+    made
+  end
+
+  fn entered(sealer: StreamSealer) :: Descriptor do
+    let entry = Descriptors.entered_alone(sealer.held)
+
+    if (Descriptors.inside?(entry)), do: entry, else: Runtime.bad_argument()
+  end
+end

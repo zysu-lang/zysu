@@ -1,0 +1,11 @@
+mod VariantInfo do
+  pub struct
+    tag: String,
+    index: Int,
+    shape: PayloadShape,
+    payloads: [String],
+    at: SourceAt,
+    holds: [TypeName] = [],
+    # The `#` lines right above it.
+    doc: String = ""
+end

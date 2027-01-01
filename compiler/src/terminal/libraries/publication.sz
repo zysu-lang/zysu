@@ -1,0 +1,126 @@
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from builder.packages import { Git, GitFiles, LibraryStore, Registry, RegistryEntry, Release }
+
+mod Publication do
+  pub struct
+    store: LibraryStore,
+    manifest: Manifest,
+    step: Step?,
+    version: Version,
+    repository: Repository,
+    registry: String,
+    entry: RegistryEntry?,
+    locked: String?
+
+  pub type Step = :major | :minor | :patch
+
+  pub fn ready(store: LibraryStore, manifest: Manifest, step: Step?) :: Compile.Result(Publication) do
+    let project = manifest.project
+
+    with :ok <- (if (Git.here?()), do: :ok, else: {:error, Msg.text(:git_missing, [project.repository])}),
+         {:ok, repository} <- Repository.here(store),
+         {:ok, changes} <- Repository.changes(store),
+         :ok <- Repository.unchanged(changes),
+         {:ok, registry} <- Registry.commit(store),
+         {:ok, entry} <- known(store, registry, manifest) do
+      let version = stepped(current(manifest), step)
+      let p = %Publication{
+        store: store,
+        manifest: manifest,
+        step: step,
+        version: version,
+        repository: repository,
+        registry: registry,
+        entry: entry,
+        locked: LockFile.text()
+      }
+
+      with :ok <- above_last(p), :ok <- not_waiting(p), :ok <- free_tag(p) do
+        {:ok, p}
+      end
+    end
+  end
+
+  pub fn name(p: Publication) :: String, do: p.manifest.project.name
+
+  pub fn title(p: Publication) :: String, do: "#{name(p)} #{Version.show(p.version)}"
+
+  pub fn releases(p: Publication) :: [Release] do
+    case p.entry do
+      nil -> []
+      entry -> entry.releases
+    end
+  end
+
+  fn known(store: LibraryStore, registry: String, manifest: Manifest) :: Compile.Result(RegistryEntry?) do
+    let {name, address} = {manifest.project.name, manifest.project.repository}
+
+    with {:ok, found} <- GitFiles.texts(Registry.place(store), registry, [RegistryEntry.file(name)], store.scratch) do
+      case found do
+        [nil] -> {:ok, nil}
+        _ -> owned(store, name, address)
+      end
+    end
+  end
+
+  fn owned(store: LibraryStore, name: String, address: String) :: Compile.Result(RegistryEntry?) do
+    with {:ok, entry} <- Registry.entry(store, name) do
+      if (Git.same?(entry.repository, address)) do
+        {:ok, entry}
+      else
+        {:error, Msg.text(:publish_taken, [name, entry.repository])}
+      end
+    end
+  end
+
+  fn current(manifest: Manifest) :: Version do
+    case Version.full(manifest.project.version) do
+      nil -> %Version{minor: 1}
+      version -> version
+    end
+  end
+
+  fn stepped(version: Version, step: Step?) :: Version do
+    case step do
+      nil -> version
+      :major -> %Version{major: version.major + 1}
+      :minor -> %Version{major: version.major, minor: version.minor + 1}
+      :patch when version.suffix == "" -> %Version{version | patch: version.patch + 1}
+      :patch -> %Version{version | suffix: ""}
+    end
+  end
+
+  fn above_last(p: Publication) :: Shell.Done do
+    case List.last(releases(p)) do
+      nil ->
+        :ok
+
+      last ->
+        let shown = [name(p), Version.show(p.version), Version.show(last.version)]
+
+        if (Version.before?(last.version, p.version)), do: :ok, else: {:error, Msg.text(:publish_not_higher, shown)}
+    end
+  end
+
+  fn not_waiting(p: Publication) :: Shell.Done do
+    let current = current(p.manifest)
+    let published = List.any?(releases(p), fn release -> release.version == current end)
+
+    if (p.step != nil and not published and Repository.tagged(p.store, current) == p.repository.head) do
+      {:error, Msg.text(:publish_waiting, [Version.show(current)])}
+    else
+      :ok
+    end
+  end
+
+  fn free_tag(p: Publication) :: Shell.Done do
+    case Repository.tagged(p.store, p.version) do
+      nil -> :ok
+      commit when p.step == nil and commit == p.repository.head -> :ok
+      _ -> {:error, Msg.text(:publish_tag_exists, ["v" <> Version.show(p.version)])}
+    end
+  end
+end

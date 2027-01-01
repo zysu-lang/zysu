@@ -1,0 +1,143 @@
+from std.internal.runtime import { Runtime }
+
+mod System do
+  extern "C" do
+    fn error_place() :: Pointer(Int32) as "__error"
+    fn strerror(code: Int32) :: Pointer(UInt8)
+    fn mmap(
+      address: Pointer(UInt8),
+      size: Int,
+      protection: Int32,
+      flags: Int32,
+      file: Int32,
+      offset: Int
+    ) :: Pointer(UInt8)
+    fn munmap(address: Pointer(UInt8), size: Int) :: Int32
+    fn task_self_trap() :: UInt32
+    fn mach_vm_remap(
+      target: UInt32,
+      address: Pointer(Int),
+      size: Int,
+      mask: Int,
+      flags: Int32,
+      source_task: UInt32,
+      source: Int,
+      copy: Int32,
+      current: Pointer(Int32),
+      maximum: Pointer(Int32),
+      inheritance: UInt32
+    ) :: Int32
+  end
+
+  var task_port: Int = 0
+
+  pub fn anonymous_map() :: Int32, do: 4098
+
+  pub fn guard_advice() :: Int32, do: -1
+
+  pub fn small_advice() :: Int32, do: -1
+
+  pub fn lazy_map() :: Int32, do: 4162
+
+  pub fn page_size() :: Int, do: 16384
+
+  pub fn release_advice() :: Int32, do: 5
+
+  # MADV_FREE_REUSABLE and MADV_FREE_REUSE. Unlike with MADV_FREE, the pages stop counting as used at once.
+  pub fn away_advice() :: Int32, do: 7
+
+  pub fn again_advice() :: Int32, do: 8
+
+  pub fn machine_offset() :: Int, do: 1024
+
+  pub fn remap(address: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    if (new_size <= old_size) do
+      if (new_size < old_size and munmap(address + new_size, old_size - new_size) != 0), do: nil, else: address
+    else
+      let tail = address + old_size
+      let extra = new_size - old_size
+      let placed = mmap(tail, extra, 3, anonymous_map(), -1, 0)
+      let at: Int = placed
+
+      cond do
+        at == -1 -> moved(address, old_size, new_size)
+
+        placed == tail -> address
+
+        true ->
+          let _ = munmap(placed, extra)
+
+          moved(address, old_size, new_size)
+      end
+    end
+  end
+
+  fn moved(address: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    let region = mmap(nil, new_size, 3, anonymous_map(), -1, 0)
+    let at: Int = region
+
+    if (at == -1) do
+      nil
+    else
+      let cells: Pointer(Int) = region + old_size
+      let protections: Pointer(Int32) = region + old_size + 8
+
+      cells[0] = at
+      let source: Int = address
+      let done = mach_vm_remap(task(), cells, old_size, 0, 16384, task(), source, 0, protections, protections + 1, 1)
+
+      cells[0] = 0
+      protections[0] = 0
+      protections[1] = 0
+      if (done == 0) do
+        let _ = munmap(address, old_size)
+
+        region
+      else
+        let _ = munmap(region, new_size)
+
+        nil
+      end
+    end
+  end
+
+  fn task() :: UInt32 do
+    if (task_port == 0) do
+      task_port = UInt32.to_int(task_self_trap())
+    end
+    UInt32.wrap(task_port)
+  end
+
+  pub fn monotonic_clock() :: Int32, do: 6
+
+  pub fn process_clock() :: Int32, do: 12
+
+  pub fn entry_name_offset() :: Int, do: 21
+
+  pub fn error_number() :: Int do
+    let place = error_place()
+    let value: Int = place[0]
+
+    value
+  end
+
+  pub fn error_number_set(code: Int) :: :ok do
+    let place = error_place()
+
+    place[0] = Int32.wrap(code)
+    :ok
+  end
+
+  pub fn error_text_of(code: Int) :: String do
+    let number: Int32 = code
+
+    Runtime.from_c(strerror(number))
+  end
+
+  pub fn error_text() :: String do
+    let place = error_place()
+    let text = strerror(place[0])
+
+    Runtime.from_c(text)
+  end
+end

@@ -1,0 +1,101 @@
+mod Statements do
+  # One line for each statement, or opened. Statements with a block or comment inside keep their lines.
+  pub fn arranged(lines: [Line]) :: [Line], do: arranged(lines, [])
+
+  fn arranged(lines: [Line], sink done: [Line]) :: [Line] do
+    let height = height(lines)
+    let {whole, rest} = List.split_at(lines, height)
+    let fields = StructFields.height(lines)
+
+    case lines do
+      [] -> List.reverse(done)
+
+      [first | others] ->
+        cond do
+          fields > 0 ->
+            let {struct_lines, below} = List.split_at(lines, fields)
+
+            arranged(below, List.reverse_onto(struct_lines, done))
+
+          height == 0 -> arranged(others, [first | done])
+
+          true ->
+            let pieces = List.flat_map(whole, fn line -> line.pieces end)
+            let shown = if (noted?(rest)), do: pieces, else: TypeForm.without_first_bar(pieces)
+
+            arranged(rest, List.reverse_onto(Opening.opened(shown, first.indent), done))
+        end
+    end
+  end
+
+  fn noted?(rest: [Line]) :: Bool do
+    case rest do
+      [next | _] -> Line.starts?(next, :at)
+      [] -> false
+    end
+  end
+
+  # How many lines belong to the first statement or block head; 0 when they cannot be joined.
+  fn height(lines: [Line]) :: Int do
+    case lines do
+      [first | _] when not Line.ends_block?(first) and not Line.closes?(first) ->
+        height(lines, 0, 0, takes_commas?(first.pieces))
+
+      _ -> 0
+    end
+  end
+
+  fn height(lines: [Line], count: Int, depth: Int, commas: Bool) :: Int do
+    case lines do
+      [] -> 0
+
+      [line | rest] ->
+        let after_line = List.reduce(line.pieces, depth, fn piece, sum -> sum + Piece.depth(piece) end)
+        let head = opens_block?(line)
+
+        cond do
+          not movable?(line) or piped?(rest) -> 0
+          after_line <= 0 and (head or ended?(line, rest, commas)) -> count + 1
+          head -> 0
+          true -> height(rest, count + 1, after_line, commas)
+        end
+    end
+  end
+
+  # The steps of a `with`, and the clauses of a declaration, continue after a comma.
+  fn takes_commas?(pieces: [Piece]) :: Bool do
+    let noted = case Pieces.unmarked(pieces) do
+      [%Piece{token: {:name, _, "annotation"}} | _] -> true
+      _ -> false
+    end
+
+    noted or Pieces.starts?(pieces, :impl) or Pieces.declares?(pieces) or Pieces.after_with(pieces) > 0
+  end
+
+  fn movable?(line: Line) :: Bool do
+    not Line.blank?(line) and not List.any?(line.pieces, fn piece -> Piece.comment?(piece) or Piece.still?(piece) end)
+  end
+
+  fn piped?(lines: [Line]) :: Bool do
+    case lines do
+      [next | _] -> Line.starts?(next, :pipe)
+      [] -> false
+    end
+  end
+
+  fn opens_block?(line: Line) :: Bool do
+    let pieces = line.pieces
+
+    Pieces.ends?(pieces, :do) or Pieces.ends?(pieces, :arrow) or Pieces.ends?(pieces, :else) or
+      Pieces.ends?(pieces, :after)
+  end
+
+  fn ended?(line: Line, rest: [Line], commas: Bool) :: Bool do
+    case rest do
+      [%Line{pieces: [first | _]} | _] when Pieces.ends?(line.pieces, :comma) ->
+        not (commas or Piece.short?(first, "do") or Piece.short?(first, "else"))
+
+      _ -> Line.last?(line.pieces, rest)
+    end
+  end
+end

@@ -1,0 +1,245 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Fun, Mod, Named, Program, Try, TypeVariables, Types }
+
+mod ShapeCode do
+  pub struct
+    program: Program,
+    at: Int,
+    notes: Unify.Env,
+    asked: Type.T,
+    seen: %{String => Bool},
+    done: [Constant.T] = [],
+    owners: [String] = []
+
+  pub fn shape?(f: Fun) :: Bool, do: f.name == "all" and f.module == AnnotationValue.full_name("TypeShape")
+
+  pub fn refused(program: Program, at: Int, env: Unify.Env) :: Try.Done do
+    let {_, types} = List.unzip(env)
+
+    if (List.length(notes(env)) < 5) do
+      {:error, at, Msg.of(:shape_without_notes, [])}
+    else
+      if (TypeVariables.any_open?(types)) do
+        :ok
+      else
+        with {:ok, _} <- code(program, at, env) do
+          :ok
+        end
+      end
+    end
+  end
+
+  pub fn written(program: Program, d: Decl, env: Unify.Env) :: Try.T(Decl) do
+    with {:ok, body} <- code(program, d.at, env) do
+      {:ok, %Decl{d | body: {:block, d.at, [body]}}}
+    end
+  end
+
+  fn notes(env: Unify.Env) :: Unify.Env do
+    let places = List.zip(["m", "s", "t", "f", "v"], Annotation.type_places())
+
+    List.flat_map(places, fn pair ->
+      let {variable, place} = pair
+
+      case Named.find(env, variable) do
+        nil -> []
+        :never -> []
+        t -> [{place <> "_note", t}]
+      end
+    end)
+  end
+
+  pub fn read(program: Program, needs: [Need.T]) :: [{String, [String]}] do
+    List.flat_map(needs, fn need ->
+      case need do
+        {:instance, f, env} when shape?(f) ->
+          let annotations = List.flat_map(notes(env), fn pair ->
+            let {_, t} = pair
+
+            case Types.canonical(program, t) do
+              {:record, name, _} -> [name]
+              _ -> []
+            end
+          end)
+
+          case whole(program, 0, env) do
+            {:ok, made} -> List.map(made.owners, fn owner -> {owner, annotations} end)
+            _ -> []
+          end
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn whole(program: Program, at: Int, env: Unify.Env) :: Try.T(ShapeCode) do
+    let asked = Unify.subst({:var, "a"}, env)
+
+    reached(%ShapeCode{program: program, at: at, notes: notes(env), asked: asked, seen: Map.new()}, [asked])
+  end
+
+  fn code(program: Program, at: Int, env: Unify.Env) :: Try.T(Ast.Expr) do
+    with {:ok, made} <- whole(program, at, env) do
+      let name = ShapeName.of(program, made.asked)
+      let parts = [{{:list, :int}, name}, {{:list, :int}, {:list, List.reverse(made.done)}}]
+
+      {:ok, Constant.code({:tuple, parts}, at)}
+    end
+  end
+
+  fn reached(sink shape: ShapeCode, left: [Type.T]) :: Try.T(ShapeCode) do
+    case left do
+      [] ->
+        {:ok, shape}
+
+      [t | rest] ->
+        case ShapeName.shaped(shape.program, t) do
+          nil ->
+            reached(shape, parts_of(shape.program, t) ++ rest)
+
+          {m, name, args} ->
+            let full = ShapeName.full({m, name, args}, shape.program)
+
+            cond do
+              Map.has?(shape.seen, full) or not ShapeName.public?(m, name) ->
+                reached(shape, rest)
+
+              List.any?(args, &TypeParts.endless?/1) or Map.size(shape.seen) >= most() ->
+                {:error, shape.at, Msg.of(:shape_endless, [Type.show(shape.asked)])}
+
+              true ->
+                let {held, homes} = inside(shape.program, {m, name, args})
+                let known = %ShapeCode{shape | seen: Map.put(shape.seen, full, true)}
+
+                with {:ok, made} <- of(known, {m, name, args}) do
+                  let owners = [m.name | homes] ++ known.owners
+
+                  reached(%ShapeCode{known | done: [made | known.done], owners: owners}, held ++ rest)
+                end
+            end
+        end
+    end
+  end
+
+  fn most() :: Int, do: 2000
+
+  fn payloads(alternative: Type.T) :: [Type.T] do
+    let {_, found} = ShapeName.parts(alternative)
+
+    found
+  end
+
+  fn inside(program: Program, shaped: ShapeName.Shaped) :: {[Type.T], [String]} do
+    let {_, name, _} = shaped
+
+    if (name == "") do
+      {ShapeName.inside(program, shaped), []}
+    else
+      let {types, homes} = List.unzip(List.map(ShapeName.alternatives(program, shaped), fn one ->
+        let {home, _, _, t} = one
+
+        {payloads(t), home.name}
+      end))
+
+      {List.flatten(types), List.uniq(homes)}
+    end
+  end
+
+  fn parts_of(program: Program, t: Type.T) :: [Type.T] do
+    case plain(program, t) do
+      {:union, alternatives} -> List.flat_map(ShapeName.unfolded(program, alternatives), &payloads/1)
+      found -> TypeParts.of(found)
+    end
+  end
+
+  fn plain(program: Program, t: Type.T) :: Type.T do
+    case Types.resolve(program, t) do
+      {:fn, _, _} -> :never
+      {:pid, _} -> :never
+      {:reply, _} -> :never
+      {:pointer, _} -> :never
+      found -> found
+    end
+  end
+
+  fn of(shape: ShapeCode, shaped: ShapeName.Shaped) :: Try.T(Constant.T) do
+    let {m, name, _} = shaped
+    let inside = if (name == "") do
+      List.map_with_index(ShapeName.inside(shape.program, shaped), fn t, index -> field(shape, m, index, t) end)
+    else
+      List.map_with_index(ShapeName.alternatives(shape.program, shaped), fn one, place ->
+        variant(shape, one, place)
+      end)
+    end
+    let info = ShapeInfo.of(told(shape), shaped)
+    let own = %AnnotationSite{owner: m.name, place: if (name == ""), do: "struct", else: "type", member: name}
+
+    with {:ok, module_note} <- note(shape, %AnnotationSite{owner: m.name, place: "mod"}),
+         {:ok, own_note} <- note(shape, own),
+         {:ok, parts} <- Try.all(inside) do
+      {
+        :ok,
+        Constant.tagged(if (name == ""), do: "struct", else: "union", [info, module_note, own_note, {:list, parts}])
+      }
+    end
+  end
+
+  fn told(shape: ShapeCode) :: ShapeInfo, do: %ShapeInfo{program: shape.program}
+
+  fn field(shape: ShapeCode, m: Mod, index: Int, t: Type.T) :: Try.T(Constant.T) do
+    let site = %AnnotationSite{owner: m.name, place: "field", member: field_name(m, index), index: index}
+
+    with {:ok, own} <- note(shape, site) do
+      {:ok, Constant.tagged("field", [ShapeInfo.field(told(shape), m, index, t), own])}
+    end
+  end
+
+  fn variant(shape: ShapeCode, alternative: ShapeName.Alternative, place: Int) :: Try.T(Constant.T) do
+    let {m, name, index, t} = alternative
+
+    with {:ok, own} <- note(shape, %AnnotationSite{owner: m.name, place: "variant", member: name, index: index}) do
+      case List.at(Declaration.alternatives(m, name), index) do
+        nil -> {:ok, :nothing}
+
+        written ->
+          let info = ShapeInfo.variant(told(shape), m, name, {written, index, place}, t)
+
+          with {:ok, held} <- held(shape, ShapeInfo.payload(shape.program, t)) do
+            {:ok, Constant.tagged("variant", [info, own, held])}
+          end
+      end
+    end
+  end
+
+  fn field_name(m: Mod, index: Int) :: String do
+    case List.at(Declaration.struct_fields(m), index) do
+      nil -> ""
+      {name, _} -> name
+    end
+  end
+
+  # The shape of a record payload is included, as a check receives it.
+  fn held(shape: ShapeCode, record: ShapeName.Shaped?) :: Try.T(Constant.T) do
+    case record do
+      nil ->
+        {:ok, :nothing}
+
+      found ->
+        let {m, name, _} = found
+
+        if (ShapeName.public?(m, name)) do
+          of(shape, found)
+        else
+          {:ok, :nothing}
+        end
+    end
+  end
+
+  fn note(shape: ShapeCode, site: AnnotationSite) :: Try.T(Constant.T) do
+    with {:ok, written} <- Annotation.written(shape.program, shape.at, site, shape.notes, shape.asked) do
+      {:ok, {:code, written}}
+    end
+  end
+end

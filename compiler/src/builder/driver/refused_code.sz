@@ -1,0 +1,47 @@
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+
+# LLVM only refuses invalid IR, which is a defect of zysu. The function name lets the user work around it.
+mod RefusedCode do
+  pub fn told(said: String, sources: [{String, String}], folder: String) :: String do
+    case List.flat_map(sources, fn source -> function(said, source) end) do
+      [] -> said
+
+      [{name, code} | _] ->
+        let path = folder <> "/refused.ll"
+
+        case Shell.written(path, code) do
+          :ok -> said <> Msg.text(:toolchain_refused, [name, path])
+          {:error, _} -> said
+        end
+    end
+  end
+
+  fn function(said: String, source: {String, String}) :: [{String, String}] do
+    let {file, code} = source
+
+    case String.split_once(said, file <> ":") do
+      nil -> []
+
+      {_, place} ->
+        let line = case String.split(place, ":") do
+          [first | _] -> String.to_int(first)
+          _ -> nil
+        end
+
+        if (line == nil), do: [], else: [{before(List.take(String.split(code, "\n"), line)), code}]
+    end
+  end
+
+  fn before(lines: [String]) :: String do
+    case List.find(List.reverse(lines), fn line -> String.starts_with?(line, "define ") end) do
+      nil -> "?"
+
+      line ->
+        case String.split(line, "\"") do
+          [_, symbol | _] -> String.replace(symbol, "zy_f_", "")
+          _ -> line
+        end
+    end
+  end
+end

@@ -1,0 +1,179 @@
+from std.internal.os import { OsFiles }
+
+mod CpuQuota do
+  pub fn limit(listing: String, root: String) :: Int do
+    case OsFiles.read_all(listing) do
+      {:ok, text} -> lines(text.bytes, text.size, 0, root, 0)
+      {:error, _} -> 0
+    end
+  end
+
+  pub fn tightest(a: Int, b: Int) :: Int do
+    cond do
+      a <= 0 -> b
+      b <= 0 -> a
+      a < b -> a
+      true -> b
+    end
+  end
+
+  fn lines(bytes: Pointer(UInt8), size: Int, start: Int, root: String, found: Int) :: Int do
+    if (start >= size) do
+      found
+    else
+      let stop = until(bytes, size, start, 10)
+      let here = line(bytes, start, stop, root)
+
+      lines(bytes, size, stop + 1, root, tightest(found, here))
+    end
+  end
+
+  fn line(bytes: Pointer(UInt8), start: Int, stop: Int, root: String) :: Int do
+    let first = until(bytes, stop, start, 58)
+    let second = until(bytes, stop, first + 1, 58)
+
+    if (second >= stop) do
+      0
+    else
+      let path = slice(bytes, second + 1, stop)
+
+      if (second == first + 1 and number(bytes, start, first) == 0) do
+        walk_v2(root, path)
+      else
+        if (names_cpu?(bytes, first + 1, second)) do
+          tightest(walk_v1(root <> "/cpu,cpuacct", path), walk_v1(root <> "/cpu", path))
+        else
+          0
+        end
+      end
+    end
+  end
+
+  fn walk_v2(root: String, path: String) :: Int do
+    let here = v2(root <> trimmed(path) <> "/cpu.max")
+
+    if (top?(path)), do: here, else: tightest(here, walk_v2(root, parent(path)))
+  end
+
+  fn walk_v1(base: String, path: String) :: Int do
+    let dir = base <> trimmed(path)
+    let here = v1(dir <> "/cpu.cfs_quota_us", dir <> "/cpu.cfs_period_us")
+
+    if (top?(path)), do: here, else: tightest(here, walk_v1(base, parent(path)))
+  end
+
+  fn v2(file: String) :: Int do
+    case OsFiles.read_all(file) do
+      {:ok, text} ->
+        let space = until(text.bytes, text.size, 0, 32)
+
+        if (space >= text.size) do
+          0
+        else
+          rounded(number(text.bytes, 0, space), number(text.bytes, space + 1, text.size))
+        end
+
+      {:error, _} ->
+        0
+    end
+  end
+
+  fn v1(quota_file: String, period_file: String) :: Int do
+    case OsFiles.read_all(quota_file) do
+      {:ok, quota} ->
+        case OsFiles.read_all(period_file) do
+          {:ok, period} -> rounded(number(quota.bytes, 0, quota.size), number(period.bytes, 0, period.size))
+          {:error, _} -> 0
+        end
+
+      {:error, _} ->
+        0
+    end
+  end
+
+  fn rounded(quota: Int, period: Int) :: Int do
+    if (quota <= 0 or period <= 0) do
+      0
+    else
+      let cpus = (quota + period - 1) / period
+
+      if (cpus < 1), do: 1, else: cpus
+    end
+  end
+
+  pub fn number(bytes: Pointer(UInt8), start: Int, stop: Int) :: Int, do: digits(bytes, start, stop, 0, false)
+
+  fn digits(bytes: Pointer(UInt8), i: Int, stop: Int, acc: Int, seen: Bool) :: Int do
+    if (i >= stop) do
+      if (seen), do: acc, else: -1
+    else
+      let byte: Int = bytes[i]
+
+      if (byte < 48 or byte > 57) do
+        if (seen), do: acc, else: -1
+      else
+        digits(bytes, i + 1, stop, acc * 10 + (byte - 48), true)
+      end
+    end
+  end
+
+  fn names_cpu?(bytes: Pointer(UInt8), start: Int, stop: Int) :: Bool do
+    if (start >= stop) do
+      false
+    else
+      let comma = until(bytes, stop, start, 44)
+      let wide = comma - start
+
+      (
+        wide == 3 and
+        byte_at(bytes, start) == 99 and
+        byte_at(bytes, start + 1) == 112 and
+        byte_at(bytes, start + 2) == 117
+      ) or names_cpu?(bytes, comma + 1, stop)
+    end
+  end
+
+  fn byte_at(bytes: Pointer(UInt8), i: Int) :: Int do
+    let byte: Int = bytes[i]
+
+    byte
+  end
+
+  fn until(bytes: Pointer(UInt8), size: Int, i: Int, wanted: Int) :: Int do
+    if (i >= size) do
+      size
+    else
+      let byte: Int = bytes[i]
+
+      if (byte == wanted), do: i, else: until(bytes, size, i + 1, wanted)
+    end
+  end
+
+  fn slice(bytes: Pointer(UInt8), start: Int, stop: Int) :: String do
+    let size = if (stop > start), do: stop - start, else: 0
+    let raw = Memory.allocate(size + 1)
+
+    Intrinsics.copy(raw, bytes + start, size)
+    %String{bytes: raw, size: size, capacity: size + 1}
+  end
+
+  fn top?(path: String) :: Bool, do: path.size <= 1
+
+  fn trimmed(path: String) :: String, do: if (top?(path)), do: "", else: path
+
+  fn parent(path: String) :: String do
+    let cut = last_slash(path.bytes, path.size - 1)
+
+    if (cut <= 0), do: "/", else: slice(path.bytes, 0, cut)
+  end
+
+  fn last_slash(bytes: Pointer(UInt8), i: Int) :: Int do
+    if (i < 0) do
+      -1
+    else
+      let byte: Int = bytes[i]
+
+      if (byte == 47), do: i, else: last_slash(bytes, i - 1)
+    end
+  end
+end

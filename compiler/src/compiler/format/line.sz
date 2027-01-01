@@ -1,0 +1,68 @@
+from compiler.syntax import { Token }
+
+mod Line do
+  pub struct
+    indent: Int,
+    pieces: [Piece]
+
+  pub fn at(indent: Int, pieces: [Piece]) :: Line, do: %Line{indent: indent, pieces: pieces}
+
+  pub fn blank() :: Line, do: %Line{indent: 0, pieces: []}
+
+  pub fn blank?(line: Line) :: Bool, do: line.pieces == []
+
+  pub fn text(line: Line) :: String do
+    case line.pieces do
+      [] -> ""
+
+      [first | rest] ->
+        let others = List.map(rest, fn piece -> if (piece.spaced), do: " " <> piece.text, else: copy piece.text end)
+
+        String.repeat(" ", line.indent) <> first.text <> String.concat(others)
+    end
+  end
+
+  pub fn comment?(line: Line) :: Bool do
+    case line.pieces do
+      [first | _] -> Piece.comment?(first)
+      [] -> false
+    end
+  end
+
+  pub fn starts?(line: Line, word: Token.Keyword) :: Bool, do: Pieces.starts?(line.pieces, word)
+
+  pub fn starts?(line: Line, symbol: Token.Symbol) :: Bool, do: Pieces.starts?(line.pieces, symbol)
+
+  pub fn ends_block?(line: Line) :: Bool do
+    starts?(line, :end) or starts?(line, :else) or starts?(line, :after)
+  end
+
+  pub fn closes?(line: Line) :: Bool do
+    case line.pieces do
+      [first | _] -> Piece.closes?(first) or Piece.is?(first, :end) or Piece.is?(first, :else)
+      [] -> false
+    end
+  end
+
+  pub fn last?(pieces: [Piece], below: [Line]) :: Bool do
+    case below do
+      [next | _] when closes?(next) or ends_block?(next) -> true
+      [%Line{pieces: [first | _]} | _] -> Piece.parted?(List.last(pieces), first)
+      _ -> true
+    end
+  end
+
+  pub fn parted(lines: [Line]) :: {[Line], [Line]} do
+    case lines do
+      [] -> {[], []}
+
+      [first | rest] ->
+        let below = List.take_while(rest, fn line ->
+          blank?(line) or line.indent > first.indent or (line.indent == first.indent and closes?(line))
+        end)
+        let inside = List.drop_while(List.reverse(below), &blank?/1)
+
+        List.split_at(lines, List.length(inside) + 1)
+    end
+  end
+end

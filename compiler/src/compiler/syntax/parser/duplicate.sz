@@ -1,0 +1,51 @@
+from compiler.messages import { Msg }
+from compiler.syntax.show import { TypeText }
+from compiler.syntax import { Ast, Decl, Lines }
+
+mod Duplicate do
+  pub type Rule = :same_arity | :same_types
+
+  pub fn none(lines: Lines, decls: [Decl], rule: Rule) :: Parsed.Done, do: none(lines, decls, rule, Map.new())
+
+  fn none(lines: Lines, decls: [Decl], rule: Rule, sink seen: %{String => Decl}) :: Parsed.Done do
+    case decls do
+      [] ->
+        :ok
+
+      [d | rest] ->
+        let own = key(d, rule)
+
+        case Map.get(seen, own) do
+          nil -> none(lines, rest, rule, Map.put(seen, own, d))
+
+          first ->
+            let {line, _} = Lines.locate(lines, first.at)
+
+            {:error, d.at, twice(d, line)}
+        end
+    end
+  end
+
+  fn twice(d: Decl, line: Int) :: Msg.T do
+    case d.test do
+      nil -> Msg.of(:duplicate_function, [d.name, "#{line}"])
+      name -> Msg.of(:test_twice, [name, "#{line}"])
+    end
+  end
+
+  fn key(d: Decl, rule: Rule) :: String do
+    case rule do
+      :same_arity -> "#{d.name}/#{Decl.arity(d)}"
+      :same_types -> d.name <> String.concat(List.map(Decl.written(d), fn param -> "; " <> type_text(param) end))
+    end
+  end
+
+  fn type_text(param: Ast.Param) :: String do
+    let {:param, _, _, _, t} = param
+
+    case t do
+      nil -> ""
+      written -> TypeText.short(written)
+    end
+  end
+end

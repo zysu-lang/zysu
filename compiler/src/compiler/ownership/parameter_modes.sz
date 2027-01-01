@@ -1,0 +1,171 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.layout import { Shape, Trivial }
+from compiler.check import { Body, Tree, Typed }
+
+mod ParameterModes do
+  pub fn starting(bodies: [Body], entry: String, sink acc: Context.Modes) :: Context.Modes do
+    case bodies do
+      [] ->
+        acc
+
+      [b | rest] ->
+        let modes = if (b.fun.symbol == entry), do: List.map(b.params, fn _ -> :sunk end), else: declared(b)
+
+        starting(rest, entry, Map.put(acc, b.fun.symbol, modes))
+    end
+  end
+
+  pub fn declared(b: Body) :: [ParameterMode.T] do
+    case b.fun.decl do
+      nil -> List.map(b.params, fn _ -> :lent end)
+      d -> List.map(d.params, fn param -> declared_mode(param) end)
+    end
+  end
+
+  pub fn of(modes: Context.Modes, symbol: String) :: [ParameterMode.T] do
+    case Map.get(modes, symbol) do
+      nil -> []
+      found -> found
+    end
+  end
+
+  pub fn widened(context: Context, caller: Caller) :: [ParameterMode.T] do
+    let b = caller.body
+    let current = of(context.modes, b.fun.symbol)
+
+    if (settled?(context, b, current)) do
+      current
+    else
+      let role = Borrow.result_role(context, b.fun.symbol)
+      let scope = Caller.scope_with_taken(context, caller)
+      let demands = Demands.of(context, %Scope{scope | every: true}, b.code, role)
+      let states = states(context, b, current)
+      let some = if (Ids.empty?(Ids.minus(states, demands))) do
+        Ids.none()
+      else
+        Ids.common(states, Demands.of(context, %Scope{scope | every: false}, b.code, role))
+      end
+
+      wanted_modes(b.params, current, Ids.union(Ids.union(reusable(context, b), some), demands), 0)
+    end
+  end
+
+  # A large value that is taken and returned changed is a state passed from call to call. It is taken if any path needs
+  # it: otherwise every path would copy it.
+  fn states(context: Context, b: Body, modes: [ParameterMode.T]) :: Ids.T do
+    let p = context.program
+    let ret = Types.resolve(p, b.fun.ret)
+    let params = List.zip(b.params, List.zip(b.fun.params, modes))
+
+    List.reduce(params, Ids.none(), fn param, acc ->
+      let {id, {t, mode}} = param
+      let state = mode == :lent and Shape.by_address?(p, t) and Types.resolve(p, t) == ret
+
+      if (state), do: Ids.added(acc, id), else: acc
+    end)
+  end
+
+  pub fn owned_at(modes: [ParameterMode.T], wants: Ids.T, i: Int) :: [ParameterMode.T] do
+    case modes do
+      [] -> []
+      [mode | rest] -> [if (mode == :lent and Ids.has?(wants, i)), do: :sunk, else: mode | owned_at(rest, wants, i + 1)]
+    end
+  end
+
+  # No parameter can change mode: those only read are plain values.
+  fn settled?(context: Context, b: Body, modes: [ParameterMode.T]) :: Bool do
+    List.all?(List.zip(b.fun.params, modes), fn parameter ->
+      let {t, mode} = parameter
+
+      mode != :lent or Trivial.by_value?(context.program, t)
+    end)
+  end
+
+  fn wanted_modes(ids: [Int], current: [ParameterMode.T], wanted: Ids.T, i: Int) :: [ParameterMode.T] do
+    case ids do
+      [] ->
+        []
+
+      [id | rest] ->
+        let mode = ParameterMode.at(current, i)
+        let takes = mode == :lent and (Ids.has?(wanted, id) or Ids.has?(wanted, Demands.jump_slot(i)))
+
+        [if (takes), do: :sunk, else: mode | wanted_modes(rest, current, wanted, i + 1)]
+    end
+  end
+
+  fn declared_mode(param: Ast.Param) :: ParameterMode.T do
+    let {:param, _, _, takes, _} = param
+
+    case takes do
+      :sink -> :sunk
+      :inout -> :changed
+      :shared -> :shared
+      :borrow -> :lent
+      :const -> :lent
+      :type -> :lent
+    end
+  end
+
+  fn reusable(context: Context, b: Body) :: Ids.T do
+    List.reduce(List.zip(b.params, b.fun.params), Ids.none(), fn parameter, acc ->
+      let {id, t} = parameter
+
+      if (cells_reused?(context, b.code, id, t)), do: Ids.added(acc, id), else: acc
+    end)
+  end
+
+  fn cells_reused?(context: Context, code: Typed.E, id: Int, t: Type.T) :: Bool do
+    case Types.resolve(context.program, t) do
+      {:list, item} -> taken_apart?(code, id) and builds_cell?(context, code, item)
+      _ -> false
+    end
+  end
+
+  fn taken_apart?(e: Typed.E, id: Int) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:case, subject, arms} -> List.any?(Subject.parts(subject, arms), fn part -> cells_taken?(part, arms, id) end)
+      _ -> false
+    end
+
+    here or Tree.fold_within(x, false, id, :none, fn child, found, name, _ -> found or taken_apart?(child, name) end)
+  end
+
+  fn cells_taken?(part: Subject.T, arms: [Typed.Arm], id: Int) :: Bool do
+    case part do
+      {place, {_, _, {:var, found}}} ->
+        found == id and List.any?(Subject.arms_at(arms, place), fn arm -> takes_cell?(arm) end)
+
+      _ -> false
+    end
+  end
+
+  fn takes_cell?(arm: Typed.Arm) :: Bool do
+    case arm do
+      {{:list, [_ | _], _}, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn builds_cell?(context: Context, e: Typed.E, item: Type.T) :: Bool do
+    let {_, t, x} = e
+    let here = case x do
+      {:list, [_ | _], _} -> list_of?(context, t, item)
+      _ -> false
+    end
+
+    here or Tree.fold_within(x, false, context, item, fn child, found, same_context, wanted ->
+      found or builds_cell?(same_context, child, wanted)
+    end)
+  end
+
+  fn list_of?(context: Context, t: Type.T, item: Type.T) :: Bool do
+    case Types.resolve(context.program, t) do
+      {:list, other} -> Types.canonical(context.program, other) == Types.canonical(context.program, item)
+      _ -> false
+    end
+  end
+end

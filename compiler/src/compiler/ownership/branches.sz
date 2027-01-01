@@ -1,0 +1,140 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { Tree, Typed }
+
+mod Branches do
+  pub struct
+    use: Use,
+    pool: Ids.T,
+    gone: Ids.T,
+    moved: [Subject.Moved]
+
+  pub fn settled(context: Context, out: Walk.Out) :: Walk.Out do
+    let {made, scope, gone, temps} = out
+    let {at, t, x} = made
+    let bodies = case x do
+      {:if, _, yes, no} -> [yes | Tree.present(no)]
+      {:case, _, arms} -> Tree.bodies(arms)
+      _ -> []
+    end
+
+    if (t != :unit and units?(context, bodies, false)), do: {{at, :unit, x}, scope, gone, temps}, else: out
+  end
+
+  pub fn if_node(
+    context: Context,
+    scope: Scope,
+    t: Type.T,
+    parts: {Typed.E, Typed.E, Typed.E?},
+    use: Use
+  ) :: Walk.Out do
+    let {test, yes, no} = parts
+    let bodies = [yes, Tree.or_unit(no)]
+    let after_test = Ids.union(FreeNames.reached_by_all(scope, bodies), use.later)
+    let {tested, scope1, gone, temps} = Operands.one(context, scope, test, Use.keep(after_test))
+    let pool = Ids.union(Ids.union(FreeNames.reached(scope1, test), FreeNames.reached_by_all(scope1, bodies)), temps)
+    let around = %Branches{use: use, pool: pool, gone: gone, moved: []}
+    let {yes_made, scope2, yes_gone} = branch(context, scope1, around, yes, Ids.none())
+    let {no_made, scope3, no_gone} = branch(context, scope2, around, Tree.or_unit(no), Ids.none())
+    let missing = no == nil and no_made == Tree.block(:unit, [Tree.unit()])
+    let all_gone = Ids.union(Ids.union(yes_gone, no_gone), gone)
+
+    {Typed.new(t, {:if, tested, yes_made, if (missing), do: nil, else: no_made}), scope3, all_gone, Ids.none()}
+  end
+
+  pub fn walked_arms(
+    context: Context,
+    scope: Scope,
+    around: Branches,
+    arms: [Typed.Arm]
+  ) :: {[Typed.Arm], Scope, Ids.T} do
+    each_arm(context, scope, around, arms, {[], Ids.none()})
+  end
+
+  fn each_arm(
+    context: Context,
+    scope: Scope,
+    around: Branches,
+    arms: [Typed.Arm],
+    done: {[Typed.Arm], Ids.T}
+  ) :: {[Typed.Arm], Scope, Ids.T} do
+    let {made, all_gone} = done
+
+    case arms do
+      [] ->
+        {List.reverse(made), scope, all_gone}
+
+      [{pat, guard, body} | rest] ->
+        let after_guard = Ids.union(FreeNames.reached(scope, body), around.use.later)
+        let {made_guard, scope1} = guard_walked(context, scope, guard, after_guard)
+        let inside = %Branches{around | pool: Ids.minus(around.pool, FreeNames.bound(pat))}
+        let defs = List.reduce(around.moved, Ids.none(), fn found, acc ->
+          FreeNames.bound_into(Subject.moved_pattern(found, pat), acc)
+        end)
+        let {inner, scope2, gone} = branch(context, scope1, inside, body, defs)
+        let rests = List.map(around.moved, fn found -> rest_released(found, pat) end)
+        let arm = if (rests == []), do: inner, else: Tree.block(Typed.type_of(inner), rests ++ [inner])
+
+        each_arm(context, scope2, around, rest, {[{pat, made_guard, arm} | made], Ids.union(gone, all_gone)})
+    end
+  end
+
+  fn no_match?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:cond, []} -> true
+      {:block, [only]} -> no_match?(only)
+      _ -> false
+    end
+  end
+
+  fn units?(context: Context, bodies: [Typed.E], seen: Bool) :: Bool do
+    case bodies do
+      [] -> seen
+
+      [body | rest] ->
+        let bt = Typed.type_of(body)
+
+        cond do
+          bt == :unit -> units?(context, rest, true)
+          Types.head(context.program, bt) == :never or no_match?(body) -> units?(context, rest, seen)
+          true -> false
+        end
+    end
+  end
+
+  fn branch(context: Context, scope: Scope, around: Branches, body: Typed.E, defs: Ids.T) :: {Typed.E, Scope, Ids.T} do
+    let diverges = Types.head(context.program, Typed.type_of(body)) == :never
+    let later = if (diverges), do: Ids.none(), else: around.use.later
+    let jumps_over = diverges and not Ids.empty?(around.use.later)
+    let alive = if (jumps_over), do: Ids.union(around.pool, around.use.later), else: around.pool
+    let unused = Ids.minus(alive, FreeNames.reached(scope, body))
+    let early = LastUse.dying(context, scope, unused, around.gone, later)
+    let {inside, start} = Statements.branch_parted(context, scope, KnownNames.plain(body))
+    let {made, next, inner_gone, _} = Statements.block(context, start, inside, %Use{around.use | later: later}, defs)
+    let drops = LastUse.drop_nodes(next, early)
+    let full = if (drops == []), do: made, else: Tree.block(Typed.type_of(made), drops ++ [made])
+
+    {full, next, if (diverges), do: around.gone, else: Ids.union(Ids.union(inner_gone, early), around.gone)}
+  end
+
+  fn rest_released(moved: Subject.Moved, pat: Typed.Pat) :: Typed.E do
+    let {id, t, _} = moved
+
+    Typed.new(:unit, {:release_rest, id, t, Subject.moved_pattern(moved, pat)})
+  end
+
+  fn guard_walked(context: Context, scope: Scope, guard: Typed.E?, later: Ids.T) :: {Typed.E?, Scope} do
+    case guard do
+      nil ->
+        {nil, scope}
+
+      g ->
+        let used = Ids.union(FreeNames.reached(scope, g), later)
+        let {made, guarded} = LastUse.test_released(context, Walk.walk(context, scope, g, Use.keep(used)))
+
+        {made, guarded}
+    end
+  end
+end

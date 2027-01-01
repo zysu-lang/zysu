@@ -1,0 +1,768 @@
+from std.net.http2 import { FieldTable, Hpack }
+
+mod Qpack do
+  pub type Error = :compression | :too_large
+
+  pub type Decoded = {:ok, [{String, String}], Int} | :blocked | {:error, Error}
+
+  pub type Fed = {:ok, QpackDecoder, Int} | :error
+
+  pub type Acknowledged = {:ok, QpackEncoder} | :error
+
+  pub type Line =
+    | {:static, Int}
+    | {:dynamic, Int}
+    | {:static_name, Int, String, String}
+    | {:dynamic_name, Int, String, String}
+    | {:literal, String, String}
+
+  pub type Step = {:ok, Int, QpackTable, Int} | :more | :bad
+
+  pub type Number = {:ok, Int, Int} | :more | :bad
+
+  pub type Text = {:ok, String, Int} | :more | :bad
+
+  fn bin(text: String) :: Binary do
+    let b: Binary = text
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn first_of(p: {String, String}) :: String do
+    let {a, _} = p
+
+    a
+  end
+
+  fn second_of(p: {String, String}) :: String do
+    let {_, b} = p
+
+    b
+  end
+
+  fn number_at(data: Binary, i: Int, n: Int) :: Number do
+    if (i >= Binary.size(data)) do
+      :more
+    else
+      let mask = (1 <<< n) - 1
+      let first = byte(data, i) &&& mask
+
+      if (first < mask), do: {:ok, first, i + 1}, else: continued(data, i + 1, mask, 0)
+    end
+  end
+
+  fn continued(data: Binary, i: Int, acc: Int, shift: Int) :: Number do
+    cond do
+      shift > 28 -> :bad
+
+      i >= Binary.size(data) -> :more
+
+      true ->
+        let b = byte(data, i)
+        let value = acc + ((b &&& 127) <<< shift)
+
+        cond do
+          value > 2147483647 -> :bad
+          (b &&& 128) == 0 -> {:ok, value, i + 1}
+          true -> continued(data, i + 1, value, shift + 7)
+        end
+    end
+  end
+
+  fn text_at(data: Binary, i: Int, n: Int) :: Text do
+    if (i >= Binary.size(data)) do
+      :more
+    else
+      let huffman = (byte(data, i) &&& (1 <<< n)) != 0
+
+      case number_at(data, i, n) do
+        {:ok, length, start} ->
+          if (start + length > Binary.size(data)) do
+            :more
+          else
+            let raw = text_of(Binary.slice(data, start, length))
+
+            if (huffman) do
+              case Hpack.huffman_decoded(raw) do
+                nil -> :bad
+                text -> {:ok, text, start + length}
+              end
+            else
+              {:ok, raw, start + length}
+            end
+          end
+
+        :more -> :more
+
+        :bad -> :bad
+      end
+    end
+  end
+
+  fn literal(text: String, n: Int, flags: Int) :: String do
+    let coded = Hpack.huffman_encoded(text)
+
+    if (String.byte_size(coded) < String.byte_size(text)) do
+      Hpack.integer(String.byte_size(coded), n, flags ||| (1 <<< n)) <> coded
+    else
+      Hpack.integer(String.byte_size(text), n, flags) <> text
+    end
+  end
+
+  fn static_at(index: Int) :: {String, String}?, do: QpackTables.static_entry(index)
+
+  fn empty_table() :: QpackTable, do: %QpackTable{fields: %FieldTable{}, capacity: 0, inserted: 0}
+
+  fn dynamic_at(t: QpackTable, absolute: Int) :: {String, String}? do
+    if (absolute < 0), do: nil, else: FieldTable.at(t.fields, t.inserted - 1 - absolute)
+  end
+
+  fn inserted(t: QpackTable, name: String, value: String, keep: Int) :: QpackTable? do
+    let size = FieldTable.entry_size(name, value)
+
+    if (size > t.capacity) do
+      nil
+    else
+      let left = FieldTable.trimmed(t.fields, t.capacity - size)
+
+      # Only an encoder has entries that cannot be evicted.
+      if (keep < t.inserted and t.inserted - FieldTable.count(left) > keep) do
+        nil
+      else
+        %QpackTable{t | fields: FieldTable.added(left, name, value), inserted: t.inserted + 1}
+      end
+    end
+  end
+
+  fn resized(t: QpackTable, capacity: Int) :: QpackTable do
+    %QpackTable{t | fields: FieldTable.trimmed(t.fields, capacity), capacity: capacity}
+  end
+
+  pub fn decoder(max_capacity: Int) :: QpackDecoder do
+    %QpackDecoder{table: empty_table(), max_capacity: max_capacity, pending: Binary.new(0)}
+  end
+
+  pub fn insert_count(d: QpackDecoder) :: Int, do: d.table.inserted
+
+  pub fn fed(d: QpackDecoder, data: Binary) :: Fed do
+    let all = if (Binary.size(d.pending) == 0), do: data, else: Binary.concat(d.pending, data)
+
+    instructions(d, all, 0, 0)
+  end
+
+  fn instructions(d: QpackDecoder, data: Binary, at: Int, count: Int) :: Fed do
+    if (at >= Binary.size(data)) do
+      {:ok, %QpackDecoder{d | pending: Binary.new(0)}, count}
+    else
+      case instruction(d.table, data, at, d.max_capacity) do
+        {:ok, next, table, added} -> instructions(%QpackDecoder{d | table: table}, data, next, count + added)
+
+        :more ->
+          let rest = Binary.size(data) - at
+
+          if (rest > 2 * d.max_capacity + 64) do
+            :error
+          else
+            {:ok, %QpackDecoder{d | pending: Binary.slice(data, at, rest)}, count}
+          end
+
+        :bad -> :error
+      end
+    end
+  end
+
+  fn instruction(t: QpackTable, data: Binary, at: Int, max_capacity: Int) :: Step do
+    let first = byte(data, at)
+
+    cond do
+      (first &&& 128) != 0 ->
+        case number_at(data, at, 6) do
+          {:ok, index, next} ->
+            let found = if ((first &&& 64) != 0), do: static_at(index), else: dynamic_at(t, t.inserted - 1 - index)
+
+            case text_at(data, next, 7) do
+              {:ok, value, after_it} ->
+                case found do
+                  nil -> :bad
+                  {name, _} -> stepped(t, name, value, after_it)
+                end
+
+              :more -> :more
+
+              :bad -> :bad
+            end
+
+          :more -> :more
+
+          :bad -> :bad
+        end
+
+      (first &&& 64) != 0 ->
+        case text_at(data, at, 5) do
+          {:ok, name, next} ->
+            case text_at(data, next, 7) do
+              {:ok, value, after_it} -> stepped(t, name, value, after_it)
+              :more -> :more
+              :bad -> :bad
+            end
+
+          :more -> :more
+
+          :bad -> :bad
+        end
+
+      (first &&& 32) != 0 ->
+        case number_at(data, at, 5) do
+          {:ok, capacity, next} -> if (capacity > max_capacity), do: :bad, else: {:ok, next, resized(t, capacity), 0}
+          :more -> :more
+          :bad -> :bad
+        end
+
+      true ->
+        case number_at(data, at, 5) do
+          {:ok, index, next} ->
+            case dynamic_at(t, t.inserted - 1 - index) do
+              nil -> :bad
+              {name, value} -> stepped(t, name, value, next)
+            end
+
+          :more -> :more
+
+          :bad -> :bad
+        end
+    end
+  end
+
+  fn stepped(t: QpackTable, name: String, value: String, next: Int) :: Step do
+    case inserted(t, name, value, t.inserted) do
+      nil -> :bad
+      table -> {:ok, next, table, 1}
+    end
+  end
+
+  pub fn section_ack(stream: Int) :: String, do: Hpack.integer(stream, 7, 128)
+
+  pub fn cancellation(stream: Int) :: String, do: Hpack.integer(stream, 6, 64)
+
+  pub fn increment(count: Int) :: String, do: Hpack.integer(count, 6, 0)
+
+  pub fn decoded(d: QpackDecoder, block: Binary, max_list: Int, max_fields: Int) :: Decoded do
+    case number_at(block, 0, 8) do
+      {:ok, coded, next} ->
+        case number_at(block, next, 7) do
+          {:ok, delta, start} ->
+            let required = required_count(coded, d.max_capacity / 32, d.table.inserted)
+            let negative = (byte(block, next) &&& 128) != 0
+            let base = if (negative), do: required - delta - 1, else: required + delta
+
+            cond do
+              required < 0 or base < 0 -> {:error, :compression}
+              required > d.table.inserted -> :blocked
+              true -> lines(d.table, block, start, base, required, [], 0, max_list, max_fields)
+            end
+
+          _ -> {:error, :compression}
+        end
+
+      _ -> {:error, :compression}
+    end
+  end
+
+  pub fn plain?(block: Binary) :: Bool, do: Binary.size(block) > 0 and byte(block, 0) == 0
+
+  pub fn decoded_plain(block: Binary, max_list: Int, max_fields: Int) :: Decoded do
+    decoded(decoder(0), block, max_list, max_fields)
+  end
+
+  fn required_count(coded: Int, max_entries: Int, total: Int) :: Int do
+    let full = 2 * max_entries
+
+    cond do
+      coded == 0 -> 0
+
+      coded > full -> -1
+
+      true ->
+        let max_value = total + max_entries
+        let wrapped = (max_value / full) * full
+        let first = wrapped + coded - 1
+
+        cond do
+          first <= max_value -> if (first == 0), do: -1, else: first
+          first <= full -> -1
+          true -> first - full
+        end
+    end
+  end
+
+  fn lines(
+    t: QpackTable,
+    block: Binary,
+    at: Int,
+    base: Int,
+    required: Int,
+    sink acc: [{String, String}],
+    total: Int,
+    max_list: Int,
+    max_fields: Int
+  ) :: Decoded do
+    if (at >= Binary.size(block)) do
+      {:ok, List.reverse(acc), required}
+    else
+      let first = byte(block, at)
+
+      cond do
+        (first &&& 128) != 0 ->
+          case number_at(block, at, 6) do
+            {:ok, index, next} ->
+              line_added(
+                t,
+                block,
+                next,
+                base,
+                required,
+                acc,
+                total,
+                max_list,
+                max_fields,
+                (if ((first &&& 64) != 0), do: static_at(index), else: referenced(t, base - index - 1, required))
+              )
+
+            _ -> {:error, :compression}
+          end
+
+        (first &&& 64) != 0 ->
+          case number_at(block, at, 4) do
+            {:ok, index, next} ->
+              valued(
+                t,
+                block,
+                next,
+                base,
+                required,
+                acc,
+                total,
+                max_list,
+                max_fields,
+                (if ((first &&& 16) != 0), do: static_at(index), else: referenced(t, base - index - 1, required))
+              )
+
+            _ -> {:error, :compression}
+          end
+
+        (first &&& 32) != 0 ->
+          case text_at(block, at, 3) do
+            {:ok, name, next} -> valued(t, block, next, base, required, acc, total, max_list, max_fields, {name, ""})
+            _ -> {:error, :compression}
+          end
+
+        (first &&& 16) != 0 ->
+          case number_at(block, at, 4) do
+            {:ok, index, next} ->
+              line_added(
+                t,
+                block,
+                next,
+                base,
+                required,
+                acc,
+                total,
+                max_list,
+                max_fields,
+                referenced(t, base + index, required)
+              )
+
+            _ -> {:error, :compression}
+          end
+
+        true ->
+          case number_at(block, at, 3) do
+            {:ok, index, next} ->
+              valued(
+                t,
+                block,
+                next,
+                base,
+                required,
+                acc,
+                total,
+                max_list,
+                max_fields,
+                referenced(t, base + index, required)
+              )
+
+            _ -> {:error, :compression}
+          end
+      end
+    end
+  end
+
+  fn referenced(t: QpackTable, absolute: Int, required: Int) :: {String, String}? do
+    if (absolute >= required), do: nil, else: dynamic_at(t, absolute)
+  end
+
+  fn valued(
+    t: QpackTable,
+    block: Binary,
+    at: Int,
+    base: Int,
+    required: Int,
+    sink acc: [{String, String}],
+    total: Int,
+    max_list: Int,
+    max_fields: Int,
+    named: {String, String}?
+  ) :: Decoded do
+    case named do
+      nil -> {:error, :compression}
+
+      {name, _} ->
+        case text_at(block, at, 7) do
+          {:ok, value, next} ->
+            line_added(t, block, next, base, required, acc, total, max_list, max_fields, {name, value})
+
+          _ -> {:error, :compression}
+        end
+    end
+  end
+
+  fn line_added(
+    t: QpackTable,
+    block: Binary,
+    next: Int,
+    base: Int,
+    required: Int,
+    sink acc: [{String, String}],
+    total: Int,
+    max_list: Int,
+    max_fields: Int,
+    pair: {String, String}?
+  ) :: Decoded do
+    case pair do
+      nil -> {:error, :compression}
+
+      {name, value} ->
+        let size = total + FieldTable.entry_size(name, value)
+
+        if (size > max_list or List.length(acc) >= max_fields) do
+          {:error, :too_large}
+        else
+          lines(t, block, next, base, required, [{name, value} | acc], size, max_list, max_fields)
+        end
+    end
+  end
+
+  pub fn encoder() :: QpackEncoder do
+    %QpackEncoder{table: empty_table(), max_capacity: 0, max_blocked: 0, known: 0, sections: [], pending: Binary.new(0)}
+  end
+
+  pub fn configured(
+    e: QpackEncoder,
+    peer_max_capacity: Int,
+    peer_max_blocked: Int,
+    wanted: Int
+  ) :: {QpackEncoder, String} do
+    let capacity = if (wanted < peer_max_capacity), do: wanted, else: peer_max_capacity
+    let ready = %QpackEncoder{
+      e | max_capacity: peer_max_capacity,
+      max_blocked: peer_max_blocked,
+      table: %QpackTable{e.table | capacity: capacity}
+    }
+
+    {ready, if (capacity > 0), do: Hpack.integer(capacity, 5, 32), else: ""}
+  end
+
+  pub fn dynamic?(e: QpackEncoder) :: Bool, do: e.table.capacity > 0
+
+  pub fn encoded_plain(fields: [{String, String}]) :: Binary do
+    let {_, block, _} = encoded(encoder(), 0, fields)
+
+    block
+  end
+
+  pub fn known_received(e: QpackEncoder) :: Int, do: e.known
+
+  pub fn outstanding(e: QpackEncoder) :: Int, do: List.length(e.sections)
+
+  fn section_stream(s: {Int, Int, Int}) :: Int do
+    let {stream, _, _} = s
+
+    stream
+  end
+
+  fn section_required(s: {Int, Int, Int}) :: Int do
+    let {_, required, _} = s
+
+    required
+  end
+
+  fn section_lowest(s: {Int, Int, Int}) :: Int do
+    let {_, _, lowest} = s
+
+    lowest
+  end
+
+  fn sensitive?(name: String) :: Bool do
+    name == "authorization" or name == "proxy-authorization" or name == "cookie" or name == "set-cookie"
+  end
+
+  fn pinned_from(e: QpackEncoder, lowest: Int) :: Int do
+    let held = List.reduce(e.sections, e.known, fn s, acc ->
+      if (section_lowest(s) < acc), do: section_lowest(s), else: acc
+    end)
+
+    if (lowest < held), do: lowest, else: held
+  end
+
+  fn static_full(name: String, value: String) :: Int, do: QpackTables.static_full(name, value)
+
+  fn static_name(name: String) :: Int, do: QpackTables.static_name(name)
+
+  fn dynamic_full(t: QpackTable, name: String, value: String) :: Int do
+    let at = FieldTable.position(t.fields, fn p -> first_of(p) == name and second_of(p) == value end)
+
+    if (at < 0), do: -1, else: t.inserted - 1 - at
+  end
+
+  fn dynamic_name(t: QpackTable, name: String) :: Int do
+    let at = FieldTable.position(t.fields, fn p -> first_of(p) == name end)
+
+    if (at < 0), do: -1, else: t.inserted - 1 - at
+  end
+
+  pub fn encoded(e: QpackEncoder, stream: Int, fields: [{String, String}]) :: {QpackEncoder, Binary, String} do
+    let blocked = blocking_streams(e.sections, e.known, [])
+    let may_block = List.member?(blocked, stream) or List.length(blocked) < e.max_blocked
+    let {later, reps, instructions, required, lowest} = planned(e, fields, may_block, [], [], 0, 1073741824)
+    let coded = if (required == 0), do: 0, else: int_rem(required, 2 * (later.max_capacity / 32)) + 1
+    let prefix = Hpack.integer(coded, 8, 0) <> Hpack.integer(0, 7, 0)
+    let block = bin(String.concat([prefix | List.map(reps, fn r -> rendered(r, required) end)]))
+    let noted = if (required == 0) do
+      later
+    else
+      %QpackEncoder{later | sections: later.sections ++ [{stream, required, lowest}]}
+    end
+
+    {noted, block, String.concat(instructions)}
+  end
+
+  fn int_rem(a: Int, b: Int) :: Int, do: a - (a / b) * b
+
+  fn blocking_streams(sections: [{Int, Int, Int}], known: Int, sink acc: [Int]) :: [Int] do
+    case sections do
+      [] -> acc
+
+      [s | rest] ->
+        let stream = section_stream(s)
+
+        if (section_required(s) > known and not List.member?(acc, stream)) do
+          blocking_streams(rest, known, [stream | acc])
+        else
+          blocking_streams(rest, known, acc)
+        end
+    end
+  end
+
+  fn planned(
+    e: QpackEncoder,
+    fields: [{String, String}],
+    may_block: Bool,
+    sink reps: [Line],
+    sink instructions: [String],
+    required: Int,
+    lowest: Int
+  ) :: {QpackEncoder, [Line], [String], Int, Int} do
+    case fields do
+      [] -> {e, List.reverse(reps), List.reverse(instructions), required, lowest}
+
+      [{name, value} | rest] ->
+        let fixed = static_full(name, value)
+        let found = if (fixed >= 0), do: -1, else: dynamic_full(e.table, name, value)
+
+        cond do
+          fixed >= 0 -> planned(e, rest, may_block, [{:static, fixed} | reps], instructions, required, lowest)
+
+          found >= 0 and (found < e.known or may_block) ->
+            planned(
+              e,
+              rest,
+              may_block,
+              [{:dynamic, found} | reps],
+              instructions,
+              larger(required, found + 1),
+              smaller(lowest, found)
+            )
+
+          found >= 0 or sensitive?(name) or e.table.capacity == 0 ->
+            planned(
+              e,
+              rest,
+              may_block,
+              [literal_line(e, name, value, may_block) | reps],
+              instructions,
+              required,
+              lowest
+            )
+
+          true ->
+            case inserted(e.table, name, value, pinned_from(e, lowest)) do
+              nil ->
+                let line = literal_line(e, name, value, may_block)
+
+                planned(
+                  e,
+                  rest,
+                  may_block,
+                  [line | reps],
+                  instructions,
+                  line_required(line, required),
+                  line_lowest(line, lowest)
+                )
+
+              table ->
+                let fixed_name = static_name(name)
+                let order = if (fixed_name >= 0) do
+                  Hpack.integer(fixed_name, 6, 192) <> literal(value, 7, 0)
+                else
+                  literal(name, 5, 64) <> literal(value, 7, 0)
+                end
+                let grown = %QpackEncoder{e | table: table}
+                let index = table.inserted - 1
+
+                if (may_block) do
+                  planned(
+                    grown,
+                    rest,
+                    may_block,
+                    [{:dynamic, index} | reps],
+                    [order | instructions],
+                    larger(required, index + 1),
+                    smaller(lowest, index)
+                  )
+                else
+                  let line = literal_line(e, name, value, false)
+
+                  planned(
+                    grown,
+                    rest,
+                    may_block,
+                    [line | reps],
+                    [order | instructions],
+                    line_required(line, required),
+                    line_lowest(line, lowest)
+                  )
+                end
+            end
+        end
+    end
+  end
+
+  fn larger(a: Int, b: Int) :: Int, do: if (a > b), do: a, else: b
+  fn smaller(a: Int, b: Int) :: Int, do: if (a < b), do: a, else: b
+
+  fn line_required(line: Line, required: Int) :: Int do
+    case line do
+      {:dynamic_name, index, _, _} -> larger(required, index + 1)
+      _ -> required
+    end
+  end
+
+  fn line_lowest(line: Line, lowest: Int) :: Int do
+    case line do
+      {:dynamic_name, index, _, _} -> smaller(lowest, index)
+      _ -> lowest
+    end
+  end
+
+  fn literal_line(e: QpackEncoder, name: String, value: String, may_block: Bool) :: Line do
+    let fixed = static_name(name)
+    let found = if (fixed >= 0), do: -1, else: dynamic_name(e.table, name)
+
+    cond do
+      fixed >= 0 -> {:static_name, fixed, name, value}
+      found >= 0 and (found < e.known or may_block) -> {:dynamic_name, found, name, value}
+      true -> {:literal, name, value}
+    end
+  end
+
+  fn rendered(line: Line, base: Int) :: String do
+    case line do
+      {:static, index} -> Hpack.integer(index, 6, 192)
+
+      {:dynamic, index} -> Hpack.integer(base - index - 1, 6, 128)
+
+      {:static_name, index, name, value} -> Hpack.integer(index, 4, 80 ||| never(name)) <> literal(value, 7, 0)
+
+      {:dynamic_name, index, name, value} ->
+        Hpack.integer(base - index - 1, 4, 64 ||| never(name)) <> literal(value, 7, 0)
+
+      {:literal, name, value} -> literal(name, 3, 32 ||| (never(name) >>> 1)) <> literal(value, 7, 0)
+    end
+  end
+
+  fn never(name: String) :: Int, do: if (sensitive?(name)), do: 32, else: 0
+
+  pub fn acknowledged(e: QpackEncoder, data: Binary) :: Acknowledged do
+    let all = if (Binary.size(e.pending) == 0), do: data, else: Binary.concat(e.pending, data)
+
+    answers(e, all, 0)
+  end
+
+  fn answers(e: QpackEncoder, data: Binary, at: Int) :: Acknowledged do
+    if (at >= Binary.size(data)) do
+      {:ok, %QpackEncoder{e | pending: Binary.new(0)}}
+    else
+      let first = byte(data, at)
+      let prefix = if ((first &&& 128) != 0), do: 7, else: 6
+
+      case number_at(data, at, prefix) do
+        :more -> {:ok, %QpackEncoder{e | pending: Binary.slice(data, at, Binary.size(data) - at)}}
+
+        :bad -> :error
+
+        {:ok, value, next} ->
+          cond do
+            (first &&& 128) != 0 ->
+              case List.find(e.sections, fn s -> section_stream(s) == value end) do
+                nil -> :error
+
+                found ->
+                  let known = larger(e.known, section_required(found))
+
+                  answers(%QpackEncoder{e | known: known, sections: without_first(e.sections, value)}, data, next)
+              end
+
+            (first &&& 64) != 0 ->
+              answers(
+                %QpackEncoder{e | sections: List.filter(e.sections, fn s -> section_stream(s) != value end)},
+                data,
+                next
+              )
+
+            value == 0 or e.known + value > e.table.inserted -> :error
+
+            true -> answers(%QpackEncoder{e | known: e.known + value}, data, next)
+          end
+      end
+    end
+  end
+
+  fn without_first(sections: [{Int, Int, Int}], stream: Int) :: [{Int, Int, Int}] do
+    case sections do
+      [] -> []
+      [s | rest] -> if (section_stream(s) == stream), do: rest, else: [s | without_first(rest, stream)]
+    end
+  end
+end

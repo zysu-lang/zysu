@@ -1,0 +1,15 @@
+mod FieldInfo do
+  pub struct
+    name: String,
+    index: Int,
+    type_text: String,
+    optional: Bool,
+    has_default: Bool,
+    at: SourceAt,
+    holds: TypeName = {:other, ""},
+    # As written. nil for a `hidden` field, even if `has_default` is true.
+    default: String? = nil,
+    # The `#` lines right above it.
+    doc: String = "",
+    hidden: Bool = false
+end

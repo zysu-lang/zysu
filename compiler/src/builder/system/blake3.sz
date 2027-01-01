@@ -1,0 +1,17 @@
+from std.crypto import { Blake3 as Blake3Hash }
+
+mod Blake3 do
+  pub fn hex(text: String) :: String, do: written(Blake3Hash.digest(text))
+
+  pub fn hex(bytes: Binary) :: String, do: written(Blake3Hash.digest(bytes))
+
+  fn written(digest: Binary) :: String do
+    String.concat(List.map(List.range(0, Binary.size(digest)), fn index ->
+      let byte = UInt8.to_int(Binary.at(digest, index))
+
+      digit(byte >>> 4) <> digit(byte &&& 15)
+    end))
+  end
+
+  fn digit(n: Int) :: String, do: String.from_byte(if (n < 10), do: 48 + n, else: 87 + n)
+end

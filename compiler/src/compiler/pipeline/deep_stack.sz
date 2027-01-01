@@ -1,0 +1,16 @@
+from std.os import { Task }
+from compiler.work import { Deep }
+from std.os.Processes import { ExitReason }
+
+mod DeepStack do
+  pub type Result(t) = {:ok, t} | {:error, ExitReason}
+
+  # Runs the compiler in its own process, so that a crash is a result. Most of the recursive walks use this large stack;
+  # those with large frames also ask for more (see Deep).
+  pub fn run(work: () -> t) :: Result(t) do
+    case Task.try_await(Task.async(work, stack: Deep.stack()), -1) do
+      {:ok, value} -> {:ok, value}
+      {:error, failure} -> {:error, failure.reason}
+    end
+  end
+end

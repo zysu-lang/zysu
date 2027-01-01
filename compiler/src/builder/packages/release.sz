@@ -1,0 +1,84 @@
+from std.text.Toml import { Value }
+from compiler.check import { Value }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from compiler.pipeline import { Compile }
+from builder.versions import { Span, Version }
+from builder.project import { Attempt, Dependency, Edit, GitName, Project }
+
+mod Release do
+  pub struct
+    version: Version,
+    commit: String,
+    hash: String,
+    zysu: String,
+    withdrawn: String = "",
+    needs: [Dependency] = []
+
+  pub fn read(section: TomlSection, name: String) :: Compile.Result(Release) do
+    case Version.full(name) do
+      nil -> wrong(section.file, section.name)
+
+      version ->
+        let release = %Release{
+          version: version,
+          commit: TomlSection.plain(section, "commit"),
+          hash: TomlSection.plain(section, "hash"),
+          zysu: TomlSection.plain(section, "zysu"),
+          withdrawn: TomlSection.plain(section, "withdrawn")
+        }
+
+        if (valid?(release)), do: with_needs(release, section), else: wrong(section.file, section.name)
+    end
+  end
+
+  fn wrong(file: String, what: String) :: {:error, String}, do: {:error, Msg.text(:registry_entry, [file, what])}
+
+  fn valid?(release: Release) :: Bool do
+    GitName.commit?(release.commit) and GitName.hash?(release.hash) and Version.full(release.zysu) != nil and
+      Screen.clean?(release.withdrawn)
+  end
+
+  fn with_needs(sink release: Release, section: TomlSection) :: Compile.Result(Release) do
+    case Map.get(section.entries, "dependencies") do
+      nil -> {:ok, release}
+
+      {:table, wanted} ->
+        let names = List.sort(Map.keys(wanted), &String.before?/2)
+
+        with {:ok, needs} <- Attempt.map(names, fn name -> need(section, name, Map.get(wanted, name)) end) do
+          {:ok, %Release{release | needs: needs}}
+        end
+
+      _ -> wrong(section.file, section.name <> ".dependencies")
+    end
+  end
+
+  fn need(section: TomlSection, name: String, value: Value?) :: Compile.Result(Dependency) do
+    case value do
+      {:text, versions} when need?(name, versions) -> {:ok, %Dependency{name: name, origin: {:registry, versions}}}
+      _ -> wrong(section.file, section.name <> ".dependencies")
+    end
+  end
+
+  fn need?(name: String, versions: String) :: Bool do
+    Project.library_name?(name) and Span.of(versions) != nil and Screen.clean?(versions)
+  end
+
+  pub fn shown(release: Release) :: String do
+    let title = "versions.#{Edit.quoted(Version.show(release.version))}"
+    let withdrawn = if (release.withdrawn == ""), do: "", else: "withdrawn = #{Edit.quoted(release.withdrawn)}\n"
+    let needs = String.concat(List.map(release.needs, &need_shown/1))
+    let section = if (needs == ""), do: "", else: "\n[#{title}.dependencies]\n#{needs}"
+
+    "\n[#{title}]\ncommit = \"#{release.commit}\"\nhash = \"#{release.hash}\"\nzysu = \"#{release.zysu}\"\n" <>
+      withdrawn <> section
+  end
+
+  fn need_shown(need: Dependency) :: String do
+    case need.origin do
+      {:registry, versions} -> "#{need.name} = #{Edit.quoted(versions)}\n"
+      _ -> ""
+    end
+  end
+end

@@ -1,0 +1,77 @@
+from std.internal.os import { OsMemory }
+
+# Mappings that the system refused to unmap: unmapping the middle of one needs one more, which fails at
+# vm.max_map_count. Their pages are freed at once, and the addresses wait here until the next unmap.
+mod KeptMaps do
+  var lock: Int = 0
+  var first: Int = 0
+  var kept: Int = 0
+
+  pub fn unmapped(address: Pointer(UInt8), size: Int) :: :ok do
+    if (atomic_load(static_word_address(first)) != 0) do
+      tried_again(taken())
+    end
+    if (OsMemory.unmap(address, size) != 0) do
+      let at: Int = address
+
+      held(at, size)
+    end
+    :ok
+  end
+
+  pub fn count() :: Int, do: atomic_load(static_word_address(kept))
+
+  fn held(at: Int, size: Int) :: :ok do
+    let block: Pointer(UInt8) = address_pointer(at)
+    let _ = OsMemory.release_pages(block, size)
+    let node: Pointer(Int) = address_pointer(at + size - 32)
+
+    locked()
+    node[0] = atomic_load(static_word_address(first))
+    node[1] = at
+    node[2] = size
+    let _ = atomic_exchange(static_word_address(first), at + size - 32)
+    let _ = atomic_exchange(static_word_address(kept), atomic_load(static_word_address(kept)) + 1)
+
+    unlocked()
+  end
+
+  fn taken() :: Int do
+    locked()
+    emptied()
+  end
+
+  fn emptied() :: Int do
+    let node = atomic_exchange(static_word_address(first), 0)
+    let _ = atomic_exchange(static_word_address(kept), 0)
+
+    unlocked()
+    node
+  end
+
+  fn tried_again(at: Int) :: :ok do
+    if (at != 0) do
+      let node: Pointer(Int) = address_pointer(at)
+      let next = node[0]
+      let base = node[1]
+      let size = node[2]
+      let block: Pointer(UInt8) = address_pointer(base)
+
+      if (OsMemory.unmap(block, size) != 0) do
+        held(base, size)
+      end
+      tried_again(next)
+    end
+    :ok
+  end
+
+  fn locked() :: :ok do
+    if (atomic_compare_exchange(static_word_address(lock), 0, 1) != 0), do: locked(), else: :ok
+  end
+
+  fn unlocked() :: :ok do
+    let _ = atomic_exchange(static_word_address(lock), 0)
+
+    :ok
+  end
+end

@@ -1,0 +1,122 @@
+from std.internal.runtime import { Memory, Runtime }
+
+# File operations relative to a folder. Errors are negative errnos.
+mod OsFolders do
+  extern "C" do
+    fn openat(parent: Int32, name: Pointer(UInt8), flags: Int32) :: Int32
+    fn readlinkat(parent: Int32, name: Pointer(UInt8), text: Pointer(UInt8), room: Int) :: Int
+    fn pread(file: Int32, into: Pointer(UInt8), count: Int, offset: Int) :: Int
+    fn file_close(file: Int32) :: Int32 as "close"
+    fn file_status(file: Int32, status: Pointer(UInt8)) :: Int32 as "fstat"
+    fn path_status(path: Pointer(UInt8), status: Pointer(UInt8)) :: Int32 as "stat"
+    fn attributes(
+      path: Pointer(UInt8),
+      wanted: Pointer(UInt8),
+      into: Pointer(UInt8),
+      room: Int,
+      how: UInt32
+    ) :: Int32 as "getattrlist"
+  end
+
+  pub fn outside() :: Int, do: -18
+
+  pub fn too_many_links() :: Int, do: -62
+
+  # O_SEARCH: needs no permission to list the folder.
+  pub fn folder(path: Pointer(UInt8)) :: Int, do: opened(-2, path, 1074790400)
+
+  pub fn folder_in(parent: Int, name: Pointer(UInt8)) :: Int, do: opened(parent, name, 1074790400 ||| 256)
+
+  pub fn file_in(parent: Int, name: Pointer(UInt8)) :: Int, do: opened(parent, name, reading() ||| 256)
+
+  # Always ENOSYS: older systems silently ignore O_RESOLVE_BENEATH, so it cannot be trusted.
+  pub fn beneath(_root: Int, _path: Pointer(UInt8)) :: Int, do: -38
+
+  pub fn link_text(parent: Int, name: Pointer(UInt8), text: Pointer(UInt8), room: Int) :: Int do
+    let folder: Int32 = parent
+
+    failed(readlinkat(folder, name, text, room))
+  end
+
+  # The last part of the path with its case on disk, or nil. Does not follow links, nor need to list the folder.
+  pub fn name_on_disk(path: Pointer(UInt8)) :: String? do
+    let wanted = Memory.zeroed(24)
+    let into = Memory.zeroed(name_room())
+    let kinds: Pointer(UInt32) = wanted
+    let answer: Pointer(Int32) = into
+
+    # ATTR_BIT_MAP_COUNT, ATTR_CMN_NAME and FSOPT_NOFOLLOW.
+    kinds[0] = 5
+    kinds[1] = 1
+    let asked = signed(attributes(path, wanted, into, name_room(), 1))
+    let start = Int32.to_int(answer[1]) + 4
+    let found = if (asked == 0), do: Runtime.from_c(into + start), else: nil
+
+    Memory.release(wanted, 24)
+    Memory.release(into, name_room())
+    found
+  end
+
+  # Header, and a name of 255 characters of 3 bytes.
+  fn name_room() :: Int, do: 784
+
+  pub fn close(file: Int) :: Int do
+    let target: Int32 = file
+
+    signed(file_close(target))
+  end
+
+  pub fn read_at(file: Int, into: Pointer(UInt8), count: Int, offset: Int) :: Int do
+    let target: Int32 = file
+
+    failed(pread(target, into, count, offset))
+  end
+
+  # `answer`: kind (0 file, 1 folder, 2 other), size, and modification time in ns.
+  pub fn told(file: Int, answer: Pointer(Int)) :: Int do
+    let target: Int32 = file
+
+    asked(fn status -> signed(file_status(target, status)) end, answer)
+  end
+
+  pub fn told_path(path: Pointer(UInt8), answer: Pointer(Int)) :: Int do
+    asked(fn status -> signed(path_status(path, status)) end, answer)
+  end
+
+  fn asked(ask: (Pointer(UInt8)) -> Int, answer: Pointer(Int)) :: Int do
+    let buffer = Memory.zeroed(144)
+    let result = ask(buffer)
+    let mode: Pointer(UInt16) = buffer + 4
+    let words: Pointer(Int) = buffer
+
+    answer[0] = case mode[0] &&& 61440 do
+      32768 -> 0
+      16384 -> 1
+      _ -> 2
+    end
+    answer[1] = words[12]
+    answer[2] = words[6] * 1000000000 + words[7]
+    answer[3] = UInt16.to_int(mode[0]) &&& 4095
+    Memory.release(buffer, 144)
+    result
+  end
+
+  # O_NONBLOCK and O_NOCTTY: opening a pipe does not block, and a terminal does not become the controlling one.
+  fn reading() :: Int, do: 4 ||| 131072
+
+  fn opened(parent: Int, path: Pointer(UInt8), flags: Int) :: Int do
+    let folder: Int32 = parent
+    let how: Int32 = flags ||| 16777216
+    let file = signed(openat(folder, path, how))
+
+    if (file == -4), do: opened(parent, path, flags), else: file
+  end
+
+  fn signed(value: Int32) :: Int do
+    let widened: Int = value
+
+    failed(widened)
+  end
+
+  fn failed(result: Int) :: Int, do: if (result == -1), do: -System.error_number(), else: result
+end

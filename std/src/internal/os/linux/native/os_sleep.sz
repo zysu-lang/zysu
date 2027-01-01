@@ -1,0 +1,7 @@
+mod OsSleep do
+  pub fn millis(ms: Int) :: :ok do
+    let _ = LinuxKernel.sleep({:duration, ms / 1000, (ms - (ms / 1000) * 1000) * 1000000})
+
+    :ok
+  end
+end

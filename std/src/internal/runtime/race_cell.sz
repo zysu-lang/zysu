@@ -1,0 +1,100 @@
+from std.internal.os import { OsMemory }
+
+mod RaceCell do
+  pub fn made() :: Int do
+    let cell = OsMemory.allocate(32 + slots() * 8)
+
+    Intrinsics.fill(cell, 0, 32 + slots() * 8)
+    let words: Pointer(Int) = cell
+
+    words[2] = 1
+    let raw: Int = cell
+
+    raw
+  end
+
+  pub fn slots() :: Int, do: 16
+
+  pub fn winner(raw: Int) :: Int, do: atomic_load(word(raw, 0))
+
+  pub fn running(raw: Int, i: Int, fd: Int) :: :ok do
+    if (i < slots()) do
+      atomic_exchange(word(raw, 32 + i * 8), fd + 1)
+    end
+    :ok
+  end
+
+  pub fn finishing(raw: Int, i: Int) :: :ok do
+    if (i < slots()) do
+      let w = word(raw, 32 + i * 8)
+      let seen = atomic_load(w)
+
+      if (seen == -1 or atomic_compare_exchange(w, seen, 0) != seen), do: finishing(raw, i), else: :ok
+    else
+      :ok
+    end
+  end
+
+  pub fn cancel_others(raw: Int, keep: Int, stop: (Int) -> :ok) :: :ok, do: cancelled_from(raw, 0, keep, stop)
+
+  fn cancelled_from(raw: Int, i: Int, keep: Int, stop: (Int) -> :ok) :: :ok do
+    if (i >= slots()) do
+      :ok
+    else
+      let w = word(raw, 32 + i * 8)
+      let seen = atomic_load(w)
+
+      if (seen > 0 and seen != keep + 1 and atomic_compare_exchange(w, seen, -1) == seen) do
+        stop(seen - 1)
+        atomic_exchange(w, -2)
+      end
+      cancelled_from(raw, i + 1, keep, stop)
+    end
+  end
+
+  pub fn won?(raw: Int, value: Int) :: Bool, do: atomic_compare_exchange(word(raw, 0), 0, value) == 0
+
+  pub fn failures(raw: Int) :: Int, do: atomic_load(word(raw, 8))
+
+  pub fn failed(raw: Int) :: :ok do
+    let _ = added(raw + 8, 1)
+
+    :ok
+  end
+
+  pub fn refusals(raw: Int) :: Int, do: atomic_load(word(raw, 24))
+
+  pub fn refused(raw: Int) :: :ok do
+    let _ = added(raw + 24, 1)
+
+    failed(raw)
+  end
+
+  pub fn joined(raw: Int) :: :ok do
+    let _ = added(raw + 16, 1)
+
+    :ok
+  end
+
+  pub fn left(raw: Int) :: :ok do
+    if (added(raw + 16, -1) == 1) do
+      let place: Pointer(UInt8) = address_pointer(raw)
+
+      OsMemory.release(place)
+    end
+    :ok
+  end
+
+  fn word(raw: Int, offset: Int) :: Pointer(Int) do
+    let place: Pointer(Int) = address_pointer(raw + offset)
+
+    place
+  end
+
+  fn added(at: Int, delta: Int) :: Int do
+    let w = word(at, 0)
+    let seen = atomic_load(w)
+
+    if (atomic_compare_exchange(w, seen, seen + delta) != seen), do: added(at, delta), else: seen
+  end
+end

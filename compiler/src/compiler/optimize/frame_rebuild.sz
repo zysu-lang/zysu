@@ -1,0 +1,52 @@
+from compiler.types import { Type }
+from compiler.syntax import { Decl }
+from compiler.check import { Body, Tree, Typed }
+from compiler.program import { Fun, Layout, Program }
+
+mod FrameRebuild do
+  pub fn other_types(shape: Typed.E, hole: Int) :: [Type.T] do
+    List.map(List.remove_at(Tree.values(Recursion.placed_of(shape)), hole), fn field -> Typed.type_of(field) end)
+  end
+
+  pub fn body(p: Program, b: Body, shape: Typed.E, hole: Int) :: Body do
+    let frame = {:tuple, other_types(shape, hole)}
+    let frames = {:list, frame}
+    let value = {0, b.fun.ret, {:var, 1}}
+    let whole = refilled(p, shape, hole, {0, frame, {:var, 2}}, value)
+
+    # A jump does not convert its arguments, so cast to the exact declared type.
+    let looped = {0, :never, {:again, [{0, frames, {:var, 3}}, CastPush.cast_to(whole, b.fun.ret)]}}
+    let empty_arm = {{:list, [], nil}, nil, value}
+    let frame_arm = {{:list, [{:bind, 2, frame}], {:bind, 3, frames}}, nil, looped}
+    let code = {0, b.fun.ret, {:case, {0, frames, {:var, 0}}, [empty_arm, frame_arm]}}
+    let decl = %Decl{
+      at: 0,
+      name: b.fun.name,
+      params: [{:param, 0, "frames", :sink, nil}, {:param, 0, "value", :sink, nil}],
+      ret: nil,
+      inbox: nil,
+      constraints: [],
+      body: nil,
+      private: true,
+      link: nil,
+      defaults: [],
+      compile: false,
+      types: []
+    }
+    let fun = %Fun{b.fun | symbol: b.fun.symbol <> ".rebuild", params: [frames, b.fun.ret], decl: decl, private: true}
+
+    %Body{fun: fun, params: [0, 1], code: code, notes: [], calls: [], places: []}
+  end
+
+  fn refilled(p: Program, shape: Typed.E, hole: Int, frame: Typed.E, value: Typed.E) :: Typed.E do
+    let {at, t, x} = shape
+    let {places, _} = Layout.tuple(p, other_types(shape, hole))
+    let fields = List.map_with_index(Tree.values(Recursion.placed_of(shape)), fn field, i ->
+      let place = Layout.at(places, if (i < hole), do: i, else: i - 1)
+
+      if (i == hole), do: value, else: {0, Typed.type_of(field), {:item, frame, place}}
+    end)
+
+    {at, t, Tree.rebuilt(x, fields)}
+  end
+end

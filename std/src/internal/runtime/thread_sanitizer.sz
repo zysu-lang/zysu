@@ -1,0 +1,20 @@
+mod ThreadSanitizer do
+  extern "C", library: "tsan" do
+    fn current_fiber() :: Pointer(Int) as "__tsan_get_current_fiber"
+    fn create_fiber(flags: UInt32) :: Pointer(Int) as "__tsan_create_fiber"
+    fn destroy_fiber(fiber: Pointer(Int)) :: :ok as "__tsan_destroy_fiber"
+  end
+
+  pub fn current() :: Pointer(Int), do: if (sanitizing_threads?()), do: current_fiber(), else: nil
+
+  pub fn created() :: Pointer(Int), do: if (sanitizing_threads?()), do: create_fiber(0), else: nil
+
+  pub fn destroyed(fiber: Pointer(Int)) :: :ok do
+    let address: Int = fiber
+
+    if (sanitizing_threads?() and address != 0) do
+      destroy_fiber(fiber)
+    end
+    :ok
+  end
+end

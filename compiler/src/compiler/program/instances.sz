@@ -1,0 +1,81 @@
+from compiler.types import { Type }
+
+mod Instances do
+  pub fn body(p: Program, module: String, name: String, d: TypeDef, args: [Type.T]) :: Type.T do
+    if (d.vars == []) do
+      d.body
+    else
+      case found(p.instances, module, name, args) do
+        nil -> Substitution.replace(d.body, d.vars, args)
+        known -> known
+      end
+    end
+  end
+
+  pub fn instances_of(p: Program, named: [Type.T], sink table: Program.ByType(Type.T)) :: Program.ByType(Type.T) do
+    case named do
+      [] ->
+        table
+
+      [{:named, module, name, args} | rest] ->
+        case Types.definition(p, module, name) do
+          nil -> instances_of(p, rest, table)
+
+          d ->
+            let plain = d.vars == [] or args == []
+
+            cond do
+              args == [] and d.vars == [] and named?(d.body) -> instances_of(p, [d.body | rest], table)
+
+              plain or found(table, module, name, args) != nil -> instances_of(p, rest, table)
+
+              true ->
+                let entry = {args, Substitution.replace(d.body, d.vars, args)}
+
+                instances_of(p, rest, put(table, module, name, entry))
+            end
+        end
+
+      [_ | rest] ->
+        instances_of(p, rest, table)
+    end
+  end
+
+  fn put(
+    sink table: Program.ByType(Type.T),
+    module: String,
+    name: String,
+    entry: {[Type.T], Type.T}
+  ) :: Program.ByType(Type.T) do
+    let of_module = copy Map.get_or(table, module, Map.new())
+    let entries = Map.get_or(of_module, name, [])
+
+    Map.put(table, module, Map.put(of_module, name, [entry | entries]))
+  end
+
+  fn found(table: Program.ByType(Type.T), module: String, name: String, args: [Type.T]) :: Type.T? do
+    case Map.get(table, module) do
+      nil -> nil
+
+      of_module ->
+        case Map.get(of_module, name) do
+          nil -> nil
+          entries -> with_args(entries, args)
+        end
+    end
+  end
+
+  fn with_args(entries: [{[Type.T], Type.T}], args: [Type.T]) :: Type.T? do
+    case entries do
+      [] -> nil
+      [{given, body} | rest] -> if (given == args), do: body, else: with_args(rest, args)
+    end
+  end
+
+  fn named?(t: Type.T) :: Bool do
+    case t do
+      {:named, _, _, _} -> true
+      _ -> false
+    end
+  end
+end

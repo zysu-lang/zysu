@@ -1,0 +1,131 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Token }
+
+mod Nesting do
+  # An open bracket or block: the height of the current expression, and the highest before it.
+  struct
+    height: Int = 0,
+    highest: Int = 0,
+    around: Nesting? = nil,
+    levels: Int = 0
+
+  # Later phases recurse on each level, so the depth is limited to protect the stack.
+  fn most_levels() :: Int, do: 100
+
+  # `a + b + c` is a tree as high as it is long.
+  fn most_height() :: Int, do: 15000
+
+  pub fn fault(tokens: Array(Token.T)) :: {Int, Msg.T}?, do: fault(tokens, 0, %Nesting{})
+
+  fn fault(tokens: Array(Token.T), i: Int, sink open: Nesting) :: {Int, Msg.T}? do
+    if (i >= Array.length(tokens)) do
+      nil
+    else
+      let next = after_token(tokens, i, open)
+
+      cond do
+        next.levels > most_levels() ->
+          {Token.off(Array.at(tokens, i)), Msg.of(:nested_too_deep, ["#{most_levels()}"])}
+
+        next.height > most_height() ->
+          {Token.off(Array.at(tokens, i)), Msg.of(:chain_too_long, ["#{most_height()}"])}
+
+        true -> fault(tokens, i + 1, next)
+      end
+    end
+  end
+
+  fn after_token(tokens: Array(Token.T), i: Int, sink open: Nesting) :: Nesting do
+    case Array.at(tokens, i) do
+      {:sym, _, symbol} -> after_symbol(symbol, open)
+      {:interp_start, _} -> opened(open)
+      {:interp_end, _} -> closed(open)
+      {:nl, _} -> separated(open)
+      {:kw, _, :do} -> opened(open)
+      {:kw, _, :fn} -> if (declares?(tokens, i + 1)), do: outermost(open), else: opened(open)
+      {:kw, _, :end} -> closed(open)
+      {:kw, _, :not} -> higher(open)
+      {:kw, _, :kw_nil} -> open
+      {:kw, _, :kw_true} -> open
+      {:kw, _, :kw_false} -> open
+      {:kw, _, _} -> separated(open)
+      _ -> open
+    end
+  end
+
+  fn after_symbol(symbol: Token.Symbol, sink open: Nesting) :: Nesting do
+    case symbol do
+      :lparen -> opened(open)
+
+      :lbracket -> opened(open)
+
+      :lbrace -> opened(open)
+
+      :map_open -> opened(open)
+
+      :rparen -> closed(open)
+
+      :rbracket -> closed(open)
+
+      :rbrace -> closed(open)
+
+      :comma -> separated(open)
+
+      :arrow -> separated(open)
+
+      :assign -> separated(open)
+
+      :bar -> separated(open)
+
+      # Long chains of these are built as balanced trees, so they do not add height.
+      :scat -> separated(open)
+
+      :concat -> separated(open)
+
+      _ -> higher(open)
+    end
+  end
+
+  fn higher(sink open: Nesting) :: Nesting do
+    let height = open.height + 1
+
+    %Nesting{open | height: height}
+  end
+
+  fn separated(sink open: Nesting) :: Nesting do
+    let highest = Int.max(open.height, open.highest)
+
+    %Nesting{open | height: 0, highest: highest}
+  end
+
+  fn opened(sink open: Nesting) :: Nesting do
+    let levels = open.levels + 1
+
+    %Nesting{around: open, levels: levels}
+  end
+
+  fn closed(sink open: Nesting) :: Nesting do
+    let inside = Int.max(open.height, open.highest) + 1
+
+    case open.around do
+      nil -> %Nesting{}
+      outer -> %Nesting{outer | height: Int.max(outer.height, inside)}
+    end
+  end
+
+  # `fn name(` is a declaration, never more than two blocks deep, so what was left open before it is dropped. Any other
+  # `fn` is a value.
+  fn outermost(sink open: Nesting) :: Nesting do
+    case open.around do
+      nil -> separated(open)
+      outer -> if (open.levels > 2), do: outermost(copy outer), else: separated(open)
+    end
+  end
+
+  fn declares?(tokens: Array(Token.T), i: Int) :: Bool do
+    case {Array.get(tokens, i), Array.get(tokens, i + 1)} do
+      {{:name, _, _}, {:sym, _, :lparen}} -> true
+      _ -> false
+    end
+  end
+end

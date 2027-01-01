@@ -1,0 +1,68 @@
+from compiler.pipeline import { Compile }
+from builder.system import { Shell, Target }
+
+mod Elf do
+  pub fn linked(l: Linker, t: Toolchain) :: Shell.Done do
+    cond do
+      not LineObject.wanted?(l) -> passed(l, t, without_lines())
+      l.lto == :none -> linked_with(l, t, l.objects, l.objects)
+      true -> linked_twice(l, t)
+    end
+  end
+
+  # The line info comes out of the LTO, in a first link whose program is not used. The second link takes the ThinLTO
+  # code from the cache; full LTO has no cache and saves its object.
+  fn linked_twice(l: Linker, t: Toolchain) :: Shell.Done do
+    let first = %Linker{l | out: l.scratch <> "/unused"}
+    let object = l.scratch <> "/lto.o"
+
+    with :ok <- passed(first, t, if (l.lto == :full), do: ["--lto-obj-path=" <> object], else: []) do
+      linked_with(l, t, if (l.lto == :full), do: l.native ++ [object], else: l.objects, [first.out])
+    end
+  end
+
+  fn linked_with(l: Linker, t: Toolchain, objects: [String], files: [String]) :: Shell.Done do
+    with {:ok, lines} <- LineObject.made(l, t, files, "") do
+      passed(%Linker{l | objects: objects ++ lines}, t, without_lines())
+    end
+  end
+
+  fn without_lines() :: [String], do: ["--strip-debug"]
+
+  fn passed(l: Linker, t: Toolchain, more: [String]) :: Shell.Done do
+    with {:ok, {first, last}} <- around(l.target) do
+      Toolchain.linked(t, "elf", common(l) ++ more ++ optimized(l) ++ first ++ l.objects ++ l.libraries ++ last)
+    end
+  end
+
+  fn common(l: Linker) :: [String] do
+    let machine = case l.target.arch do
+      :aarch64 -> "aarch64linux"
+      :x86_64 -> "elf_x86_64"
+    end
+
+    ["--hash-style=gnu", "--build-id", "--eh-frame-hdr", "-m", machine, "--threads=#{l.jobs}", "-o", l.out]
+  end
+
+  fn optimized(l: Linker) :: [String] do
+    let features = if (l.features == ""), do: [], else: ["-plugin-opt=-mattr=" <> l.features]
+    let processor = ["-plugin-opt=mcpu=" <> l.cpu] ++ features
+
+    case {l.lto, l.profile} do
+      {:none, _} -> []
+      {_, :max} -> processor ++ ["-plugin-opt=O3", "--lto-O3"]
+      {_, :small} -> processor ++ ["-plugin-opt=O2", "--lto-O2", "--gc-sections", "-s"]
+      _ -> processor ++ ["-plugin-opt=O2", "-plugin-opt=thinlto"] ++ thin(l)
+    end
+  end
+
+  fn thin(l: Linker) :: [String], do: ["--thinlto-jobs=#{l.jobs}", "--thinlto-cache-dir=" <> l.cache]
+
+  fn around(target: Target) :: Compile.Result({[String], [String]}) do
+    if (Target.native?(target)) do
+      {:ok, {["-static", "--gc-sections", "--no-undefined", "-e", "_start"], []}}
+    else
+      Glibc.around(target)
+    end
+  end
+end

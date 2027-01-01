@@ -1,0 +1,10 @@
+# Raw DEFLATE (RFC 1951), as in ZIP files and WebSocket messages. It has no checksum. The functions are as in `Gzip`.
+mod Deflate do
+  pub fn compress(bytes: Binary) :: Binary, do: Compressor.whole(:none, bytes)
+
+  pub fn decompress(bytes: Binary, max: Int) :: Result(Binary, CompressError), do: Decompressor.whole(:none, bytes, max)
+
+  pub fn compressor() :: Compressor, do: Compressor.new(:none)
+
+  pub fn decompressor(max: Int) :: Decompressor, do: Decompressor.new(:none, max)
+end

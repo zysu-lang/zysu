@@ -1,0 +1,28 @@
+from std.internal.crypto import { CipherCrypto }
+from std.internal.runtime import { Descriptor, Descriptors }
+
+# A 32-byte key, not interchangeable with `CipherKey`. Never printed, and zeroed when its last copy is freed.
+mod AesGcmKey do
+  pub type Failure = :unsupported | :size
+
+  pub struct held: Descriptor
+
+  # A random key. `:unsupported` without a C library, as BoringSSL is missing.
+  pub fn generate() :: {:ok, AesGcmKey} | {:error, :unsupported} do
+    if (CipherCrypto.available?()), do: {:ok, kept(CipherCrypto.plain_key(nil))}, else: {:error, :unsupported}
+  end
+
+  pub fn from_bytes(octets: Binary) :: {:ok, AesGcmKey} | {:error, Failure} do
+    cond do
+      not CipherCrypto.available?() -> {:error, :unsupported}
+      octets.size != CipherCrypto.key_size() -> {:error, :size}
+      true -> {:ok, kept(CipherCrypto.plain_key(octets))}
+    end
+  end
+
+  pub fn reveal(key: AesGcmKey) :: Binary, do: CipherCrypto.octets_of(Descriptors.value(key.held))
+
+  fn kept(key: Int) :: AesGcmKey do
+    %AesGcmKey{held: Descriptors.holding(key, fn made -> CipherCrypto.plain_key_released(made) end)}
+  end
+end

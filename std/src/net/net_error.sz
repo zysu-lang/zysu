@@ -1,0 +1,31 @@
+from std.internal.os import { Sockets }
+
+mod NetError do
+  pub type NetError =
+    | :closed
+    | :timeout
+    | :connection_reset
+    | :broken_pipe
+    | :refused
+    | :address_in_use
+    | :unreachable
+    | :no_memory
+    | :unsupported
+    | :bad_address
+    | {:errno, Int}
+
+  pub fn of(code: Int) :: NetError do
+    case Sockets.failure(code) do
+      1 -> :closed
+      2 -> :timeout
+      3 -> :connection_reset
+      4 -> :broken_pipe
+      5 -> :refused
+      6 -> :address_in_use
+      7 -> :unreachable
+      8 -> :no_memory
+      9 -> :unsupported
+      _ -> {:errno, 0 - code}
+    end
+  end
+end

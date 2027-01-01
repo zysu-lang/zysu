@@ -1,0 +1,107 @@
+from std.os import { Counter, Process, Processes, Task }
+
+# Maps over a list in tasks of `size` items. Results keep the order, so the output does not depend on the processors.
+
+mod Parallel do
+  pub fn map(items: [t], size: Int, change: (t) -> u) :: [u] do
+    List.flatten(parts(items, size, fn part -> List.map(part, change) end))
+  end
+
+  pub fn parts(items: [t], size: Int, work: ([t]) -> u) :: [u] do
+    let several = List.chunk(items, size)
+    let wanted = Int.min(List.length(several), Int.min(Processes.workers(), most_tasks()))
+    let tasks = Int.min(wanted, room())
+
+    if (tasks < 2), do: List.map(several, work), else: dealt(several, tasks, work)
+  end
+
+  # Limits the processors of the compiler, LLVM and the linker; 0 means no limit. Call it once, before any work. It uses
+  # the environment because every part of the compiler can read it.
+  pub fn limited(processors: Int) :: :ok do
+    if (processors > 0 or asked() > 0) do
+      let _ = Process.set_env(name(), "#{processors}")
+    end
+    :ok
+  end
+
+  # Must not be visible to the programs that the compiler runs for the user.
+  pub fn name() :: String, do: "ZYSU_COMPILER_JOBS"
+
+  fn asked() :: Int do
+    case Process.env(name()) do
+      nil ->
+        0
+
+      text ->
+        case String.to_int(text) do
+          nil -> 0
+          processors -> Int.max(processors, 0)
+        end
+    end
+  end
+
+  # With a limit below the processor count, two works side by side would exceed it.
+  pub fn beside?() :: Bool do
+    let limit = asked()
+
+    Processes.workers() > 1 and (limit == 0 or limit >= Processes.workers())
+  end
+
+  pub fn beside(first: () -> a, second: () -> b) :: {a, b} do
+    if (room() < 2 or not beside?()) do
+      let made = first()
+
+      {made, second()}
+    else
+      let started = Task.async(first, stack: stack())
+      let own = second()
+
+      {Task.await(started, -1), own}
+    end
+  end
+
+  fn room() :: Int, do: Int.max(1, Process.address_limit() / task_bytes())
+
+  # More tasks would only add slow cores, which cost CPU time and do not finish sooner.
+  fn most_tasks() :: Int do
+    let limit = asked()
+
+    if (limit > 0), do: limit, else: 8
+  end
+
+  # Address space for one task, stack and heap. With an address limit, it decides how many tasks run.
+  fn task_bytes() :: Int, do: 536870912
+
+  # A task may recurse as deep as the main one.
+  fn stack() :: Int, do: Deep.stack()
+
+  # Tasks take the next part when they finish one, so slow cores just do fewer.
+  fn dealt(parts: [[t]], tasks: Int, work: ([t]) -> u) :: [u] do
+    let all = Array.from_list(parts)
+    let next = Counter.new()
+    let started = List.map(List.range(0, tasks), fn _ ->
+      Task.async(fn -> taken(all, next, work, []) end, stack: stack())
+    end)
+    let made = List.sort_by(List.flatten(Task.await_many(started, -1)), fn part ->
+      let {index, _} = part
+
+      index
+    end)
+
+    List.map(made, fn part ->
+      let {_, answer} = part
+
+      answer
+    end)
+  end
+
+  fn taken(all: Array([t]), next: Counter, work: ([t]) -> u, sink done: [{Int, u}]) :: [{Int, u}] do
+    let index = Counter.add(next, 1)
+
+    if (index >= Array.length(all)) do
+      done
+    else
+      taken(all, next, work, [{index, work(Array.at(all, index))} | done])
+    end
+  end
+end

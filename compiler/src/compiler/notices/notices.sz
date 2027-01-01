@@ -1,0 +1,93 @@
+from compiler.messages import { Msg }
+from compiler.format import { SameProgram }
+from compiler.syntax import { Ast, Decl, Lines }
+
+# Style notices that only a person can fix. They are never errors.
+
+mod Notices do
+  fn most_lines() :: Int, do: 40
+
+  fn most_lines_of_file() :: Int, do: 500
+
+  fn most_parameters() :: Int, do: 5
+
+  fn most_characters() :: Int, do: 120
+
+  pub fn of(program: SameProgram.Parsed) :: [Msg.Fault] do
+    let {lines, tokens, items} = program
+    let written = WrittenFunctions.of(items)
+    let globals = List.flat_map(items, &globals/1)
+    let {count, functions} = CodeLines.of(lines.text, tokens, List.flat_map(written, &tables/1))
+    let long = List.flat_map(functions, &long_function/1) ++ long_file(count) ++ long_lines(lines)
+
+    List.sort_by(long ++ List.flat_map(written, fn one -> in_function(one, globals) end), fn notice ->
+      let {at, _, _} = notice
+
+      at
+    end)
+  end
+
+  fn globals(item: Ast.Item) :: [String] do
+    case item do
+      {:module, _, _, items, _} -> List.flat_map(items, &globals/1)
+      {:global, _, name, _, _, _} -> [name]
+      _ -> []
+    end
+  end
+
+  fn tables(written: WrittenFunctions.Found) :: [Int] do
+    let {_, d} = written
+
+    case d.body do
+      nil -> []
+      body -> Tables.of(body)
+    end
+  end
+
+  fn long_function(sized: CodeLines.Sized) :: [Msg.Fault] do
+    let {at, name, count} = sized
+
+    if (count > most_lines()), do: [{at, :notice_long_function, [name, "#{count}"]}], else: []
+  end
+
+  fn long_file(count: Int) :: [Msg.Fault] do
+    if (count > most_lines_of_file()), do: [{0, :notice_long_file, ["#{count}"]}], else: []
+  end
+
+  fn long_lines(lines: Lines) :: [Msg.Fault] do
+    List.flat_map(List.range(1, Array.length(lines.starts) + 1), fn line ->
+      let width = String.length(Lines.text(lines, line))
+
+      if (width > most_characters()) do
+        [{Array.at(lines.starts, line - 1), :notice_long_line, ["#{width}"]}]
+      else
+        []
+      end
+    end)
+  end
+
+  fn in_function(written: WrittenFunctions.Found, globals: [String]) :: [Msg.Fault] do
+    let {chosen, d} = written
+    let count = Decl.arity(d)
+    let many = if (chosen == :here and count > most_parameters()) do
+      [{d.at, :notice_many_parameters, [d.name, "#{count}"]}]
+    else
+      []
+    end
+
+    case d.body do
+      nil -> many
+      body -> many ++ in_body(body, globals)
+    end
+  end
+
+  fn in_body(body: Ast.Expr, globals: [String]) :: [Msg.Fault] do
+    let deep = List.map(DeepCases.of(body), fn at -> {at, :notice_deep_case, []} end)
+
+    deep ++ List.map(LateNames.of(body, globals), fn late ->
+      let {at, names} = late
+
+      {at, :notice_late_name, [names]}
+    end)
+  end
+end

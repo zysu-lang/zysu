@@ -1,0 +1,251 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { Tree, Typed }
+
+mod SpecialCalls do
+  type Seen = {Typed.E, Special, Bool}
+
+  pub fn rewritten(sink state: Special, e: Typed.E, scene: Scene) :: {Typed.E, Special} do
+    let {made, next, _} = seen(state, e, scene)
+
+    {made, next}
+  end
+
+  pub fn count(counts: %{String => Int}, name: String) :: Int do
+    case Map.get(counts, name) do
+      nil -> 0
+      n -> n
+    end
+  end
+
+  fn limit() :: Int, do: 32
+
+  fn seen(sink state: Special, e: Typed.E, scene: Scene) :: Seen do
+    let {at, t, x} = e
+
+    case x do
+      {:apply, target, args} ->
+        case Scene.function_of(scene, target) do
+          nil ->
+            rebuilt(state, e, args ++ [target], scene)
+
+          {name, given} ->
+            let {made, next, _} = each(state, args, scene, [], false)
+
+            {{at, t, {:call, name, given ++ made}}, next, true}
+        end
+
+      {:call, symbol, args} ->
+        let {made, next, changed} = each(state, args, scene, [], false)
+        let {result, last} = specialized(next, t, symbol, made, scene)
+        let same = scene.known == [] and not changed and calls?(result, symbol)
+
+        if (same), do: {e, last, false}, else: {Typed.placed(result, at), last, true}
+
+      {:again, args} ->
+        let {made, next, changed} = each(state, args, scene, [], false)
+
+        case scene.dropped do
+          nil -> {if (changed), do: {at, t, {:again, made}}, else: e, next, changed}
+          slot -> {{at, t, {:again, List.remove_at(made, slot) ++ scene.extra}}, next, true}
+        end
+
+      {:lambda, ids, captured, code} ->
+        let {made, next, changed} = seen(state, code, scene)
+
+        {if (changed), do: {at, t, {:lambda, ids, captured, made}}, else: e, next, changed}
+
+      _ ->
+        rebuilt(state, e, Tree.children(x), scene)
+    end
+  end
+
+  fn rebuilt(sink state: Special, e: Typed.E, kids: [Typed.E], scene: Scene) :: Seen do
+    let {at, t, x} = e
+
+    if (kids == []) do
+      {e, state, false}
+    else
+      let {made, next, changed} = each(state, kids, scene, [], false)
+      let whole = case x do
+        {:apply, _, _} -> {:apply, Tree.last(made), List.take(made, List.length(made) - 1)}
+        _ -> Tree.rebuilt(x, made)
+      end
+
+      {if (changed), do: {at, t, whole}, else: e, next, changed}
+    end
+  end
+
+  fn each(
+    sink state: Special,
+    items: [Typed.E],
+    scene: Scene,
+    sink acc: [Typed.E],
+    changed: Bool
+  ) :: {[Typed.E], Special, Bool} do
+    case items do
+      [] ->
+        {List.reverse(acc), state, changed}
+
+      [item | rest] ->
+        let {made, next, here} = seen(state, item, scene)
+
+        each(next, rest, scene, [made | acc], changed or here)
+    end
+  end
+
+  fn calls?(e: Typed.E, symbol: String) :: Bool do
+    case e do
+      {_, _, {:call, found, _}} -> found == symbol
+      _ -> false
+    end
+  end
+
+  fn specialized(sink state: Special, t: Type.T, symbol: String, args: [Typed.E], scene: Scene) :: {Typed.E, Special} do
+    let given = List.zip(Invariant.marks_of(state.flags, symbol), args)
+    let root = root_of(state, symbol)
+    let room = count(state.counts, root) < limit()
+    let {pick, next} = picked(state, given, scene, room, 0)
+
+    case pick do
+      nil ->
+        {Typed.new(t, {:call, symbol, args}), next}
+
+      {slot, function} ->
+        let {made, last} = instance(next, symbol, slot, function, root)
+
+        case made do
+          nil ->
+            let {plain, after_all} = as_lambdas(last, args, scene, [])
+
+            {Typed.new(t, {:call, symbol, plain}), after_all}
+
+          name ->
+            let {_, held} = function
+
+            specialized(last, t, name, List.remove_at(args, slot) ++ held, scene)
+        end
+    end
+  end
+
+  fn instance(
+    sink state: Special,
+    symbol: String,
+    slot: Int,
+    function: Scene.Known,
+    root: String
+  ) :: {String?, Special} do
+    let {name, _} = function
+    let key = "#{symbol}|#{slot}|#{name}"
+    let known = Map.get(state.keys, key)
+
+    if (known != nil or count(state.counts, root) >= limit()) do
+      {known, state}
+    else
+      let next = Special.ready(state, symbol)
+
+      case Map.get(next.table, symbol) do
+        nil ->
+          {nil, next}
+
+        b ->
+          let n = count(next.serial, name)
+          let made = "#{name}.s#{n}"
+          let keyed = %Special{next | keys: Map.put(next.keys, key, made)}
+          let rooted = %Special{keyed | roots: Map.put(keyed.roots, made, root)}
+          let total = count(rooted.counts, root) + 1
+          let counted = %Special{rooted | counts: Map.put(rooted.counts, root, total)}
+          let numbered = %Special{counted | serial: Map.put(counted.serial, name, n + 1)}
+
+          {made, Lifted.instance(numbered, b, slot, function, made)}
+      end
+    end
+  end
+
+  fn root_of(state: Special, symbol: String) :: String do
+    case Map.get(state.roots, symbol) do
+      nil -> symbol
+      root -> root
+    end
+  end
+
+  fn picked(
+    sink state: Special,
+    given: [{Bool, Typed.E}],
+    scene: Scene,
+    room: Bool,
+    slot: Int
+  ) :: {{Int, Scene.Known}?, Special} do
+    case given do
+      [] ->
+        {nil, state}
+
+      [{false, _} | rest] ->
+        picked(state, rest, scene, room, slot + 1)
+
+      [{true, arg} | rest] ->
+        let later = List.map(rest, fn pair ->
+          let {_, following} = pair
+
+          following
+        end)
+        let {function, next} = function_of(state, arg, scene, room and not Lifted.changed_by?(arg, later))
+
+        case function do
+          nil -> picked(next, rest, scene, room, slot + 1)
+          found -> {{slot, found}, next}
+        end
+    end
+  end
+
+  fn function_of(sink state: Special, e: Typed.E, scene: Scene, room: Bool) :: {Scene.Known?, Special} do
+    case e do
+      {_, _, {:var, _}} -> {Scene.function_of(scene, e), state}
+
+      {_, _, {:fun_ref, symbol, _}} ->
+        let known = Special.callable?(state, symbol)
+
+        {if (known), do: {symbol, []}, else: nil, state}
+
+      {_, _, {:lambda, _, _, _}} -> if (room), do: Lifted.function(state, e, scene.owner), else: {nil, state}
+
+      _ -> {nil, state}
+    end
+  end
+
+  fn as_lambdas(sink state: Special, args: [Typed.E], scene: Scene, sink acc: [Typed.E]) :: {[Typed.E], Special} do
+    case args do
+      [] ->
+        {List.reverse(acc), state}
+
+      [arg | rest] ->
+        case Scene.function_of(scene, arg) do
+          nil ->
+            as_lambdas(state, rest, scene, [arg | acc])
+
+          function ->
+            let {made, next} = as_lambda(state, arg, function)
+
+            as_lambdas(next, rest, scene, [made | acc])
+        end
+    end
+  end
+
+  fn as_lambda(sink state: Special, e: Typed.E, function: Scene.Known) :: {Typed.E, Special} do
+    let t = Typed.type_of(e)
+    let {name, given} = function
+
+    case Types.resolve(state.p, t) do
+      {:fn, params, ret} ->
+        let next = state.next + List.length(params)
+        let ids = List.range(state.next, next)
+        let code = Typed.new(ret, {:call, name, given ++ Lifted.names(ids, params)})
+        let captured = List.flat_map(given, fn item -> Lifted.name_ids(item) end)
+
+        {Typed.new(t, {:lambda, ids, captured, code}), %Special{state | next: next}}
+
+      _ ->
+        {e, state}
+    end
+  end
+end

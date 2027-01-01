@@ -1,0 +1,182 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Mod, Program }
+from compiler.program.collect import { Problem, TypeReference }
+from compiler.check import { Annotation, AnnotationWord, FunctionAnswer }
+
+mod ProviderGraph do
+  pub struct
+    program: Program,
+    annotations: [Mod],
+    providers: %{String => Provider},
+    answers: [ReasonAnswer]
+
+  type Visited = {%{String => Bool}, [Provider]}
+
+  pub fn of(p: Program, annotations: [Mod], providers: [Provider], answers: [ReasonAnswer]) :: ProviderGraph do
+    let named = Map.from_pairs(List.map(providers, fn one -> {one.key, one} end))
+
+    %ProviderGraph{program: p, annotations: annotations, providers: named, answers: answers}
+  end
+
+  pub fn named(graph: ProviderGraph, keys: [String]) :: [Provider] do
+    List.flat_map(keys, fn key ->
+      case Map.get(graph.providers, key) do
+        nil -> []
+        one -> [one]
+      end
+    end)
+  end
+
+  # Puts one provider in place of another, under the key of the first, so its users find it.
+  pub fn swapped(graph: ProviderGraph, swaps: [Swap]) :: ProviderGraph do
+    let changed = List.reduce(swaps, graph.providers, fn one, all ->
+      case Map.get(graph.providers, one.new) do
+        nil -> all
+        found -> Map.put(all, one.old, %Provider{found | key: one.old})
+      end
+    end)
+
+    %ProviderGraph{graph | providers: changed}
+  end
+
+  # For programs whose reasons go to `answers`: providers that refuse get the suffix.
+  pub fn answering(graph: ProviderGraph, library: String, answers: [ReasonAnswer], suffix: String) :: ProviderGraph do
+    let providers = Map.map_values(graph.providers, fn one ->
+      if (one.library.module.name == library and Provider.refuses?(one, graph.program)) do
+        %Provider{one | suffix: suffix}
+      else
+        one
+      end
+    end)
+
+    %ProviderGraph{graph | providers: providers, answers: answers}
+  end
+
+  pub fn held(graph: ProviderGraph, sources: [ParameterSource]) :: [Provider] do
+    let run = List.filter(needed(graph, Provider.asked(sources)), fn one -> one.lasts == :run end)
+    let keys = List.uniq(Provider.asked(sources) ++ List.flat_map(run, fn one -> Provider.asked(one.sources) end))
+
+    List.filter(named(graph, keys), fn one -> one.lasts == :program end)
+  end
+
+  pub fn needed(graph: ProviderGraph, keys: [String]) :: [Provider] do
+    let {_, found} = visited(graph, keys, {Map.new(), []})
+
+    List.reverse(found)
+  end
+
+  fn visited(graph: ProviderGraph, keys: [String], done: Visited) :: Visited do
+    case keys do
+      [] -> done
+
+      [key | rest] ->
+        let {seen, found} = done
+
+        case if (Map.has?(seen, key)), do: nil, else: Map.get(graph.providers, key) do
+          nil -> visited(graph, rest, done)
+
+          provider ->
+            let {more, before} = visited(graph, Provider.asked(provider.sources), {Map.put(seen, key, true), found})
+
+            visited(graph, rest, {more, [provider | before]})
+        end
+    end
+  end
+
+  pub fn problems(graph: ProviderGraph, entries: [Asker]) :: [Problem] do
+    let providers = List.map(Map.values(graph.providers), fn one ->
+      %Asker{name: Provider.shown(one), module: one.module, sources: one.sources, provider: one}
+    end)
+
+    cycles(graph) ++ List.flat_map(providers ++ entries, fn asker ->
+      Problem.all(asker.module.file, List.flat_map(asker.sources, fn source -> faults(graph, asker, source) end))
+    end)
+  end
+
+  pub fn keeper(one: Provider) :: String, do: Text.or_empty(Annotation.key(one.use.annotation))
+
+  pub fn cycles(graph: ProviderGraph) :: [Problem] do
+    let links = Map.map_values(graph.providers, fn one -> List.flat_map(one.sources, &link/1) end)
+
+    List.flat_map(Circle.all(links), fn circle ->
+      let names = List.map(circle.way, fn key -> shown(graph, key) end)
+      let message = Msg.of(:asked_cycle, List.take(names, 1) ++ [String.join(names, " -> ")])
+
+      case Map.get(graph.providers, circle.last) do
+        nil -> []
+        last -> Problem.at(last.module.file, circle.at, message)
+      end
+    end)
+  end
+
+  fn link(source: ParameterSource) :: [{String, Int}] do
+    case source.asked do
+      nil -> []
+      {key, _} -> [{key, source.noted}]
+    end
+  end
+
+  fn shown(graph: ProviderGraph, key: String) :: String do
+    case Map.get(graph.providers, key) do
+      nil -> Provider.function(key)
+      one -> Provider.shown(one)
+    end
+  end
+
+  fn faults(graph: ProviderGraph, asker: Asker, source: ParameterSource) :: [Msg.Fault] do
+    case source.asked do
+      nil -> read_fault(asker, source)
+
+      {key, at} ->
+        case Map.get(graph.providers, key) do
+          nil -> Msg.faults(at, Msg.of(:asked_without_keeps, [shown(graph, key), example(graph, source)]))
+          asked -> life_fault(asker, source, asked) ++ type_fault(graph.program, asker, source, asked)
+        end
+    end
+  end
+
+  fn example(graph: ProviderGraph, source: ParameterSource) :: String do
+    let found = List.find(graph.annotations, fn annotation ->
+      annotation.scope == source.use.annotation.scope and AnnotationWord.keeps(annotation) != nil
+    end)
+
+    case found do
+      nil -> "keeps:"
+      annotation -> "@" <> Text.or_empty(Annotation.key(annotation))
+    end
+  end
+
+  # Values kept for the whole program cannot read a request.
+  fn read_fault(asker: Asker, source: ParameterSource) :: [Msg.Fault] do
+    case asker.provider do
+      %Provider{lasts: :program, word: word} ->
+        Msg.faults(source.at, Msg.of(:kept_reads, [asker.name, word, source.name, source.key]))
+
+      _ -> []
+    end
+  end
+
+  fn life_fault(asker: Asker, source: ParameterSource, asked: Provider) :: [Msg.Fault] do
+    case asker.provider do
+      %Provider{lasts: :program, word: word} when asked.lasts == :run ->
+        Msg.faults(source.noted, Msg.of(:kept_asks_run, [asker.name, word, Provider.shown(asked), asked.word]))
+
+      _ -> []
+    end
+  end
+
+  fn type_fault(p: Program, asker: Asker, source: ParameterSource, asked: Provider) :: [Msg.Fault] do
+    let given = FunctionAnswer.value(asked.answer)
+
+    case TypeReference.open(p, asker.module, source.written) do
+      {:ok, wanted} when not Assignable.assignable?(p, given, wanted) ->
+        let shown = [asker.name, source.name, Type.show(wanted), Provider.shown(asked), Type.show(given)]
+
+        Msg.faults(source.at, Msg.of(:asked_type, shown))
+
+      _ -> []
+    end
+  end
+end

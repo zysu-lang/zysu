@@ -1,0 +1,33 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Value }
+
+mod MapConversion do
+  # Slots depend only on keys, so entries stay in place and only values are converted.
+  pub fn map(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let wanted = item(context, target)
+    let change = %Change{source: item(context, source), target: wanted, kind: Context.held(context, wanted)}
+    let old = MapParts.of(&code, value.ref)
+    let made = MapParts.emptied(context, &code, old, change.kind)
+    let loop = EntryLoop.open(&code, old)
+    let key = Code.loaded(&code, "%zy.text", Code.item(&code, "%zy.text", old.keys, loop.index))
+    let kept = Copy.copy(context, &code, key, :string)
+
+    Code.store(&code, kept, Code.item(&code, "%zy.text", made.keys, loop.index))
+    let origin = Context.held(context, change.source)
+    let given = Code.loaded(&code, origin, Code.item(&code, origin, old.values, loop.index))
+    let changed = SequenceConversion.owned(context, &code, given, change)
+
+    Code.store(&code, changed, Code.item(&code, change.kind, made.values, loop.index))
+    EntryLoop.close(&code, loop)
+    Drop.drop(context, &code, value, source)
+    Value.pointer(made.header)
+  end
+
+  fn item(context: Context, t: Type.T) :: Type.T do
+    case Types.resolve(context.program, t) do
+      {:map, item} -> item
+      _ -> :never
+    end
+  end
+end

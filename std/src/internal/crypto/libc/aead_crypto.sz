@@ -1,0 +1,174 @@
+from std.internal.runtime import { Blocking, Memory, Runtime }
+
+# BoringSSL AEADs with the nonce of the caller. A key is the address of a block: key bytes (32), context, nonce size and
+# tag size. It is never written after it is made, so processes can share it.
+mod AeadCrypto do
+  extern "C", library: "boringssl" do
+    fn aead_aes_128_gcm() :: Pointer(UInt8) as "EVP_aead_aes_128_gcm"
+    fn aead_aes_256_gcm() :: Pointer(UInt8) as "EVP_aead_aes_256_gcm"
+    fn aead_xchacha20_poly1305() :: Pointer(UInt8) as "EVP_aead_xchacha20_poly1305"
+    fn aead_ctx_new(
+      aead: Pointer(UInt8),
+      key: Pointer(UInt8),
+      key_size: Int,
+      tag_size: Int
+    ) :: Pointer(UInt8) as "EVP_AEAD_CTX_new"
+    fn aead_seal(
+      ctx: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int,
+      nonce: Pointer(UInt8),
+      nonce_size: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_AEAD_CTX_seal"
+    fn aead_open(
+      ctx: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int,
+      nonce: Pointer(UInt8),
+      nonce_size: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_AEAD_CTX_open"
+    fn errors_forgotten() :: :ok as "ERR_clear_error"
+  end
+
+  pub fn available?() :: Bool, do: true
+
+  fn place_size() :: Int, do: 56
+
+  fn apart_from() :: Int, do: 1048576
+
+  # `algorithm`: 1 AES-128-GCM, 2 AES-256-GCM, 3 XChaCha20-Poly1305. Without `octets` the key is random.
+  pub fn key(algorithm: Int, octets: Binary?, size: Int, nonce_size: Int, tag_size: Int) :: Int do
+    let place = CipherCrypto.taken(place_size())
+    let words: Pointer(Int) = place + 32
+    let kind = cond do
+      algorithm == 1 -> aead_aes_128_gcm()
+      algorithm == 2 -> aead_aes_256_gcm()
+      true -> aead_xchacha20_poly1305()
+    end
+
+    case octets do
+      nil -> CipherCrypto.drawn(place, size)
+      given -> Memory.copy_bytes(place, given.bytes, size)
+    end
+    let context: Int = aead_ctx_new(kind, place, size, tag_size)
+
+    if (context == 0) do
+      Runtime.out_of_memory()
+    end
+    words[0] = context
+    words[1] = nonce_size
+    words[2] = tag_size
+    let at: Int = place
+
+    at
+  end
+
+  pub fn key_released(key: Int) :: :ok do
+    CipherCrypto.context_released(word(key, 0))
+    CipherCrypto.wiped(address_pointer(key), place_size())
+  end
+
+  pub fn octets_of(key: Int, size: Int) :: Binary do
+    let made = Binary.new(size)
+
+    Memory.copy_bytes(made.bytes, address_pointer(key), size)
+    made
+  end
+
+  pub fn sealed(key: Int, nonce: Binary, data: Binary, context: Binary?) :: Binary do
+    if (nonce.size != word(key, 1)) do
+      Runtime.bad_argument()
+    end
+    let ad = octets_or_none(context)
+    let made = CipherCrypto.room(data.size + word(key, 2))
+
+    if (apart_if_large(data.size + ad.size, fn -> sealed_now(key, nonce, data, made, ad) end)) do
+      made
+    else
+      Runtime.bad_argument()
+    end
+  end
+
+  pub fn opened(key: Int, nonce: Binary, sealed: Binary, context: Binary?) :: Binary? do
+    let tag = word(key, 2)
+
+    if (nonce.size != word(key, 1) or sealed.size < tag) do
+      nil
+    else
+      let ad = octets_or_none(context)
+      let made = CipherCrypto.room(sealed.size - tag)
+
+      let right = apart_if_large(sealed.size + ad.size, fn -> opened_now(key, nonce, sealed, made, ad) end)
+
+      if (right), do: made, else: nil
+    end
+  end
+
+  fn apart_if_large(size: Int, work: () -> Bool) :: Bool do
+    if (size < apart_from()), do: work(), else: Blocking.perform(work)
+  end
+
+  fn sealed_now(key: Int, nonce: Binary, data: Binary, made: Binary, ad: Binary) :: Bool do
+    let context = address_pointer(word(key, 0))
+    let count = CipherCrypto.taken(8)
+    let done = aead_seal(
+      context,
+      made.bytes,
+      count,
+      made.size,
+      nonce.bytes,
+      nonce.size,
+      data.bytes,
+      data.size,
+      ad.bytes,
+      ad.size
+    ) == 1
+
+    CipherCrypto.released(count)
+    if (not done) do
+      errors_forgotten()
+    end
+    done
+  end
+
+  fn opened_now(key: Int, nonce: Binary, sealed: Binary, made: Binary, ad: Binary) :: Bool do
+    let context = address_pointer(word(key, 0))
+    let count = CipherCrypto.taken(8)
+    let done = aead_open(
+      context,
+      made.bytes,
+      count,
+      made.size,
+      nonce.bytes,
+      nonce.size,
+      sealed.bytes,
+      sealed.size,
+      ad.bytes,
+      ad.size
+    ) == 1
+
+    CipherCrypto.released(count)
+    if (not done) do
+      errors_forgotten()
+    end
+    done
+  end
+
+  fn word(key: Int, number: Int) :: Int do
+    let words: Pointer(Int) = address_pointer(key + 32)
+
+    words[number]
+  end
+
+  fn octets_or_none(octets: Binary?) :: Binary, do: if (octets == nil), do: Binary.new(0), else: octets
+end

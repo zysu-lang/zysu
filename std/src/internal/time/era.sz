@@ -1,0 +1,19 @@
+mod Era do
+  pub fn taken(text: String) :: {String, Bool} do
+    let size = String.byte_size(text) - 3
+
+    if (size > 0 and String.lower(String.slice(text, size, 3)) == " bc") do
+      {String.slice(text, 0, size), true}
+    else
+      {text, false}
+    end
+  end
+
+  pub fn infinite(text: String) :: Int do
+    case String.lower(text) do
+      "infinity" -> 1
+      "-infinity" -> -1
+      _ -> 0
+    end
+  end
+end

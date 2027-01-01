@@ -1,0 +1,116 @@
+from std.os import { Process }
+from std.io import { File, IoError }
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+
+mod Shell do
+  pub type Done = :ok | {:error, String}
+
+  pub fn run(command: String) :: Done do
+    if (Process.run(command) == 0), do: :ok, else: {:error, Msg.text(:command_failed, [command])}
+  end
+
+  # For a program of the user: hides the variables of the compiler.
+  pub fn outside(command: String) :: String, do: "unset #{Parallel.name()}; #{command}"
+
+  # The list goes in a file, one item on each line: a long command would pass the system limit.
+  pub fn over(list: String, lines: [String], command: String) :: Int do
+    case File.write(list, String.join(lines, "\n") <> "\n") do
+      {:ok, :ok} -> Process.run("tr '\\n' '\\0' < #{quoted(list)} | xargs -0 #{command}")
+      {:error, _} -> 1
+    end
+  end
+
+  pub fn quoted(argument: String) :: String, do: "'" <> String.replace(argument, "'", "'\\''") <> "'"
+
+  pub fn quoted(arguments: [String]) :: String do
+    arguments
+    |> List.map(fn argument -> quoted(argument) end)
+    |> String.join(" ")
+  end
+
+  pub fn made_folder(path: String) :: Done do
+    let folder = Path.parent(path)
+
+    if (folder == "" or File.exists?(folder)), do: :ok, else: run("mkdir -p " <> quoted(folder))
+  end
+
+  pub fn written(path: String, text: String) :: Done do
+    with :ok <- made_folder(path) do
+      case File.write(path, text) do
+        {:ok, :ok} -> :ok
+        {:error, why} -> {:error, Msg.text(:path_and_reason, [path, IoError.show(why)])}
+      end
+    end
+  end
+
+  # cp -p keeps the permissions of the file.
+  pub fn replaced(path: String, text: String) :: Done do
+    placed(path, fn draft ->
+      if (File.exists?(path)) do
+        Process.run("cp -p #{quoted([path, draft])} 2>/dev/null")
+      end
+      if (File.write(draft, text) == {:ok, :ok}), do: :ok, else: {:error, Msg.text(:cannot_write_file, [path])}
+    end)
+  end
+
+  # `make` writes a draft, which is then renamed into place: readers see the old file or the new one, never half, and a
+  # failure keeps the old one. The draft has the final name, in a folder beside it, because the macOS signature includes
+  # the name. If `path` is a link, its target is replaced.
+  pub fn placed(path: String, make: (String) -> Done) :: Done do
+    let place = target(path)
+
+    cond do
+      File.dir?(place) -> {:error, Msg.text(:output_folder, [path])}
+      device?(place) -> make(place)
+      true -> placed(path, place, make)
+    end
+  end
+
+  fn placed(path: String, place: String, make: (String) -> Done) :: Done do
+    let beside = if (String.contains?(place, "/")), do: Path.parent(place) <> "/", else: ""
+    let folder = beside <> drafts() <> Unique.name()
+    let draft = "#{folder}/#{Path.base_name(place)}"
+
+    if (File.mkdir(folder) != {:ok, :ok}) do
+      {:error, Msg.text(:cannot_write_file, [path])}
+    else
+      let made = with :ok <- make(draft) do
+        if (File.rename(draft, place) == {:ok, :ok}), do: :ok, else: {:error, Msg.text(:cannot_write_file, [path])}
+      end
+
+      Process.run("rm -rf #{quoted(folder)}; #{abandoned(beside)}")
+      made
+    end
+  end
+
+  fn drafts() :: String, do: ".zysu-draft-"
+
+  # Drafts of killed processes, older than a day.
+  fn abandoned(beside: String) :: String do
+    let inside = if (beside == ""), do: "./", else: beside
+    let removed = "find \"$left\" -maxdepth 0 -mmin +1440 -exec rm -rf {} +"
+
+    "for left in #{quoted(inside <> drafts())}*; do [ -d \"$left\" ] && #{removed}; done 2>/dev/null; true"
+  end
+
+  # A device, such as /dev/null, is written directly.
+  fn device?(place: String) :: Bool do
+    String.starts_with?(place, "/dev/") or (File.exists?(place) and Process.run("test -f " <> quoted(place)) != 0)
+  end
+
+  fn target(path: String) :: String do
+    case Native.resolved(path) do
+      nil -> path
+      "" -> path
+      found -> found
+    end
+  end
+
+  pub fn read(path: String) :: String do
+    case File.read(path) do
+      {:ok, text} -> text
+      {:error, _} -> ""
+    end
+  end
+end

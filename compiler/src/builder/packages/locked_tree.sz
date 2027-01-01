@@ -1,0 +1,103 @@
+from std.io import { File }
+from std.os import { Clock }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.project import { Ask, Dependency, Library }
+
+# Follows zysu.lock from the project to every library. `:stale` when the lock no longer answers what is asked.
+mod LockedTree do
+  pub type Followed = {:ok, LockedTree} | :stale | {:error, String}
+
+  pub struct
+    store: LibraryStore,
+    locals: [Library],
+    entries: [Lock],
+    found: [Library] = [],
+    intact: [String] = [],
+    prepared: Int = 0,
+    nanos: Int = 0
+
+  pub fn followed(sink tree: LockedTree, asks: [Ask], trail: [String]) :: Followed do
+    case asks do
+      [] ->
+        {:ok, tree}
+
+      [ask | rest] ->
+        with {:ok, next} <- with_one(tree, ask, trail) do
+          followed(next, rest, trail)
+        end
+    end
+  end
+
+  fn with_one(sink tree: LockedTree, ask: Ask, trail: [String]) :: Followed do
+    let name = ask.wanted.name
+
+    case List.find(tree.locals, fn library -> library.name == name end) do
+      nil ->
+        case Lock.named(tree.entries, name) do
+          nil -> :stale
+          entry -> if (Lock.fits?(entry, ask.wanted)), do: visited(tree, entry, ask.asker, trail), else: :stale
+        end
+
+      local ->
+        let places = [local.folder, local.asked, Dependency.place(ask.wanted), ask.asker]
+
+        {:error, Msg.text(:dependency_two_places, [name | places])}
+    end
+  end
+
+  fn visited(sink tree: LockedTree, entry: Lock, asker: String, trail: [String]) :: Followed do
+    cond do
+      List.member?(trail, entry.name) -> {:error, Msg.text(:dependency_cycle, [asker, cycle(entry.name, trail)])}
+
+      List.any?(tree.found, fn library -> library.name == entry.name end) -> {:ok, tree}
+
+      true ->
+        with {:ok, {place, ready}} <- available(tree, entry),
+             {:ok, library} <- LibraryManifest.library(entry, asker, place) do
+          let next = %LockedTree{ready | found: [library | ready.found]}
+
+          followed(next, Ask.all(library.file, library.asks), [entry.name | trail])
+        end
+    end
+  end
+
+  fn cycle(name: String, trail: [String]) :: String do
+    let since = List.reverse(List.take_while(trail, fn other -> other != name end))
+
+    String.join([name] ++ since ++ [name], " -> ")
+  end
+
+  fn available(sink tree: LockedTree, entry: Lock) :: Compile.Result({String, LockedTree}) do
+    case LibraryStore.state(tree.store, entry.name, entry.hash) do
+      :same -> {:ok, {"lib/" <> entry.name, %LockedTree{tree | intact: [entry.name | tree.intact]}}}
+
+      {:changed, path} -> {:error, Msg.text(:library_changed, [path, entry.name])}
+
+      _ ->
+        let place = LibraryStore.folder(tree.store, entry.hash)
+
+        if (File.dir?(place)) do
+          {:ok, {place, tree}}
+        else
+          with {:ok, ready} <- brought(tree, entry) do
+            {:ok, {place, ready}}
+          end
+        end
+    end
+  end
+
+  fn brought(sink tree: LockedTree, entry: Lock) :: Compile.Result(LockedTree) do
+    let start = Clock.monotonic_ns()
+
+    with {:ok, hash} <- LibraryStore.brought(tree.store, entry.name, entry.revision) do
+      if (hash != entry.hash) do
+        {:error, Msg.text(:dependency_hash, [entry.name, entry.version, entry.revision.address])}
+      else
+        let nanos = tree.nanos + Clock.monotonic_ns() - start
+
+        {:ok, %LockedTree{tree | prepared: tree.prepared + 1, nanos: nanos}}
+      end
+    end
+  end
+end

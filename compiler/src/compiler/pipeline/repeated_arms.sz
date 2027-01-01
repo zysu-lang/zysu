@@ -1,0 +1,103 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Named }
+
+# Arms that never run, because an earlier one matches everything they match.
+mod RepeatedArms do
+  # Earlier patterns. Literals are looked up by text, so a case with thousands of them stays fast.
+  struct
+    literals: %{String => Bool},
+    others: [Ast.Pat] = [],
+    found: [Found]
+
+  pub type Found = {Int, String}
+
+  pub fn found(clauses: [Ast.Clause], sink acc: [Found]) :: [Found] do
+    var seen = %RepeatedArms{literals: Map.new(), found: acc}
+
+    for (clause in clauses) do
+      with_arm(clause, &seen)
+    end
+    seen.found
+  end
+
+  fn with_arm(clause: Ast.Clause, inout seen: RepeatedArms) :: :ok do
+    let {:clause, _, pattern, guard, _} = clause
+    let literal = literal(pattern)
+    let same = case literal do
+      nil -> false
+      text -> Map.has?(seen.literals, text)
+    end
+
+    if (same or List.any?(seen.others, fn other -> covers?(other, pattern) end)) do
+      seen.found = [{Ast.pat_at(pattern), Msg.text(:arm_never_reached, [])} | seen.found]
+    end
+    if (guard == nil) do
+      case literal do
+        nil -> seen.others = [pattern | seen.others]
+        text -> seen.literals = Map.put(seen.literals, text, true)
+      end
+    end
+    :ok
+  end
+
+  # A unique key for a literal, or nil when the pattern may match several values.
+  fn literal(pattern: Ast.Pat) :: String? do
+    case pattern do
+      {:p_nothing, _} -> "nil"
+      {:p_atom, _, name} -> ":" <> name
+      {:p_bool, _, flag} -> if (flag), do: "true", else: "false"
+      {:p_int, _, negative, digits} -> if (negative), do: "-" <> digits, else: digits
+      {:p_text, _, text} -> "\"" <> text
+      _ -> nil
+    end
+  end
+
+  fn covers?(first: Ast.Pat, second: Ast.Pat) :: Bool do
+    case {first, second} do
+      {{:p_name, _, _}, _} -> true
+      {{:p_nothing, _}, {:p_nothing, _}} -> true
+      {{:p_atom, _, a}, {:p_atom, _, b}} -> a == b
+      {{:p_bool, _, a}, {:p_bool, _, b}} -> a == b
+      {{:p_int, _, a, digits}, {:p_int, _, b, others}} -> a == b and digits == others
+      {{:p_text, _, a}, {:p_text, _, b}} -> a == b
+      {{:p_prefix, _, start, _}, {:p_text, _, text}} -> String.starts_with?(text, start)
+      {{:p_prefix, _, start, _}, {:p_prefix, _, longer, _}} -> String.starts_with?(longer, start)
+      {{:p_tuple, _, xs}, {:p_tuple, _, ys}} -> List.length(xs) == List.length(ys) and all_cover?(xs, ys)
+      {{:p_list, _, xs, x_rest}, {:p_list, _, ys, y_rest}} -> list_covers?({xs, x_rest}, {ys, y_rest})
+      {{:p_record, _, a, xs}, {:p_record, _, b, ys}} -> same_record?(a, b) and fields_cover?(xs, ys)
+      _ -> false
+    end
+  end
+
+  fn all_cover?(first: [Ast.Pat], second: [Ast.Pat]) :: Bool do
+    List.all?(List.zip(first, second), fn pair ->
+      let {a, b} = pair
+
+      covers?(a, b)
+    end)
+  end
+
+  fn list_covers?(first: {[Ast.Pat], Ast.Pat?}, second: {[Ast.Pat], Ast.Pat?}) :: Bool do
+    case {first, second} do
+      {{[x | xs], x_rest}, {[y | ys], y_rest}} -> covers?(x, y) and list_covers?({xs, x_rest}, {ys, y_rest})
+      {{[], nil}, {[], nil}} -> true
+      {{[], {:p_name, _, _}}, _} -> true
+      _ -> false
+    end
+  end
+
+  fn same_record?(a: String, b: String) :: Bool, do: a == b or a == "_" or b == "_"
+
+  # A missing field matches anything.
+  fn fields_cover?(first: [Ast.PatField], second: [Ast.PatField]) :: Bool do
+    List.all?(first, fn field ->
+      let {name, pattern} = field
+
+      case Named.find(second, name) do
+        nil -> covers?(pattern, {:p_name, 0, "_"})
+        other -> covers?(pattern, other)
+      end
+    end)
+  end
+end

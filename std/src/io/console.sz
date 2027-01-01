@@ -1,0 +1,31 @@
+from std.internal.runtime import { Blocking, Input, Memory, Runtime }
+
+mod Console do
+  pub fn print(text: String) :: :ok, do: Runtime.output_line(1, text)
+
+  pub fn write(text: String) :: :ok, do: Runtime.output(1, text)
+
+  pub fn error(text: String) :: :ok, do: Runtime.output_line(2, text)
+
+  # Reads `count` bytes of the standard input, or fewer at its end.
+  pub fn read(count: Int) :: String do
+    if (count <= 0) do
+      ""
+    else
+      let bytes = Memory.allocate(count + 1)
+      let got = if (Input.read_here?(bytes, count)) do
+        count
+      else
+        Blocking.perform(fn -> Input.read(bytes, count) end)
+      end
+
+      bytes[got] = 0
+      %String{bytes: bytes, size: got, capacity: count + 1}
+    end
+  end
+
+  # The next line without its line end, or nil at the end. Many processes may read: each line goes to one of them. Input
+  # is read in blocks of 64 KiB, so a command run by `Process` misses what is buffered here. A process killed while it
+  # waits still takes the next line, which is lost.
+  pub fn read_line() :: String?, do: Input.line()
+end

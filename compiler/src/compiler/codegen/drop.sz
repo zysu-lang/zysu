@@ -1,0 +1,154 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.layout import { Trivial }
+from compiler.llvm import { CellLoop, Code, Flow, Value }
+
+mod Drop do
+  pub fn drop(context: Context, inout code: Code, value: Value, t: Type.T) :: :ok do
+    case Place.of(context, &code, value, t) do
+      nil -> :ok
+      place -> drop(context, &code, place)
+    end
+  end
+
+  pub fn drop(context: Context, inout code: Code, place: Place) :: :ok do
+    if (not Place.trivial?(context, place)) do
+      Code.line(&code, "call void @\"#{HelperFunction.name(&code, :drop, place)}\"(ptr #{place.at})")
+    end
+    :ok
+  end
+
+  pub fn drop_in_pad(context: Context, inout code: Code, value: Value, t: Type.T) :: :ok do
+    case Place.of(context, &code, value, t) do
+      nil -> :ok
+
+      place ->
+        let helper = HelperFunction.name(&code, :drop, place)
+
+        Code.line(&code, "call void @\"#{helper}\"(ptr #{place.at}) cold noinline")
+    end
+  end
+
+  pub fn box(context: Context, inout code: Code, box: String, t: Type.T) :: :ok do
+    let absent = Flow.present(&code, box)
+    let kept = HeapBlock.if_last_owner(&code, box)
+
+    drop(context, &code, %Place{at: box, holds: t, kind: Context.open(context, t)})
+    HeapBlock.freed(context, &code, box, HeapBlock.bytes(context, t))
+    Flow.meet(&code, kept)
+    Flow.meet(&code, absent)
+  end
+
+  pub fn cells(context: Context, inout code: Code, first: String, item: Type.T) :: :ok do
+    let node = Lists.node(context, item)
+    let size = Code.size_of(&code, node)
+    let cursor = Code.slot(&code, "ptr")
+
+    Code.store(&code, Value.pointer(first), cursor)
+    let loop = CellLoop.open(&code, cursor)
+
+    CellLoop.next(&code, loop, node)
+    HeapBlock.freed(context, &code, loop.cell, size)
+    CellLoop.close(&code, loop)
+  end
+
+  pub fn text(context: Context, inout code: Code, at: String) :: :ok do
+    let buffer = OwnedBuffer.of_text(&code, at)
+    let kept = HeapBlock.if_last_owner(&code, buffer.data)
+
+    HeapBlock.freed(context, &code, buffer.data, buffer.room)
+    Flow.meet(&code, kept)
+    Flow.meet(&code, buffer.borrowed)
+  end
+
+  pub fn contents(context: Context, inout code: Code, place: Place) :: :ok do
+    case BlockGraph.cycle(context.blocks, context.program, place) do
+      nil -> alone(context, &code, place)
+      group -> DropQueue.drop(context, &code, place, group)
+    end
+  end
+
+  fn alone(context: Context, inout code: Code, place: Place) :: :ok do
+    case Types.resolve(context.program, place.holds) do
+      _ when place.kind == "ptr" and Context.open(context, place.holds) != "ptr" ->
+        box(context, &code, Code.load(&code, "ptr", place.at), place.holds)
+
+      :string -> text(context, &code, place.at)
+
+      :binary -> text(context, &code, place.at)
+
+      {:list, item} -> list(context, &code, place.at, item)
+
+      {:array, item} -> array(context, &code, place.at, item)
+
+      {:map, item} -> map(context, &code, place.at, item)
+
+      {:record, name, _} when Trivial.resource_unit(name) != "" -> resource(context, &code, place.at, name)
+
+      _ -> Contents.each(context, &code, :drop, place)
+    end
+  end
+
+  fn list(context: Context, inout code: Code, at: String, item: Type.T) :: :ok do
+    let node = Lists.node(context, item)
+    let size = Code.size_of(&code, node)
+    let cursor = Code.slot(&code, "ptr")
+
+    Code.store(&code, Code.loaded(&code, "ptr", at), cursor)
+    let loop = CellLoop.open(&code, cursor)
+
+    Flow.required(&code, HeapBlock.last_owner(&code, loop.cell), loop.done)
+    drop(context, &code, Lists.head_place(context, &code, loop.cell, item))
+    CellLoop.next(&code, loop, node)
+    HeapBlock.freed(context, &code, loop.cell, size)
+    CellLoop.close(&code, loop)
+  end
+
+  fn array(context: Context, inout code: Code, at: String, item: Type.T) :: :ok do
+    let buffer = OwnedBuffer.of_array(&code, at)
+    let kept = HeapBlock.if_last_owner(&code, buffer.data)
+
+    Contents.items(context, &code, :drop, buffer, item)
+    freed_items(context, &code, buffer.data, buffer.room, item)
+    Flow.meet(&code, kept)
+    Flow.meet(&code, buffer.borrowed)
+  end
+
+  pub fn freed_items(context: Context, inout code: Code, data: String, room: String, item: Type.T) :: :ok do
+    let stride = Code.size_of(&code, Context.held(context, item))
+
+    HeapBlock.freed(context, &code, data, Code.set(&code, "mul i64 #{stride}, #{room}"))
+  end
+
+  fn map(context: Context, inout code: Code, at: String, item: Type.T) :: :ok do
+    let header = Code.load(&code, "ptr", at)
+    let absent = Flow.present(&code, header)
+    let kept = HeapBlock.if_last_owner(&code, header)
+    let map = MapParts.of(&code, header)
+
+    Contents.entries(context, &code, :drop, map, item)
+    freed_map(context, &code, map, item)
+    Flow.meet(&code, kept)
+    Flow.meet(&code, absent)
+  end
+
+  pub fn freed_map(context: Context, inout code: Code, map: MapParts, item: Type.T) :: :ok do
+    HeapBlock.freed(context, &code, map.keys, Code.set(&code, "mul i64 #{map.room}, #{MapParts.key_bytes()}"))
+    HeapBlock.freed(context, &code, map.used, map.room)
+    let missing = Flow.only_if(&code, map.has_values)
+
+    freed_items(context, &code, map.values, map.room, item)
+    Flow.meet(&code, missing)
+    HeapBlock.freed(context, &code, map.info, "#{MapParts.info_bytes()}")
+    HeapBlock.freed(context, &code, map.header, "#{MapParts.header_bytes()}")
+  end
+
+  fn resource(context: Context, inout code: Code, at: String, name: String) :: :ok do
+    let cell = Code.load(&code, "ptr", at)
+    let absent = Flow.present(&code, cell)
+    let symbol = Context.library(context, Trivial.resource_unit(name), "released")
+
+    Code.set(&code, "call i32 @\"#{symbol}\"(ptr #{cell})")
+    Flow.meet(&code, absent)
+  end
+end

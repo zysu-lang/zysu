@@ -1,0 +1,266 @@
+from std.internal.codec import { FromText }
+from std.internal.runtime import { Runtime }
+from std.internal.numbers import { Digits, Limbs }
+from std.codec import { Decode, Decoder, Encode, Encoder }
+
+# An exact decimal number, with the rules of the `numeric` of PostgreSQL. 1.5 and 1.50 are not `==`: use `compare`.
+mod Decimal do
+  # NaN is equal to itself, and larger than every other number.
+  pub type Kind = :finite | :infinity | :nan
+
+  pub struct
+    kind: Kind = :finite,
+    negative: Bool,
+    digits: Limbs.Limbs,
+    scale: Int
+
+  # :half_up rounds a tie away from zero, as PostgreSQL, and :half_even to the even digit. :down goes towards zero.
+  pub type Rounding = :half_up | :half_even | :down | :up
+
+  fn most_before() :: Int, do: 131072
+
+  fn most_after() :: Int, do: 16383
+
+  pub fn from_int(number: Int) :: Decimal, do: made(number < 0, Limbs.from_int(number), 0)
+
+  pub fn nan() :: Decimal, do: %Decimal{kind: :nan, negative: false, digits: [], scale: 0}
+
+  pub fn infinity() :: Decimal, do: endless(false)
+
+  pub fn minus_infinity() :: Decimal, do: endless(true)
+
+  fn endless(negative: Bool) :: Decimal, do: %Decimal{kind: :infinity, negative: negative, digits: [], scale: 0}
+
+  pub fn finite?(number: Decimal) :: Bool, do: number.kind == :finite
+
+  fn made(negative: Bool, sink digits: Limbs.Limbs, scale: Int) :: Decimal do
+    %Decimal{negative: negative and digits != [], digits: digits, scale: scale}
+  end
+
+  # nil for what does not fit a `numeric`. Also reads NaN, Infinity and inf.
+  pub fn parse(text: String) :: Decimal? do
+    let signed = String.starts_with?(text, "-") or String.starts_with?(text, "+")
+    let negative = String.starts_with?(text, "-")
+    let plain = String.lower(if (signed), do: String.slice(text, 1, String.byte_size(text) - 1), else: text)
+
+    case plain do
+      "nan" -> if (signed), do: nil, else: nan()
+      "infinity" -> endless(negative)
+      "inf" -> endless(negative)
+      _ -> parsed(String.split(plain, "e"), negative)
+    end
+  end
+
+  fn parsed(parts: [String], negative: Bool) :: Decimal? do
+    let exponent = case parts do
+      [_] -> 0
+      [_, power] when String.byte_size(power) <= 7 -> String.to_int(String.replace(power, "+", ""))
+      _ -> nil
+    end
+    let number = case parts do
+      [first | _] -> String.split(first, ".")
+      [] -> []
+    end
+
+    if (exponent == nil) do
+      nil
+    else
+      case number do
+        [whole] when digits?(whole) -> placed(negative, Limbs.from_digits(whole), 0 - exponent)
+
+        [whole, part] when digits?(whole <> part) ->
+          placed(negative, Limbs.from_digits(whole <> part), String.byte_size(part) - exponent)
+
+        _ -> nil
+      end
+    end
+  end
+
+  fn digits?(text: String) :: Bool, do: text != "" and Digits.only?(text, 0)
+
+  fn placed(negative: Bool, digits: Limbs.Limbs, scale: Int) :: Decimal? do
+    let before = if (digits == []), do: 0, else: Limbs.size(digits) - scale
+
+    if (before > most_before() or scale > most_after()) do
+      nil
+    else
+      made(negative, Limbs.raised(digits, Int.max(0, 0 - scale)), Int.max(0, scale))
+    end
+  end
+
+  pub fn show(number: Decimal) :: String do
+    let sign = if (number.negative), do: "-", else: ""
+
+    case number.kind do
+      :nan -> "NaN"
+      :infinity -> sign <> "Infinity"
+      :finite -> sign <> pointed(Limbs.digits(number.digits), number.scale)
+    end
+  end
+
+  fn pointed(digits: String, scale: Int) :: String do
+    let all = String.pad_start(digits, scale + 1, "0")
+    let whole = String.byte_size(all) - scale
+
+    if (scale == 0), do: all, else: String.slice(all, 0, whole) <> "." <> String.slice(all, whole, scale)
+  end
+
+  # Negative when `a` is smaller, zero when they are worth the same: 1.5 and 1.50 are.
+  pub fn compare(a: Decimal, b: Decimal) :: Int do
+    if (finite?(a) and finite?(b)) do
+      let left = subtract(a, b)
+
+      if (left.digits == []), do: 0, else: if (left.negative), do: -1, else: 1
+    else
+      Int.sign(rank(a) - rank(b))
+    end
+  end
+
+  fn rank(a: Decimal) :: Int do
+    case a.kind do
+      :nan -> 2
+      :infinity -> if (a.negative), do: -1, else: 1
+      :finite -> 0
+    end
+  end
+
+  pub fn before?(a: Decimal, b: Decimal) :: Bool, do: compare(a, b) < 0
+
+  pub fn add(a: Decimal, b: Decimal) :: Decimal, do: joined(a, b, b.negative)
+
+  pub fn subtract(a: Decimal, b: Decimal) :: Decimal, do: joined(a, b, not b.negative)
+
+  # `a` plus `b`, where `negative` is the sign of `b`.
+  fn joined(a: Decimal, b: Decimal, negative: Bool) :: Decimal do
+    cond do
+      a.kind == :nan or b.kind == :nan -> nan()
+      a.kind == :infinity and b.kind == :infinity and a.negative != negative -> nan()
+      a.kind == :infinity -> endless(a.negative)
+      b.kind == :infinity -> endless(negative)
+      true -> sum(a, b, negative)
+    end
+  end
+
+  fn sum(a: Decimal, b: Decimal, negative: Bool) :: Decimal do
+    let scale = Int.max(a.scale, b.scale)
+    let x = Limbs.raised(a.digits, scale - a.scale)
+    let y = Limbs.raised(b.digits, scale - b.scale)
+
+    cond do
+      a.negative == negative -> made(negative, Limbs.plus(x, y), scale)
+      Limbs.compare(x, y) < 0 -> made(negative, Limbs.minus(y, x), scale)
+      true -> made(a.negative, Limbs.minus(x, y), scale)
+    end
+  end
+
+  pub fn multiply(a: Decimal, b: Decimal) :: Decimal do
+    let negative = a.negative != b.negative
+    let scale = a.scale + b.scale
+
+    cond do
+      a.kind == :nan or b.kind == :nan -> nan()
+
+      finite?(a) and finite?(b) ->
+        round(made(negative, Limbs.times(a.digits, b.digits), scale), Int.min(scale, most_after()))
+
+      zero?(a) or zero?(b) -> nan()
+
+      true -> endless(negative)
+    end
+  end
+
+  fn zero?(a: Decimal) :: Bool, do: finite?(a) and a.digits == []
+
+  # At least 16 significant digits: 10 / 3 is 3.3333333333333333. Fails when `b` is zero.
+  pub fn divide(a: Decimal, b: Decimal) :: Decimal do
+    let negative = a.negative != b.negative
+
+    cond do
+      a.kind == :nan or b.kind == :nan -> nan()
+      zero?(b) -> Runtime.div_by_zero()
+      a.kind == :infinity -> if (finite?(b)), do: endless(negative), else: nan()
+      b.kind == :infinity -> from_int(0)
+      true -> quotient(a, b, negative)
+    end
+  end
+
+  fn quotient(a: Decimal, b: Decimal, negative: Bool) :: Decimal do
+    let scale = quotient_scale(a, b)
+    let more = scale - a.scale + b.scale
+    let divisor = Limbs.raised(b.digits, Int.max(0, 0 - more))
+    let {whole, left} = Limbs.split(Limbs.raised(a.digits, Int.max(0, more)), divisor)
+    let next = Limbs.compare(Limbs.plus(left, left), divisor) >= 0
+
+    made(negative, if (next), do: Limbs.plus(whole, [1]), else: whole, scale)
+  end
+
+  # As PostgreSQL: it estimates the size of the quotient from the first group of four digits of each number.
+  fn quotient_scale(a: Decimal, b: Decimal) :: Int do
+    let {weight, first} = first_group(a)
+    let {other, second} = first_group(b)
+    let groups = weight - other - (if (first <= second), do: 1, else: 0)
+
+    Int.min(1000, Int.max(16 - groups * 4, Int.max(a.scale, b.scale)))
+  end
+
+  fn first_group(a: Decimal) :: {Int, Int} do
+    let digits = Limbs.digits(a.digits)
+    let highest = String.byte_size(digits) - 1 - a.scale
+    let count = Int.modulo(highest, 4) + 1
+    let group = String.pad_end(String.slice(digits, 0, Int.min(count, String.byte_size(digits))), count, "0")
+
+    if (a.digits == []), do: {0, 0}, else: {(highest - count + 1) / 4, Digits.number(group, 0, count)}
+  end
+
+  # `places` may be negative: -2 rounds to the hundreds. A number with fewer digits gets zeros.
+  pub fn round(number: Decimal, places: Int, how: Rounding = :half_up) :: Decimal do
+    let least = Int.clamp(places, -1 - most_before(), most_after())
+    let gone = number.scale - least
+
+    cond do
+      not finite?(number) ->
+        number
+
+      gone <= 0 ->
+        made(number.negative, Limbs.raised(number.digits, 0 - gone), least)
+
+      true ->
+        let kept = Limbs.lowered(number.digits, gone)
+        let rest = Limbs.minus(number.digits, Limbs.raised(kept, gone))
+        let next = away?(kept, rest, Limbs.raised([1], gone), how)
+        let digits = if (next), do: Limbs.plus(kept, [1]), else: kept
+
+        made(number.negative, Limbs.raised(digits, Int.max(0, 0 - least)), Int.max(0, least))
+    end
+  end
+
+  fn away?(kept: Limbs.Limbs, rest: Limbs.Limbs, one: Limbs.Limbs, how: Rounding) :: Bool do
+    let middle = Limbs.compare(Limbs.plus(rest, rest), one)
+
+    case how do
+      :down -> false
+      :up -> rest != []
+      :half_up -> middle >= 0
+      :half_even -> middle > 0 or (middle == 0 and Limbs.odd?(kept))
+    end
+  end
+end
+
+# As text, because most readers of JSON turn a number into a Float.
+impl Encode, for: Decimal do
+  pub fn encode(value, inout e), do: Encoder.scalar(&e, :decimal, Decimal.show(value), Decimal.finite?(value))
+end
+
+impl Decode, for: Decimal do
+  pub fn decode(inout d) do
+    let wanted = "a decimal number as 12.50"
+
+    if (Decoder.kind(d) == :number) do
+      with {:ok, text} <- Decoder.number_text(&d) do
+        FromText.parsed(d, text, wanted, fn text -> Decimal.parse(text) end)
+      end
+    else
+      FromText.decoded(&d, wanted, fn text -> Decimal.parse(text) end, fn number -> Decimal.finite?(number) end)
+    end
+  end
+end

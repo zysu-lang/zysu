@@ -1,0 +1,142 @@
+from std.internal.regex.CodeRanges import { Run }
+
+mod UnicodeClasses do
+  # A general category (`L`, `Lu`), a script (`Greek`) or a property. nil when unknown.
+  pub fn named(name: String) :: [Run]? do
+    case name do
+      "Any" -> [{0, CodeRanges.last()}]
+      "ASCII" -> [{0, 127}]
+      _ -> if (String.byte_size(name) == 1), do: group(name), else: table(name)
+    end
+  end
+
+  fn table(name: String) :: [Run]? do
+    case {UnicodeTables.category(name), UnicodeTables.script(name), UnicodeTables.property(name)} do
+      {found, _, _} when found != nil -> read(found)
+      {_, found, _} when found != nil -> read(found)
+      {_, _, found} when found != nil -> read(found)
+      _ -> nil
+    end
+  end
+
+  fn group(name: String) :: [Run]? do
+    let parts = case name do
+      "C" -> ["Cc", "Cf", "Cn", "Co", "Cs"]
+      "L" -> ["Ll", "Lm", "Lo", "Lt", "Lu"]
+      "M" -> ["Mc", "Me", "Mn"]
+      "N" -> ["Nd", "Nl", "No"]
+      "P" -> ["Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps"]
+      "S" -> ["Sc", "Sk", "Sm", "So"]
+      "Z" -> ["Zl", "Zp", "Zs"]
+      _ -> []
+    end
+
+    if (parts == []), do: nil, else: CodeRanges.ordered(List.flat_map(parts, fn part -> known(part) end))
+  end
+
+  fn known(name: String) :: [Run] do
+    case table(name) do
+      nil -> []
+      ranges -> ranges
+    end
+  end
+
+  # Each range is two numbers: distance from the previous end, and length.
+  fn read(table: String) :: [Run] do
+    var done: [Run] = []
+    var last = 0
+    var at = 0
+
+    while (at < String.byte_size(table)) do
+      let {apart, middle} = number(table, at, 0, 1)
+      let {more, stop} = number(table, middle, 0, 1)
+
+      done = [{last + apart, last + apart + more} | done]
+      last = last + apart + more
+      at = stop
+    end
+    List.reverse(done)
+  end
+
+  fn number(table: String, at: Int, sum: Int, unit: Int) :: {Int, Int} do
+    let letter = String.byte_at(table, at)
+
+    cond do
+      letter == 10 -> number(table, at + 1, sum, unit)
+      letter < 93 -> {sum + (letter - 40) * unit, at + 1}
+      true -> number(table, at + 1, sum + (letter - 93) * unit, unit * 32)
+    end
+  end
+
+  # Adds all case variants: `k` also gives `K` and the Kelvin sign. Ranges are merged first, so the table is read once.
+  # Also returns how many ranges there were before merging, as the work done.
+  pub fn folded(ranges: [Run]) :: {[Run], Int} do
+    let joined = CodeRanges.ordered(ranges)
+    var all = joined
+    var count = 0
+
+    for (range in joined) do
+      let more = others(range)
+
+      count = count + 1 + List.length(more)
+      all = List.reverse_onto(more, all)
+    end
+    {CodeRanges.ordered(all), count}
+  end
+
+  fn others(range: Run) :: [Run] do
+    let {low, high} = range
+    let table = UnicodeTables.fold()
+    let first = Int.max(0, last_from(table, low, 0, UnicodeTables.fold_count()) - UnicodeTables.fold_reach())
+
+    shifted(table, first, low, high)
+  end
+
+  fn last_from(table: String, code: Int, low: Int, high: Int) :: Int do
+    let middle = (low + high) / 2
+
+    cond do
+      low >= high -> low
+      field(table, middle, 0, 4) <= code -> last_from(table, code, middle + 1, high)
+      true -> last_from(table, code, low, middle)
+    end
+  end
+
+  fn shifted(table: String, from_index: Int, low: Int, high: Int) :: [Run] do
+    var index = from_index
+    var done: [Run] = []
+
+    while (index < UnicodeTables.fold_count() and field(table, index, 0, 4) <= high) do
+      let start = field(table, index, 0, 4)
+      let stop = Int.min(field(table, index, 4, 4), high)
+      let step = field(table, index, 8, 1)
+      let shift = field(table, index, 9, 5) - 536870912
+      var code = if (low <= start), do: start, else: start + (low - start + step - 1) / step * step
+
+      if (step == 1 and code <= stop) do
+        done = [{code + shift, stop + shift} | done]
+      end
+      while (step > 1 and code <= stop) do
+        done = [{code + shift, code + shift} | done]
+        code = code + step
+      end
+      index = index + 1
+    end
+    done
+  end
+
+  # Records have 14 characters, with a line break after every 113.
+  fn field(table: String, index: Int, offset: Int, count: Int) :: Int do
+    digits(table, index * 14 + offset, count, 0)
+  end
+
+  fn digits(table: String, place: Int, count: Int, sum: Int) :: Int do
+    if (count == 0) do
+      sum
+    else
+      let letter = String.byte_at(table, place + place / 113)
+
+      digits(table, place + 1, count - 1, sum * 64 + if (letter > 92), do: letter - 49, else: letter - 48)
+    end
+  end
+end

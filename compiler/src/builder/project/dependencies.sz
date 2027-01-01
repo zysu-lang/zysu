@@ -1,0 +1,38 @@
+from builder.system import { FileLock }
+from compiler.pipeline import { Compile, Package }
+
+mod Dependencies do
+  pub struct
+    file: String = "",
+    needs: [String] = [],
+    libraries: [Library] = [],
+    turn: FileLock? = nil
+
+  pub fn none() :: Dependencies, do: %Dependencies{}
+
+  pub fn local(p: Project, dir: String, base: String) :: Compile.Result(Dependencies) do
+    let here = LocalLibraries.of(p, dir, base)
+
+    with {:ok, libraries} <- LocalLibraries.all(here, p.dependencies) do
+      let needs = List.map(p.dependencies, fn one -> one.name end)
+
+      {:ok, %Dependencies{file: here.file, needs: needs, libraries: libraries}}
+    end
+  end
+
+  pub fn roots(d: Dependencies) :: [String], do: List.map(d.libraries, fn library -> library.root end)
+
+  pub fn library_names(d: Dependencies) :: [String], do: List.map(d.libraries, fn library -> library.name end)
+
+  pub fn owner(d: Dependencies, package: String) :: Library? do
+    let name = Package.head(package)
+
+    List.find(d.libraries, fn library -> library.name == name end)
+  end
+
+  pub fn asks(d: Dependencies, p: Project) :: [Ask] do
+    let of_libraries = List.flat_map(d.libraries, fn library -> Ask.all(library.file, library.asks) end)
+
+    List.filter(Ask.all(d.file, p.dependencies) ++ of_libraries, fn ask -> not Dependency.local?(ask.wanted) end)
+  end
+end

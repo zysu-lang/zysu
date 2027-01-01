@@ -1,0 +1,55 @@
+mod TraceIo do
+  extern "C" do
+    fn c_open(path: Pointer(UInt8), flags: Int32) :: Int32 as "open"
+    fn c_seek(fd: Int32, offset: Int, whence: Int32) :: Int as "lseek"
+    fn c_map(
+      address: Pointer(UInt8),
+      size: Int,
+      protection: Int32,
+      flags: Int32,
+      file: Int32,
+      offset: Int
+    ) :: Pointer(UInt8) as "mmap"
+    fn c_unmap(address: Pointer(UInt8), size: Int) :: Int32 as "munmap"
+    fn c_close(fd: Int32) :: Int32 as "close"
+  end
+
+  pub fn open_read(path: Pointer(UInt8)) :: Int do
+    let fd: Int = c_open(path, 0)
+
+    fd
+  end
+
+  pub fn file_size(fd: Int) :: Int do
+    let file: Int32 = fd
+
+    c_seek(file, 0, 2)
+  end
+
+  pub fn map_file(fd: Int, size: Int) :: Pointer(UInt8) do
+    let file: Int32 = fd
+
+    checked(c_map(nil, size, 1, 2, file, 0))
+  end
+
+  pub fn map_scratch(size: Int) :: Pointer(UInt8), do: checked(OsMemory.map(size))
+
+  fn checked(found: Pointer(UInt8)) :: Pointer(UInt8) do
+    let at: Int = found
+
+    if (at == -1), do: nil, else: found
+  end
+
+  pub fn unmap(address: Pointer(UInt8), size: Int) :: :ok do
+    let _ = c_unmap(address, size)
+
+    :ok
+  end
+
+  pub fn close(fd: Int) :: :ok do
+    let file: Int32 = fd
+    let _ = c_close(file)
+
+    :ok
+  end
+end

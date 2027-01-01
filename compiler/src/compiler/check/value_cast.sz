@@ -1,0 +1,258 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Layout, Program, Types }
+from compiler.layout import { Alternatives, LayoutChange, Shape }
+
+# Converts a compile-time value to another type. Usually nothing changes; for a doubtful union, it records the
+# alternative that the type checker chose.
+mod ValueCast do
+  pub struct
+    program: Program,
+    work: Int = 0,
+    stopped: Msg.T? = nil
+
+  type Parts = {[Type.T], {[Layout.Place], Int}}
+
+  type Known = %{String => Bool}
+
+  pub fn moved(inout cast: ValueCast, value: Value.T, source: Type.T, to: Type.T) :: Value.T do
+    moved(&cast, value, source, to, 0)
+  end
+
+  fn moved(inout cast: ValueCast, value: Value.T, source: Type.T, to: Type.T, depth: Int) :: Value.T do
+    cast.work = cast.work + 1
+
+    let a = Types.resolve(cast.program, source)
+    let b = Types.resolve(cast.program, to)
+
+    cond do
+      cast.stopped != nil or a == b or simple?(value) -> value
+
+      depth > most_depth() ->
+        cast.stopped = Msg.of(:compile_stop_depth, [])
+        value
+
+      true -> changed(&cast, value, {source, a}, {to, b}, depth + 1)
+    end
+  end
+
+  # Uses the native stack.
+  fn most_depth() :: Int, do: 1000
+
+  fn simple?(value: Value.T) :: Bool do
+    case value do
+      {:list, items} -> items == []
+      {:tuple, _} -> false
+      {:chosen, _, _} -> false
+      {:record, _, _} -> false
+      {:map, _} -> false
+      {:closure, _, _, _} -> false
+      {:fun, _} -> false
+      _ -> true
+    end
+  end
+
+  fn changed(
+    inout cast: ValueCast,
+    value: Value.T,
+    source: {Type.T, Type.T},
+    target: {Type.T, Type.T},
+    depth: Int
+  ) :: Value.T do
+    let {given, a} = source
+    let {to, b} = target
+
+    case {a, b, value} do
+      {{:opt, inner}, {:opt, wanted}, _} -> moved(&cast, value, inner, wanted, depth)
+
+      {{:opt, inner}, _, _} -> moved(&cast, value, inner, to, depth)
+
+      {_, {:opt, wanted}, _} -> moved(&cast, value, given, wanted, depth)
+
+      {{:union, _}, _, _} ->
+        case alternative(cast.program, value, given) do
+          nil -> undecided(&cast, value, given)
+          one -> placed(&cast, bare(value), one, to, depth)
+        end
+
+      {_, {:union, _}, _} -> placed(&cast, bare(value), given, to, depth)
+
+      {{:list, item}, {:list, wanted}, {:list, items}} -> {:list, each(&cast, items, item, wanted, depth)}
+
+      {{:map, item}, {:map, wanted}, {:map, entries}} ->
+        let {keys, values} = List.unzip(Map.pairs(entries))
+
+        {:map, Map.from_pairs(List.zip(keys, each(&cast, values, item, wanted, depth)))}
+
+      {{:tuple, types}, {:tuple, wanted}, _} ->
+        let places = Layout.tuple(cast.program, types)
+
+        {:tuple, slots(&cast, value, {types, places}, {wanted, Layout.tuple(cast.program, wanted)}, depth)}
+
+      {{:record, name, args}, {:record, _, others}, _} ->
+        let types = DoubtfulUnion.record_types(cast.program, name, args)
+        let wanted = DoubtfulUnion.record_types(cast.program, name, others)
+        let places = Layout.record(cast.program, types)
+
+        {:record, name, slots(&cast, value, {types, places}, {wanted, Layout.record(cast.program, wanted)}, depth)}
+
+      # The result of a function value cannot be known here.
+      {{:fn, _, _}, {:fn, _, _}, _} ->
+        if (DoubtfulUnion.inside?(cast.program, given) or DoubtfulUnion.inside?(cast.program, to)) do
+          undecided(&cast, value, to)
+        else
+          value
+        end
+
+      _ -> value
+    end
+  end
+
+  fn placed(inout cast: ValueCast, value: Value.T, one: Type.T, to: Type.T, depth: Int) :: Value.T do
+    case Types.resolve(cast.program, to) do
+      {:union, _} ->
+        let index = LayoutChange.alternative(cast.program, to, one)
+        let chosen = Shape.nth(Alternatives.of(cast.program, to), index)
+        let made = moved(&cast, value, one, chosen, depth)
+
+        case made do
+          {:tuple, slots} when DoubtfulUnion.is?(cast.program, to) -> {:chosen, chosen, slots}
+          _ -> made
+        end
+
+      _ -> moved(&cast, value, one, to, depth)
+    end
+  end
+
+  fn each(inout cast: ValueCast, items: [Value.T], source: Type.T, to: Type.T, depth: Int) :: [Value.T] do
+    var made: [Value.T] = []
+
+    for (item in items) do
+      made = [moved(&cast, item, source, to, depth) | made]
+    end
+    List.reverse(made)
+  end
+
+  # Converted parts may be at other offsets.
+  fn slots(inout cast: ValueCast, value: Value.T, source: Parts, to: Parts, depth: Int) :: [Value.Slot] do
+    let {types, {old_places, _}} = source
+    let {wanted, {places, _}} = to
+    var made: [Value.Slot] = []
+
+    for (part in List.zip(List.zip(types, old_places), List.zip(wanted, places))) do
+      let {{t, old_place}, {other, place}} = part
+
+      made = [{place, moved(&cast, Value.slot(value, old_place), t, other, depth)} | made]
+    end
+    List.reverse(made)
+  end
+
+  fn undecided(inout cast: ValueCast, value: Value.T, t: Type.T) :: Value.T do
+    cast.stopped = undecided(t)
+    value
+  end
+
+  pub fn undecided(t: Type.T) :: Msg.T, do: Msg.of(:compile_stop_alternative, [Type.show(t)])
+
+  fn bare(value: Value.T) :: Value.T do
+    case value do
+      {:chosen, _, slots} -> {:tuple, slots}
+      _ -> value
+    end
+  end
+
+  pub fn alternative(program: Program, value: Value.T, t: Type.T) :: Type.T? do
+    case List.filter(Alternatives.of(program, t), fn one -> ValueType.fits?(program, value, one) end) do
+      [one] -> one
+      _ -> nil
+    end
+  end
+
+  # The value bound to a name in a pattern. If its alternative is unknown it gets the whole union, and is refused when
+  # used.
+  pub fn taken(program: Program, value: Value.T, t: Type.T) :: Value.T do
+    case {value, Types.resolve(program, t)} do
+      {{:tuple, _}, {:opt, inner}} -> taken(program, value, inner)
+
+      {{:tuple, slots}, {:union, _}} when DoubtfulUnion.is?(program, t) ->
+        case alternative(program, value, t) do
+          nil -> {:chosen, t, slots}
+          one -> {:chosen, one, slots}
+        end
+
+      _ -> value
+    end
+  end
+
+  pub fn undecided?(program: Program, value: Value.T) :: Type.T? do
+    case value do
+      {:chosen, t, _} -> if (Types.head(program, t) == :union), do: t, else: nil
+      _ -> nil
+    end
+  end
+
+  # Adds casts only where a value may change, including those that the checker leaves implicit, such as joining two
+  # lists with narrower items.
+  pub fn prepared(program: Program, code: Typed.E) :: Typed.E do
+    var known: Known = Map.new()
+
+    prepared(program, code, &known)
+  end
+
+  fn prepared(program: Program, code: Typed.E, inout known: Known) :: Typed.E do
+    let {at, t, x} = code
+
+    case x do
+      {:cast, inner} ->
+        let made = prepared(program, inner, &known)
+
+        # A copy has the same value, but may have another type here.
+        {at, t, if (matters?(program, Typed.type_of(inner), t, &known)), do: {:cast, made}, else: {:copy, made}}
+
+      {:lambda, ids, captured, body} -> {at, t, {:lambda, ids, captured, prepared(program, body, &known)}}
+
+      {:list_concat, a, b} ->
+        {at, t, {:list_concat, wider(program, a, t, &known), wider(program, b, t, &known)}}
+
+      {:list, items, rest} when rest != nil ->
+        let made = all(program, items, &known)
+
+        {at, t, {:list, made, wider(program, rest, t, &known)}}
+
+      _ -> {at, t, Tree.rebuilt(x, all(program, Tree.children(x), &known))}
+    end
+  end
+
+  fn wider(program: Program, e: Typed.E, t: Type.T, inout known: Known) :: Typed.E do
+    let made = prepared(program, e, &known)
+
+    if (matters?(program, Typed.type_of(e), t, &known)), do: Typed.new(t, {:cast, made}), else: made
+  end
+
+  fn all(program: Program, items: [Typed.E], inout known: Known) :: [Typed.E] do
+    var made: [Typed.E] = []
+
+    for (item in items) do
+      made = [prepared(program, item, &known) | made]
+    end
+    List.reverse(made)
+  end
+
+  fn matters?(program: Program, source: Type.T, to: Type.T, inout known: Known) :: Bool do
+    source != to and (doubtful?(program, source, &known) or doubtful?(program, to, &known))
+  end
+
+  fn doubtful?(program: Program, t: Type.T, inout known: Known) :: Bool do
+    let key = Type.key(t)
+
+    case Map.get(known, key) do
+      nil ->
+        let found = DoubtfulUnion.inside?(program, t)
+
+        known = Map.put(known, key, found)
+        found
+
+      found -> copy found
+    end
+  end
+end

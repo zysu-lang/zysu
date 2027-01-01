@@ -1,0 +1,76 @@
+from compiler.types import { Type }
+from compiler.layout import { Shape }
+from compiler.program import { Types }
+from compiler.check import { Tree, Typed }
+
+mod LentParts do
+  pub fn lent_tuple?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    case e do
+      {_, t, {:tuple, _, placed}} -> plain_parts?(context, scope, Tree.values(placed)) and unboxed_fields?(context, t)
+      _ -> false
+    end
+  end
+
+  pub fn lendable?(context: Context, scope: Scope, id: Int, init: Typed.E) :: Bool do
+    let {_, t, x} = init
+    let steady = not Ids.has?(scope.taken, id) and not Ids.has?(scope.mutable, id)
+
+    case x do
+      {:tuple, _, placed} -> steady and lent_fields?(context, scope, t, Tree.values(placed))
+      {:record, _, _, _, placed} -> steady and lent_fields?(context, scope, t, Tree.values(placed))
+      {:update, base, _, placed} -> steady and lent_update?(context, scope, t, base, Tree.values(placed))
+      _ -> false
+    end
+  end
+
+  pub fn lent_items(context: Context, scope: Scope, e: Typed.E, later: Ids.T) :: Walk.Out do
+    case e do
+      {_, _, {:tuple, _, _}} ->
+        Walk.rebuilt(context, scope, e, later, {:all, :keep})
+
+      {_, _, {:record, _, _, _, _}} ->
+        Walk.rebuilt(context, scope, e, later, {:all, :keep})
+
+      {_, t, {:update, base, n, placed}} ->
+        let values = [base | Tree.values(placed)]
+        let {made, next, gone, temps} = Operands.all(context, scope, values, later, {:all, :keep})
+        let slots = Tree.replaced_places(placed, List.drop(made, 1))
+
+        {Typed.new(t, {:update_lent, Tree.nth(made, 0), n, slots}), next, gone, temps}
+
+      _ ->
+        Walk.walk(context, scope, e, Use.keep(later))
+    end
+  end
+
+  fn lent_fields?(context: Context, scope: Scope, t: Type.T, values: [Typed.E]) :: Bool do
+    values != [] and List.length(Shape.items(context.program, t)) == List.length(values) and
+      unboxed_fields?(context, t) and fields_of?(context, t, values) and plain_parts?(context, scope, values)
+  end
+
+  fn lent_update?(context: Context, scope: Scope, t: Type.T, base: Typed.E, values: [Typed.E]) :: Bool do
+    let same = Types.resolve(context.program, Typed.type_of(base)) == Types.resolve(context.program, t)
+
+    values != [] and same and Borrow.steady?(context, scope, base) and
+      List.all?(values, fn value -> unboxed?(context, Typed.type_of(value)) end) and fields_of?(context, t, values) and
+      plain_parts?(context, scope, values)
+  end
+
+  fn plain_parts?(context: Context, scope: Scope, values: [Typed.E]) :: Bool do
+    List.all?(values, fn value -> Borrow.plain_part?(context, scope, value) end)
+  end
+
+  fn fields_of?(context: Context, t: Type.T, values: [Typed.E]) :: Bool do
+    let fields = List.map(Shape.items(context.program, t), fn field -> Types.resolve(context.program, field) end)
+
+    List.all?(values, fn value -> List.member?(fields, Types.resolve(context.program, Typed.type_of(value))) end)
+  end
+
+  fn unboxed_fields?(context: Context, t: Type.T) :: Bool do
+    List.all?(Shape.items(context.program, t), fn field -> unboxed?(context, field) end)
+  end
+
+  fn unboxed?(context: Context, field: Type.T) :: Bool do
+    Shape.inner(context.program, field) == Shape.of(context.program, field)
+  end
+end

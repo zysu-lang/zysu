@@ -1,0 +1,16 @@
+mod FileLock do
+  extern "C" do
+    fn lock(word: Pointer(Int)) :: :ok as "os_unfair_lock_lock"
+    fn unlock(word: Pointer(Int)) :: :ok as "os_unfair_lock_unlock"
+  end
+
+  pub fn lock_word(word: Pointer(Int)) :: :ok do
+    lock(word)
+    :ok
+  end
+
+  pub fn unlock_word(word: Pointer(Int)) :: :ok do
+    unlock(word)
+    :ok
+  end
+end

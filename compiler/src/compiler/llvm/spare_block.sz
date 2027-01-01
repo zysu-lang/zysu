@@ -1,0 +1,114 @@
+from compiler.llvm import { Code, Flow, SpareBlock, Value }
+mod SpareBlock do
+  pub struct
+    key: String,
+    size: String,
+    release: String,
+    slot: String = ""
+
+  pub fn keep(inout code: Code, spare: SpareBlock, block: String) :: :ok do
+    let slot = slot_of(&code, spare)
+    let held = Code.load(&code, "ptr", slot)
+    let fork = Flow.fork(&code, Code.set(&code, "icmp eq ptr #{held}, null"))
+
+    Code.store(&code, Value.pointer(block), slot)
+    Flow.otherwise(&code, fork)
+    released(&code, spare, block)
+    Flow.meet(&code, fork)
+    code.frame.pad = Pad.block_kept(code.frame.pad)
+    :ok
+  end
+
+  pub fn reused(inout code: Code, key: String, size: String, allocate: String) :: String do
+    let allocation = "call ptr @\"#{allocate}\"(i64 #{size})"
+
+    case found(code.frame.spare, key) do
+      nil ->
+        Code.set(&code, allocation)
+
+      spare ->
+        let held = Code.load(&code, "ptr", spare.slot)
+        let fork = Flow.fork(&code, Code.set(&code, "icmp ne ptr #{held}, null"))
+
+        Code.store(&code, Value.pointer("null"), spare.slot)
+        Flow.otherwise(&code, fork)
+        let fresh = Code.set(&code, allocation)
+
+        Flow.meet(&code, fork)
+        Code.set(&code, "phi ptr [ #{held}, %#{fork.first} ], [ #{fresh}, %#{fork.other} ]")
+    end
+  end
+
+  pub fn all_released(inout code: Code) :: :ok do
+    for (spare in code.frame.spare) do
+      let held = Code.load(&code, "ptr", spare.slot)
+      let done = Flow.present(&code, held)
+
+      released(&code, spare, held)
+      Flow.meet(&code, done)
+    end
+    :ok
+  end
+
+  pub fn marked_return(inout code: Code, jump: String, text: String) :: :ok do
+    if (not code.frame.ended) do
+      Code.line(&code, mark())
+      if (jump != "") do
+        Code.line(&code, jump)
+      end
+      Code.line(&code, text)
+      code.frame.ended = true
+      code.frame.marks = code.frame.marks + 1
+    end
+    :ok
+  end
+
+  pub fn marks_filled(inout code: Code) :: :ok do
+    if (code.frame.marks > 0) do
+      code.frame.body = filled(code.frame.body, code.frame.spare)
+    end
+    :ok
+  end
+
+  pub fn filled(body: String, spares: [SpareBlock]) :: String do
+    let pieces = List.map_with_index(String.split(body, "  #{mark()}\n"), fn piece, tag ->
+      if (tag == 0), do: piece, else: releases(spares, tag) <> piece
+    end)
+
+    String.concat(pieces)
+  end
+
+  fn mark() :: String, do: ";zy.tail.empty"
+
+  fn releases(spares: [SpareBlock], tag: Int) :: String do
+    String.concat(List.map_with_index(spares, fn spare, index -> release_text(spare, "zt#{tag - 1}.#{index}") end))
+  end
+
+  fn release_text(spare: SpareBlock, name: String) :: String do
+    "  %#{name}.h = load ptr, ptr #{spare.slot}\n" <> "  %#{name}.p = icmp ne ptr %#{name}.h, null\n" <>
+      "  br i1 %#{name}.p, label %#{name}.y, label %#{name}.d\n" <> "#{name}.y:\n" <>
+      "  call i32 @\"#{spare.release}\"(ptr %#{name}.h, i64 #{spare.size})\n" <> "  br label %#{name}.d\n" <>
+      "#{name}.d:\n"
+  end
+
+  fn released(inout code: Code, spare: SpareBlock, block: String) :: :ok do
+    Code.line(&code, "call i32 @\"#{spare.release}\"(ptr #{block}, i64 #{spare.size})")
+  end
+
+  fn slot_of(inout code: Code, spare: SpareBlock) :: String do
+    case found(code.frame.spare, spare.key) do
+      nil ->
+        let slot = "%r#{code.frame.temps}"
+
+        Code.allotted(&code, slot, "ptr")
+        Code.cleared(&code, Value.pointer("null"), slot)
+        code.frame.spare = [%SpareBlock{spare | slot: slot} | code.frame.spare]
+        slot
+
+      known ->
+        copy known.slot
+    end
+  end
+
+  fn found(spares: [SpareBlock], key: String) :: SpareBlock?, do: List.find(spares, fn spare -> spare.key == key end)
+end

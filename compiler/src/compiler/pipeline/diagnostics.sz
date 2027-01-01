@@ -1,0 +1,92 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Lines }
+
+mod Diagnostics do
+  pub fn problems(file: String, at: Int, message: Msg.T) :: [Compile.Problem] do
+    List.map(Msg.faults(at, message), fn fault -> {file, fault} end)
+  end
+
+  pub fn problem(file: String, key: Msg.Key, args: [String]) :: Compile.Problem, do: {file, {-1, key, args}}
+
+  pub fn rendered(sources: [Compile.Source], found: [Compile.Problem]) :: String do
+    let {files, _} = List.unzip(found)
+    let lines = lines_of(sources, files)
+
+    String.join(List.map(unique(found, Map.new(), []), fn problem ->
+      let {file, {at, key, args}} = problem
+
+      located(lines, file, at, Msg.kind_of({at, key, args}), Msg.shown({at, key, args}))
+    end), "\n")
+  end
+
+  pub fn shown(sources: [Compile.Source], warnings: [Warnings.Warning]) :: [String] do
+    let files = List.map(warnings, fn warning ->
+      let {file, _, _} = warning
+
+      file
+    end)
+    let lines = lines_of(sources, files)
+
+    List.map(warnings, fn warning ->
+      let {file, at, text} = warning
+
+      located(lines, file, at, :warning, text)
+    end)
+  end
+
+  fn source(sources: [Compile.Source], file: String) :: String? do
+    case sources do
+      [] -> nil
+      [{path, src} | rest] -> if (path == file), do: src, else: source(rest, file)
+    end
+  end
+
+  fn unique(found: [Compile.Problem], sink seen: %{String => Bool}, acc: [Compile.Problem]) :: [Compile.Problem] do
+    case found do
+      [] -> List.reverse(acc)
+
+      [first | rest] ->
+        let {file, {at, key, args}} = first
+
+        # Library checks share one message key, so their text is needed to tell them apart.
+        let said = if (key == :compile_check_error), do: String.join(args, " "), else: ""
+        let place = "#{at} #{key} #{file} #{said}"
+
+        if (Map.has?(seen, place)) do
+          unique(rest, seen, acc)
+        else
+          unique(rest, Map.put(seen, place, true), [first | acc])
+        end
+    end
+  end
+
+  # Line tables are built once for each file.
+  fn lines_of(sources: [Compile.Source], files: [String]) :: %{String => Lines} do
+    let wrong = Map.from_pairs(List.map(files, fn file -> {file, true} end))
+
+    Map.from_pairs(List.flat_map(sources, fn source ->
+      let {path, text} = source
+
+      if (Map.has?(wrong, path)), do: [{path, Lines.new(text)}], else: []
+    end))
+  end
+
+  # A position outside the file is a compiler defect, but the error is still shown.
+  fn located(lines: %{String => Lines}, file: String, at: Int, kind: Msg.Kind, text: String) :: String do
+    let labelled = "#{Msg.label(kind)}: #{text}"
+
+    case Map.get(lines, file) do
+      nil -> "#{file}: #{labelled}"
+      found -> if (Lines.has?(found, at)), do: pointed(file, found, at, labelled), else: "#{file}: #{labelled}"
+    end
+  end
+
+  fn pointed(file: String, lines: Lines, at: Int, text: String) :: String do
+    let {line, column} = Lines.locate(lines, at)
+    let number = "#{line}"
+    let margin = String.repeat(" ", String.byte_size(number))
+
+    "#{file}:#{line}:#{column}: #{text}\n  #{number} | #{Lines.text(lines, line)}\n" <>
+      "  #{margin} | #{String.repeat(" ", column - 1)}^"
+  end
+end

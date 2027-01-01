@@ -1,0 +1,13 @@
+mod ReadError do
+  pub type ReadError = :timeout | :reset | :truncated | :too_large | {:failed, String}
+
+  pub fn show(e: ReadError) :: String do
+    case e do
+      :timeout -> "read timed out"
+      :reset -> "connection reset by peer"
+      :truncated -> "stream ended without a proper close"
+      :too_large -> "more octets than the limit allows"
+      {:failed, why} -> why
+    end
+  end
+end

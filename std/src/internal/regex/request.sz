@@ -1,0 +1,8 @@
+# A search for many matches. `last`: the end of the previous match, or -1: an empty match touching it does not count.
+mod Request do
+  pub struct
+    slots: Int,
+    most: Int = 9223372036854775807,
+    last: Int = -1,
+    block: Int = 262144
+end

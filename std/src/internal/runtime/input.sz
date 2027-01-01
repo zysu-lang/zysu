@@ -1,0 +1,170 @@
+from std.internal.os import { OsConsole, OsMemory }
+
+# Buffered standard input. All reads must come through here, or they would miss what is already buffered.
+#
+# A reader holds the lock until it has all it wants, so a line is never split between processes. It waits in a pool
+# thread, unless the line is already buffered and the lock is free. End of input is not remembered, because a terminal
+# can go on after it.
+mod Input do
+  var turn: Int = 0
+  var place: Int = 0
+  var start: Int = 0
+  var stop: Int = 0
+
+  # Length of the line at `start`, with its end. 0: unknown or incomplete.
+  var ready: Int = 0
+
+  # The size of a Linux pipe.
+  fn room() :: Int, do: 65536
+
+  pub fn line() :: String? do
+    case line_here() do
+      {:line, text} -> text
+      :none -> Blocking.perform(fn -> line_in_turn() end)
+    end
+  end
+
+  # Allocates with the lock free, because a process without memory ends there.
+  fn line_here() :: {:line, String} | :none do
+    let size = if (tried()), do: unlocked(line_size()), else: 0
+
+    if (size == 0) do
+      :none
+    else
+      let bytes = Memory.allocate(size + 1)
+
+      if (not tried()) do
+        Memory.release(bytes, size + 1)
+        :none
+      else
+        if (line_size() != size) do
+          unlocked(:ok)
+          Memory.release(bytes, size + 1)
+          :none
+        else
+          taken(bytes, size)
+          unlocked(:ok)
+          {:line, ended(bytes, size, size + 1)}
+        end
+      end
+    end
+  end
+
+  fn line_size() :: Int do
+    if (ready == 0 and start < stop) do
+      ready = through_newline(address_pointer(place + start), stop - start)
+    end
+    ready
+  end
+
+  fn through_newline(bytes: Pointer(UInt8), count: Int) :: Int do
+    var at = 0
+
+    while (at < count and bytes[at] != 10) do
+      at = at + 1
+    end
+    if (at < count), do: at + 1, else: 0
+  end
+
+  fn line_in_turn() :: String? do
+    let none: Pointer(UInt8) = nil
+
+    HeapSync.word_locked(static_word_address(turn))
+    unlocked(gathered(none, 0, 0))
+  end
+
+  fn gathered(bytes: Pointer(UInt8), size: Int, capacity: Int) :: String? do
+    if (start == stop and filled() <= 0) do
+      if (size == 0), do: nil, else: ended(bytes, size, capacity)
+    else
+      let line = line_size()
+      let more = if (line > 0), do: line, else: stop - start
+      let needed = size + more + 1
+      let wider = if (needed <= capacity), do: capacity, else: if (capacity == 0), do: needed, else: needed * 2
+      let into = cond do
+        capacity == 0 -> Memory.allocate(wider)
+        wider == capacity -> bytes
+        true -> Memory.resized(bytes, capacity, wider)
+      end
+
+      taken(into + size, more)
+      if (line > 0), do: ended(into, size + more, wider), else: gathered(into, size + more, wider)
+    end
+  end
+
+  fn filled() :: Int do
+    if (place == 0) do
+      let made: Int = OsMemory.allocate(room())
+
+      if (made == 0), do: Runtime.out_of_memory()
+      place = made
+    end
+    let got = OsConsole.read(0, address_pointer(place), room())
+
+    start = 0
+    stop = if (got > 0), do: got, else: 0
+    ready = 0
+    got
+  end
+
+  fn taken(into: Pointer(UInt8), count: Int) :: :ok do
+    Memory.copy_bytes(into, address_pointer(place + start), count)
+    start = start + count
+    ready = 0
+    :ok
+  end
+
+  fn ended(bytes: Pointer(UInt8), size: Int, capacity: Int) :: String do
+    let whole = if (bytes[size - 1] == 10), do: size - 1, else: size
+    let last = if (whole > 0 and bytes[whole - 1] == 13), do: whole - 1, else: whole
+
+    bytes[last] = 0
+    %String{bytes: bytes, size: last, capacity: capacity}
+  end
+
+  # Only succeeds if all the bytes are buffered and the lock is free.
+  pub fn read_here?(into: Pointer(UInt8), count: Int) :: Bool do
+    if (not tried()) do
+      false
+    else
+      let whole = count <= stop - start
+
+      if (whole), do: taken(into, count)
+      unlocked(whole)
+    end
+  end
+
+  pub fn read(into: Pointer(UInt8), count: Int) :: Int do
+    HeapSync.word_locked(static_word_address(turn))
+    unlocked(given(into, 0, count))
+  end
+
+  fn given(into: Pointer(UInt8), got: Int, count: Int) :: Int do
+    let left = count - got
+
+    cond do
+      left <= 0 ->
+        got
+
+      start < stop ->
+        let some = if (left < stop - start), do: left, else: stop - start
+
+        taken(into + got, some)
+        given(into, got + some, count)
+
+      left >= room() ->
+        let n = OsConsole.read(0, into + got, left)
+
+        if (n <= 0), do: got, else: given(into, got + n, count)
+
+      true -> if (filled() <= 0), do: got, else: given(into, got, count)
+    end
+  end
+
+  fn tried() :: Bool, do: atomic_compare_exchange(static_word_address(turn), 0, 1) == 0
+
+  fn unlocked(answer: t) :: t do
+    HeapSync.word_unlocked(static_word_address(turn))
+    answer
+  end
+end

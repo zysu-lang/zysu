@@ -1,0 +1,14 @@
+mod TypeShape do
+  pub type TypeShape(m, s, t, f, v) =
+    | {:struct, ShapeInfo, m, s, [FieldShape(f)]}
+    | {:union, ShapeInfo, m, t, [VariantShape(m, s, t, f, v)]}
+
+  pub type FieldShape(f) = {:field, FieldInfo, f}
+
+  pub type VariantShape(m, s, t, f, v) = {:variant, VariantInfo, v, TypeShape(m, s, t, f, v)?}
+
+  # A type and every record and union that it reaches, once each. The expected type chooses the notes:
+  #   let found: {TypeName, [TypeShape(NoNote, NoNote, NoNote, Rule, NoNote)]} = TypeShape.all(User)
+  # The compiler writes the body for each type: the one below never runs.
+  pub fn all(type a) :: {TypeName, [TypeShape(m, s, t, f, v)]}, do: all(a)
+end

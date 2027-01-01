@@ -1,0 +1,168 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { BoundNames, Tree, Typed }
+from compiler.layout import { LayoutChange, Shape, Trivial }
+
+mod LentResult do
+  pub struct
+    origins: [{Int, [Int]}],
+    assumed: Int?
+
+  pub fn found(context: Context, caller: Caller) :: Int? do
+    let b = caller.body
+    let ret = b.fun.ret
+
+    if (Trivial.type?(context.program, ret) or b.fun.decl == nil or boxed_optional?(context, ret)) do
+      nil
+    else
+      let scope = Caller.scope(context, caller)
+      let origins = List.map_with_index(b.params, fn id, i -> {id, [i]} end)
+
+      case joined(roots(context, scope, %LentResult{origins: origins, assumed: nil}, b.code), []) do
+        [slot] ->
+          let lent = slot >= 0 and ParameterMode.at(ParameterModes.of(context.modes, scope.self), slot) == :lent
+          let again = %LentResult{origins: origins, assumed: slot}
+
+          if (lent and joined(roots(context, scope, again, b.code), []) == [slot]), do: slot, else: nil
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  fn boxed_optional?(context: Context, t: Type.T) :: Bool do
+    case Types.resolve(context.program, t) do
+      {:opt, inner} -> Shape.of(context.program, t) == "ptr" and Shape.of(context.program, inner) != "ptr"
+      _ -> false
+    end
+  end
+
+  fn owned() :: [Int], do: [-2]
+
+  fn joined(a: [Int], b: [Int]) :: [Int] do
+    case a do
+      [] -> b
+      [id | rest] -> joined(rest, if (List.member?(b, id)), do: b, else: [id | b])
+    end
+  end
+
+  fn roots(context: Context, scope: Scope, known: LentResult, e: Typed.E) :: [Int] do
+    let {_, t, x} = e
+
+    case x do
+      {:var, id} ->
+        cond do
+          Trivial.type?(context.program, t) -> []
+          Ids.has?(scope.mutable, id) -> owned()
+          true -> name_origins(known.origins, id)
+        end
+
+      {:field, inner, _} -> part_roots(context, scope, known, inner)
+
+      {:item, inner, _} -> part_roots(context, scope, known, inner)
+
+      {:cast, inner} ->
+        let fresh = LayoutChange.fresh?(context.program, Typed.type_of(inner), t)
+
+        if (fresh), do: owned(), else: roots(context, scope, known, inner)
+
+      {:block, items} -> block_roots(context, scope, known, items)
+
+      {:if, _, yes, no} ->
+        let other = case no do
+          nil -> owned()
+          found -> roots(context, scope, known, found)
+        end
+
+        joined(roots(context, scope, known, yes), other)
+
+      {:case, subject, arms} -> case_roots(context, scope, known, subject, arms)
+
+      {:call, symbol, args} ->
+        let never = Types.head(context.program, t) == :never
+
+        if (never), do: [], else: call_roots(context, scope, known, symbol, args)
+
+      {:call_io, symbol, args, _} -> call_roots(context, scope, known, symbol, args)
+
+      {:again, args} -> call_roots(context, scope, known, scope.self, args)
+
+      {:nothing} -> []
+
+      {:cond, []} -> []
+
+      _ ->
+        let nothing_kept = Types.head(context.program, t) == :never or Borrow.nothing_to_release?(context, e)
+
+        if (nothing_kept), do: [], else: owned()
+    end
+  end
+
+  # If the whole is a temporary, its parts do not outlive the function, so the result must be owned.
+  fn part_roots(context: Context, scope: Scope, known: LentResult, whole: Typed.E) :: [Int] do
+    if (Borrow.borrowed?(context, scope, whole)), do: roots(context, scope, known, whole), else: owned()
+  end
+
+  fn name_origins(origins: [{Int, [Int]}], id: Int) :: [Int] do
+    case origins do
+      [] -> owned()
+      [{name, found} | rest] -> if (name == id), do: found, else: name_origins(rest, id)
+    end
+  end
+
+  fn block_roots(context: Context, scope: Scope, known: LentResult, items: [Typed.E]) :: [Int] do
+    case items do
+      [] ->
+        owned()
+
+      [last] ->
+        roots(context, scope, known, last)
+
+      [{_, _, x} | rest] ->
+        let more = case x do
+          {:let, id, init} -> named(context, scope, known, [id], init)
+          {:match, pat, value} -> named(context, scope, known, BoundNames.of(pat), value)
+          _ -> known
+        end
+
+        block_roots(context, scope, more, rest)
+    end
+  end
+
+  fn named(context: Context, scope: Scope, known: LentResult, ids: [Int], value: Typed.E) :: LentResult do
+    if (Borrow.borrowed?(context, scope, value)) do
+      with_origins(known, ids, roots(context, scope, known, value))
+    else
+      known
+    end
+  end
+
+  fn with_origins(known: LentResult, ids: [Int], found: [Int]) :: LentResult do
+    %LentResult{known | origins: List.reduce(ids, known.origins, fn id, acc -> [{id, found} | acc] end)}
+  end
+
+  fn case_roots(context: Context, scope: Scope, known: LentResult, subject: Typed.E, arms: [Typed.Arm]) :: [Int] do
+    let inner = List.reduce(Subject.parts(subject, arms), known, fn part, acc ->
+      let {place, e} = part
+      let lent = if (Borrow.borrowed?(context, scope, e)), do: roots(context, scope, known, e), else: owned()
+
+      with_origins(acc, BoundNames.of_arms(Subject.arms_at(arms, place)), lent)
+    end)
+
+    List.reduce(arms, [], fn arm, acc ->
+      let {_, _, body} = arm
+
+      joined(roots(context, scope, inner, body), acc)
+    end)
+  end
+
+  fn call_roots(context: Context, scope: Scope, known: LentResult, symbol: String, args: [Typed.E]) :: [Int] do
+    let own = symbol == scope.self
+
+    case if (own), do: known.assumed, else: Borrow.lent_index(context, symbol) do
+      nil -> if (own), do: [], else: owned()
+      slot -> part_roots(context, scope, known, Tree.nth(args, slot))
+    end
+  end
+end

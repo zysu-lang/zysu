@@ -1,0 +1,266 @@
+from std.internal.runtime import {
+  Blocking,
+  Counters,
+  HeapSync,
+  Intrinsics,
+  KeptMaps,
+  Memory,
+  SchedulerCore,
+  StackChunks,
+  StackGuard,
+  StackGuards,
+  StackSize
+}
+
+mod OsThreads do
+  fn guard_bytes() :: Int, do: 4096
+
+  fn mapping_bytes() :: Int, do: guard_bytes() + StackSize.usual_bytes()
+
+  # For code without a stack check: small functions (up to eight deep), the runtime, and cleanup after an overflow.
+  pub fn margin_bytes() :: Int, do: 49152
+
+  pub fn stack_limit(top: Pointer(Int), reserved: Int) :: Int do
+    let at: Int = top
+
+    at + reserved - mapping_bytes() + guard_bytes() + margin_bytes()
+  end
+
+  pub fn main_prepared() :: :ok, do: StackSize.prepared()
+
+  pub fn main_limit() :: Int do
+    let cell = Memory.allocate(16)
+    let words: Pointer(Int) = cell
+    let at: Int = cell
+    let got = Syscalls.invoke_kernel(:limits, 0, 3, 0, at, 0)
+    let size = words[0]
+
+    Memory.release(cell, 16)
+    if (got != 0 or size <= 0 or size > 4611686018427387904) do
+      0
+    else
+      let top = (highest(Environment.current(), CpuUnwind.stack_now()) + 8191) &&& -4096
+
+      top - size + guard_bytes() + margin_bytes()
+    end
+  end
+
+  pub fn main_bounds() :: {Int, Int}, do: {0, 0}
+
+  fn highest(entries: Pointer(Pointer(UInt8)), high: Int) :: Int do
+    let first: Int = entries[0]
+
+    if (first == 0) do
+      high
+    else
+      let last = first + text_length(entries[0], 0)
+
+      highest(entries + 1, if (last > high), do: last, else: high)
+    end
+  end
+
+  fn text_length(text: Pointer(UInt8), n: Int) :: Int do
+    let c: Int = text[n]
+
+    if (c == 0), do: n, else: text_length(text, n + 1)
+  end
+
+  pub fn stack(reserved: Int) :: Pointer(Int) do
+    if (reserved < 32 or reserved > 262128 or (reserved &&& 15) != 0) do
+      nil
+    else
+      let size = mapping_bytes()
+      let base = StackChunks.taken(size)
+      let address: Int = base
+
+      if (address < 0 and address >= -4095) do
+        nil
+      else
+        Counters.stack_made()
+        let top: Pointer(Int) = base + (size - reserved)
+
+        if (not StackGuards.made?(base, guard_bytes())) do
+          StackChunks.back(base, size)
+          Counters.stack_released()
+          nil
+        else
+          top
+        end
+      end
+    end
+  end
+
+  pub fn release_stack(top: Pointer(Int), reserved: Int) :: :ok do
+    let bytes: Pointer(UInt8) = top
+    let size = mapping_bytes()
+
+    StackChunks.given(bytes - (size - reserved), size)
+    Counters.stack_released()
+  end
+
+  pub fn usual_stack_bytes() :: Int, do: mapping_bytes()
+
+  fn kept_bytes() :: Int, do: 16384
+
+  # Returns the used pages to the system, except the top 16 KiB.
+  pub fn trim_stack(top: Pointer(Int), reserved: Int) :: :ok do
+    let bytes: Pointer(UInt8) = top
+    let low = bytes - (mapping_bytes() - reserved) + guard_bytes()
+    let deep = StackSize.usual_bytes() - kept_bytes()
+
+    if (deep > 0) do
+      let _ = OsMemory.release_pages(low, deep)
+    end
+    :ok
+  end
+
+  pub fn large_stack(bytes: Int, reserved: Int) :: Pointer(Int) do
+    if (bytes < 32 or reserved < 32) do
+      nil
+    else
+      let size = guard_bytes() + bytes + reserved + margin_bytes()
+      let base = OsMemory.map_stack(size)
+      let address: Int = base
+
+      if (address < 0 and address >= -4095) do
+        nil
+      else
+        Counters.stack_made()
+        let top: Pointer(Int) = base + (size - reserved)
+
+        if (not StackGuards.made?(base, guard_bytes())) do
+          KeptMaps.unmapped(base, size)
+          Counters.stack_released()
+          nil
+        else
+          top
+        end
+      end
+    end
+  end
+
+  pub fn large_stack_limit(top: Pointer(Int), bytes: Int) :: Int do
+    let at: Int = top
+
+    at - bytes
+  end
+
+  pub fn release_large_stack(top: Pointer(Int), bytes: Int, reserved: Int) :: :ok do
+    let block: Pointer(UInt8) = top
+    let size = guard_bytes() + bytes + reserved + margin_bytes()
+
+    KeptMaps.unmapped(block - (size - reserved), size)
+    StackGuards.released()
+    Counters.stack_released()
+  end
+
+  pub fn start(scheduler: Pointer(Int)) :: Pointer(Int) do
+    start_thread(scheduler, false)
+  end
+
+  pub fn start_io(pool: Pointer(Int)) :: Pointer(Int) do
+    start_thread(pool, true)
+  end
+
+  fn start_thread(argument: Pointer(Int), for_io: Bool) :: Pointer(Int) do
+    let worker = stack(32)
+    let address: Int = worker
+
+    if (address == 0) do
+      nil
+    else
+      let pointers: Pointer(Pointer(Int)) = worker
+
+      pointers[0] = argument
+      let entry = if (for_io), do: CpuEntries.io_worker_entry(), else: CpuEntries.worker_entry()
+
+      if (launch(worker, entry)) do
+        worker
+      else
+        release_stack(worker, 32)
+        nil
+      end
+    end
+  end
+
+  pub fn process_entry() :: Pointer(Int), do: CpuEntries.process_entry()
+
+  pub fn id() :: Int, do: Syscalls.tid()
+
+  pub fn relax() :: :ok do
+    let _ = Syscalls.invoke_kernel(:sched_yield, 0, 0, 0, 0, 0)
+
+    :ok
+  end
+
+  pub fn launch(worker: Pointer(Int), entry: Pointer(Int)) :: Bool do
+    HeapSync.threads_started()
+    let made = CpuThread.start(worker + 1, worker, worker, entry)
+
+    if (made >= 0) do
+      let halves: Pointer(UInt32) = worker + 1
+
+      halves[1] = UInt32.wrap(made)
+    end
+    made >= 0
+  end
+
+  pub fn join(worker: Pointer(Int)) :: :ok do
+    wait_exited(worker + 1)
+    if (atomic_load(worker + 2) == 0) do
+      Intrinsics.trap()
+    end
+    let halves: Pointer(UInt32) = worker + 1
+    let thread: Int = halves[1]
+
+    wait_gone(Syscalls.pid(), thread)
+    release_stack(worker, 32)
+  end
+
+  fn wait_gone(group: Int, thread: Int) :: :ok do
+    if (Syscalls.invoke_kernel(:thread_signal, group, thread, 0, 0, 0) == 0) do
+      relax()
+      wait_gone(group, thread)
+    else
+      :ok
+    end
+  end
+
+  fn wait_exited(tid: Pointer(Int)) :: :ok do
+    let word: Pointer(UInt32) = tid
+    let current = atomic_load_u32(word)
+
+    if (current == 0) do
+      :ok
+    else
+      let waited = Syscalls.futex_wait_shared(word, current)
+
+      if (waited != 0 and waited != -4 and waited != -11) do
+        Intrinsics.trap()
+      end
+      wait_exited(tid)
+    end
+  end
+
+  fn io_worker_main(worker: Pointer(Int)) :: :ok as "zy_io_worker_main" do
+    let pointers: Pointer(Pointer(Int)) = worker
+
+    CpuTls.thread_limit_set(stack_limit(worker, 32))
+    StackGuard.thread_prepared()
+    SchedulerCore.worker_stack_set(worker)
+    Blocking.run(pointers[0], worker)
+    atomic_exchange(worker + 2, 1)
+    Memory.finish_worker()
+  end
+
+  fn worker_main(worker: Pointer(Int)) :: :ok as "zy_worker_main" do
+    let pointers: Pointer(Pointer(Int)) = worker
+
+    CpuTls.thread_limit_set(stack_limit(worker, 32))
+    StackGuard.thread_prepared()
+    SchedulerCore.worker_stack_set(worker)
+    SchedulerCore.run_to_end(pointers[0])
+    atomic_exchange(worker + 2, 1)
+    Memory.finish_worker()
+  end
+end

@@ -1,0 +1,60 @@
+from std.internal.crypto import { KeyRules, SigningCrypto }
+from std.internal.runtime import { Descriptor, Descriptors, Runtime }
+
+# The key decides the algorithm. Never let a message choose it, as a JWT tries to: compare with `algorithm(key)`.
+mod VerifyingKey do
+  pub type Failure = KeyRules.Failure
+
+  pub struct held: Descriptor
+
+  # Reads the first `PUBLIC KEY` of a PEM text. `least_bits` is as in `SigningKey.read`.
+  pub fn read(pem: Binary, least_bits: Int = 2048) :: Result(VerifyingKey, Failure) do
+    kept(KeyRules.accepted(fn -> SigningCrypto.public_read(pem) end, least_bits))
+  end
+
+  # A DER SubjectPublicKeyInfo, with nothing after it.
+  pub fn from_der(der: Binary, least_bits: Int = 2048) :: Result(VerifyingKey, Failure) do
+    kept(KeyRules.accepted(fn -> SigningCrypto.public_parsed(der) end, least_bits))
+  end
+
+  # A raw 32-byte Ed25519 key, as in DKIM and JWK.
+  pub fn from_ed25519(octets: Binary) :: Result(VerifyingKey, Failure) do
+    kept(KeyRules.accepted(fn -> SigningCrypto.ed25519_public(octets) end, 2048))
+  end
+
+  pub fn algorithm(key: VerifyingKey) :: :rsa_sha256 | :ed25519, do: KeyRules.algorithm(key.held)
+
+  # Only meaningful for a trusted key: some malicious Ed25519 keys accept one signature for many messages.
+  pub fn valid?(key: VerifyingKey, message: Binary, signature: Binary) :: Bool do
+    SigningCrypto.valid?(Descriptors.value(key.held), message, signature)
+  end
+
+  pub fn to_pem(key: VerifyingKey) :: Binary, do: SigningCrypto.public_pem(Descriptors.value(key.held))
+
+  pub fn to_der(key: VerifyingKey) :: Binary, do: SigningCrypto.public_der(Descriptors.value(key.held))
+
+  # nil for RSA. The key is the last 32 bytes of the DER (RFC 8410, 4).
+  pub fn to_ed25519(key: VerifyingKey) :: Binary? do
+    case algorithm(key) do
+      :rsa_sha256 -> nil
+
+      :ed25519 ->
+        let der = to_der(key)
+
+        Binary.slice(der, Binary.size(der) - 32, 32)
+    end
+  end
+
+  pub fn of(private: Descriptor) :: VerifyingKey do
+    case SigningCrypto.public_parsed(SigningCrypto.public_der(Descriptors.value(private))) do
+      {:key, key} -> %VerifyingKey{held: KeyRules.kept(key)}
+      _ -> Runtime.no_match()
+    end
+  end
+
+  fn kept(found: Result(Descriptor, Failure)) :: Result(VerifyingKey, Failure) do
+    with {:ok, held} <- found do
+      {:ok, %VerifyingKey{held: held}}
+    end
+  end
+end

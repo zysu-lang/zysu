@@ -1,0 +1,41 @@
+# The output of `Show` as a tree, where a block of one expression is that expression: `do: x` equals `do x end`.
+
+mod ShownTree do
+  pub type Tree = {:word, String} | {:list, [Tree]}
+
+  pub fn of(text: String) :: Tree, do: read(text, 0, 0, [[]])
+
+  fn read(text: String, start: Int, at: Int, open: [[Tree]]) :: Tree do
+    if (at >= String.byte_size(text)) do
+      {:list, List.flatten(with_word(open, text, start, at))}
+    else
+      let byte = String.byte_at(text, at)
+
+      cond do
+        opens?(byte) -> read(text, at + 1, at + 1, [[] | with_word(open, text, start, at)])
+        closes?(byte) -> read(text, at + 1, at + 1, closed(with_word(open, text, start, at)))
+        byte == 32 -> read(text, at + 1, at + 1, with_word(open, text, start, at))
+        true -> read(text, start, at + 1, open)
+      end
+    end
+  end
+
+  fn opens?(byte: Int) :: Bool, do: byte == 40 or byte == 91 or byte == 123
+
+  fn closes?(byte: Int) :: Bool, do: byte == 41 or byte == 93 or byte == 125
+
+  fn with_word(open: [[Tree]], text: String, start: Int, stop: Int) :: [[Tree]] do
+    case open do
+      [first | rest] when stop > start -> [[{:word, String.slice(text, start, stop - start)} | first] | rest]
+      _ -> open
+    end
+  end
+
+  fn closed(open: [[Tree]]) :: [[Tree]] do
+    case open do
+      [[only, {:word, "do"}], around | rest] -> [[only | around] | rest]
+      [first, around | rest] -> [[{:list, List.reverse(first)} | around] | rest]
+      _ -> open
+    end
+  end
+end

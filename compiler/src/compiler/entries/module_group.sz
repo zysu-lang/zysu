@@ -1,0 +1,55 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program, Try }
+from compiler.check import { AnnotationUse, AnnotationWord }
+
+# An annotation with `groups: true`: the library function `grouped` receives the module's entries.
+mod ModuleGroup do
+  pub struct
+    at: Int,
+    key: String,
+    use: AnnotationUse,
+    library: Mod,
+    items: Type.T
+
+  # One for each library. If `grouped` is missing or does not fit, the annotation declaration reports it.
+  pub fn all(p: Program, annotations: [Mod], m: Mod) :: {[ModuleGroup], [Msg.Fault]} do
+    let found = List.flat_map(m.notes, fn note -> of(p, annotations, m, note) end)
+
+    Try.split(List.map_with_index(found, fn group, index -> alone(m, group, List.take(found, index)) end))
+  end
+
+  fn of(p: Program, annotations: [Mod], m: Mod, note: Ast.Note) :: [ModuleGroup] do
+    let {:note, at, _, key, _} = note
+
+    case AnnotationUse.of(p, annotations, m, "mod", note) do
+      {:ok, use} when AnnotationWord.groups?(use.annotation) ->
+        case {Program.get(p, use.annotation.scope), EntryLibrary.grouped(p, use.annotation)} do
+          {library, items} when library != nil and items != nil ->
+            [%ModuleGroup{at: at, key: key, use: use, library: library, items: items}]
+
+          _ -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  fn alone(m: Mod, group: ModuleGroup, before: [ModuleGroup]) :: Try.T(ModuleGroup) do
+    let other = List.find(before, fn one ->
+      one.library.name == group.library.name and one.use.annotation.name != group.use.annotation.name
+    end)
+
+    case other do
+      nil -> {:ok, group}
+      first -> {:error, group.at, Msg.of(:entry_two_groups, [m.short, first.key, group.key])}
+    end
+  end
+
+  pub fn applied(group: ModuleGroup, entries: Ast.Expr) :: Ast.Expr do
+    let note = AnnotationUse.value(group.use, group.at)
+
+    {:remote, group.at, Program.reference(group.library.name), "grouped", [note, entries]}
+  end
+end

@@ -1,0 +1,37 @@
+from std.os.Processes import { ExitReason }
+
+# Why a work broke. The compiler adds here every reason that the program gives to `raise` and `exit`.
+mod Raised do
+  pub type Reason =
+    | :overflow | :div_by_zero | :out_of_bounds | :stack_overflow | :heap_limit | :out_of_memory | :no_match | :timeout
+    | :unnamed
+
+  # From the exit reason and the last words of a process. nil when it was told to end.
+  pub fn of(why: ExitReason, name: String) :: Reason? do
+    case why do
+      :overflow -> :overflow
+      :div_by_zero -> :div_by_zero
+      :out_of_bounds -> :out_of_bounds
+      :stack_overflow -> :stack_overflow
+      :heap_limit -> :heap_limit
+      :out_of_memory -> :out_of_memory
+      :no_match -> :no_match
+      {:exit, _} -> named(name)
+      _ -> nil
+    end
+  end
+
+  pub fn named(name: String) :: Reason do
+    case name do
+      "overflow" -> :overflow
+      "div_by_zero" -> :div_by_zero
+      "out_of_bounds" -> :out_of_bounds
+      "stack_overflow" -> :stack_overflow
+      "heap_limit" -> :heap_limit
+      "out_of_memory" -> :out_of_memory
+      "no_match" -> :no_match
+      "timeout" -> :timeout
+      _ -> :unnamed
+    end
+  end
+end

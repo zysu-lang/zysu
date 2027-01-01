@@ -1,0 +1,92 @@
+from compiler.types import { Type }
+from compiler.program import { Layout, Named, Program, Types }
+
+# Generated code that keeps pending work in a list, so that deep values use the heap and not the stack. Items are tagged
+# tuples.
+mod WorkList do
+  pub type Kind = {String, [Type.T]}
+
+  pub struct
+    program: Program,
+    keys: [String],
+    kinds: [Kind]
+
+  pub fn of(p: Program, types: [Type.T], kinds_of: (Type.T) -> [Kind]) :: WorkList do
+    let kinds = List.flat_map(List.with_index(types), fn pair ->
+      let {t, index} = pair
+
+      List.map(kinds_of(t), fn kind ->
+        let {name, values} = kind
+
+        {"#{name}#{index}", values}
+      end)
+    end)
+
+    %WorkList{program: p, keys: List.map(types, fn t -> key(p, t) end), kinds: kinds}
+  end
+
+  fn key(p: Program, t: Type.T) :: String, do: Type.key(Types.resolve(p, t))
+
+  pub fn has?(work: WorkList, t: Type.T) :: Bool, do: List.member?(work.keys, key(work.program, t))
+
+  pub fn waiting(work: WorkList, use: String, t: Type.T, values: [Typed.E]) :: Typed.E do
+    let number = case List.index_of(work.keys, key(work.program, t)) do
+      nil -> "?"
+      index -> "#{index}"
+    end
+
+    made(work, use <> number, values)
+  end
+
+  pub fn item(work: WorkList) :: Type.T, do: {:union, List.map(work.kinds, fn kind -> shape(kind) end)}
+
+  pub fn type_of(work: WorkList) :: Type.T, do: {:list, item(work)}
+
+  pub fn shape(kind: Kind) :: Type.T do
+    let {name, types} = kind
+
+    {:tuple, [{:atom, name} | types]}
+  end
+
+  pub fn made(work: WorkList, name: String, values: [Typed.E]) :: Typed.E do
+    let types = case Named.find(work.kinds, name) do
+      nil -> []
+      found -> found
+    end
+    let all: [Type.T] = [{:atom, name} | types]
+    let {places, bytes} = Layout.tuple(work.program, all)
+
+    # The caller still owns the value, so the list gets a copy.
+    let casts = List.zip_with(types, values, fn t, value ->
+      Typed.new(t, {:copy, Derive.cast(work.program, t, value)})
+    end)
+    let parts = [Typed.new({:atom, name}, {:atom, name}) | casts]
+
+    Typed.new(item(work), {:cast, Typed.new({:tuple, all}, {:tuple, bytes, List.zip(places, parts)})})
+  end
+
+  pub fn values(work: WorkList, kind: Kind, item: Typed.E) :: [Typed.E] do
+    let shape = shape(kind)
+    let {_, types} = kind
+
+    List.drop(Derive.items(work.program, [{:atom, ""} | types], Typed.new(shape, {:cast, item})), 1)
+  end
+
+  # Each kind uses its own range of variables, since a variable has one type in the function. 0 and 1 are the
+  # parameters, 2 the item and 3 the rest of the list.
+  pub fn first_name(work: WorkList, kind: Kind) :: Int do
+    let {name, _} = kind
+
+    case List.index_of(Named.names(work.kinds), name) do
+      nil -> 4
+      index -> 4 + index * 4
+    end
+  end
+
+  pub fn list(work: WorkList, items: [Typed.E], rest: Typed.E?) :: Typed.E do
+    case rest do
+      found when items == [] and found != nil -> found
+      _ -> Typed.new(type_of(work), {:list, items, rest})
+    end
+  end
+end

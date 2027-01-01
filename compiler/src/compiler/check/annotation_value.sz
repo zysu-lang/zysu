@@ -1,0 +1,43 @@
+from compiler.types import { Type }
+from compiler.program import { Layout, Mod, Named, Program, Types }
+
+mod AnnotationValue do
+  pub fn record(program: Program, name: String, given: [{String, Value.T}]) :: Value.T do
+    let full = full_name(name)
+    let slots = List.map(places(program, full), fn pair ->
+      let {field, place} = pair
+
+      {place, Value.or_nil(Named.find(given, field))}
+    end)
+
+    if (Program.get(program, full) == nil), do: {:nil}, else: {:record, full, slots}
+  end
+
+  pub fn field(program: Program, name: String, value: Value.T, field: String) :: Value.T do
+    case Named.find(places(program, full_name(name)), field) do
+      nil -> {:nil}
+      place -> Value.slot(value, place)
+    end
+  end
+
+  pub fn full_name(name: String) :: String, do: Mod.full("std.compile.annotations", name)
+
+  fn places(program: Program, full: String) :: [{String, Layout.Place}] do
+    case Program.get(program, full) do
+      nil -> []
+
+      m ->
+        let {names, types} = List.unzip(Declaration.fields(m))
+        let {found, _} = Layout.record(program, types)
+
+        List.zip(names, found)
+    end
+  end
+
+  pub fn record_name(program: Program, t: Type.T) :: String? do
+    case Types.canonical(program, t) do
+      {:record, name, _} -> name
+      _ -> nil
+    end
+  end
+end

@@ -1,0 +1,61 @@
+from compiler.check import { Comment }
+from compiler.syntax import { Ast, Decl }
+from compiler.syntax.show import { TypeText }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+mod FunctionInfo do
+  pub type Function = {Mod, Decl, Int}
+
+  pub fn of(p: Program, function: Function, sources: [ParameterSource]) :: Ast.Expr do
+    record(p, function, List.map(sources, fn source -> ParameterSource.info(source, p) end), [])
+  end
+
+  # The info at start-up: also parameter types, comments, and the info of the providers.
+  pub fn whole(p: Program, graph: ProviderGraph, function: Function, sources: [ParameterSource]) :: Ast.Expr do
+    let {m, d, at} = function
+    let params = List.map(sources, fn source ->
+      let asked = List.map(ProviderGraph.named(graph, Provider.asked([source])), fn one -> EntryTypes.info(one, at) end)
+
+      ParameterSource.whole_info(source, p, List.first(asked))
+    end)
+
+    record(p, function, params, [{"doc", WrittenCode.text(at, Comment.of_function(p, m, d))}])
+  end
+
+  # As `whole`, with the provider infos inlined, for code that runs at compile time.
+  pub fn complete(p: Program, graph: ProviderGraph, function: Function, sources: [ParameterSource]) :: Ast.Expr do
+    let {m, d, at} = function
+    let params = List.map(sources, fn source -> of_parameter(p, graph, source) end)
+
+    record(p, function, params, [{"doc", WrittenCode.text(at, Comment.of_function(p, m, d))}])
+  end
+
+  pub fn of_parameter(p: Program, graph: ProviderGraph, source: ParameterSource) :: Ast.Expr do
+    let asked = List.map(ProviderGraph.named(graph, Provider.asked([source])), fn one ->
+      complete(p, graph, {one.module, one.decl, one.at}, one.sources)
+    end)
+
+    ParameterSource.whole_info(source, p, List.first(asked))
+  end
+
+  fn record(p: Program, function: Function, params: [Ast.Expr], more: [Ast.Field]) :: Ast.Expr do
+    let {m, d, at} = function
+    let answer = case d.ret do
+      nil -> ""
+      t -> TypeText.short(t)
+    end
+
+    {
+      :record,
+      at,
+      StandardLibrary.std_full(p, "FnInfo"),
+      nil,
+      [
+        {"name", WrittenCode.text(at, d.name)},
+        {"module", WrittenCode.text(at, m.name)},
+        {"answer", WrittenCode.text(at, answer)},
+        {"params", {:list, at, params, nil}}
+      ] ++ more
+    }
+  end
+end

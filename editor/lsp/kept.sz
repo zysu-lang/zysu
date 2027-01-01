@@ -1,0 +1,40 @@
+from std.os import { Mailbox }
+from builder.system import { Blake3 }
+from compiler.check import { Comptime }
+from compiler.pipeline import { Compile }
+
+# What one check saves for the next. It is only a cache: a check without it gives the same errors.
+mod Kept do
+  pub struct
+    # If any library file changes, everything here is dropped.
+    libraries: [Compile.Source] = [],
+    # Types that the libraries accepted, by a hash of what they saw.
+    right: %{String => Bool}
+
+  pub fn none() :: Kept, do: %Kept{right: Map.new()}
+
+  pub fn with_libraries(kept: Kept, libraries: [Compile.Source]) :: Kept do
+    if (kept.libraries == libraries), do: kept, else: %Kept{none() | libraries: libraries}
+  end
+
+  # Every accepted type goes to `box`, also those already known, so types that no longer exist are dropped.
+  pub fn known(kept: Kept, box: Pid(String)) :: Comptime.Known do
+    let right = kept.right
+
+    {fn seen -> Map.has?(right, Blake3.hex(seen)) end, fn seen -> send box, Blake3.hex(seen) end}
+  end
+
+  pub fn told(kept: Kept, box: Mailbox(String)) :: Kept do
+    let found = all(box, Map.new())
+
+    # An empty box means that an error stopped the check before the types: keep what we had.
+    if (Map.size(found) == 0), do: kept, else: %Kept{kept | right: found}
+  end
+
+  fn all(box: Mailbox(String), sink found: %{String => Bool}) :: %{String => Bool} do
+    case Mailbox.take(box, 0) do
+      {:value, key} -> all(box, Map.put(found, key, true))
+      :empty -> found
+    end
+  end
+end

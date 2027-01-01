@@ -1,0 +1,97 @@
+# A set of characters as rows of byte ranges. Row 0 reads the first byte, and each range gives the row for the next
+# byte, or -1 at the end. Equal rows are shared, so even huge classes stay small.
+mod ByteSet do
+  pub type Part = {Int, Int, Int}
+
+  pub struct
+    rows: [[Part]],
+    count: Int
+
+  pub fn of(ranges: [CodeRanges.Run]) :: ByteSet do
+    let written = List.flat_map(ranges, fn range ->
+      let {low, high} = range
+
+      CodeRanges.written(low, high)
+    end)
+    var rows: [[Part]] = []
+    var known: %{String => Int} = Map.new()
+
+    placed(written, &rows, &known)
+    %ByteSet{rows: rows, count: Map.size(known)}
+  end
+
+  # Rows as numbered steps from `at`. A part is its range, as low | high * 256, and the next step.
+  pub fn numbered(set: ByteSet, at: Int, next: Int) :: [[{Int, Int}]] do
+    List.map(set.rows, fn row ->
+      List.map(row, fn part ->
+        let {low, high, row_after} = part
+
+        {low + high * 256, if (row_after < 0), do: next, else: at + set.count - 1 - row_after}
+      end)
+    end)
+  end
+
+  pub fn single(set: ByteSet) :: [Int]? do
+    let only = List.map(set.rows, fn row ->
+      case row do
+        [{low, high, _}] when low == high -> low
+        _ -> -1
+      end
+    end)
+
+    if (List.any?(only, fn byte -> byte < 0 end)), do: nil, else: only
+  end
+
+  # Rows are numbered after the ones they lead to, so the first to read is the last made.
+  fn placed(written: [[CodeRanges.Run]], inout rows: [[Part]], inout known: %{String => Int}) :: Int do
+    let row = parts(written, &rows, &known)
+    let key = shown(row)
+
+    case Map.get(known, key) do
+      nil ->
+        let index = Map.size(known)
+
+        Map.put(&known, key, index)
+        rows = [row | rows]
+        index
+
+      index -> index
+    end
+  end
+
+  # The ranges do not overlap, so sequences with a common first byte share its range and are adjacent.
+  fn parts(written: [[CodeRanges.Run]], inout rows: [[Part]], inout known: %{String => Int}) :: [Part] do
+    var left = written
+    var done: [Part] = []
+
+    while (left != []) do
+      let first = head(left)
+      let {low, high} = first
+      var same: [[CodeRanges.Run]] = []
+
+      while (left != [] and head(left) == first) do
+        same = [List.drop(List.flatten(List.take(left, 1)), 1) | same]
+        left = List.drop(left, 1)
+      end
+      let index = if (same == [[]]), do: -1, else: placed(List.reverse(same), &rows, &known)
+
+      done = [{low, high, index} | done]
+    end
+    List.reverse(done)
+  end
+
+  fn head(written: [[CodeRanges.Run]]) :: CodeRanges.Run do
+    case written do
+      [[first | _] | _] -> first
+      _ -> {-1, -1}
+    end
+  end
+
+  fn shown(row: [Part]) :: String do
+    String.join(List.map(row, fn part ->
+      let {low, high, next} = part
+
+      "#{low} #{high} #{next}"
+    end), ",")
+  end
+end

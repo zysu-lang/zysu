@@ -1,0 +1,60 @@
+from std.io import { File }
+
+mod Excerpt do
+  pub fn shown(paper: Paper, file: String, first: Int, line: Int) :: :ok do
+    let lines = read(file)
+    let start = Int.max(first + 1, line - 5)
+
+    if (first < line), do: one(paper, lines, first, false), else: :ok
+    if (start > first + 1), do: row(paper, "", "  …"), else: :ok
+    for (number in List.range(start, line)) do
+      one(paper, lines, number, false)
+    end
+    one(paper, lines, line, true)
+  end
+
+  pub fn under(paper: Paper, lines: [String]) :: :ok do
+    List.each(lines, fn line -> row(paper, "", line) end)
+  end
+
+  pub fn column(file: String, line: Int, text: String) :: Int? do
+    case List.drop(read(file), line - 1) do
+      [found | _] ->
+        case String.split_once(margin(found), text) do
+          nil -> nil
+          {before, _} -> String.length(before)
+        end
+
+      [] -> nil
+    end
+  end
+
+  fn one(paper: Paper, lines: [String], number: Int, failed: Bool) :: :ok do
+    case List.drop(lines, number - 1) do
+      ["" | _] -> :ok
+
+      [line | _] ->
+        row(paper, "#{number}", if (failed), do: margin(line), else: Paper.colored(paper, :gray, margin(line)))
+
+      [] -> :ok
+    end
+  end
+
+  fn margin(line: String) :: String do
+    case String.strip_prefix(line, "  ") do
+      nil -> copy line
+      rest -> rest
+    end
+  end
+
+  fn row(paper: Paper, number: String, text: String) :: :ok do
+    print("#{Paper.colored(paper, :gray, String.pad_start(number, 6, " ") <> " │")} #{text}")
+  end
+
+  fn read(file: String) :: [String] do
+    case File.read(file) do
+      {:ok, text} -> String.lines(text)
+      {:error, _} -> []
+    end
+  end
+end

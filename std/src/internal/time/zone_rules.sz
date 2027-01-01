@@ -1,0 +1,205 @@
+# Times are UTC microseconds since 2000, as in Timestamptz, so lookups need no division.
+mod ZoneRules do
+  # `kinds[after_change[i]]` applies from `changes[i]`; `kinds[0]` before them all; `rule` after the last.
+  pub struct
+    changes: Array(Int),
+    after_change: Array(Int),
+    kinds: Array(ZoneKind),
+    rule: ZoneRule
+
+  pub type Span = ZoneRule.Span
+
+  # The instants of a local time. :skipped: with the offset after the change, with the one before, and the change.
+  pub type Found = {:one, Int} | {:twice, Int, Int} | {:skipped, Int, Int, Int}
+
+  # RFC 9636 limits offsets to 25 hours behind UTC and 26 ahead.
+  fn behind() :: Int, do: 90000000000
+
+  fn ahead() :: Int, do: 93600000000
+
+  fn first() :: Int, do: -1 - ZoneRule.never()
+
+  pub fn steady(kind: ZoneKind) :: ZoneRules do
+    %ZoneRules{changes: Array.new(), after_change: Array.new(), kinds: Array.new(), rule: ZoneRule.steady(kind)}
+  end
+
+  pub fn offset(rules: ZoneRules, at: Int) :: Int do
+    let count = Array.length(rules.changes)
+
+    if (count > 0 and at < Array.at(rules.changes, count - 1)) do
+      Array.at(rules.kinds, written(rules, at, count)).offset
+    else
+      ruled(rules.rule, at)
+    end
+  end
+
+  fn ruled(rule: ZoneRule, at: Int) :: Int do
+    cond do
+      not rule.changes ->
+        rule.usual.offset
+
+      rule.inside ->
+        let {on, off} = ZoneRule.changes_of(rule, at)
+
+        if (ZoneRule.summer?(at, on, off)), do: rule.summer.offset, else: rule.usual.offset
+
+      true ->
+        let {_, _, kind} = ZoneRule.span(rule, at)
+
+        kind.offset
+    end
+  end
+
+  fn written(rules: ZoneRules, at: Int, count: Int) :: Int do
+    if (at < Array.at(rules.changes, 0)), do: 0, else: Array.at(rules.after_change, place(rules.changes, at, 0, count))
+  end
+
+  # The last change not after `at`, in [low, high).
+  fn place(changes: Array(Int), at: Int, low: Int, high: Int) :: Int do
+    if (high - low <= 1) do
+      low
+    else
+      let middle = (low + high) >>> 1
+
+      if (Array.at(changes, middle) <= at), do: place(changes, at, middle, high), else: place(changes, at, low, middle)
+    end
+  end
+
+  pub fn span(rules: ZoneRules, at: Int) :: Span do
+    let changes = rules.changes
+    let count = Array.length(changes)
+
+    cond do
+      count == 0 or at >= Array.at(changes, count - 1) ->
+        last_span(rules, at, count)
+
+      at < Array.at(changes, 0) ->
+        {first(), Array.at(changes, 0), Array.at(rules.kinds, 0)}
+
+      true ->
+        let i = place(changes, at, 0, count)
+
+        {Array.at(changes, i), Array.at(changes, i + 1), Array.at(rules.kinds, Array.at(rules.after_change, i))}
+    end
+  end
+
+  fn last_span(rules: ZoneRules, at: Int, count: Int) :: Span do
+    let {start, stop, kind} = ZoneRule.span(rules.rule, at)
+
+    {if (count == 0), do: start, else: Int.max(start, Array.at(rules.changes, count - 1)), stop, kind}
+  end
+
+  pub fn instants(rules: ZoneRules, local: Int) :: Found do
+    let count = Array.length(rules.changes)
+    let written = count > 0 and local - ahead() < Array.at(rules.changes, count - 1)
+
+    cond do
+      written -> between_changes(rules, local, count)
+      not rules.rule.changes -> {:one, local - rules.rule.usual.offset}
+      rules.rule.inside -> yearly(rules, local)
+      true -> searched(rules, local)
+    end
+  end
+
+  fn between_changes(rules: ZoneRules, local: Int, count: Int) :: Found do
+    let index = place(rules.changes, local - ahead(), 0, count)
+    let quiet = Array.at(rules.changes, index) <= local - ahead() and
+      Array.at(rules.changes, index + 1) > local + behind()
+
+    if (quiet) do
+      {:one, local - Array.at(rules.kinds, Array.at(rules.after_change, index)).offset}
+    else
+      searched(rules, local)
+    end
+  end
+
+  fn yearly(rules: ZoneRules, local: Int) :: Found do
+    let rule = rules.rule
+    let {on, off} = ZoneRule.changes_of(rule, local - rule.usual.offset)
+    let kind = if (ZoneRule.summer?(local, on, off)), do: rule.summer, else: rule.usual
+
+    if (near?(local, on) or near?(local, off)), do: searched(rules, local), else: {:one, local - kind.offset}
+  end
+
+  fn near?(local: Int, change: Int) :: Bool, do: change > local - ahead() and change <= local + behind()
+
+  fn searched(rules: ZoneRules, local: Int) :: Found do
+    let first = span(rules, local - ahead())
+    let {_, stop, kind} = first
+
+    if (stop > local + behind()) do
+      {:one, local - kind.offset}
+    else
+      case walked(rules, local, first, []) do
+        [one] -> {:one, one}
+        [second, one] -> {:twice, one, second}
+        _ -> skipped(rules, local, first)
+      end
+    end
+  end
+
+  fn walked(rules: ZoneRules, local: Int, near: Span, found: [Int]) :: [Int] do
+    let {start, stop, kind} = near
+    let at = local - kind.offset
+    let more = if (at >= start and at < stop), do: [at | found], else: found
+
+    if (stop > local + behind()), do: more, else: walked(rules, local, span(rules, stop), more)
+  end
+
+  fn skipped(rules: ZoneRules, local: Int, before: Span) :: Found do
+    let {_, stop, kind} = before
+    let next = span(rules, stop)
+    let {_, _, other} = next
+    let jumped = local - kind.offset >= stop and local - other.offset < stop
+
+    if (jumped or stop > local + behind()) do
+      {:skipped, local - other.offset, local - kind.offset, stop}
+    else
+      skipped(rules, local, next)
+    end
+  end
+
+  pub fn agrees?(rules: ZoneRules) :: Bool do
+    let count = Array.length(rules.changes)
+
+    if (count == 0) do
+      true
+    else
+      let {_, _, kind} = ZoneRule.span(rules.rule, Array.at(rules.changes, count - 1))
+
+      kind == Array.at(rules.kinds, Array.at(rules.after_change, count - 1))
+    end
+  end
+
+  # A local time that happens three times, or three changes within 51 hours: `instants` would be wrong.
+  pub fn crowded?(rules: ZoneRules) :: Bool do
+    let count = Array.length(rules.changes)
+    let last = if (count == 0), do: 0, else: Array.at(rules.changes, count - 1)
+
+    # The rule repeats, so two years of it are enough.
+    crowded_until?(rules, span(rules, if (count == 0), do: 0, else: first()), last + 63244800000000)
+  end
+
+  fn crowded_until?(rules: ZoneRules, before: Span, limit: Int) :: Bool do
+    let {_, change, _} = before
+
+    if (change > limit) do
+      false
+    else
+      let between = span(rules, change)
+      let {_, next, _} = between
+
+      if (next > limit), do: false, else: crowded_at?(rules, before, between) or crowded_until?(rules, between, limit)
+    end
+  end
+
+  fn crowded_at?(rules: ZoneRules, before: Span, between: Span) :: Bool do
+    let {_, change, kind} = before
+    let {_, next, middle} = between
+    let {_, third, last} = span(rules, next)
+    let starts = Int.max(change + middle.offset, next + last.offset)
+    let stops = Int.min(change + kind.offset, next + middle.offset)
+
+    third <= change + ahead() + behind() or starts < stops
+  end
+end

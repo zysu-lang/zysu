@@ -1,0 +1,258 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod Scope do
+  pub type Local = Locals.Local
+  # Who consumed the value: a function, a keyword such as `send`, or either with a value that cannot be copied.
+  pub type Taker = {:function, String} | {:word, String} | {:only_one, String}
+  pub type Gone = {Int, Taker}
+  pub type Hint = {:binding, Int, Int, Type.T} | {:call, Int, Type.T} | {:use, Int, String, Type.T}
+  pub type Unsaid = {Int, String, String}
+  pub type Out(t) = {:ok, t, Scope} | {:error, Int, Msg.T}
+  pub type Value = Out(Typed.E)
+  pub type Passed = :ok | {:error, Int, Msg.T}
+
+  pub struct
+    vars: Locals.T = {[], 0, []},
+    next: Int = 0,
+    used: [Int] = [],
+    needs: [Need.T] = [],
+    gone: [Gone] = [],
+    lost: [Gone] = [],
+    held: [[Gone]] = [],
+    changing: [Int] = [],
+    constants: [{Int, {Value.T, Typed.E}?}] = [],
+    floor: Int = 0,
+    notes: [{Int, String}] = [],
+    vague: [Int] = [],
+    hints: [Hint]? = nil,
+    calls: [{Int, String}] = [],
+    reads: [String] = [],
+    places: [{Int, Int}] = [],
+    # Calls with undetermined result types, recorded again when such a name is read.
+    unsaid: [Unsaid] = [],
+    # The call that made the value being bound, and the one behind each name with an undetermined type.
+    source: Unsaid? = nil,
+    doubtful: [{Int, Unsaid}] = [],
+    starts: [{Int, Int}] = [],
+    present: [Presence.Path] = [],
+    written: [Int] = [],
+    ends: [[Presence.Path]] = [],
+    # The receiving calls in a process body, and the message type of the last body checked.
+    asks: [Inbox.Ask] = [],
+    started: Type.T? = nil
+
+  pub fn hint(scope: Scope, hint: Hint) :: Scope do
+    case scope.hints do
+      nil -> scope
+      found -> %Scope{scope | hints: [hint | found]}
+    end
+  end
+
+  pub fn doubt(scope: Scope, id: Int) :: Scope, do: %Scope{scope | vague: [id | scope.vague]}
+
+  pub fn vague?(scope: Scope, id: Int) :: Bool, do: List.member?(scope.vague, id)
+
+  pub fn sourced(scope: Scope, before: Scope) :: Scope, do: %Scope{scope | source: unsaid_since(scope, before)}
+
+  pub fn unsaid_since(scope: Scope, before: Scope) :: Unsaid? do
+    if (List.length(scope.unsaid) > List.length(before.unsaid)), do: List.first(scope.unsaid), else: nil
+  end
+
+  pub fn doubtful(scope: Scope, id: Int, empty: Bool) :: Scope do
+    case scope.source do
+      found when empty and found != nil -> %Scope{scope | doubtful: [{id, found} | scope.doubtful]}
+      _ -> scope
+    end
+  end
+
+  pub fn source_of(scope: Scope, id: Int) :: Unsaid? do
+    let known = List.find(scope.doubtful, fn one ->
+      let {found, _} = one
+
+      found == id
+    end)
+
+    case known do
+      nil -> nil
+      {_, found} -> found
+    end
+  end
+
+  pub fn note(scope: Scope, at: Int, text: String) :: Scope, do: %Scope{scope | notes: [{at, text} | scope.notes]}
+
+  pub fn called(scope: Scope, at: Int, symbol: String) :: Scope do
+    %Scope{scope | calls: [{at, symbol} | scope.calls]}
+  end
+
+  pub fn placed(scope: Scope, id: Int, at: Int) :: Scope, do: %Scope{scope | places: [{id, at} | scope.places]}
+
+  pub fn started(scope: Scope, id: Int, at: Int) :: Scope, do: %Scope{scope | starts: [{id, at} | scope.starts]}
+
+  pub fn start(scope: Scope, id: Int) :: Int do
+    let known = List.find(scope.starts, fn known ->
+      let {found, _} = known
+
+      found == id
+    end)
+
+    case known do
+      nil -> 0
+      {_, at} -> at
+    end
+  end
+
+  # Uses have negative keys in `places`, to tell them from bindings.
+  pub fn read(scope: Scope, id: Int, at: Int) :: Scope do
+    placed(%Scope{scope | used: [id | scope.used]}, -1 - id, at)
+  end
+
+  pub fn constant(scope: Scope, id: Int, value: {Value.T, Typed.E}?) :: Scope do
+    %Scope{scope | constants: [{id, value} | scope.constants]}
+  end
+
+  pub fn written(scope: Scope, id: Int) :: Typed.E? do
+    let known = List.find(scope.constants, fn known ->
+      let {found, _} = known
+
+      found == id
+    end)
+
+    case known do
+      {_, {_, code}} -> code
+      _ -> nil
+    end
+  end
+
+  pub fn constant?(scope: Scope, id: Int) :: Bool do
+    List.any?(scope.constants, fn known ->
+      let {found, _} = known
+
+      found == id
+    end)
+  end
+
+  pub fn variable(scope: Scope, id: Int) :: Scope, do: %Scope{scope | changing: [id | scope.changing]}
+
+  pub fn variable?(scope: Scope, id: Int) :: Bool, do: List.member?(scope.changing, id)
+
+  pub fn retype(scope: Scope, id: Int, t: Type.T) :: Scope do
+    let vars = Locals.mapped(scope.vars, fn local ->
+      let {name, found, _} = local
+
+      if (found == id), do: {name, found, t}, else: local
+    end)
+
+    %Scope{scope | vars: vars}
+  end
+
+  pub fn revive(scope: Scope, id: Int) :: Scope do
+    let gone = List.filter(scope.gone, fn consumed ->
+      let {found, _} = consumed
+
+      found != id
+    end)
+
+    %Scope{scope | gone: gone}
+  end
+
+  pub fn consume(scope: Scope, id: Int, by: Taker) :: Scope, do: %Scope{scope | gone: [{id, by} | scope.gone]}
+
+  pub fn consumer(scope: Scope, id: Int) :: Taker?, do: consumer(scope.gone, id)
+
+  fn consumer(gone: [Gone], id: Int) :: Taker? do
+    case gone do
+      [] -> nil
+      [{found, by} | rest] -> if (found == id), do: by, else: consumer(rest, id)
+    end
+  end
+
+  pub fn open(scope: Scope) :: Scope, do: %Scope{scope | held: [scope.lost | scope.held], lost: []}
+
+  pub fn settle(scope: Scope) :: Scope do
+    case scope.held do
+      [] -> %Scope{scope | gone: also(scope.lost, scope.gone), lost: []}
+      [before | rest] -> %Scope{scope | gone: also(scope.lost, scope.gone), lost: before, held: rest}
+    end
+  end
+
+  pub fn leave(inner: Scope, outer: Scope) :: Scope do
+    %Scope{
+      outer | next: inner.next,
+      used: inner.used,
+      needs: inner.needs,
+      lost: also(inner.gone, inner.lost),
+      held: inner.held,
+      changing: inner.changing,
+      notes: inner.notes,
+      hints: inner.hints,
+      calls: inner.calls,
+      reads: inner.reads,
+      unsaid: inner.unsaid,
+      places: inner.places,
+      present: unwritten(inner, outer, outer.present),
+      written: inner.written,
+      asks: inner.asks,
+      started: inner.started
+    }
+  end
+
+  # The next arm runs after this guard but never after this body. `known` is what the guard teaches the next arm.
+  pub fn leave_arm(inner: Scope, outer: Scope, known: [Presence.Path], returns: Bool) :: Scope do
+    let left = leave(inner, outer)
+
+    %Scope{left | present: known, ends: if (returns), do: [inner.present | outer.ends], else: outer.ends}
+  end
+
+  pub fn met(last: Scope, before: Scope) :: Scope do
+    let present = case last.ends do
+      [] -> unwritten(last, before, before.present)
+      [first | rest] -> List.reduce(rest, first, &Presence.common/2)
+    end
+
+    %Scope{last | present: present, ends: before.ends}
+  end
+
+  pub fn kept(last: Scope, before: Scope) :: Scope do
+    %Scope{last | present: unwritten(last, before, before.present)}
+  end
+
+  pub fn write(scope: Scope, id: Int) :: Scope do
+    let present = List.filter(scope.present, fn path ->
+      let {found, _} = path
+
+      found != id
+    end)
+
+    %Scope{scope | present: present, written: [id | scope.written]}
+  end
+
+  pub fn unwritten(scope: Scope, before: Scope, paths: [Presence.Path]) :: [Presence.Path] do
+    let since = List.take(scope.written, List.length(scope.written) - List.length(before.written))
+
+    List.filter(paths, fn path ->
+      let {id, _} = path
+
+      not List.member?(since, id)
+    end)
+  end
+
+  # Merges without duplicates: branches share what was consumed before them.
+  pub fn also(more: [Gone], known: [Gone]) :: [Gone] do
+    List.filter(more, fn consumed -> not List.member?(known, consumed) end) ++ known
+  end
+
+  pub fn need(scope: Scope, need: Need.T) :: Scope, do: %Scope{scope | needs: [need | scope.needs]}
+
+  pub fn need(scope: Scope, needs: [Need.T]) :: Scope, do: List.fold(needs, scope, fn one, acc -> need(acc, one) end)
+
+  pub fn derived(scope: Scope, asked: Need.T, t: Type.T, args: [Typed.E]) :: {Typed.E, Scope} do
+    {Typed.new(t, {:call, Need.symbol(asked), args}), need(scope, asked)}
+  end
+
+  pub fn add(scope: Scope, name: String, t: Type.T) :: {Int, Scope} do
+    {scope.next, %Scope{scope | vars: Locals.added(scope.vars, {name, scope.next, t}), next: scope.next + 1}}
+  end
+
+  pub fn find(scope: Scope, name: String) :: Local?, do: Locals.find(scope.vars, name)
+end

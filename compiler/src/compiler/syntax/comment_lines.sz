@@ -1,0 +1,38 @@
+# The lexer drops comments, so they are read again from the text when needed.
+mod CommentLines do
+  pub fn above(text: String, at: Int) :: String, do: String.join(lines(text, at, []), "\n")
+
+  pub fn line_start(text: String, at: Int) :: Int do
+    if (at <= 0 or String.byte_at(text, at - 1) == 10), do: Int.max(at, 0), else: line_start(text, at - 1)
+  end
+
+  # The first sentence, on one line and without the period, to fit in a message.
+  pub fn first_sentence(comment: String) :: String do
+    let line = String.replace(comment, "\n", " ")
+
+    case String.split_once(line, ". ") do
+      {first, _} -> first
+      nil -> without(line, String.strip_suffix(line, "."))
+    end
+  end
+
+  fn lines(text: String, at: Int, sink found: [String]) :: [String] do
+    if (at == 0) do
+      found
+    else
+      let start = line_start(text, at - 1)
+
+      case String.strip_prefix(String.trim(String.slice(text, start, at - 1 - start)), "#") do
+        nil -> found
+        written -> lines(text, start, [without(written, String.strip_prefix(written, " ")) | found])
+      end
+    end
+  end
+
+  fn without(written: String, stripped: String?) :: String do
+    case stripped do
+      nil -> written
+      rest -> rest
+    end
+  end
+end

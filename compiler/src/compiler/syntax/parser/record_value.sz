@@ -1,0 +1,32 @@
+from compiler.syntax import { Ast }
+
+mod RecordValue do
+  pub fn parse(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, name, rest} <- Parsed.ended(ModulePath.qualified(tokens), :lbrace, :expected_lbrace),
+         {:ok, base, rest} <- base(rest),
+         {:ok, fields, rest} <- Parsed.enclosed(rest, :rbrace, :expected_rbrace, &field/1) do
+      {:ok, {:record, at, name, base, fields}, rest}
+    end
+  end
+
+  fn base(tokens: Tokens) :: Parsed(Ast.Expr?) do
+    if (Tokens.key(tokens) != nil or Tokens.at?(tokens, :rbrace)) do
+      {:ok, nil, tokens}
+    else
+      with {:ok, updated, rest} <- Parsed.ended(Expression.parse(tokens), :bar, :expected_bar) do
+        {:ok, updated, rest}
+      end
+    end
+  end
+
+  pub fn field(tokens: Tokens) :: Parsed(Ast.Field) do
+    case Tokens.key(tokens) do
+      nil -> Parsed.unexpected(tokens, :expected_field_key)
+
+      {_, name, rest} ->
+        with {:ok, value, rest} <- Expression.parse(rest) do
+          {:ok, {name, value}, rest}
+        end
+    end
+  end
+end

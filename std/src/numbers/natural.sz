@@ -1,0 +1,148 @@
+mod Natural do
+  pub fn of(number: Int) :: [Int] do
+    if (number <= 0), do: [], else: [number &&& 4294967295 | of(number >>> 32)]
+  end
+
+  pub fn times(digits: [Int], factor: Int) :: [Int], do: multiplied(digits, factor, 0)
+
+  pub fn plus(first: [Int], second: [Int]) :: [Int], do: added(first, second, 0)
+
+  pub fn minus(first: [Int], second: [Int]) :: [Int], do: trimmed(subtracted(first, second, 0))
+
+  pub fn compare(first: [Int], second: [Int]) :: Int do
+    case first do
+      [] ->
+        if (second == []), do: 0, else: -1
+
+      [x | xs] ->
+        case second do
+          [] ->
+            1
+
+          [y | ys] ->
+            let high = compare(xs, ys)
+
+            cond do
+              high != 0 -> high
+              x < y -> -1
+              x > y -> 1
+              true -> 0
+            end
+        end
+    end
+  end
+
+  pub fn shifted(digits: [Int], bits: Int) :: [Int] do
+    if (digits == []) do
+      []
+    else
+      multiplied(zeros(bits / 32, digits), 1 <<< (bits - bits / 32 * 32), 0)
+    end
+  end
+
+  pub fn power(base: Int, count: Int) :: [Int], do: raised(of(1), base, count)
+
+  pub fn times_power(digits: [Int], base: Int, count: Int) :: [Int], do: raised(digits, base, count)
+
+  pub fn bit_length(digits: [Int]) :: Int do
+    case List.reverse(digits) do
+      [] -> 0
+      [top | _] -> (List.length(digits) - 1) * 32 + width(top, 0)
+    end
+  end
+
+  pub fn divided(number: [Int], divisor: [Int], bit: Int, quotient: Int) :: {Int, [Int]} do
+    if (bit < 0) do
+      {quotient, number}
+    else
+      let part = shifted(divisor, bit)
+
+      if (compare(number, part) >= 0) do
+        divided(minus(number, part), divisor, bit - 1, quotient + (1 <<< bit))
+      else
+        divided(number, divisor, bit - 1, quotient)
+      end
+    end
+  end
+
+  pub fn small_quotient(number: [Int], divisor: [Int], count: Int) :: {Int, [Int]} do
+    if (compare(number, divisor) >= 0) do
+      small_quotient(minus(number, divisor), divisor, count + 1)
+    else
+      {count, number}
+    end
+  end
+
+  fn raised(acc: [Int], base: Int, count: Int) :: [Int] do
+    if (count <= 0), do: acc, else: raised(times(acc, base), base, count - 1)
+  end
+
+  fn width(top: Int, count: Int) :: Int, do: if (top == 0), do: count, else: width(top >>> 1, count + 1)
+
+  fn zeros(count: Int, digits: [Int]) :: [Int], do: if (count <= 0), do: digits, else: zeros(count - 1, [0 | digits])
+
+  fn multiplied(digits: [Int], factor: Int, carry: Int) :: [Int] do
+    case digits do
+      [] ->
+        of(carry)
+
+      [x | rest] ->
+        let product = x * factor + carry
+
+        [product &&& 4294967295 | multiplied(rest, factor, product >>> 32)]
+    end
+  end
+
+  fn added(first: [Int], second: [Int], carry: Int) :: [Int] do
+    case first do
+      [] ->
+        cond do
+          carry == 0 -> second
+          second == [] -> [carry]
+          true -> added(second, [], carry)
+        end
+
+      [x | xs] ->
+        case second do
+          [] ->
+            let total = x + carry
+
+            [total &&& 4294967295 | added(xs, [], total >>> 32)]
+
+          [y | ys] ->
+            let total = x + y + carry
+
+            [total &&& 4294967295 | added(xs, ys, total >>> 32)]
+        end
+    end
+  end
+
+  fn subtracted(first: [Int], second: [Int], borrow: Int) :: [Int] do
+    case first do
+      [] ->
+        []
+
+      [x | xs] ->
+        case second do
+          [] ->
+            let rest = x - borrow
+
+            if (rest < 0), do: [rest + 4294967296 | subtracted(xs, [], 1)], else: [rest | subtracted(xs, [], 0)]
+
+          [y | ys] ->
+            let rest = x - y - borrow
+
+            if (rest < 0), do: [rest + 4294967296 | subtracted(xs, ys, 1)], else: [rest | subtracted(xs, ys, 0)]
+        end
+    end
+  end
+
+  fn trimmed(digits: [Int]) :: [Int], do: List.reverse(dropped(List.reverse(digits)))
+
+  fn dropped(digits: [Int]) :: [Int] do
+    case digits do
+      [0 | rest] -> dropped(rest)
+      _ -> digits
+    end
+  end
+end

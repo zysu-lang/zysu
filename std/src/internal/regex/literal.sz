@@ -1,0 +1,121 @@
+# The literal text that every match starts with, and a fast search for it.
+mod Literal do
+  # `all`: the text is the whole pattern. `first` and `second`: positions of its two rarest bytes, which are searched.
+  pub struct
+    text: String,
+    all: Bool,
+    first: Int,
+    second: Int
+
+  pub type Start = {[Int], Bool, Bool}
+
+  fn most() :: Int, do: 64
+
+  pub fn of(tree: RegexTree) :: Literal do
+    let {bytes, open, plain} = tree.start
+    let kept = List.take(bytes, most())
+    let count = List.length(kept)
+    let text = String.concat(List.map(kept, fn byte -> String.from_byte(byte) end))
+    let first = rarest(text, -1)
+
+    %Literal{
+      text: text,
+      all: open and plain and count > 0 and count == List.length(bytes),
+      first: first,
+      second: if (count > 1), do: rarest(text, first), else: first
+    }
+  end
+
+  pub fn of_set(set: ByteSet) :: Start do
+    case ByteSet.single(set) do
+      nil -> {[], false, false}
+      bytes -> {bytes, true, true}
+    end
+  end
+
+  pub fn of_all(items: [RegexTree]) :: Start do
+    var left = items
+    var bytes: [Int] = []
+    var open = true
+    var plain = true
+
+    while (left != [] and open) do
+      left = case left do
+        [] ->
+          []
+
+        [first | rest] ->
+          let {more, still, only} = first.start
+
+          bytes = bytes ++ more
+          open = still and List.length(bytes) <= most()
+          plain = plain and only
+          rest
+      end
+    end
+    {bytes, open, plain}
+  end
+
+  # A repetition only guarantees one copy of its item.
+  pub fn cut(start: Start) :: Start do
+    let {bytes, _, _} = start
+
+    {bytes, false, false}
+  end
+
+  fn rarest(text: String, other: Int) :: Int do
+    let places = List.filter(List.range(0, String.byte_size(text)), fn at -> at != other end)
+
+    case List.min_by(places, fn at -> commonness(String.byte_at(text, at)) end) do
+      nil -> 0
+      at -> at
+    end
+  end
+
+  fn commonness(byte: Int) :: Int do
+    cond do
+      byte == 32 -> 9
+      String.contains?("etaoinsr", if (byte < 128), do: String.from_byte(byte), else: "#") -> 8
+      byte >= 97 and byte <= 122 -> 6
+      byte >= 128 or (byte >= 48 and byte <= 57) -> 5
+      byte >= 65 and byte <= 90 -> 4
+      true -> 3
+    end
+  end
+
+  pub fn next(literal: Literal, text: String, start: Int, inout pace: Pace) :: Int do
+    let last = String.byte_size(text) - String.byte_size(literal.text)
+    var at = start
+    var found = -1
+
+    while (found < 0 and at <= last) do
+      let stop = Int.min(last + 1, at + Pace.stretch())
+      let place = pair(literal, text, at, stop)
+
+      Pace.spent(&pace, (place - at) / 16 + 1)
+      at = place
+      if (place < stop) do
+        found = if (String.matches_at?(text, place, literal.text)), do: place, else: -1
+        at = place + 1
+      end
+    end
+    found
+  end
+
+  fn pair(literal: Literal, text: String, start: Int, stop: Int) :: Int do
+    let bytes = text.bytes + literal.first
+    let others = text.bytes + literal.second
+    let first = String.byte_at(literal.text, literal.first)
+    let second = String.byte_at(literal.text, literal.second)
+    let many = (stop - start) / 16 * 16
+    var at = start
+
+    if (many > 0) do
+      at = start + PairScan.both(bytes + start, others + start, many, first, second)
+    end
+    while (at < stop and not (bytes[at] == UInt8.wrap(first) and others[at] == UInt8.wrap(second))) do
+      at = at + 1
+    end
+    at
+  end
+end

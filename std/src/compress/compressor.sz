@@ -1,0 +1,227 @@
+from std.internal.runtime import { Intrinsics, Memory }
+
+# Compresses a stream in parts. Make one with `Gzip`, `Zlib` or `Deflate`.
+mod Compressor do
+  # `input` holds up to 32 KB of history and then the bytes that wait, from `done` to `used`; `base` is the stream
+  # offset of its first byte. `output` holds `ready` finished bytes, and `bits` the ones that do not fill a byte.
+  # `fresh`: there is new input since the last flush.
+  pub struct
+    frame: Checksum.Frame,
+    input: Binary,
+    used: Int = 0,
+    done: Int = 0,
+    base: Int = 0,
+    heads: Binary,
+    before: Binary,
+    tokens: Binary,
+    room: Binary,
+    output: Binary,
+    ready: Int = 0,
+    bits: Int = 0,
+    held: Int = 0,
+    checksum: Checksum.Kind,
+    sum: Int,
+    size: Int = 0,
+    fresh: Bool = true
+
+  pub fn new(frame: Checksum.Frame) :: Compressor, do: made(frame, Bytes.room(98304), 0, 15, 16384)
+
+  fn made(frame: Checksum.Frame, input: Binary, used: Int, kept: Int, most_tokens: Int) :: Compressor do
+    let checksum = Checksum.of(frame)
+    let head = case frame do
+      # No flags, no time and OS 255 (unknown), so that the same input always gives the same bytes.
+      :gzip -> Binary.from_string("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+
+      :zlib -> Binary.from_string("\x78\x9c")
+
+      :none -> Binary.new(0)
+    end
+
+    %Compressor{
+      frame: frame,
+      input: input,
+      used: used,
+      heads: Binary.new(4 <<< kept),
+      before: Bytes.room(4 <<< kept),
+      tokens: Bytes.room((most_tokens + RepeatFinder.slack()) * 4),
+      room: Bytes.room(BlockWriter.room_size()),
+      output: head,
+      ready: head.size,
+      checksum: checksum,
+      sum: Checksum.start(checksum)
+    }
+  end
+
+  # Returns the output that is ready, which may be empty: the compressor waits for more input to compress better.
+  pub fn add(inout c: Compressor, part: Binary) :: Binary do
+    taken_in(&c, part)
+    given(&c)
+  end
+
+  # Returns all output so far, so that the reader can decode everything added. Each flush costs a few bytes.
+  pub fn flush(inout c: Compressor) :: Binary do
+    if (c.fresh) do
+      blocks(&c, c.used, false)
+      let output = with_room(&c, 16)
+
+      kept(&c, BlockWriter.stored_head(output, 0, 0))
+      c.fresh = false
+    end
+    given(&c)
+  end
+
+  pub fn finish(sink c: Compressor) :: Binary do
+    var mine = c
+
+    ended(&mine)
+    given(&mine)
+  end
+
+  # Compresses all of it at once, without copying the input.
+  pub fn whole(frame: Checksum.Frame, bytes: Binary) :: Binary do
+    let kept = Int.max(8, Int.min(15, 64 - Intrinsics.leading_zeros(bytes.size)))
+    var c = made(frame, bytes, bytes.size, kept, Int.min(bytes.size, 16384))
+
+    c.sum = Checksum.added(c.checksum, c.sum, bytes.bytes, bytes.size)
+    c.size = bytes.size
+    ended(&c)
+    given(&c)
+  end
+
+  fn taken_in(inout c: Compressor, part: Binary) :: :ok do
+    var at = 0
+
+    c.sum = Checksum.added(c.checksum, c.sum, part.bytes, part.size)
+    c.size = c.size + part.size
+    c.fresh = c.fresh or part.size > 0
+    c.input = Bytes.owned(c.input)
+    while (at < part.size) do
+      if (c.used == c.input.size) do
+        # Hold back 258 bytes, the longest match: it may go on in the next part.
+        blocks(&c, c.used - 258, false)
+        slid(&c)
+      end
+      let count = Int.min(part.size - at, c.input.size - c.used)
+
+      Memory.copy_bytes(c.input.bytes + c.used, part.bytes + at, count)
+      c.used = c.used + count
+      at = at + count
+    end
+    :ok
+  end
+
+  fn slid(inout c: Compressor) :: :ok do
+    let gone = c.done - 32768
+
+    Intrinsics.move(c.input.bytes, c.input.bytes + gone, c.used - gone)
+    c.used = c.used - gone
+    c.done = 32768
+    c.base = c.base + gone
+
+    # Hash entries are 32-bit offsets, so the tables are cleared once per GiB.
+    if (c.base > 1073741824) do
+      c.heads = Binary.new(c.heads.size)
+      c.base = 0
+    end
+    :ok
+  end
+
+  # Compresses up to `stop`. With `last` it always writes a final block, even an empty one.
+  fn blocks(inout c: Compressor, stop: Int, last: Bool) :: :ok do
+    c.heads = Bytes.owned(c.heads)
+    c.before = Bytes.owned(c.before)
+    c.tokens = Bytes.owned(c.tokens)
+    c.room = Bytes.owned(c.room)
+    while (c.done < stop) do
+      block(&c, stop, last)
+    end
+    if (last and c.size == 0) do
+      block(&c, stop, true)
+    end
+    :ok
+  end
+
+  fn block(inout c: Compressor, stop: Int, last: Bool) :: :ok do
+    let words: Pointer(UInt32) = c.room.bytes
+    let heads: Pointer(UInt32) = c.heads.bytes
+    let before: Pointer(UInt32) = c.before.bytes
+    let tokens: Pointer(UInt32) = c.tokens.bytes
+    let room = BlockWriter.room(words)
+    let start = c.done
+
+    BlockCounts.emptied(room.counts)
+    let {done, count} = RepeatFinder.found(
+      %RepeatFinder{
+        input: c.input.bytes,
+        size: c.used,
+        base: c.base,
+        heads: heads,
+        shift: Intrinsics.leading_zeros(c.heads.size / 4 - 1) - 32,
+        before: before,
+        mask: c.before.size / 4 - 1,
+        tokens: tokens,
+        counts: room.counts
+      },
+      start,
+      stop
+    )
+    let writer = %BlockWriter{
+      tokens: tokens,
+      count: count,
+      source: c.input.bytes + start,
+      size: done - start,
+      last: last and done >= stop
+    }
+
+    c.done = done
+    let output = with_room(&c, BlockWriter.most(done - start))
+
+    kept(&c, BlockWriter.written(writer, room, output))
+  end
+
+  # The trailer (RFC 1952, 2.3.1; RFC 1950, 2.2).
+  fn ended(inout c: Compressor) :: :ok do
+    if (c.done < c.used or c.size == 0) do
+      blocks(&c, c.used, true)
+    else
+      # Everything was sent already: end with an empty block in fixed codes.
+      let output = with_room(&c, 16)
+
+      kept(&c, BitOutput.put(output, 3, 10))
+    end
+    let output = BitOutput.aligned(with_room(&c, 32))
+
+    kept(&c, case c.frame do
+      :gzip -> BitOutput.put(BitOutput.put(output, c.sum, 32), c.size &&& 4294967295, 32)
+      :zlib -> BitOutput.put(BitOutput.put(output, turned(c.sum >>> 16), 16), turned(c.sum &&& 65535), 16)
+      :none -> output
+    end)
+  end
+
+  fn turned(half: Int) :: Int, do: (half >>> 8) ||| ((half &&& 255) <<< 8)
+
+  fn with_room(inout c: Compressor, count: Int) :: BitOutput do
+    let needed = c.ready + count + 8
+
+    c.output = if (needed > c.output.size) do
+      Bytes.grown(c.output, c.ready, Int.max(needed, c.output.size * 2))
+    else
+      Bytes.owned(c.output)
+    end
+    %BitOutput{bytes: c.output.bytes, at: c.ready, bits: c.bits, held: c.held}
+  end
+
+  fn kept(inout c: Compressor, output: BitOutput) :: :ok do
+    c.ready = output.at
+    c.bits = output.bits
+    c.held = output.held
+    :ok
+  end
+
+  fn given(inout c: Compressor) :: Binary do
+    let made = Bytes.taken(c.output, 0, c.ready)
+
+    c.ready = 0
+    made
+  end
+end

@@ -1,0 +1,172 @@
+from std.regex import { RegexError }
+from std.internal.regex.CodeRanges import { Run }
+
+# Parses a [set].
+mod SetReader do
+  pub type Read = {:ok, [Run], Int, Int} | {:error, RegexError}
+
+  # `open`: case folding is still pending. `work`: ranges visited.
+  pub struct Class do
+    ranges: [Run]
+    open: Bool
+    work: Int
+  end
+
+  type Member = {:one, Int, Int} | {:many, Class, Int} | {:error, RegexError}
+
+  struct Held do
+    open: [Run] = []
+    ready: [Run] = []
+    work: Int = 0
+  end
+
+  # `at` is the [. Folds case once for the whole set. `most` bounds the ranges: \pL alone expands to hundreds.
+  pub fn read(text: String, at: Int, fold: Bool, most: Int) :: Read do
+    let outside = PatternText.byte(text, at + 1) == 94
+    let first = if (outside), do: at + 2, else: at + 1
+    var held = %Held{}
+    var place = first
+    var fault: RegexError? = nil
+
+    # A ] in first position is an ordinary character.
+    while (fault == nil and (PatternText.byte(text, place) != 93 or place == first)) do
+      case ranged(text, place, fold) do
+        {:error, why} ->
+          fault = if (why.reason == :unclosed_set), do: %RegexError{reason: :unclosed_set, at: at}, else: why
+          :ok
+
+        {:one, code, stop} ->
+          held.open = [{code, code} | held.open]
+          held.work = held.work + 1
+          place = stop
+          :ok
+
+        {:many, class, stop} ->
+          take_class(&held, class)
+          place = stop
+          :ok
+      end
+      if (held.work > most) do
+        fault = %RegexError{reason: :too_many_steps, at: at}
+      end
+    end
+    if (fault == nil), do: finished(held, place + 1, fold, outside), else: {:error, fault}
+  end
+
+  fn take_class(inout held: Held, class: Class) :: :ok do
+    held.work = held.work + class.work
+    if (class.open) do
+      held.open = List.reduce(class.ranges, held.open, fn range, all -> [range | all] end)
+    else
+      held.ready = List.reduce(class.ranges, held.ready, fn range, all -> [range | all] end)
+    end
+    :ok
+  end
+
+  fn finished(held: Held, stop: Int, fold: Bool, outside: Bool) :: Read do
+    let letters = cased(held.open, fold)
+    let ranges = CodeRanges.ordered(letters.ranges ++ held.ready)
+
+    {:ok, if (outside), do: CodeRanges.negated(ranges), else: ranges, held.work + letters.work, stop}
+  end
+
+  fn ranged(text: String, at: Int, fold: Bool) :: Member do
+    case member(text, at, fold) do
+      {:one, low, stop} when PatternText.byte(text, stop) == 45 and PatternText.byte(text, stop + 1) != 93 ->
+        case member(text, stop + 1, fold) do
+          {:one, high, last} when high >= low -> {:many, %Class{ranges: [{low, high}], open: true, work: 1}, last}
+          {:error, why} -> {:error, why}
+          _ -> {:error, %RegexError{reason: :range_order, at: stop}}
+        end
+
+      other -> other
+    end
+  end
+
+  pub fn cased(ranges: [Run], fold: Bool) :: Class do
+    if (fold) do
+      let {folded, work} = UnicodeClasses.folded(ranges)
+
+      %Class{ranges: folded, open: false, work: work}
+    else
+      %Class{ranges: ranges, open: false, work: List.length(ranges)}
+    end
+  end
+
+  pub fn all_but(ranges: [Run], fold: Bool) :: Class do
+    let class = cased(ranges, fold)
+
+    %Class{class | ranges: CodeRanges.negated(CodeRanges.ordered(class.ranges))}
+  end
+
+  fn sided(ranges: [Run], fold: Bool, outside: Bool) :: Class do
+    if (outside), do: all_but(ranges, fold), else: %Class{ranges: ranges, open: true, work: List.length(ranges)}
+  end
+
+  fn member(text: String, at: Int, fold: Bool) :: Member do
+    let letter = PatternText.byte(text, at)
+
+    cond do
+      letter < 0 -> {:error, %RegexError{reason: :unclosed_set, at: at}}
+
+      letter == 92 -> escaped(text, at, fold)
+
+      letter == 91 and PatternText.byte(text, at + 1) == 58 -> named(text, at, fold)
+
+      true ->
+        case PatternText.character(text, at) do
+          nil -> {:error, %RegexError{reason: :not_utf8, at: at}}
+          {code, width} -> {:one, code, at + width}
+        end
+    end
+  end
+
+  fn escaped(text: String, at: Int, fold: Bool) :: Member do
+    case PatternEscape.read(text, at) do
+      {:code, code, stop} -> {:one, code, stop}
+      {:exact, ranges, stop} -> {:many, cased(ranges, false), stop}
+      {:class, ranges, outside, stop} -> {:many, sided(ranges, fold, outside), stop}
+      {:look, _, _} -> {:error, %RegexError{reason: :unknown_escape, at: at}}
+      {:error, reason} -> {:error, %RegexError{reason: reason, at: at}}
+    end
+  end
+
+  fn named(text: String, at: Int, fold: Bool) :: Member do
+    let outside = PatternText.byte(text, at + 2) == 94
+    let start = if (outside), do: at + 3, else: at + 2
+    let stop = word_end(text, start)
+    let ranges = ascii(String.slice(text, start, stop - start))
+
+    if (ranges == [] or not String.matches_at?(text, stop, ":]")) do
+      {:error, %RegexError{reason: :unknown_class, at: at}}
+    else
+      {:many, sided(ranges, fold, outside), stop + 2}
+    end
+  end
+
+  fn word_end(text: String, at: Int) :: Int do
+    let letter = PatternText.byte(text, at)
+
+    if (letter >= 97 and letter <= 122), do: word_end(text, at + 1), else: at
+  end
+
+  fn ascii(name: String) :: [Run] do
+    case name do
+      "alnum" -> [{48, 57}, {65, 90}, {97, 122}]
+      "alpha" -> [{65, 90}, {97, 122}]
+      "ascii" -> [{0, 127}]
+      "blank" -> [{9, 9}, {32, 32}]
+      "cntrl" -> [{0, 31}, {127, 127}]
+      "digit" -> [{48, 57}]
+      "graph" -> [{33, 126}]
+      "lower" -> [{97, 122}]
+      "print" -> [{32, 126}]
+      "punct" -> [{33, 47}, {58, 64}, {91, 96}, {123, 126}]
+      "space" -> [{9, 13}, {32, 32}]
+      "upper" -> [{65, 90}]
+      "word" -> [{48, 57}, {65, 90}, {95, 95}, {97, 122}]
+      "xdigit" -> [{48, 57}, {65, 70}, {97, 102}]
+      _ -> []
+    end
+  end
+end

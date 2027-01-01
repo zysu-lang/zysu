@@ -1,0 +1,240 @@
+from std.io import { Log }
+from std.text import { Base64 }
+from std.codec import { Codec, Encoder, WrittenName }
+
+# Turns a value with `derive Encode` into the typed fields of a `Log` line.
+mod LogEncoder do
+  pub type Kind = :record | :map | :list
+
+  pub struct Open do
+    key: String = ""
+    items: Log.Fields = []
+    kind: Kind = :record
+    # A variant whose payload is in `value`.
+    apart: Bool = false
+  end
+
+  pub struct
+    event: String = "",
+    message: String = "",
+    open: [Open] = [],
+    done: Log.Fields = [],
+    seen: [{String, Log.Sight}] = [],
+    # A variant with a record is open and its payload has not come yet. The fields of a record go into the variant
+    # itself; anything else, as a custom `impl` may write, goes into `value`.
+    merge: Bool = false
+
+  pub fn new() :: LogEncoder, do: %LogEncoder{}
+
+  fn ready(inout e: LogEncoder) :: :ok do
+    case e.open do
+      [top | under] when e.merge ->
+        e.merge = false
+        e.open = [%Open{top | key: "value", apart: true} | under]
+        :ok
+
+      _ -> :ok
+    end
+  end
+
+  pub fn unboxed(inout e: LogEncoder) :: :ok do
+    case e.open do
+      _ when e.merge ->
+        e.merge = false
+        ended(&e)
+
+      [%Open{apart: true} | _] -> ended(&e)
+
+      _ -> :ok
+    end
+  end
+
+  pub fn put(inout e: LogEncoder, value: Log.Value) :: :ok do
+    ready(&e)
+    case e.open do
+      [] -> alone(&e, value)
+
+      [top | under] ->
+        e.open = [%Open{top | items: [{top.key, value} | top.items]} | under]
+        :ok
+    end
+  end
+
+  fn alone(inout e: LogEncoder, value: Log.Value) :: :ok do
+    case value do
+      {:text, text} -> e.message = text
+      _ -> e.done = [{"value", value}]
+    end
+    :ok
+  end
+
+  pub fn named(inout e: LogEncoder, key: String) :: :ok do
+    case e.open do
+      [] -> :ok
+
+      [top | under] ->
+        e.open = [%Open{top | key: key} | under]
+        :ok
+    end
+  end
+
+  # The path has only record fields, without list positions or map keys.
+  pub fn sighted(inout e: LogEncoder, how: Log.Sight) :: :ok do
+    let records = List.filter(List.reverse(e.open), fn one -> one.kind == :record end)
+    let names = List.map(records, fn one -> one.key end)
+    let mark = {String.join(names, "."), how}
+
+    if (not List.member?(e.seen, mark)) do
+      e.seen = [mark | e.seen]
+    end
+    :ok
+  end
+
+  pub fn begun(inout e: LogEncoder, kind: Kind) :: :ok do
+    ready(&e)
+    e.open = [%Open{kind: kind} | e.open]
+    :ok
+  end
+
+  pub fn ended(inout e: LogEncoder) :: :ok do
+    case e.open do
+      [] -> :ok
+
+      [top] ->
+        e.open = []
+        e.done = if (top.kind == :record), do: List.reverse(top.items), else: [{"value", value_of(top)}]
+        :ok
+
+      [top | under] ->
+        e.open = under
+        put(&e, value_of(top))
+    end
+  end
+
+  fn value_of(top: Open) :: Log.Value do
+    let items = List.reverse(top.items)
+
+    case top.kind do
+      :record -> {:map, items}
+      :map -> {:keyed, items}
+      :list -> {:list, List.map(items, fn item -> second(item) end)}
+    end
+  end
+
+  fn second(item: {String, Log.Value}) :: Log.Value do
+    let {_, value} = item
+
+    value
+  end
+end
+
+impl Encoder, for: LogEncoder do
+  annotations struct_note: Log.Event, type_note: Codec.NoNote, field_note: Log.Seen, variant_note: Codec.NoNote
+
+  compile fn field_key(record, field, note), do: if (field.hidden), do: "", else: field.name
+
+  compile fn variant_key(union, variant, note), do: variant.tag
+
+  fn null(inout e), do: LogEncoder.put(&e, :null)
+
+  fn bool(inout e, value), do: LogEncoder.put(&e, {:bool, value})
+
+  fn int(inout e, value), do: LogEncoder.put(&e, {:int, value})
+
+  fn uint64(inout e, value), do: LogEncoder.put(&e, {:word, UInt64.show(value)})
+
+  fn number_text(inout e, text), do: LogEncoder.put(&e, {:word, text})
+
+  fn float(inout e, value), do: LogEncoder.put(&e, {:float, value})
+
+  fn string(inout e, value), do: LogEncoder.put(&e, {:text, value})
+
+  fn binary(inout e, value), do: LogEncoder.put(&e, {:text, Base64.encode(value)})
+
+  fn scalar(inout e, kind, text, common), do: LogEncoder.put(&e, {:word, text})
+
+  fn begin_list(inout e, count), do: LogEncoder.begun(&e, :list)
+
+  fn element(inout e, index), do: true
+
+  fn end_list(inout e, count), do: LogEncoder.ended(&e)
+
+  fn begin_map(inout e, count), do: LogEncoder.begun(&e, :map)
+
+  fn map_key(inout e, key, index) do
+    LogEncoder.named(&e, key)
+    true
+  end
+
+  fn end_map(inout e, count), do: LogEncoder.ended(&e)
+
+  fn begin_record(inout e, name, fields, note) do
+    if (e.event == "" and e.open == []) do
+      e.event = if (note.name == ""), do: WrittenName.renamed(name, :snake_case), else: note.name
+      e.message = note.message
+    end
+    if (e.merge) do
+      e.merge = false
+      :ok
+    else
+      LogEncoder.begun(&e, :record)
+    end
+  end
+
+  fn field(inout e, key, index, absent, record, note) do
+    if (key == "" or absent or note.how == :secret) do
+      false
+    else
+      LogEncoder.named(&e, key)
+      case note.how do
+        :shown -> LogEncoder.sighted(&e, :shown)
+        :personal -> LogEncoder.sighted(&e, :personal)
+        _ -> :ok
+      end
+      true
+    end
+  end
+
+  fn end_record(inout e, note), do: LogEncoder.ended(&e)
+
+  fn begin_variant(inout e, key, index, shape, payloads, note, variant) do
+    if (shape != :bare) do
+      LogEncoder.begun(&e, :record)
+      LogEncoder.named(&e, "type")
+    end
+    LogEncoder.put(&e, {:word, key})
+    case shape do
+      :bare -> :ok
+
+      :record ->
+        e.merge = true
+        :ok
+
+      :one -> LogEncoder.named(&e, "value")
+
+      :many ->
+        LogEncoder.named(&e, "values")
+        LogEncoder.begun(&e, :list)
+    end
+    true
+  end
+
+  fn end_variant(inout e, shape, note) do
+    case shape do
+      :bare -> :ok
+
+      :record -> LogEncoder.unboxed(&e)
+
+      :one -> LogEncoder.ended(&e)
+
+      :many ->
+        LogEncoder.ended(&e)
+        LogEncoder.ended(&e)
+    end
+  end
+
+  fn enum(inout e, key, index, note, variant), do: LogEncoder.put(&e, {:word, key})
+
+  # A value that the format cannot express is still logged, as its message.
+  fn fail(inout e, message), do: LogEncoder.put(&e, {:text, message})
+end

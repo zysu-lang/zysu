@@ -1,0 +1,181 @@
+from std.internal.runtime import { Intrinsics }
+
+# Backtracking search for short texts. One bit per step and position marks what already failed, so nothing is tried
+# twice. The bits are kept between matches, so finding all of them is also linear.
+mod Backtracker do
+  # `failed`: `width` bits per position, from `base`. `left`: a stack of step and position, or old value and -1 - slot.
+  pub struct
+    base: Int,
+    width: Int,
+    failed: Binary,
+    left: Binary
+
+  # 32 KB, the limit of RE2.
+  pub fn most_bits() :: Int, do: 262144
+
+  pub fn fits?(code: StepCode, start: Int, stop: Int) :: Bool, do: width(code) * (stop - start + 1) <= most_bits()
+
+  # Rounded to whole bytes, so that rows are easy to clear.
+  fn width(code: StepCode) :: Int, do: (code.count + 7) / 8 * 8
+
+  pub fn new(code: StepCode, start: Int, stop: Int) :: Backtracker do
+    let width = width(code)
+
+    %Backtracker{base: start, width: width, failed: Binary.new(width / 8 * (stop - start + 1)), left: Binary.new(1024)}
+  end
+
+  # Each search must start at or after the end of the previous one.
+  pub fn find(span: Span, slots: Int, inout tried: Backtracker, inout pace: Pace) :: Array(Int)? do
+    var found = Slots.none(slots)
+    var at = span.start
+    var stop = -1
+
+    while (stop < 0 and at <= span.stop) do
+      if (Span.starts?(span, at)) do
+        stop = from_place(span, at, &tried, found, &pace)
+      end
+      at = if (span.fixed), do: span.stop + 1, else: at + 1
+    end
+    if (stop < 0) do
+      nil
+    else
+      cleared(&tried, stop)
+      Array.set(&found, 1, stop)
+      found
+    end
+  end
+
+  # The steps of a match did not fail, and the next search may start where it ended.
+  fn cleared(inout tried: Backtracker, at: Int) :: :ok do
+    let row = tried.width / 8
+
+    Intrinsics.fill(tried.failed.bytes + (at - tried.base) * row, 0, row)
+    :ok
+  end
+
+  fn from_place(span: Span, start: Int, inout tried: Backtracker, found: Array(Int), inout pace: Pace) :: Int do
+    let words = StepCode.numbers(span.code)
+    let kept = found.data
+    var top = 0
+    var step = 0
+    var at = start
+    var stop = -1
+    var done = 0
+
+    kept[0] = start
+    while (step >= 0) do
+      let kind: Int = words[step * 3]
+
+      done = counted(&pace, done)
+      if (failed?(tried.failed.bytes, (at - tried.base) * tried.width + step)) do
+        step = -1
+      else
+        if (StepCode.takes?(kind)) do
+          step = if (at < span.stop), do: StepCode.after_byte(words, step, Span.byte(span, at)), else: -1
+          at = at + 1
+        else
+          if (kind == StepCode.match() and (span.aim != :whole or at == span.stop)) do
+            stop = at
+          end
+          let {next, higher} = passed(span, {step, at, top}, found, &tried)
+
+          step = next
+          top = higher
+        end
+      end
+      if (step < 0 and stop < 0) do
+        top = undone(numbers(tried.left), top, kept)
+        if (top >= 0) do
+          step = numbers(tried.left)[top]
+          at = numbers(tried.left)[top + 1]
+        end
+      end
+    end
+    Pace.spent(&pace, done)
+    stop
+  end
+
+  # Reports steps in batches, as reporting each one would cost as much as the step.
+  fn counted(inout pace: Pace, done: Int) :: Int do
+    if (done < 65535) do
+      done + 1
+    else
+      Pace.spent(&pace, done + 1)
+      0
+    end
+  end
+
+  fn failed?(failed: Pointer(UInt8), bit: Int) :: Bool do
+    let held: Int = failed[bit >>> 3]
+
+    failed[bit >>> 3] = UInt8.wrap(held ||| (1 <<< (bit &&& 7)))
+    ((held >>> (bit &&& 7)) &&& 1) != 0
+  end
+
+  fn passed(span: Span, spot: {Int, Int, Int}, found: Array(Int), inout tried: Backtracker) :: {Int, Int} do
+    let words = StepCode.numbers(span.code)
+    let {step, at, top} = spot
+    let kept = found.data
+    let kind: Int = words[step * 3]
+    let one: Int = words[step * 3 + 1]
+    let two: Int = words[step * 3 + 2]
+
+    cond do
+      kind == StepCode.split() ->
+        {one, pushed(&tried, top, two, at)}
+
+      kind == StepCode.keep() and one < Array.length(found) ->
+        let higher = pushed(&tried, top, kept[one], -1 - one)
+
+        kept[one] = at
+        {two, higher}
+
+      kind == StepCode.match() or (kind == StepCode.look() and not Span.holds?(span, one, at)) ->
+        {-1, top}
+
+      true ->
+        {two, top}
+    end
+  end
+
+  fn pushed(inout tried: Backtracker, top: Int, one: Int, other: Int) :: Int do
+    if (top * 8 + 16 > Binary.size(tried.left)) do
+      grown(&tried)
+    end
+    let left = numbers(tried.left)
+
+    left[top] = one
+    left[top + 1] = other
+    top + 2
+  end
+
+  fn numbers(stack: Binary) :: Pointer(Int) do
+    let numbers: Pointer(Int) = stack.bytes
+
+    numbers
+  end
+
+  fn placed(kept: Pointer(Int), slot: Int, at: Int, next: Int) :: Int do
+    kept[slot] = at
+    next
+  end
+
+  fn undone(left: Pointer(Int), top: Int, kept: Pointer(Int)) :: Int do
+    var at = top - 2
+
+    while (at >= 0 and left[at + 1] < 0) do
+      kept[-1 - left[at + 1]] = left[at]
+      at = at - 2
+    end
+    at
+  end
+
+  fn grown(inout tried: Backtracker) :: :ok do
+    let old = tried.left
+    let made = Binary.new(Binary.size(old) * 2)
+
+    Intrinsics.copy(made.bytes, old.bytes, Binary.size(old))
+    tried.left = made
+    :ok
+  end
+end

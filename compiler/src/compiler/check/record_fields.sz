@@ -1,0 +1,73 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program.collect import { DefaultValue }
+from compiler.program import { Layout, Mod, Named, Program }
+
+mod RecordFields do
+  pub type Found = {Mod, [Mod.Field]}
+
+  pub fn slotted(places: [Layout.Place], given: [{Int, t}]) :: [{Layout.Place, t}] do
+    List.map(given, fn slot ->
+      let {index, value} = slot
+
+      {Layout.at(places, index), value}
+    end)
+  end
+
+  pub fn index(fields: [Mod.Field], name: String) :: {Int, Type.T}?, do: index(fields, name, 0)
+
+  fn index(fields: [Mod.Field], name: String, at: Int) :: {Int, Type.T}? do
+    case fields do
+      [] -> nil
+      [{found, t} | rest] -> if (found == name), do: {at, t}, else: index(rest, name, at + 1)
+    end
+  end
+
+  pub fn missing(owner: String, declared: [Mod.Field], name: String) :: Msg.T do
+    let near = List.find(Named.names(declared), fn other -> AnnotationName.near?(other, name) end)
+    let hint = case near do
+      nil -> ""
+      other -> Msg.text(:hint_like, [other])
+    end
+
+    Msg.of(:record_field_missing, [owner, name, hint])
+  end
+
+  pub fn omitted(declared: [Mod.Field], written: [Ast.Field], defaults: [Ast.Field], at: Int) :: [Ast.Field] do
+    List.flat_map(declared, fn field ->
+      let {name, _} = field
+
+      case Named.find(defaults, name) do
+        nil -> []
+        value -> if (Named.has?(written, name)), do: [], else: [{name, DefaultValue.used(value, at)}]
+      end
+    end)
+  end
+
+  pub fn accessible(source: Mod, owner: Mod, at: Int) :: Scope.Passed do
+    if (Mod.private_record?(owner) and not Mod.owns_record?(source, owner)) do
+      {:error, at, Mod.sealed(owner)}
+    else
+      :ok
+    end
+  end
+
+  pub fn of(program: Program, name: String) :: Found?, do: with_fields(Program.get(program, name))
+
+  pub fn of(program: Program, source: Mod, name: String) :: Found? do
+    with_fields(Program.record_module(program, source, name))
+  end
+
+  fn with_fields(m: Mod?) :: Found? do
+    case m do
+      nil -> nil
+
+      found ->
+        case found.fields do
+          nil -> nil
+          declared -> {found, declared}
+        end
+    end
+  end
+end

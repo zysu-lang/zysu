@@ -1,0 +1,107 @@
+from std.io import { Console }
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.entries import { ProgramCheck }
+from compiler.pipeline import { Compile, Request }
+from builder.toolchain import { Profile, Toolchain }
+from builder.project import { Dependencies, Discover, Options }
+from builder.system import { Environment, FileLock, Home, Shell, Target }
+
+mod Frontend do
+  pub struct
+    loaded: Compile.Loaded,
+    target: Target,
+    home: String,
+    roots: [String] = [],
+    outside: [String] = [],
+    elsewhere: (() -> [Ast.Item])? = nil,
+    judged: ProgramCheck.Known? = nil,
+    entry: String = "",
+    function: String = "main",
+    output: Compile.Output = :program,
+    whole: Bool = false,
+    lines: Bool = false,
+    turn: FileLock? = nil,
+    inputs: Inputs? = nil
+
+  pub fn of(o: Options, target: Target, loaded: Compile.Loaded) :: Frontend do
+    let {_, parsed} = loaded
+    let {read, _} = List.unzip(parsed)
+
+    %Frontend{
+      loaded: loaded,
+      target: target,
+      home: home(o),
+      roots: o.roots,
+      outside: Dependencies.library_names(o.dependencies),
+      elsewhere: fn -> Discover.unread(Sources.own_roots(o), read) end,
+      judged: if (o.fresh), do: nil, else: Judged.known("build/cache/judged"),
+      entry: o.entry,
+      function: o.function,
+      output: o.output,
+      whole: o.whole,
+      lines: o.emit == "bin" and Toolchain.embeds?(target) and Profile.lines?(Profile.of(o.profile)),
+      turn: o.dependencies.turn
+    }
+  end
+
+  pub fn home(o: Options) :: String, do: if (o.home == ""), do: Home.usual(), else: o.home
+
+  # lib/ was already read, so its lock can go.
+  pub fn compiled(f: Frontend) :: Compile.Result(Written) do
+    FileLock.released(f.turn)
+    case library(f) do
+      {:error, why} -> {:error, why}
+
+      {:ok, []} -> {:error, Msg.text(:library_missing, [f.home])}
+
+      {:ok, std} ->
+        let {warnings, result} = Compile.project(
+          f.loaded,
+          std,
+          %Request{
+            roots: f.roots,
+            outside: f.outside,
+            elsewhere: f.elsewhere,
+            judged: f.judged,
+            entry: f.entry,
+            function: f.function,
+            output: f.output,
+            whole: f.whole,
+            lines: f.lines,
+            address_limit: limit("ZYSU_BY_ADDRESS", 64),
+            frame_limit: limit("ZYSU_LARGE_FRAME", 16384),
+            registers: Target.answer_registers(f.target),
+            sanitizer: Text.or_empty(Environment.value("ZYSU_SANITIZE"))
+          }
+        )
+
+        List.map(warnings, fn warning -> Console.error(warning) end)
+        with {:ok, text} <- result do
+          {:ok, %Written{text: text, warnings: warnings}}
+        end
+    end
+  end
+
+  fn library(f: Frontend) :: Discover.Found do
+    case f.inputs do
+      nil -> Discover.library_for(f.home <> "/std", Target.tags(f.target))
+      read -> {:ok, read.std}
+    end
+  end
+
+  # Only the tests of the compiler set these variables.
+  fn limit(name: String, usual: Int) :: Int do
+    case String.to_int(Text.or_empty(Environment.value(name))) do
+      nil -> usual
+      limit -> limit
+    end
+  end
+
+  pub fn ownership_shown(f: Frontend) :: Shell.Done do
+    with {:ok, done} <- compiled(%Frontend{f | output: :ownership}) do
+      Console.write(done.text)
+    end
+  end
+end

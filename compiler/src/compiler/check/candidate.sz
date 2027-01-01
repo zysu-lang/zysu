@@ -1,0 +1,18 @@
+from compiler.program import { Fun, Lookup, Mod }
+
+mod Candidate do
+  pub fn all(context: Context, m: Mod, remote: Bool, name: String) :: [Fun] do
+    let own = Lookup.functions(m, name)
+    let others = if (remote), do: [], else: brought(context, name)
+
+    List.reverse(own ++ others)
+  end
+
+  pub fn picked?(m: Mod, name: String) :: Bool, do: List.any?(m.picks, fn pick -> Lookup.local_name(pick) == name end)
+
+  fn brought(context: Context, name: String) :: [Fun] do
+    let found = Lookup.brought(context.program, context.module, name, &Lookup.functions/2, fn f -> f.private end)
+
+    List.map(found, fn f -> %Fun{f | name: name} end)
+  end
+end

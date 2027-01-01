@@ -1,0 +1,402 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Mod, Named, Program, StandardLibrary, Types }
+
+mod AnnotationLibrary do
+  type Wanted = :any | :note | :params | :function | :items | :run | :make | :types | :start
+
+  pub fn problems(program: Program, annotation: Mod) :: [Problem.T] do
+    case Program.get(program, annotation.scope) do
+      nil -> []
+
+      owner ->
+        reader_problems(program, owner, annotation) ++ entry_problems(program, owner, annotation) ++
+          start_problems(program, owner, annotation) ++ program_problems(program, owner, annotation) ++
+          group_problems(program, owner, annotation) ++ asked_problems(program, annotation) ++
+          kept_problems(program, owner, annotation) ++ refusal_problems(program, owner, annotation) ++
+          copy_problems(program, annotation) ++ told_problems(program, annotation) ++ run_problems(annotation) ++
+          implied_problems(program, owner, annotation) ++ sample_problems(annotation)
+    end
+  end
+
+  # A copy is itself a program. The options that describe the copy have fixed types.
+  fn copy_problems(program: Program, annotation: Mod) :: [Problem.T] do
+    let function: Type.T = {:record, StandardLibrary.std_full(program, "Function"), []}
+    let module: Type.T = {:opt, {:record, StandardLibrary.std_full(program, "Module"), []}}
+    let words: [{String, String?, Type.T, String}] = [
+      {"copies", AnnotationWord.copies(annotation), module, "Module?"},
+      {"swaps", AnnotationWord.swaps(annotation), {:list, {:tuple, [function, function]}}, "[{Function, Function}]"}
+    ]
+
+    List.flat_map(words, fn word ->
+      let {name, option, wanted, shown} = word
+      let t = case option do
+        nil -> nil
+        found -> Named.find(Declaration.fields(annotation), found)
+      end
+      let at = AnnotationWord.position(annotation, name)
+
+      cond do
+        option == nil -> []
+
+        AnnotationWord.builds(annotation) == nil ->
+          Problem.of(annotation.file, at, Msg.of(:annotation_word_builds, [name]))
+
+        t == nil or t == wanted -> []
+
+        true -> Problem.of(annotation.file, at, Msg.of(:annotation_copy_type, [name, annotation.short, shown]))
+      end
+    end)
+  end
+
+  # `self` for one sample; a list, maybe with names, for several.
+  fn sample_problems(annotation: Mod) :: [Problem.T] do
+    let own = SelfOption.type_of()
+    let words: [{String, String?, [Type.T], String}] = [
+      {"sample", AnnotationWord.sample(annotation), [own, {:opt, own}], "self"},
+      {
+        "samples",
+        AnnotationWord.samples(annotation),
+        [{:list, own}, {:list, {:tuple, [:string, own]}}],
+        "[{String, self}]"
+      }
+    ]
+
+    List.flat_map(words, fn word ->
+      let {name, option, wanted, shown} = word
+      let t = if (option == nil), do: nil, else: Named.find(Declaration.fields(annotation), option)
+
+      if (t == nil or Annotation.places(annotation) != ["struct"] or List.member?(wanted, t)) do
+        []
+      else
+        let message = Msg.of(:annotation_copy_type, [name, annotation.short, shown])
+
+        Problem.of(annotation.file, AnnotationWord.position(annotation, name), message)
+      end
+    end)
+  end
+
+  fn refusal_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    if (AnnotationWord.refuses?(annotation)) do
+      needed(program, owner, annotation, "refuses", {"refused", [:any, :any], "refused(given: s, why: e) :: Response"})
+    else
+      []
+    end
+  end
+
+  fn asked_problems(program: Program, annotation: Mod) :: [Problem.T] do
+    case AnnotationWord.asks(annotation) do
+      nil -> []
+
+      option ->
+        let at = AnnotationWord.position(annotation, "asks")
+
+        case Named.find(Declaration.fields(annotation), option) do
+          nil -> []
+          t when OptionReference.kind(program, t) == :function -> []
+          _ -> Problem.of(annotation.file, at, Msg.of(:annotation_asks_type, [annotation.short, option]))
+        end
+    end
+  end
+
+  fn kept_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    let at = AnnotationWord.position(annotation, "keeps")
+    let note = Type.show(
+      {:record, Mod.short_of(annotation.short), List.map(annotation.vars, fn name -> {:var, name} end)}
+    )
+    let uses = "uses(request: Request, info: FnInfo, note: #{note}, make: (Request) -> Result(t, Response), " <>
+      "rest: (t) -> Response) :: Response"
+    let kept = "kept(note: #{note}, name: String, make: () -> Result(t, String), rest: (t) -> Opened) :: Opened"
+
+    case AnnotationWord.keeps(annotation) do
+      nil -> []
+
+      option when KeptLife.words(program, annotation) == nil ->
+        Problem.of(annotation.file, at, Msg.of(:annotation_keeps_type, [annotation.short, option]))
+
+      _ ->
+        needed(program, owner, annotation, "keeps", {"uses", [:any, :function, :note, :run, :run], uses}) ++
+          needed(program, owner, annotation, "keeps", {"kept", [:note, :any, :make, :run], kept})
+    end
+  end
+
+  # `grouped` must take and return lists of what `entry` returns.
+  fn group_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    let entries = List.filter(owner.funs, fn f -> f.name == "entry" and List.length(f.params) >= 3 end)
+    let lists = List.map(entries, fn f -> Types.resolve(program, {:list, f.ret}) end)
+    let found = List.any?(all_named(program, owner, annotation, "grouped", [:note, :items]), fn f ->
+      let types = List.map(List.drop(f.params, 1) ++ [f.ret], fn t -> Types.resolve(program, t) end)
+
+      case types do
+        [taken, given] -> taken == given and (lists == [] or List.member?(lists, given))
+        _ -> false
+      end
+    end)
+    let item = case entries do
+      [] -> "Item"
+      [first | _] -> Type.show(first.ret)
+    end
+    let shown = "grouped(note: #{note_name(annotation)}, entries: [#{item}]) :: [#{item}]"
+
+    if (found or not AnnotationWord.groups?(annotation)), do: [], else: missing(owner, annotation, "groups", shown)
+  end
+
+  fn reader_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    case AnnotationWord.reads(annotation) do
+      nil -> []
+
+      name ->
+        let wanted = [:any, :params, :note]
+        let shown = "#{name}(request: Request, info: ParamInfo, note: #{note_name(annotation)}, type t) :: " <>
+          "Result(t?, Response)"
+        let found = List.filter(all_named(program, owner, annotation, name, wanted), fn f -> reads?(program, f) end)
+
+        if (found != []), do: [], else: missing(owner, annotation, "reads", shown)
+    end
+  end
+
+  # The `implies:` function, which runs at compile time. It may also take the module annotation.
+  pub fn implying(program: Program, annotation: Mod) :: Fun? do
+    case {Program.get(program, annotation.scope), AnnotationWord.implies(annotation)} do
+      {owner, name} when owner != nil and name != nil ->
+        let found = all_named(program, owner, annotation, name, [:note]) ++
+          all_named(program, owner, annotation, name, [:note, :any])
+
+        List.find(found, fn f -> says_names?(program, f) end)
+
+      _ -> nil
+    end
+  end
+
+  fn says_names?(program: Program, f: Fun) :: Bool do
+    let compiled = case f.decl do
+      nil -> false
+      d -> d.compile
+    end
+    let group = case List.drop(f.params, 1) do
+      [t] -> group?(program, Types.resolve(program, t), f.module)
+      _ -> true
+    end
+
+    compiled and not f.generic and group and
+      Types.resolve(program, f.ret) == {:list, {:record, StandardLibrary.std_full(program, "Implied"), []}}
+  end
+
+  fn group?(program: Program, t: Type.T, library: String) :: Bool do
+    let name = case t do
+      {:opt, inner} -> AnnotationValue.record_name(program, inner)
+      _ -> nil
+    end
+    let m = if (name == nil), do: nil, else: Program.get(program, name)
+
+    m != nil and m.annotation != nil and m.scope == library and Annotation.places(m) == ["mod"]
+  end
+
+  fn implied_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    case AnnotationWord.implies(annotation) do
+      nil -> []
+
+      name ->
+        let shown = "#{name}(note: #{note_name(annotation)}) :: [Implied]"
+        let message = Msg.of(:annotation_implies, [annotation.short, owner.short, shown])
+
+        if (implying(program, annotation) != nil) do
+          []
+        else
+          Problem.of(annotation.file, AnnotationWord.position(annotation, "implies"), message)
+        end
+    end
+  end
+
+  pub fn gives_value?(program: Program, annotation: Mod) :: Bool do
+    Annotation.places(annotation) == ["param"] and (
+      AnnotationWord.reads(annotation) != nil or
+      AnnotationWord.asks(annotation) != nil or
+      OptionReference.alternative(program, annotation) != nil
+    )
+  end
+
+  fn reads?(program: Program, f: Fun) :: Bool do
+    case {Fun.type_places(f), Types.resolve(program, f.ret)} do
+      {[{_, name}], {:union, [{:tuple, [{:atom, "ok"}, {:opt, {:var, found}}]}, _]}} -> found == name
+      _ -> false
+    end
+  end
+
+  fn run_problems(annotation: Mod) :: [Problem.T] do
+    let words: [{String, Bool}] = [
+      {"starts", AnnotationWord.starts(annotation) != nil},
+      {"reached", AnnotationWord.reached?(annotation)},
+      {"implies", AnnotationWord.implies(annotation) != nil}
+    ]
+
+    List.flat_map(words, fn word ->
+      let {name, written} = word
+
+      if (written and not AnnotationWord.runs?(annotation)) do
+        Problem.of(annotation.file, AnnotationWord.position(annotation, name), Msg.of(:annotation_word_runs, [name]))
+      else
+        []
+      end
+    end)
+  end
+
+  fn start_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    case AnnotationWord.starts(annotation) do
+      nil -> []
+
+      _ when not AnnotationWord.runs?(annotation) -> []
+
+      name ->
+        let shown = "#{name}(request: Request, note: #{note_name(annotation)}, start: ((t) -> :ok) -> Pid(m)) :: " <>
+          "Result(t, Response)"
+
+        needed(program, owner, annotation, "starts", {name, [:any, :note, :start], shown})
+    end
+  end
+
+  # The value comes from whoever starts the process, so no other word may give one.
+  fn told_problems(program: Program, annotation: Mod) :: [Problem.T] do
+    let own = Annotation.places(annotation) == ["param"] and AnnotationWord.reads(annotation) == nil and
+      AnnotationWord.asks(annotation) == nil
+
+    case {OptionReference.alternative(program, annotation), annotation.annotation} do
+      {option, {at, _, _, _}} when option != nil and not own ->
+        Problem.of(annotation.file, at, Msg.of(:annotation_alternative, [option, annotation.short]))
+
+      _ -> []
+    end
+  end
+
+  fn entry_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    let note = note_name(annotation)
+    let functions: [{String, [Wanted], String}] = [
+      {"entry", [:function, :note, :run], "entry(info: FnInfo, note: #{note}, run: (Request) -> Response) :: Item"},
+      {"answered", [:note, :any], "answered(note: #{note}, value: t) :: Response"},
+      {"refused", [:any], "refused(why: e) :: Response"},
+      {"missing", [:params], "missing(info: ParamInfo) :: Response"}
+    ]
+
+    let with_types = all_named(program, owner, annotation, "entry", [:function, :note, :run, :types]) != []
+
+    cond do
+      not AnnotationWord.runs?(annotation) -> []
+
+      with_types ->
+        each_needed(program, owner, annotation, List.drop(functions, 1)) ++ type_problems(program, owner, annotation)
+
+      true -> each_needed(program, owner, annotation, functions)
+    end
+  end
+
+  fn each_needed(
+    program: Program,
+    owner: Mod,
+    annotation: Mod,
+    functions: [{String, [Wanted], String}]
+  ) :: [Problem.T] do
+    List.flat_map(functions, fn one -> needed(program, owner, annotation, "runs", one) end)
+  end
+
+  # A library that takes entry types needs `gives`, `stops`, and a `seen` for each annotation that reads.
+  fn type_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    let readers = List.filter(Program.modules(program, program.names), fn m ->
+      m.annotation != nil and m.scope == owner.name and
+        (AnnotationWord.reads(m) != nil or OptionReference.alternative(program, m) != nil)
+    end)
+    let seen = List.filter(readers, fn reader ->
+      not List.any?(all_named(program, owner, reader, "seen", [:params, :note]), &takes_type?/1)
+    end)
+    let functions = List.map(seen, fn reader -> "seen(info: ParamInfo, note: #{note_name(reader)}, type t) :: P" end)
+    let gives = List.any?(all_named(program, owner, annotation, "gives", [:note]), &takes_type?/1)
+    let stopping = all_named(program, owner, annotation, "stops", [:function]) ++
+      all_named(program, owner, annotation, "stops", [:function, :any]) ++
+      all_named(program, owner, annotation, "stops", [:function, :any, :any])
+    let stops = List.any?(stopping, &takes_type?/1)
+    let others = (if (gives), do: [], else: ["gives(note: #{note_name(annotation)}, type t) :: G"]) ++
+      (if (stops), do: [], else: ["stops(info: FnInfo, type e) :: S"])
+
+    List.flat_map(functions ++ others, fn shown -> missing(owner, annotation, "runs", shown) end)
+  end
+
+  fn takes_type?(f: Fun) :: Bool, do: List.length(Fun.type_places(f)) == 1
+
+  fn program_problems(program: Program, owner: Mod, annotation: Mod) :: [Problem.T] do
+    case AnnotationWord.builds(annotation) do
+      nil -> []
+
+      name ->
+        let shown = "opened(note: #{note_name(annotation)}, entries: [Item])"
+
+        case Program.protocol_named(program, owner, name) do
+          nil ->
+            let message = Msg.of(:annotation_protocol, [annotation.short, name])
+
+            Problem.of(annotation.file, AnnotationWord.position(annotation, "builds"), message)
+
+          contract ->
+            contract_problems(contract, annotation) ++
+              needed(program, owner, annotation, "builds", {"opened", [:note, :items], shown})
+        end
+    end
+  end
+
+  fn contract_problems(contract: Mod, annotation: Mod) :: [Problem.T] do
+    let fits = case contract.funs do
+      [f] -> f.params == [] and Fun.type_places(f) == [{0, "self"}]
+      _ -> false
+    end
+    let message = Msg.of(:annotation_contract, [Mod.short_of(contract.short), annotation.short])
+
+    if (fits), do: [], else: Problem.of(annotation.file, AnnotationWord.position(annotation, "builds"), message)
+  end
+
+  fn note_name(annotation: Mod) :: String, do: Mod.short_of(annotation.short)
+
+  fn needed(
+    program: Program,
+    owner: Mod,
+    annotation: Mod,
+    word: String,
+    function: {String, [Wanted], String}
+  ) :: [Problem.T] do
+    let {name, wanted, shown} = function
+
+    if (all_named(program, owner, annotation, name, wanted) != []) do
+      []
+    else
+      missing(owner, annotation, word, shown)
+    end
+  end
+
+  fn missing(owner: Mod, annotation: Mod, word: String, shown: String) :: [Problem.T] do
+    let message = Msg.of(:annotation_library, [word, annotation.short, owner.short, shown])
+
+    Problem.of(annotation.file, AnnotationWord.position(annotation, word), message)
+  end
+
+  fn all_named(program: Program, owner: Mod, annotation: Mod, name: String, wanted: [Wanted]) :: [Fun] do
+    List.filter(owner.funs, fn f ->
+      f.name == name and not f.private and List.length(f.params) == List.length(wanted) and
+        List.all?(List.zip(f.params, wanted), fn pair -> fits?(program, annotation, pair) end)
+    end)
+  end
+
+  fn fits?(program: Program, annotation: Mod, pair: {Type.T, Wanted}) :: Bool do
+    let {t, wanted} = pair
+
+    case {Types.resolve(program, t), wanted} do
+      {_, :any} -> true
+      {{:var, _}, _} -> wanted == :note
+      {{:record, name, _}, :note} -> name == annotation.name
+      {{:record, name, _}, :params} -> name == StandardLibrary.std_full(program, "ParamInfo")
+      {{:record, name, _}, :function} -> name == StandardLibrary.std_full(program, "FnInfo")
+      {{:record, name, _}, :types} -> name == StandardLibrary.std_full(program, "EntryTypes")
+      {{:list, _}, :items} -> true
+      {{:fn, [_], _}, :run} -> true
+      {{:fn, [], _}, :make} -> true
+      {{:fn, [{:fn, [{:var, _}], _}], {:pid, {:var, _}}}, :start} -> true
+      _ -> false
+    end
+  end
+end

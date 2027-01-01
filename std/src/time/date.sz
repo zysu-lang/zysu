@@ -1,0 +1,94 @@
+from std.internal.codec import { FromText }
+from std.internal.runtime import { Runtime }
+from std.internal.time import { Civil, Era }
+from std.codec import { Decode, Encode, Encoder }
+
+# A day without time or place, as the `date` of PostgreSQL: 4714-11-24 BC to 5874897-12-31, and two infinities.
+mod Date do
+  # Days since 2000-01-01, as PostgreSQL stores them.
+  pub struct days: Int
+
+  fn start() :: Int, do: 10957
+
+  pub fn infinity() :: Date, do: %Date{days: 2147483647}
+
+  pub fn minus_infinity() :: Date, do: %Date{days: -2147483648}
+
+  pub fn finite?(date: Date) :: Bool, do: date != infinity() and date != minus_infinity()
+
+  # nil for a day that does not exist. The year -44 is 44 BC, and there is no year 0.
+  pub fn new(year: Int, month: Int, day: Int) :: Date? do
+    let counted = if (year < 0), do: year + 1, else: year
+
+    if (year == 0 or Int.abs(year) > 5874897), do: nil, else: of_civil(Civil.known(counted, month, day))
+  end
+
+  fn of_civil(days: Int?) :: Date? do
+    if (days == nil), do: nil, else: if (in_range?(days - start())), do: %Date{days: days - start()}, else: nil
+  end
+
+  fn in_range?(days: Int) :: Bool, do: Int.between?(days, -2451545, 2145031948)
+
+  # {year, month, day}, with -44 for 44 BC, or nil for an infinity.
+  pub fn parts(date: Date) :: {Int, Int, Int}? do
+    let {year, month, day} = Civil.date(date.days + start())
+
+    if (finite?(date)), do: {if (year < 1), do: year - 1, else: year, month, day}, else: nil
+  end
+
+  # Reads 2026-12-25, 0044-03-15 BC, 10000-01-01, infinity and -infinity.
+  pub fn parse(text: String) :: Date? do
+    let {plain, before} = Era.taken(text)
+
+    case Era.infinite(text) do
+      1 -> infinity()
+      -1 -> minus_infinity()
+      _ -> of_civil(Civil.read(plain, before))
+    end
+  end
+
+  pub fn show(date: Date) :: String do
+    let {day, era} = shown(date)
+
+    day <> era
+  end
+
+  pub fn shown(date: Date) :: {String, String} do
+    cond do
+      date == infinity() -> {"infinity", ""}
+      date == minus_infinity() -> {"-infinity", ""}
+      true -> Civil.text(date.days + start())
+    end
+  end
+
+  # Whether other programs can read the text too: the years 1 to 9999.
+  pub fn common?(date: Date) :: Bool, do: Int.between?(date.days, -730119, 2921939)
+
+  pub fn compare(a: Date, b: Date) :: Int, do: Int.sign(a.days - b.days)
+
+  pub fn before?(a: Date, b: Date) :: Bool, do: a.days < b.days
+
+  # An infinity stays as it is. Fails outside the range of a Date.
+  pub fn add(date: Date, days: Int) :: Date do
+    cond do
+      not finite?(date) -> date
+      in_range?(date.days + days) -> %Date{days: date.days + days}
+      true -> Runtime.bad_argument()
+    end
+  end
+
+  # Days from `b` to `a`. Fails with an infinity.
+  pub fn diff(a: Date, b: Date) :: Int do
+    if (finite?(a) and finite?(b)), do: a.days - b.days, else: Runtime.bad_argument()
+  end
+end
+
+impl Encode, for: Date do
+  pub fn encode(value, inout e), do: Encoder.scalar(&e, :date, Date.show(value), Date.common?(value))
+end
+
+impl Decode, for: Date do
+  pub fn decode(inout d) do
+    FromText.decoded(&d, "a date as 2026-12-25", fn text -> Date.parse(text) end, fn date -> Date.common?(date) end)
+  end
+end

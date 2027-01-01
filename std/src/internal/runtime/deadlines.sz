@@ -1,0 +1,36 @@
+mod Deadlines do
+  var phases: Int = 0
+
+  # Two words per descriptor: the phase, and the key of the process that waits for the connection to end.
+  fn place(fd: Int) :: Pointer(Int) do
+    let seen = atomic_load(static_word_address(phases))
+    let base = if (seen != 0), do: seen, else: FdTable.made_once(static_word_address(phases), 16)
+
+    if (base == 0), do: Runtime.out_of_memory()
+    let words: Pointer(Int) = address_pointer(base)
+
+    words + fd * 2
+  end
+
+  pub fn set_phase(fd: Int, phase: Int) :: :ok do
+    if (FdTable.has?(fd)) do
+      atomic_exchange(place(fd), phase)
+    end
+    :ok
+  end
+
+  pub fn phase(fd: Int) :: Int do
+    if (FdTable.has?(fd)), do: atomic_load(place(fd)), else: 2
+  end
+
+  pub fn watcher(fd: Int) :: Int do
+    if (FdTable.has?(fd)), do: atomic_load(place(fd) + 1), else: 0
+  end
+
+  pub fn watched_by(fd: Int, key: Int) :: :ok do
+    if (FdTable.has?(fd)) do
+      atomic_exchange(place(fd) + 1, key)
+    end
+    :ok
+  end
+end

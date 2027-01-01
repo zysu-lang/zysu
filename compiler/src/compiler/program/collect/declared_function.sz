@@ -1,0 +1,286 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Fun, Mod, Overlap, Program, StandardLibrary, Try, TypeVariables }
+
+mod DeclaredFunction do
+  type Written =
+    | {:plain, Decl}
+    | {:unsupported, Decl, String}
+    | {:asm, Decl, Ast.Asm}
+    | {:extern, ForeignFunction.Origin, Decl}
+    | {:refused, Int, Msg.T}
+
+  pub fn all(p: Program, m: Mod) :: Collect.Marked do
+    let items = List.flat_map(m.items, fn item -> written(m, item) end)
+
+    let {consts, wrong} = DeclaredConstant.all(p, m, Ast.consts(m.items))
+
+    declared(p, %Mod{copy m | consts: consts}, numbered(items, Map.new(), []), List.reverse(wrong))
+  end
+
+  # Numbers functions with the same name, in order, so that a new name does not change other symbols. Functions with
+  # errors count too.
+  fn numbered(items: [Written], sink seen: %{String => Int}, sink done: [{Written, Int}]) :: [{Written, Int}] do
+    case items do
+      [] ->
+        List.reverse(done)
+
+      [item | rest] ->
+        let name = name(item)
+        let index = Map.get_or(seen, name, 0)
+
+        numbered(rest, Map.put(seen, name, index + 1), [{item, index} | done])
+    end
+  end
+
+  fn name(item: Written) :: String do
+    case item do
+      {:plain, d} -> FunctionSymbol.escaped(d.name)
+      {:unsupported, d, _} -> FunctionSymbol.escaped(d.name)
+      {:asm, d, _} -> FunctionSymbol.escaped(d.name)
+      {:extern, _, d} -> FunctionSymbol.escaped(d.name)
+      {:refused, _, _} -> ""
+    end
+  end
+
+  fn written(m: Mod, item: Ast.Item) :: [Written] do
+    case item do
+      {:function, d} -> [{:plain, d}]
+
+      {:unsupported, d, why} -> [{:unsupported, d, why}]
+
+      {:asm_function, d, block} -> [{:asm, d, block}]
+
+      {:extern, _, language, library, decls} -> List.map(decls, fn d -> {:extern, {language, library}, d} end)
+
+      {:global, at, _, _, _, true} when not StandardLibrary.internal?(m.package) ->
+        [{:refused, at, Msg.of(:thread_var_only_std, [])}]
+
+      {:protocol, at, _, _, _} -> [{:refused, at, protocols_missing()}]
+
+      {:impl, at, _, _, _, _, _, _} -> [{:refused, at, protocols_missing()}]
+
+      _ -> []
+    end
+  end
+
+  fn protocols_missing() :: Msg.T, do: Msg.of(:not_implemented, [Msg.text(:feature_protocols, [])])
+
+  fn declared(p: Program, sink m: Mod, items: [{Written, Int}], sink faults: [Msg.Fault]) :: Collect.Marked do
+    case items do
+      [] ->
+        {%Mod{m | funs: List.reverse(m.funs), asms: List.reverse(m.asms)}, List.reverse(faults)}
+
+      [{item, index} | rest] ->
+        case function(p, m, item, index) do
+          {:ok, f} -> declared(p, added(m, item, f), rest, faults)
+          {:error, at, message} -> declared(p, m, rest, List.reverse_onto(Msg.faults(at, message), faults))
+        end
+    end
+  end
+
+  fn added(sink m: Mod, item: Written, f: Fun) :: Mod do
+    case item do
+      {:asm, _, block} -> %Mod{m | funs: [f | m.funs], asms: [{f, block} | m.asms]}
+      _ -> %Mod{m | funs: [f | m.funs]}
+    end
+  end
+
+  fn function(p: Program, m: Mod, item: Written, index: Int) :: Try.T(Fun) do
+    case item do
+      {:plain, d} -> distinct(p, m, d, index)
+
+      {:unsupported, d, why} ->
+        with {:ok, f} <- distinct(p, m, d, index) do
+          {:ok, %Fun{f | unsupported: why}}
+        end
+
+      {:asm, d, block} ->
+        with {:ok, f} <- distinct(p, m, d, index) do
+          ForeignFunction.assembled(p, m, d, block, f)
+        end
+
+      {:extern, origin, d} ->
+        with {:ok, f} <- distinct(p, m, d, index) do
+          ForeignFunction.external(p, m, d, origin, f)
+        end
+
+      {:refused, at, message} -> {:error, at, message}
+    end
+  end
+
+  fn distinct(p: Program, m: Mod, d: Decl, index: Int) :: Try.T(Fun) do
+    with {:ok, f} <- signature(p, m, d, index) do
+      if (List.any?(m.funs, fn other -> other.name == f.name and clash?(p, other, f) end)) do
+        {:error, d.at, Msg.of(:overlapping_definition, [f.name])}
+      else
+        {:ok, f}
+      end
+    end
+  end
+
+  fn clash?(p: Program, first: Fun, second: Fun) :: Bool do
+    let {places, _} = List.unzip(Fun.type_places(first))
+    let {other_places, _} = List.unzip(Fun.type_places(second))
+
+    places == other_places and all_overlap?(p, Fun.positional(first), Fun.positional(second))
+  end
+
+  fn all_overlap?(p: Program, xs: [Type.T], ys: [Type.T]) :: Bool do
+    case {xs, ys} do
+      {[], []} -> true
+      {[x | more], [y | others]} -> Overlap.overlaps?(p, x, y) and all_overlap?(p, more, others)
+      _ -> false
+    end
+  end
+
+  fn signature(p: Program, m: Mod, written: Decl, index: Int) :: Try.T(Fun) do
+    let contract = Contract.of(p, m, written)
+    let d = Contract.fulfilled(written, contract)
+    let types = if (contract == nil), do: d.types, else: []
+    let variadic = variadic_at(d.params)
+
+    with :ok <- well_formed(m, d, variadic),
+         {:ok, {params, ret}} <- Try.both(params(p, m, written, contract), returned(p, m, written, contract)),
+         {:ok, inbox} <- inbox(p, m, d.inbox),
+         {:ok, held} <- Constraint.held(p, m, written, contract, [ret | params]),
+         :ok <- Constraint.slots_known(p, d.at, TypeVariables.vars_of([ret | params], []), held),
+         :ok <- Exposure.kept(p, m, d.at, Msg.text(:the_function, [d.name]), shown(d, [ret | params], inbox)) do
+      {
+        :ok,
+        %Fun{
+          module: m.name,
+          name: d.name,
+          params: params,
+          ret: ret,
+          symbol: FunctionSymbol.of(m, d, index),
+          private: d.private,
+          generic: TypeVariables.any_open?(with_inbox([ret | params], inbox)) or types != [] or
+            open_target?(d, contract),
+          decl: %Decl{d | constraints: held, types: types},
+          inbox: inbox,
+          variadic: variadic != nil,
+          named: List.length(d.defaults)
+        }
+      }
+    end
+  end
+
+  # A server may be generic only in its messages.
+  fn with_inbox(types: [Type.T], inbox: Type.T?) :: [Type.T] do
+    case inbox do
+      nil -> types
+      t -> [t | types]
+    end
+  end
+
+  fn well_formed(m: Mod, d: Decl, variadic: Int?) :: Try.Done do
+    if (d.types != [] and not type_parameters?(m, d)) do
+      {:error, d.at, Msg.of(:type_param_place, [])}
+    else
+      with :ok <- DefaultValue.fit(d) do
+        case variadic do
+          nil -> :ok
+
+          at ->
+            cond do
+              d.body != nil -> {:error, at, Msg.of(:variadic_only_extern, [])}
+              List.length(d.params) == 1 -> {:error, at, Msg.of(:variadic_needs_fixed, [d.name])}
+              true -> :ok
+            end
+        end
+      end
+    end
+  end
+
+  # `fn name(type self)` in an implementation for `[t]` uses `t`, though no parameter shows it.
+  fn open_target?(d: Decl, contract: Contract?) :: Bool do
+    case contract do
+      nil -> false
+      c -> d.types != [] and variable_in?(c.target)
+    end
+  end
+
+  fn variable_in?(t: Ast.Type) :: Bool do
+    case t do
+      {:t_var, _, _} -> true
+      {:t_named, _, _, args} -> List.any?(args, &variable_in?/1)
+      {:t_tuple, _, items} -> List.any?(items, &variable_in?/1)
+      {:t_opt, _, inner} -> variable_in?(inner)
+      _ -> false
+    end
+  end
+
+  # In protocols and implementations the only type parameter allowed is `self`.
+  fn type_parameters?(m: Mod, d: Decl) :: Bool do
+    case {m.role, d.types} do
+      {:plain, _} -> d.body != nil
+      {_, [{_, "self"}]} -> true
+      _ -> false
+    end
+  end
+
+  fn variadic_at(params: [Ast.Param]) :: Int? do
+    case List.last(params) do
+      {:param, at, "...", _, _} -> at
+      _ -> nil
+    end
+  end
+
+  fn params(p: Program, m: Mod, d: Decl, contract: Contract?) :: Try.T([Type.T]) do
+    case contract do
+      nil ->
+        let named = List.filter(d.params, fn param -> not dots?(param) end)
+
+        Try.all(List.map(named, fn param -> param_type(p, m, param) end))
+
+      found -> Contract.params(p, m, found, d)
+    end
+  end
+
+  fn dots?(param: Ast.Param) :: Bool do
+    let {:param, _, name, _, _} = param
+
+    name == "..."
+  end
+
+  fn param_type(p: Program, m: Mod, param: Ast.Param) :: Try.T(Type.T) do
+    let {:param, at, name, _, written} = param
+
+    case written do
+      nil -> {:error, at, Msg.of(:parameter_needs_type, [name])}
+      t -> TypeReference.open(p, m, t)
+    end
+  end
+
+  fn returned(p: Program, m: Mod, d: Decl, contract: Contract?) :: Try.T(Type.T) do
+    case contract do
+      nil ->
+        case d.ret do
+          nil -> {:error, 0, Msg.of(:type_is_missing, [])}
+          t -> TypeReference.open(p, m, t)
+        end
+
+      found -> Contract.returned(p, m, found, d)
+    end
+  end
+
+  fn inbox(p: Program, m: Mod, written: Ast.Type?) :: Try.T(Type.T?) do
+    case written do
+      nil -> {:ok, nil}
+
+      found ->
+        with {:ok, t} <- TypeReference.open(p, m, found) do
+          {:ok, t}
+        end
+    end
+  end
+
+  fn shown(d: Decl, types: [Type.T], inbox: Type.T?) :: [Type.T] do
+    case inbox do
+      nil -> if (d.private), do: [], else: types
+      t -> if (d.private), do: [], else: [t | types]
+    end
+  end
+end

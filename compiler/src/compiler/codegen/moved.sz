@@ -1,0 +1,63 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Types }
+from compiler.layout import { LayoutChange }
+
+# Whether the reader owns this value. When in doubt, no: it is only borrowed.
+
+mod Moved do
+  pub fn value?(context: Context, e: Typed.E) :: Bool do
+    let {_, t, x} = e
+
+    Types.head(context.program, t) == :never or taken?(context, t, x)
+  end
+
+  fn taken?(context: Context, t: Type.T, x: Typed.X) :: Bool do
+    case x do
+      {:take_var, _} -> true
+
+      {:call, symbol, _} -> not Handover.lends?(context, symbol)
+
+      {:call_io, symbol, _, _} -> not Handover.lends?(context, symbol)
+
+      {:cast, inner} -> LayoutChange.fresh?(context.program, Typed.type_of(inner), t) or value?(context, inner)
+
+      {:block, items} -> last?(context, items)
+
+      {:if, _, yes, no} -> value?(context, yes) and present?(context, no)
+
+      {:cond, tests} -> List.all?(tests, fn test -> value?(context, Pair.second(test)) end)
+
+      {:case, _, arms} -> List.all?(arms, fn arm ->
+        let {_, _, body} = arm
+
+        value?(context, body)
+      end)
+
+      _ -> Handover.builds?(x)
+    end
+  end
+
+  fn present?(context: Context, e: Typed.E?) :: Bool do
+    case e do
+      nil -> false
+      found -> value?(context, found)
+    end
+  end
+
+  # A block that ends with one of its own names gives that value away.
+  fn last?(context: Context, items: [Typed.E]) :: Bool do
+    case List.last(items) do
+      nil -> false
+      {_, _, {:var, id}} -> List.any?(items, fn item -> bound?(context, item, id) end)
+      last -> value?(context, last)
+    end
+  end
+
+  fn bound?(context: Context, item: Typed.E, id: Int) :: Bool do
+    case item do
+      {_, _, {:let, found, value}} -> found == id and value?(context, value)
+      _ -> false
+    end
+  end
+end

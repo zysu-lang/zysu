@@ -1,0 +1,134 @@
+from std.io import { File, IoError }
+from builder.system import { Folder }
+
+# The packages in a folder, at any depth. Links are followed, but each folder is read once, by its real name if it is
+# inside the root.
+mod PackageFolders do
+  pub struct
+    packages: [String] = [],
+    # Folders with sources whose name no import can write.
+    unnamed: [String] = [],
+    # Each link to a folder and its target, so the next build sees when one changes.
+    links: [String] = []
+
+  pub type Unread = {String, IoError}
+  pub type Result = {:ok, PackageFolders} | {:error, Unread}
+
+  # A folder to read. `package` is nil below a folder that no import can name.
+  struct Place do
+    folder: String
+    real: String
+    package: String?
+  end
+
+  struct Walk do
+    found: PackageFolders
+    waiting: [Place]
+    # Links wait until the real folders are read, so the real name wins.
+    linked: [Place] = []
+    seen: %{String => Bool}
+  end
+
+  pub fn of(folder: String, package: String) :: Result do
+    let start = %Place{folder: folder, real: Folder.place(folder), package: package}
+
+    walked(%Walk{found: %PackageFolders{}, waiting: [start], seen: Map.new()})
+  end
+
+  fn walked(sink w: Walk) :: Result do
+    case {w.waiting, w.linked} do
+      {[], []} -> {:ok, ordered(w.found)}
+
+      {[], [first | rest]} -> walked(%Walk{w | waiting: [first], linked: rest})
+
+      {[place | rest], _} ->
+        if (Map.has?(w.seen, place.real)) do
+          walked(%Walk{w | waiting: rest})
+        else
+          let next = %Walk{w | waiting: rest, seen: Map.put(w.seen, place.real, true)}
+
+          with {:ok, more} <- entered(next, place) do
+            walked(more)
+          end
+        end
+    end
+  end
+
+  fn ordered(found: PackageFolders) :: PackageFolders do
+    %PackageFolders{
+      packages: List.sort(found.packages, &String.before?/2),
+      unnamed: List.sort(found.unnamed, &String.before?/2),
+      links: List.sort(found.links, &String.before?/2)
+    }
+  end
+
+  fn entered(sink w: Walk, place: Place) :: {:ok, Walk} | {:error, Unread} do
+    case Folder.names(place.folder) do
+      {:error, why} -> {:error, {place.folder, why}}
+
+      {:ok, names} ->
+        let here = if (List.any?(names, &source?/1)), do: with_sources(w, place), else: w
+        let made = if (place.package == "" and place.folder == "."), do: ["build"], else: []
+        let others = List.filter(names, fn name ->
+          not source?(name) and not String.starts_with?(name, ".") and not List.member?(made, name)
+        end)
+
+        each(here, place, others)
+    end
+  end
+
+  fn with_sources(sink w: Walk, place: Place) :: Walk do
+    let found = w.found
+
+    case place.package do
+      "" -> w
+      nil -> %Walk{w | found: %PackageFolders{found | unnamed: [place.folder | found.unnamed]}}
+      package -> %Walk{w | found: %PackageFolders{found | packages: [package | found.packages]}}
+    end
+  end
+
+  fn each(sink w: Walk, place: Place, names: [String]) :: {:ok, Walk} | {:error, Unread} do
+    case names do
+      [] -> {:ok, w}
+
+      # The root may have any other folder beside its packages.
+      [name | rest] when place.package == "" and not Project.package_name?(name) -> each(w, place, rest)
+
+      [name | rest] ->
+        let path = "#{place.folder}/#{name}"
+
+        case Folder.kind(path) do
+          {:unread, why} -> {:error, {path, why}}
+          :folder when not File.exists?(path <> "/zysu.toml") -> each(with_folder(w, place, path, name), place, rest)
+          _ -> each(w, place, rest)
+        end
+    end
+  end
+
+  fn with_folder(sink w: Walk, place: Place, path: String, name: String) :: Walk do
+    let real = Folder.place(path)
+    let inner = %Place{folder: path, real: real, package: inside(place.package, name)}
+
+    if (real == "#{place.real}/#{name}") do
+      %Walk{w | waiting: [inner | w.waiting]}
+    else
+      let found = %PackageFolders{w.found | links: ["#{path} -> #{real}" | w.found.links]}
+
+      # A link to a folder above would never end.
+      let back = place.real == real or String.starts_with?(place.real, real <> "/")
+
+      %Walk{w | found: found, linked: if (back), do: w.linked, else: w.linked ++ [inner]}
+    end
+  end
+
+  fn inside(package: String?, name: String) :: String? do
+    case package do
+      nil -> nil
+      _ when not Project.package_name?(name) -> nil
+      "" -> name
+      outer -> "#{outer}.#{name}"
+    end
+  end
+
+  pub fn source?(name: String) :: Bool, do: String.byte_size(name) > 3 and String.ends_with?(name, ".sz")
+end

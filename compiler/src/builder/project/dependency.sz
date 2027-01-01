@@ -1,0 +1,52 @@
+from compiler.messages import { Msg }
+
+mod Dependency do
+  pub type Origin = {:path, String} | {:registry, String} | {:version, String, String} | {:rev, String, String}
+
+  pub struct
+    name: String,
+    origin: Origin
+
+  pub fn before?(a: Dependency, b: Dependency) :: Bool, do: String.before?(a.name, b.name)
+
+  pub fn address(wanted: Dependency) :: String? do
+    case wanted.origin do
+      {:version, address, _} -> address
+      {:rev, address, _} -> address
+      {:registry, _} -> nil
+      {:path, _} -> nil
+    end
+  end
+
+  pub fn versions(wanted: Dependency) :: String? do
+    case wanted.origin do
+      {:version, _, versions} -> versions
+      {:registry, versions} -> versions
+      {:rev, _, _} -> nil
+      {:path, _} -> nil
+    end
+  end
+
+  pub fn from_registry?(wanted: Dependency) :: Bool do
+    case wanted.origin do
+      {:registry, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn local?(wanted: Dependency) :: Bool do
+    case wanted.origin do
+      {:path, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn place(wanted: Dependency) :: String do
+    case wanted.origin do
+      {:path, path} -> path
+      {:registry, _} -> Msg.text(:from_registry, [])
+      {:version, address, _} -> address
+      {:rev, address, commit} -> "#{address} (#{commit})"
+    end
+  end
+end

@@ -1,0 +1,199 @@
+from std.internal.runtime import { Blocking, Memory, Runtime }
+
+# AES256-GCM-HKDF streaming of Tink, with SHA-256 and 32-byte keys.
+#
+#   header    its size, 40 (1) | salt (32) | nonce prefix (7)
+#   nonce     prefix (7) | segment number (4, big-endian) | 1 in the last segment, else 0 (1)
+#
+# A sealer is the address of one block. Its copies share the state, so they never reuse a nonce:
+#
+#   BoringSSL context (8) | segments sealed (8) | bytes waiting (8) | segment size (8) | ended (8)
+#   most bytes that ever waited (8) | header (40) | waiting bytes
+mod StreamCrypto do
+  extern "C", library: "boringssl" do
+    fn evp_sha256() :: Pointer(UInt8) as "EVP_sha256"
+    fn hkdf(
+      out: Pointer(UInt8),
+      out_size: Int,
+      digest: Pointer(UInt8),
+      secret: Pointer(UInt8),
+      secret_size: Int,
+      salt: Pointer(UInt8),
+      salt_size: Int,
+      info: Pointer(UInt8),
+      info_size: Int
+    ) :: Int32 as "HKDF"
+  end
+
+  pub fn header_size() :: Int, do: 40
+
+  # The minimum leaves one byte of data after the header and the tag. The maximum is that of Tink.
+  pub fn good_segment?(size: Int) :: Bool do
+    size > header_size() + CipherCrypto.tag_size() and size <= 2147483647
+  end
+
+  # One less than the format allows, because Tink in Go reads no more.
+  pub fn most_segments() :: Int, do: 4294967295
+
+  fn salt_size() :: Int, do: 32
+
+  fn header_at() :: Int, do: 48
+
+  fn waiting_at() :: Int, do: 88
+
+  fn apart_from() :: Int, do: 1048576
+
+  pub fn sealing(key: Int, segment: Int, context: Binary) :: Int do
+    let block = CipherCrypto.taken(waiting_at() + segment)
+    let words: Pointer(Int) = block
+    let header = block + header_at()
+
+    header[0] = UInt8.wrap(header_size())
+    CipherCrypto.drawn(header + 1, header_size() - 1)
+    words[0] = stream_context(key, header, context)
+    words[1] = 0
+    words[2] = 0
+    words[3] = segment
+    words[4] = 0
+    words[5] = 0
+    let at: Int = block
+
+    at
+  end
+
+  # Wipes only what was written: touching the rest would make the system allocate it.
+  pub fn sealing_released(sealing: Int) :: :ok do
+    let words = words_of(sealing)
+
+    CipherCrypto.context_released(words[0])
+    CipherCrypto.wiped(address_pointer(sealing), waiting_at() + words[5])
+  end
+
+  # A segment that is exactly full waits, because it may be the last.
+  pub fn written(sealing: Int, data: Binary) :: Binary do
+    let words = words_of(sealing)
+    let made = CipherCrypto.room(ready_size(words, data.size))
+
+    cond do
+      words[4] != 0 -> Runtime.bad_argument()
+      data.size < apart_from() -> added(sealing, data, 0, made.bytes)
+      true -> Blocking.perform(fn -> added(sealing, data, 0, made.bytes) end)
+    end
+    made
+  end
+
+  pub fn finished(sealing: Int) :: Binary do
+    let words = words_of(sealing)
+    let made = CipherCrypto.room(head_left(words) + words[2] + CipherCrypto.tag_size())
+
+    if (words[4] != 0) do
+      Runtime.bad_argument()
+    end
+    words[4] = 1
+    let _ = segment_put(sealing, made.bytes, true)
+
+    made
+  end
+
+  pub fn stream_context(key: Int, header: Pointer(UInt8), context: Binary) :: Int do
+    let size = CipherCrypto.key_size()
+    let work = CipherCrypto.taken(size)
+    let done = hkdf(
+      work,
+      size,
+      evp_sha256(),
+      address_pointer(key),
+      size,
+      header + 1,
+      salt_size(),
+      context.bytes,
+      context.size
+    ) == 1
+    let made = if (done), do: CipherCrypto.context_of(work), else: 0
+
+    CipherCrypto.wiped(work, size)
+    if (made == 0), do: Runtime.out_of_memory(), else: made
+  end
+
+  pub fn segment_opened(context: Int, header: Binary, position: {Int, Bool}, sealed: Binary, start: Int) :: Binary? do
+    let {number, last} = position
+
+    if (sealed.size < start + CipherCrypto.tag_size()) do
+      nil
+    else
+      let nonce = nonce_of(header.bytes, number, last)
+      let data = CipherCrypto.opened(context, nonce.bytes, sealed, start, Binary.new(0))
+
+      data
+    end
+  end
+
+  fn words_of(sealing: Int) :: Pointer(Int) do
+    let words: Pointer(Int) = address_pointer(sealing)
+
+    words
+  end
+
+  fn head_left(words: Pointer(Int)) :: Int, do: if (words[1] == 0), do: header_size(), else: 0
+
+  fn capacity(words: Pointer(Int)) :: Int, do: words[3] - CipherCrypto.tag_size() - head_left(words)
+
+  fn ready_size(words: Pointer(Int), count: Int) :: Int do
+    let beyond = words[2] + count - capacity(words)
+    let full = words[3] - CipherCrypto.tag_size()
+
+    if (beyond <= 0), do: 0, else: words[3] + (beyond - 1) / full * words[3]
+  end
+
+  fn added(sealing: Int, data: Binary, from_at: Int, out: Pointer(UInt8)) :: :ok do
+    let words = words_of(sealing)
+    let left = data.size - from_at
+    let free = capacity(words) - words[2]
+    let count = if (left < free), do: left, else: free
+    let block: Pointer(UInt8) = address_pointer(sealing)
+
+    Memory.copy_bytes(block + waiting_at() + words[2], data.bytes + from_at, count)
+    words[2] = words[2] + count
+    if (words[2] > words[5]) do
+      words[5] = words[2]
+    end
+    if (left <= free) do
+      :ok
+    else
+      added(sealing, data, from_at + count, segment_put(sealing, out, false))
+    end
+  end
+
+  fn segment_put(sealing: Int, out: Pointer(UInt8), last: Bool) :: Pointer(UInt8) do
+    let words = words_of(sealing)
+    let block: Pointer(UInt8) = address_pointer(sealing)
+    let head = head_left(words)
+    let number = words[1]
+    let waiting: Binary = %String{bytes: block + waiting_at(), size: words[2], capacity: 0}
+    let nonce = nonce_of(block + header_at(), number, last)
+
+    if (number >= most_segments()) do
+      Runtime.bad_argument()
+    end
+    words[1] = number + 1
+    words[2] = 0
+    Memory.copy_bytes(out, block + header_at(), head)
+    if (not CipherCrypto.sealed_into(words[0], nonce.bytes, out + head, waiting, Binary.new(0))) do
+      Runtime.bad_argument()
+    end
+    out + head + waiting.size + CipherCrypto.tag_size()
+  end
+
+  fn nonce_of(header: Pointer(UInt8), number: Int, last: Bool) :: Binary do
+    let made = Binary.new(12)
+    let bytes = made.bytes
+
+    Memory.copy_bytes(bytes, header + 1 + salt_size(), 7)
+    bytes[7] = UInt8.wrap(number >>> 24)
+    bytes[8] = UInt8.wrap(number >>> 16)
+    bytes[9] = UInt8.wrap(number >>> 8)
+    bytes[10] = UInt8.wrap(number)
+    bytes[11] = if (last), do: 1, else: 0
+    made
+  end
+end

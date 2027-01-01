@@ -1,0 +1,105 @@
+from compiler.types import { Type }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+from compiler.program import { Layout, Types }
+
+mod NameUse do
+  pub fn name(context: Context, scope: Scope, e: Typed.E, id: Int, use: Use) :: Walk.Out do
+    let t = Typed.type_of(e)
+
+    cond do
+      use.role == :keep or Trivial.by_value?(context.program, t) ->
+        {e, scope, Ids.none(), Ids.none()}
+
+      LastUse.movable?(scope, id, use.later) ->
+        {Typed.new(t, {:take_var, id}), scope, Ids.one(id), Ids.none()}
+
+      true ->
+        case LastUse.free_owner(scope, id, use.later) do
+          nil -> part_or_copy(scope, e, id, use.later)
+          owner -> {Typed.new(t, {:take_var, owner}), scope, Ids.one(owner), Ids.none()}
+        end
+    end
+  end
+
+  fn part_or_copy(scope: Scope, e: Typed.E, id: Int, later: Ids.T) :: Walk.Out do
+    let t = Typed.type_of(e)
+
+    case LastUse.free_part(scope, id, later) do
+      nil ->
+        {Typed.new(t, {:copy, e}), scope, Ids.none(), Ids.none()}
+
+      {_, whole, whole_type, pat} ->
+        let freed = Typed.new(:unit, {:release_rest, whole, whole_type, only_bind(pat, id)})
+
+        {Tree.block(t, [freed, Typed.new(t, {:take_var, id})]), scope, Ids.one(whole), Ids.none()}
+    end
+  end
+
+  pub fn part(context: Context, scope: Scope, e: Typed.E, use: Use) :: Walk.Out do
+    let {_, t, x} = e
+    let {inner, place} = source(e, x)
+    let takes = use.role == :take and not Trivial.by_value?(context.program, t)
+
+    case inner do
+      {_, whole, {:var, id}} when takes and has_fields?(context, whole) and field_free?(scope, id, place, use.later) ->
+        {Typed.new(t, {:take_field, id, whole, place}), scope, Ids.none(), Ids.none()}
+
+      _ ->
+        let {made, next, gone, temps} = Operands.one(context, scope, inner, Use.keep(use.later))
+
+        Walk.copied(context, use.role, {Typed.new(t, Tree.rebuilt(x, [made])), next, gone, temps})
+    end
+  end
+
+  fn source(e: Typed.E, x: Typed.X) :: {Typed.E, Layout.Place} do
+    case x do
+      {:field, inner, place} -> {inner, place}
+      {:item, inner, place} -> {inner, place}
+      _ -> {e, {-1, -1}}
+    end
+  end
+
+  fn has_fields?(context: Context, t: Type.T) :: Bool do
+    case Types.resolve(context.program, t) do
+      {:record, _, _} -> true
+      {:tuple, _} -> true
+      _ -> false
+    end
+  end
+
+  fn field_free?(scope: Scope, id: Int, place: Layout.Place, later: Ids.T) :: Bool do
+    let unused = not Ids.has?(later, id) and not Ids.has?(scope.strict, id)
+
+    Ids.has?(scope.owned, id) and not Ids.has?(scope.inouts, id) and
+      (unused or List.member?(scope.replaceable, {id, place}))
+  end
+
+  fn only_bind(pat: Typed.Pat, id: Int) :: Typed.Pat do
+    case pat do
+      {:bind, other, _} -> if (other == id), do: pat, else: {:any}
+
+      {:text_starts, text, rest} -> {:text_starts, text, only_bind(rest, id)}
+
+      {:tuple, flag, n, given} -> {:tuple, flag, n, List.map(given, fn slot -> only_placed(slot, id) end)}
+
+      {:record, flag, t, given} -> {:record, flag, t, List.map(given, fn slot -> only_placed(slot, id) end)}
+
+      {:list, items, rest} ->
+        let more = case rest do
+          nil -> nil
+          found -> only_bind(found, id)
+        end
+
+        {:list, List.map(items, fn item -> only_bind(item, id) end), more}
+
+      _ -> pat
+    end
+  end
+
+  fn only_placed(slot: Typed.PatPlaced, id: Int) :: Typed.PatPlaced do
+    let {place, pat} = slot
+
+    {place, only_bind(pat, id)}
+  end
+end

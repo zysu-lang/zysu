@@ -1,0 +1,106 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Token }
+
+mod Parameter do
+  pub type Parameter = {Ast.Param, [Ast.Field], [Ast.Note]}
+
+  pub fn list(tokens: Tokens, in_impl: Bool) :: Parsed([Parameter]) do
+    Parsed.enclosed(tokens, :rparen, :expected_rparen, fn rest -> parse(rest, in_impl) end)
+  end
+
+  pub fn declared(parameters: [Parameter]) :: [Ast.Param] do
+    List.map(parameters, fn parameter -> param(parameter) end)
+  end
+
+  fn param(parameter: Parameter) :: Ast.Param do
+    let {found, _, _} = parameter
+
+    found
+  end
+
+  pub fn notes(parameters: [Parameter]) :: [{String, [Ast.Note]}] do
+    List.flat_map(parameters, fn parameter ->
+      let {{:param, _, name, _, _}, _, found} = parameter
+
+      if (found == []), do: [], else: [{name, found}]
+    end)
+  end
+
+  pub fn defaults(parameters: [Parameter]) :: [Ast.Field] do
+    List.flat_map(parameters, fn parameter -> default(parameter) end)
+  end
+
+  fn default(parameter: Parameter) :: [Ast.Field] do
+    let {_, found, _} = parameter
+
+    found
+  end
+
+  fn parse(tokens: Tokens, in_impl: Bool) :: Parsed(Parameter) do
+    with {:ok, notes, rest} <- Annotation.list(tokens),
+         {:ok, {param, default, _}, rest} <- plain(Tokens.skip_lines(rest), in_impl) do
+      {:ok, {param, default, notes}, rest}
+    end
+  end
+
+  fn plain(tokens: Tokens, in_impl: Bool) :: Parsed(Parameter) do
+    let mode = mode(tokens)
+    let rest = if (mode == :borrow), do: tokens, else: Tokens.drop(tokens)
+
+    case rest do
+      [{:kw, at, :type}, {:name, place, name} | more] ->
+        if (mode == :borrow and not Tokens.at?(more, :assign)) do
+          {:ok, {{:param, place, name, :type, {:t_var, place, name}}, [], []}, more}
+        else
+          {:error, at, Msg.of(:type_param_plain, [])}
+        end
+
+      [{:kw, at, :type}, {:key, _, _} | _] ->
+        {:error, at, Msg.of(:type_param_plain, [])}
+
+      [{:kw, at, word} | _] ->
+        Parsed.reserved(at, Token.show(word))
+
+      [{:kw_key, at, name} | _] ->
+        Parsed.reserved(at, name)
+
+      [{:sym, at, :range_open} | more] ->
+        if (mode == :borrow and Tokens.at?(more, :rparen)) do
+          {:ok, {{:param, at, "...", :borrow, nil}, [], []}, more}
+        else
+          Parsed.unexpected(more, :expected_rparen)
+        end
+
+      [{:key, at, name} | more] ->
+        typed(at, name, mode, more)
+
+      [{:name, at, name} | more] when in_impl ->
+        {:ok, {{:param, at, name, mode, nil}, [], []}, more}
+
+      _ ->
+        Parsed.unexpected(rest, :expected_typed_parameter)
+    end
+  end
+
+  fn typed(at: Int, name: String, mode: Ast.Mode, tokens: Tokens) :: Parsed(Parameter) do
+    with {:ok, t, rest} <- WrittenType.parse(tokens),
+         {:ok, value, rest} <- Parsed.optional(rest, :assign, &Expression.parse/1) do
+      let default = case value do
+        nil -> []
+        given -> [{name, given}]
+      end
+
+      {:ok, {{:param, at, name, mode, t}, default, []}, rest}
+    end
+  end
+
+  fn mode(tokens: Tokens) :: Ast.Mode do
+    case tokens do
+      [{:kw, _, :sink} | _] -> :sink
+      [{:kw, _, :inout} | _] -> :inout
+      [{:name, _, "shared"}, {:key, _, _} | _] -> :shared
+      [{:name, _, "const"}, {:key, _, _} | _] -> :const
+      _ -> :borrow
+    end
+  end
+end

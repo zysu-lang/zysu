@@ -1,0 +1,69 @@
+from std.io import { File }
+from compiler.text import { Text }
+from std.os import { Clock, Process }
+from builder.system import { Blake3, Cache, FileLock, Native, Shell }
+
+mod Store do
+  pub fn used(cache: Cache, act: () -> Shell.Done) :: Shell.Done do
+    let done = with {:ok, result} <- Cache.used(cache, act) do
+      result
+    end
+
+    if (not cache.passing) do
+      pruned(cache.folder)
+    end
+    done
+  end
+
+  pub fn key(head: String, body: String) :: String, do: Blake3.hex("#{head}#{Blake3.hex(body)}")
+
+  pub fn object(cache: Cache, key: String) :: String, do: "#{cache.folder}/objects/#{String.slice(key, 0, 2)}/#{key}.o"
+
+  pub fn touched(objects: [String]) :: :ok do
+    List.each(objects, fn path -> Native.used_now(path) end)
+  end
+
+  pub fn lto(cache: Cache) :: String, do: cache.folder <> "/lto"
+
+  fn pruned(folder: String) :: :ok do
+    let mark = "pruned.#{Clock.now() / 3600}"
+
+    if (not File.exists?("#{folder}/#{mark}")) do
+      case FileLock.tried(Cache.turn_in(folder), :alone) do
+        {:ok, turn} ->
+          prune(folder, mark)
+          FileLock.released(turn)
+
+        _ -> :ok
+      end
+    end
+    :ok
+  end
+
+  fn prune(folder: String, mark: String) :: :ok do
+    let marked = "rm -f pruned.*; touch #{mark}"
+    let abandoned = "find tmp -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +"
+    let steps = "#{marked}; #{abandoned} ; #{removed_unused("7200")} ; #{fitted(limit())}"
+
+    Process.run("cd #{Shell.quoted(folder)} 2>/dev/null && { #{steps}; } >/dev/null 2>&1; exit 0")
+    :ok
+  end
+
+  fn removed_unused(minutes: String) :: String do
+    "find objects lto -type f -mmin +#{minutes} -exec rm -f {} +"
+  end
+
+  fn fitted(kilobytes: Int) :: String do
+    let used = "$(du -sk objects lto | awk '{ s += $1 } END { print s + 0 }')"
+    let fits = "[ \"#{used}\" -le #{kilobytes} ]"
+
+    "for age in 1440 360 60; do #{fits} && break; #{removed_unused("$age")} ; done"
+  end
+
+  fn limit() :: Int do
+    case String.to_int(String.trim(Text.or_empty(Process.env("ZYSU_CACHE_SIZE")))) do
+      nil -> 2048 * 1024
+      megabytes -> if (megabytes > 0), do: megabytes * 1024, else: 2048 * 1024
+    end
+  end
+end

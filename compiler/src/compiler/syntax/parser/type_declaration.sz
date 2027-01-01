@@ -1,0 +1,65 @@
+from compiler.syntax import { Ast }
+
+mod TypeDeclaration do
+  type Variants = {Ast.Type, [Ast.Member]}
+
+  pub fn parse(tokens: Tokens, private: Bool, own: [Ast.Note]) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:module, at, name} | rest] ->
+        with {:ok, variables, rest} <- Parsed.ended(variables(rest), :assign, :expected_assign),
+             {:ok, {t, members}, rest} <- variants(rest) do
+          {:ok, {:type, at, private, name, variables, t, {own, members, []}}, rest}
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_type_name)
+    end
+  end
+
+  pub fn variables(tokens: Tokens) :: Parsed([String]) do
+    if (Tokens.at?(tokens, :lparen)) do
+      Parsed.ended(Parsed.separated(Tokens.drop(tokens), &variable/1), :rparen, :expected_rparen)
+    else
+      {:ok, [], tokens}
+    end
+  end
+
+  fn variable(tokens: Tokens) :: Parsed(String) do
+    with {:ok, _, name, rest} <- Parsed.name(tokens, :expected_type_variable) do
+      {:ok, name, rest}
+    end
+  end
+
+  fn variants(tokens: Tokens) :: Parsed(Variants) do
+    if (Annotation.follows?(tokens)) do
+      with {:ok, notes, rest} <- Annotation.list(Tokens.skip_lines(tokens)),
+           {:ok, rest} <- Parsed.expect(Tokens.skip_lines(rest), :bar, :expected_bar) do
+        variants(rest, 0, [], [{0, notes}])
+      end
+    else
+      variants(if (Tokens.at?(tokens, :bar)), do: Tokens.drop(tokens), else: tokens, 0, [], [])
+    end
+  end
+
+  fn variants(tokens: Tokens, index: Int, found: [Ast.Type], members: [Ast.Member]) :: Parsed(Variants) do
+    with {:ok, t, rest} <- WrittenType.alternative(tokens, true), {:ok, notes, next} <- notes_before_bar(rest) do
+      let noted = if (notes == []), do: members, else: [{index + 1, notes} | members]
+
+      if (Tokens.at?(next, :bar)) do
+        variants(Tokens.drop(next), index + 1, [t | found], noted)
+      else
+        {:ok, {WrittenType.union(List.reverse([t | found])), List.reverse(members)}, rest}
+      end
+    end
+  end
+
+  fn notes_before_bar(tokens: Tokens) :: Parsed([Ast.Note]) do
+    if (Tokens.at?(tokens, :bar) or not Annotation.follows?(tokens)) do
+      {:ok, [], tokens}
+    else
+      with {:ok, notes, rest} <- Annotation.list(Tokens.skip_lines(tokens)) do
+        {:ok, notes, Tokens.skip_lines(rest)}
+      end
+    end
+  end
+end

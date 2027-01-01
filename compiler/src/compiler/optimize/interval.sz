@@ -1,0 +1,156 @@
+from compiler.syntax import { Ast }
+
+mod Interval do
+  pub type T = {Int, Int}
+
+  pub fn of_bits(bits: Int, signed: Bool) :: T do
+    cond do
+      bits >= 64 -> whole()
+      signed -> {0 - power(bits - 1), power(bits - 1) - 1}
+      true -> {0, power(bits) - 1}
+    end
+  end
+
+  pub fn whole() :: T, do: {lowest(), highest()}
+
+  pub fn highest() :: Int, do: 9223372036854775807
+
+  pub fn lowest() :: Int, do: 0 - 9223372036854775807 - 1
+
+  pub fn operated(op: Ast.Op, a: T, b: T) :: T? do
+    let {alo, ahi} = a
+    let {blo, bhi} = b
+
+    case op do
+      :add -> ends(added(alo, blo), added(ahi, bhi))
+      :sub -> ends(subtracted(alo, bhi), subtracted(ahi, blo))
+      :mul -> around([multiplied(alo, blo), multiplied(alo, bhi), multiplied(ahi, blo), multiplied(ahi, bhi)], [])
+      _ -> nil
+    end
+  end
+
+  pub fn added(x: Int, y: Int) :: Int? do
+    cond do
+      y > 0 and x > highest() - y -> nil
+      y < 0 and x < lowest() - y -> nil
+      true -> x + y
+    end
+  end
+
+  pub fn subtracted(x: Int, y: Int) :: Int? do
+    cond do
+      y < 0 and x > highest() + y -> nil
+      y > 0 and x < lowest() + y -> nil
+      true -> x - y
+    end
+  end
+
+  pub fn multiplied(x: Int, y: Int) :: Int? do
+    cond do
+      x == 0 or y == 0 -> 0
+      x > 0 and y > 0 and x > highest() / y -> nil
+      x > 0 and y < 0 and y < lowest() / x -> nil
+      x < 0 and y > 0 and x < lowest() / y -> nil
+      x < 0 and y < 0 and x < highest() / y -> nil
+      true -> x * y
+    end
+  end
+
+  pub fn whole?(bound: T) :: Bool do
+    let {lo, hi} = bound
+
+    lo == lowest() and hi == highest()
+  end
+
+  pub fn inside?(a: T, b: T) :: Bool do
+    let {alo, ahi} = a
+    let {blo, bhi} = b
+
+    alo >= blo and ahi <= bhi
+  end
+
+  pub fn finite?(bound: T) :: Bool do
+    let {lo, hi} = bound
+
+    lo > lowest() and hi < highest()
+  end
+
+  pub fn or_whole(found: T?) :: T do
+    case found do
+      nil -> whole()
+      bound -> bound
+    end
+  end
+
+  pub fn negated(a: T) :: T do
+    let {lo, hi} = a
+
+    {or_else(subtracted(0, hi), lowest()), or_else(subtracted(0, lo), highest())}
+  end
+
+  pub fn narrowed(a: T, b: T) :: T do
+    let {a_lo, a_hi} = a
+    let {b_lo, b_hi} = b
+
+    {larger(a_lo, b_lo), smaller(a_hi, b_hi)}
+  end
+
+  pub fn wider(a: T, b: T) :: T do
+    let {a_lo, a_hi} = a
+    let {b_lo, b_hi} = b
+
+    {smaller(a_lo, b_lo), larger(a_hi, b_hi)}
+  end
+
+  pub fn joined(a: T?, b: T?) :: T? do
+    case a do
+      nil ->
+        b
+
+      x ->
+        case b do
+          nil -> x
+          y -> wider(x, y)
+        end
+    end
+  end
+
+  pub fn or_else(n: Int?, missing: Int) :: Int do
+    case n do
+      nil -> missing
+      found -> found
+    end
+  end
+
+  pub fn smaller(a: Int, b: Int) :: Int, do: if (a < b), do: a, else: b
+
+  pub fn larger(a: Int, b: Int) :: Int, do: if (a > b), do: a, else: b
+
+  pub fn power(n: Int) :: Int, do: if (n <= 0), do: 1, else: 2 * power(n - 1)
+
+  fn ends(lo: Int?, hi: Int?) :: T? do
+    case lo do
+      nil ->
+        nil
+
+      low ->
+        case hi do
+          nil -> nil
+          high -> {low, high}
+        end
+    end
+  end
+
+  fn around(corners: [Int?], sink acc: [Int]) :: T? do
+    case corners do
+      [] ->
+        ends(List.min(acc), List.max(acc))
+
+      [corner | rest] ->
+        case corner do
+          nil -> nil
+          n -> around(rest, [n | acc])
+        end
+    end
+  end
+end

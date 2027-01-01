@@ -1,0 +1,105 @@
+from std.io import { Console }
+from compiler.messages import { Msg }
+from std.os import { Clock, Process }
+from builder.system import { Environment, Shell }
+
+mod Report do
+  pub type Change = {:added, String, String} | {:gone, String, String} | {:again, String, String}
+  pub type Style = :bold | :faint | :red | :green | :yellow
+
+  pub fn phase(key: Msg.Key, count: Int, start: Int) :: String do
+    Msg.text(key, [counted(count), time((Clock.monotonic_ns() - start) / 1000000)])
+  end
+
+  pub fn counted(count: Int) :: String do
+    if (count == 1), do: Msg.text(:one_library, []), else: Msg.text(:many_libraries, ["#{count}"])
+  end
+
+  fn time(milliseconds: Int) :: String do
+    if (milliseconds < 1000) do
+      "#{milliseconds}ms"
+    else
+      let seconds = milliseconds / 1000
+      let hundredths = milliseconds / 10 - seconds * 100
+
+      "#{seconds}.#{String.pad_start("#{hundredths}", 2, "0")}s"
+    end
+  end
+
+  pub fn told(phases: [String], changes: [Change]) :: :ok do
+    if (phases != [] or changes != []) do
+      let colored = colors?()
+
+      for (line in phases) do
+        Console.error(painted(line, :faint, colored))
+      end
+      for (change in List.sort(changes, fn a, b -> before?(a, b) end)) do
+        Console.error(shown(change, colored))
+      end
+    end
+    :ok
+  end
+
+  fn colors?() :: Bool do
+    Environment.value("NO_COLOR") == nil and Process.env("TERM") != "dumb" and Process.run("test -t 2") == 0
+  end
+
+  pub fn watched(command: String, text: String) :: String do
+    let clear = "\\r\\033[K"
+    let message = "{ sleep 1; printf '#{clear}%s' #{Shell.quoted(text)} >&2; } >/dev/null"
+    let start = "if [ -t 2 ] && [ \"$TERM\" != dumb ]; then #{message} & drawing=$!; fi"
+    let stop = "kill $drawing 2>/dev/null; wait $drawing 2>/dev/null; printf '#{clear}' >&2"
+
+    "#{start}; #{command}; code=$?; if [ -n \"${drawing:-}\" ]; then #{stop}; fi; exit $code"
+  end
+
+  fn before?(a: Change, b: Change) :: Bool do
+    let {name, other} = {name(a), name(b)}
+
+    String.before?(name, other) or (name == other and gone?(a) and not gone?(b))
+  end
+
+  fn name(change: Change) :: String do
+    case change do
+      {:added, name, _} -> name
+      {:gone, name, _} -> name
+      {:again, name, _} -> name
+    end
+  end
+
+  fn gone?(change: Change) :: Bool do
+    case change do
+      {:gone, _, _} -> true
+      {:added, _, _} -> false
+      {:again, _, _} -> false
+    end
+  end
+
+  fn shown(change: Change, colored: Bool) :: String do
+    case change do
+      {:added, name, version} -> " #{painted("+", :green, colored)} #{library(name, version, colored)}"
+      {:gone, name, version} -> " #{painted("-", :red, colored)} #{library(name, version, colored)}"
+      {:again, name, version} -> " #{painted("~", :yellow, colored)} #{library(name, version, colored)}"
+    end
+  end
+
+  fn library(name: String, version: String, colored: Bool) :: String do
+    painted(name, :bold, colored) <> painted("==" <> Screen.line(version), :faint, colored)
+  end
+
+  fn painted(text: String, style: Style, colored: Bool) :: String do
+    let escape = String.from_byte(27)
+
+    if (colored), do: "#{escape}[#{code(style)}m#{text}#{escape}[0m", else: text
+  end
+
+  fn code(style: Style) :: String do
+    case style do
+      :bold -> "1"
+      :faint -> "2"
+      :red -> "31"
+      :green -> "32"
+      :yellow -> "33"
+    end
+  end
+end

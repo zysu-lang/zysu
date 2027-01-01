@@ -1,0 +1,141 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+
+mod Native do
+  pub type Answer = {:ok, String} | {:error, String}
+
+  extern "C" do
+    fn dlopen(path: Int, mode: Int32) :: Int
+    fn dlsym(library: Int, name: Int) :: Int
+    fn dlerror() :: Int
+    fn realpath(path: Int, into: Int) :: Int
+    fn malloc(size: Int) :: Int
+    fn free(block: Int) :: :ok
+    fn strlen(text: Int) :: Int
+    fn allowed(path: Int, mode: Int32) :: Int32 as "access"
+    fn times_set(path: Int, times: Int) :: Int32 as "utimes"
+    fn c_text(text: Binary) :: Int as "strndup"
+    fn copied(into: Int, bytes: Binary) :: Int as "memcpy"
+    fn memory_opened(address: Int, size: Int, mode: Int) :: Int as "fmemopen"
+    fn memory_read(into: Binary, count: Int, stream: Int) :: Int as "fread"
+    fn memory_closed(stream: Int) :: Int32 as "fclose"
+    fn compared_by(first: Int, second: Int, count: Int, size: Int, function: Int) :: Int as "bsearch"
+  end
+
+  pub fn executable() :: String? do
+    let place = if (Target.host().system == :macos), do: Text.or_empty(mac_executable()), else: "/proc/self/exe"
+
+    resolved(place)
+  end
+
+  pub fn resolved(path: String) :: String? do
+    let place = with_text(path, fn link -> realpath(link, 0) end)
+    let found = text_at(place)
+
+    free(place)
+    found
+  end
+
+  pub fn runs?(path: String) :: Bool do
+    let to_run = 1
+
+    with_text(path, fn name -> allowed(name, Int32.wrap(to_run)) end) == 0
+  end
+
+  pub fn used_now(path: String) :: :ok do
+    with_text(path, fn name -> times_set(name, 0) end)
+    :ok
+  end
+
+  pub fn with_text(text: String, act: (Int) -> t) :: t do
+    let address = c_text(Binary.from_string(text))
+    let result = act(address)
+
+    free(address)
+    result
+  end
+
+  fn mac_executable() :: String? do
+    case function("/usr/lib/libSystem.B.dylib", "_NSGetExecutablePath") do
+      {:ok, ask} -> mac_answer(ask, 4096)
+      {:error, _} -> nil
+    end
+  end
+
+  fn mac_answer(ask: Int, room: Int) :: String? do
+    let block = malloc(room + 8)
+
+    if (block == 0) do
+      nil
+    else
+      let little_endian_room = Binary.set(Binary.new(8), 1, UInt8.wrap(room / 256))
+
+      copied(block + room, little_endian_room)
+      let answer = if (answered?(ask, block, block + room)), do: text_at(block), else: nil
+
+      free(block)
+      answer
+    end
+  end
+
+  pub fn function(path: String, name: String) :: {:ok, Int} | {:error, String} do
+    let c_path = c_text(Binary.from_string(path))
+    let c_name = c_text(Binary.from_string(name))
+    let resolve_now = 2
+    let library = dlopen(c_path, Int32.wrap(resolve_now))
+    let found = if (library == 0), do: 0, else: dlsym(library, c_name)
+    let why = if (found == 0), do: text_at(dlerror()), else: ""
+
+    free(c_path)
+    free(c_name)
+    case why do
+      nil -> {:error, Msg.text(:out_of_memory, [])}
+      _ when found != 0 -> {:ok, found}
+      text -> {:error, text}
+    end
+  end
+
+  pub fn called(function: Int, request: String, room: Int) :: Answer do
+    let size = String.byte_size(request)
+    let block = malloc(size + room)
+
+    if (block == 0) do
+      {:error, Msg.text(:out_of_memory, [])}
+    else
+      copied(block, Binary.from_string(request))
+      let well = answered?(function, block, block + size)
+      let said = text_at(block + size)
+
+      free(block)
+      case said do
+        nil -> {:error, Msg.text(:out_of_memory, [])}
+        text -> if (well), do: {:ok, text}, else: {:error, text}
+      end
+    end
+  end
+
+  # zysu cannot call a C address, so bsearch does it, as the comparison of an array of one element.
+  fn answered?(function: Int, request: Int, answer: Int) :: Bool, do: compared_by(request, answer, 1, 1, function) != 0
+
+  fn text_at(address: Int) :: String? do
+    let size = if (address == 0), do: 0, else: strlen(address)
+
+    if (size == 0), do: "", else: read(address, size)
+  end
+
+  fn read(address: Int, size: Int) :: String? do
+    let mode = c_text(Binary.from_string("r"))
+    let stream = memory_opened(address, size, mode)
+
+    free(mode)
+    if (stream == 0) do
+      nil
+    else
+      let bytes = Binary.new(size)
+
+      memory_read(bytes, 1, stream)
+      memory_closed(stream)
+      Binary.to_string(bytes)
+    end
+  end
+end

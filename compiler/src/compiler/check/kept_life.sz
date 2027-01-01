@@ -1,0 +1,28 @@
+from compiler.program import { Mod, Named, Program, Types }
+
+# The lifetime option of `keeps:`: a union of two atoms, first "whole program", then "one run".
+mod KeptLife do
+  pub fn words(program: Program, annotation: Mod) :: {String, String}? do
+    case List.map(option(annotation, Declaration.fields(annotation)), fn t -> Types.resolve(program, t) end) do
+      [{:union, [{:atom, first}, {:atom, second}]}] -> {first, second}
+      _ -> nil
+    end
+  end
+
+  pub fn chosen(use: AnnotationUse) :: String? do
+    case option(use.annotation, use.fields ++ Declaration.defaults(use.annotation)) do
+      [{:atom, _, word}] -> word
+      _ -> nil
+    end
+  end
+
+  fn option(annotation: Mod, fields: [{String, t}]) :: [t] do
+    let named = List.filter(fields, fn field ->
+      let {name, _} = field
+
+      name == AnnotationWord.keeps(annotation)
+    end)
+
+    List.take(Named.values(named), 1)
+  end
+end

@@ -1,0 +1,61 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.syntax.parser import { Postfix }
+from compiler.program import { Const, Lookup, Mod, Program, Types }
+
+mod ConstantRead do
+  pub fn named(context: Context, name: String) :: Const? do
+    case Lookup.consts(context.module, name) do
+      [c | _] -> c
+      [] -> List.first(Lookup.brought(context.program, context.module, name, &Lookup.consts/2, fn c -> c.private end))
+    end
+  end
+
+  # `written` is needed because a test may have shown that it is not nil.
+  pub fn value(context: Context, scope: Scope, written: Ast.Expr, c: Const) :: Scope.Value do
+    let read = Typed.new(c.holds, {:const, c.symbol})
+    let known = Presence.known?(scope, written)
+    let next = %Scope{scope | reads: [c.symbol | scope.reads]}
+
+    if (known) do
+      {:ok, Conversion.coerce(context, read, Types.without_nil(context.program, c.holds)), next}
+    else
+      {:ok, read, next}
+    end
+  end
+
+  pub fn module_of(context: Context, scope: Scope, target: Ast.Expr) :: Mod? do
+    case Postfix.module_path(target) do
+      nil -> nil
+      path -> if (Scope.find(scope, path) == nil), do: Program.find(context.program, context.module, path), else: nil
+    end
+  end
+
+  pub fn of_module(context: Context, scope: Scope, at: Int, m: Mod, part: {Ast.Expr, String}) :: Scope.Value do
+    let {target, name} = part
+
+    case Lookup.consts(m, name) do
+      [c | _] when c.private and m.name != context.module.name ->
+        {:error, at, Msg.of(:constant_private, [name, m.name])}
+
+      [c | _] -> value(context, scope, {:field, at, target, name}, c)
+
+      [] ->
+        let key = if (Lookup.functions(m, name) == []), do: :constant_missing, else: :function_without_call
+        let shown = if (key == :constant_missing), do: name, else: m.short <> "." <> name
+
+        {:error, at, Msg.of(key, [shown, m.name])}
+    end
+  end
+
+  pub fn called(context: Context, invocation: Invocation) :: Scope.Passed do
+    let name = invocation.name
+    let own = if (invocation.remote), do: List.first(Lookup.consts(invocation.module, name)), else: named(context, name)
+    let shown = if (invocation.remote), do: invocation.module.short <> "." <> name, else: name
+
+    case if (invocation.candidates == []), do: own, else: nil do
+      nil -> :ok
+      _ -> {:error, invocation.at, Msg.of(:constant_called, [shown])}
+    end
+  end
+end

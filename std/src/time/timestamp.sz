@@ -1,0 +1,143 @@
+from std.internal.codec import { FromText }
+from std.internal.numbers import { Digits }
+from std.internal.runtime import { Runtime }
+from std.codec import { Decode, Encode, Encoder }
+from std.internal.time import { Civil, ClockText, Era }
+
+# A date and a time without a place, as the `timestamp` of PostgreSQL. For an instant use Timestamptz.
+mod Timestamp do
+  # Microseconds since 2000-01-01T00:00:00, as PostgreSQL stores them. The infinities are the two ends of an Int.
+  pub struct micros: Int
+
+  fn day() :: Int, do: 86400000000
+
+  pub fn infinity() :: Timestamp, do: %Timestamp{micros: 9223372036854775807}
+
+  pub fn minus_infinity() :: Timestamp, do: %Timestamp{micros: -9223372036854775807 - 1}
+
+  pub fn finite?(at: Timestamp) :: Bool, do: at != infinity() and at != minus_infinity()
+
+  # 24:00:00 is the start of the next day. Fails outside the range of a Timestamp.
+  pub fn new(date: Date, time: Time) :: Timestamp do
+    cond do
+      date == Date.infinity() -> infinity()
+      date == Date.minus_infinity() -> minus_infinity()
+      Int.between?(date.days, -2451545, 106751991) -> known(date.days * day() + time.micros)
+      true -> Runtime.bad_argument()
+    end
+  end
+
+  fn known(micros: Int) :: Timestamp do
+    case of(micros) do
+      nil -> Runtime.bad_argument()
+      at -> at
+    end
+  end
+
+  pub fn of(micros: Int) :: Timestamp? do
+    if (micros >= -211813488000000000 and micros < 9223371331200000000), do: %Timestamp{micros: micros}, else: nil
+  end
+
+  pub fn date(at: Timestamp) :: Date do
+    cond do
+      at == infinity() -> Date.infinity()
+      at == minus_infinity() -> Date.minus_infinity()
+      true -> %Date{days: (at.micros - Int.modulo(at.micros, day())) / day()}
+    end
+  end
+
+  pub fn time(at: Timestamp) :: Time? do
+    if (finite?(at)), do: %Time{micros: Int.modulo(at.micros, day())}, else: nil
+  end
+
+  # Reads a date and a time with a T or a space between, and the infinities. Digits beyond microseconds are rounded. A
+  # text with an offset is nil: use Timestamptz.
+  pub fn parse(text: String) :: Timestamp? do
+    let {plain, before} = Era.taken(text)
+
+    case Era.infinite(text) do
+      1 -> infinity()
+      -1 -> minus_infinity()
+      _ -> joined(plain, before, between(plain, 10))
+    end
+  end
+
+  fn between(text: String, at: Int) :: Int do
+    cond do
+      at >= String.byte_size(text) or at > 16 -> 0
+      Digits.mark?(text, at, 84) or Digits.mark?(text, at, 116) or Digits.mark?(text, at, 32) -> at
+      true -> between(text, at + 1)
+    end
+  end
+
+  fn joined(text: String, before: Bool, at: Int) :: Timestamp? do
+    if (at == 0) do
+      nil
+    else
+      let days = Civil.read(String.slice(text, 0, at), before)
+      let clock = ClockText.read(String.slice(text, at + 1, String.byte_size(text) - at - 1))
+
+      if (days == nil or clock == nil), do: nil, else: at_day(days - 10957, clock)
+    end
+  end
+
+  fn at_day(days: Int, clock: Int) :: Timestamp? do
+    if (Int.between?(days, -2451545, 106751991)), do: of(days * day() + clock), else: nil
+  end
+
+  pub fn show(at: Timestamp) :: String, do: shown(at, "")
+
+  pub fn shown(at: Timestamp, zone: String) :: String do
+    let {day, era} = Date.shown(date(at))
+    let clock = time(at)
+
+    if (clock == nil), do: day, else: "#{day}T#{Time.show(clock)}#{zone}#{era}"
+  end
+
+  pub fn compare(a: Timestamp, b: Timestamp) :: Int do
+    if (a.micros < b.micros), do: -1, else: if (a.micros == b.micros), do: 0, else: 1
+  end
+
+  pub fn before?(a: Timestamp, b: Timestamp) :: Bool, do: a.micros < b.micros
+
+  # Adds months, then days, then time. A month after January 31 is the last day of February. Fails outside the range.
+  pub fn add(at: Timestamp, much: Interval) :: Timestamp do
+    if (finite?(at)) do
+      let clock = Int.modulo(at.micros, day())
+      let days = (at.micros - clock) / day()
+      let moved = if (much.months == 0), do: days, else: Civil.months_later(days + 10957, much.months) - 10957
+
+      known((moved + much.days) * day() + clock + much.micros)
+    else
+      at
+    end
+  end
+
+  # Time from `b` to `a`, in whole days and the rest, never months. Fails with an infinity.
+  pub fn diff(a: Timestamp, b: Timestamp) :: Interval do
+    if (finite?(a) and finite?(b)) do
+      let all = a.micros - b.micros
+
+      %Interval{days: all / day(), micros: Int.rem(all, day())}
+    else
+      Runtime.bad_argument()
+    end
+  end
+end
+
+impl Encode, for: Timestamp do
+  pub fn encode(value, inout e) do
+    Encoder.scalar(&e, :timestamp, Timestamp.show(value), Date.common?(Timestamp.date(value)))
+  end
+end
+
+impl Decode, for: Timestamp do
+  pub fn decode(inout d) do
+    FromText.decoded(
+      &d,
+      "a date and a time with no offset, as 2026-12-25T10:30:00",
+      fn text -> Timestamp.parse(text) end,
+      fn at -> Date.common?(Timestamp.date(at)) end
+    )
+  end
+end

@@ -1,0 +1,129 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod Postfix do
+  pub fn parse(e: Ast.Expr, tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:sym, _, :lparen} | _] ->
+        with {:ok, arguments, rest} <- Arguments.parse(tokens) do
+          parse({:call, Ast.at(e), e, arguments}, rest)
+        end
+
+      [{:sym, _, :dot}, {:module, at, name} | rest] ->
+        parse({:field, at, e, name}, rest)
+
+      [{:sym, _, :dot} | rest] ->
+        with {:ok, at, name, rest} <- Parsed.function_name(rest, :expected_field_name) do
+          member(e, at, name, rest)
+        end
+
+      [{:sym, at, :lbracket} | rest] ->
+        with {:ok, position, rest} <- Parsed.ended(Expression.parse(rest), :rbracket, :expected_rbracket) do
+          parse({:index, at, e, position}, rest)
+        end
+
+      _ ->
+        {:ok, e, tokens}
+    end
+  end
+
+  pub fn remote(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, module, rest} <- called_module(at, tokens),
+         {:ok, place, name, rest} <- Parsed.function_name(rest, :expected_function_name) do
+      cond do
+        Tokens.at?(rest, :lparen) ->
+          with {:ok, arguments, rest} <- Arguments.parse(rest) do
+            {:ok, {:remote, at, module, name, arguments}, rest}
+          end
+
+        argument?(rest) -> Parsed.unexpected(rest, :expected_call_parens)
+
+        true -> {:ok, {:field, place, {:name, at, module}, name}, rest}
+      end
+    end
+  end
+
+  # `IO.puts "text"`, the call syntax of other languages.
+  fn argument?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:str_start, _} | _] -> true
+      [{:int, _, _} | _] -> true
+      [{:float, _, _} | _] -> true
+      [{:atom, _, _} | _] -> true
+      [{:name, _, _} | _] -> true
+      [{:module, _, _} | _] -> true
+      _ -> false
+    end
+  end
+
+  fn called_module(at: Int, tokens: Tokens) :: Parsed(String) do
+    with {:ok, module, rest} <- ModulePath.parse(tokens) do
+      case Parsed.instead(module) do
+        nil -> dotted(at, module, rest)
+        message -> {:error, at, message}
+      end
+    end
+  end
+
+  fn dotted(at: Int, module: String, tokens: Tokens) :: Parsed(String) do
+    if (Tokens.at?(tokens, :lbrace)) do
+      {:error, at, Msg.of(:record_without_percent, [module])}
+    else
+      Parsed.ended({:ok, module, tokens}, :dot, :expected_dot_function)
+    end
+  end
+
+  fn member(e: Ast.Expr, at: Int, name: String, tokens: Tokens) :: Parsed(Ast.Expr) do
+    if (Tokens.at?(tokens, :lparen)) do
+      with {:ok, arguments, rest} <- Arguments.parse(tokens), {:ok, module} <- module_called(e, at, name, arguments) do
+        parse({:remote, Ast.at(e), module, name, arguments}, rest)
+      end
+    else
+      parse({:field, at, e, name}, tokens)
+    end
+  end
+
+  fn module_called(e: Ast.Expr, at: Int, name: String, arguments: [Ast.Expr]) :: Parsed.Checked(String) do
+    if (name == "copy" and arguments == []) do
+      {:error, at, Msg.of(:copy_is_prefix, [])}
+    else
+      case module_path(e) do
+        nil -> {:error, at, Msg.of(:no_method_on_value, [])}
+        module -> {:ok, module}
+      end
+    end
+  end
+
+  pub fn module_path(e: Ast.Expr) :: String? do
+    case e do
+      {:name, _, unit} -> unit
+
+      {:field, _, inner, part} when capital?(part) ->
+        case package_path(inner) do
+          nil -> nil
+          prefix -> prefix <> "." <> part
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn package_path(e: Ast.Expr) :: String? do
+    case e do
+      {:name, _, unit} -> unit
+
+      {:field, _, inner, part} ->
+        let prefix = package_path(inner)
+
+        if (prefix == nil), do: nil, else: prefix <> "." <> part
+
+      _ -> nil
+    end
+  end
+
+  fn capital?(name: String) :: Bool do
+    let first = String.byte_at(name, 0)
+
+    first >= 65 and first <= 90
+  end
+end

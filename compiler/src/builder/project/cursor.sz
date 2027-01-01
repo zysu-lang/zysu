@@ -1,0 +1,23 @@
+mod Cursor do
+  pub fn byte(text: String, at: Int) :: String do
+    if (at < String.byte_size(text)), do: String.slice(text, at, 1), else: ""
+  end
+
+  pub fn line_start(text: String, at: Int) :: Int do
+    if (at <= 0 or byte(text, at - 1) == "\n"), do: at, else: line_start(text, at - 1)
+  end
+
+  pub fn line_stop(text: String, at: Int) :: Int do
+    case byte(text, at) do
+      "" -> at
+      "\n" -> at + 1
+      _ -> line_stop(text, at + 1)
+    end
+  end
+
+  pub fn until(text: String, at: Int) :: String, do: String.slice(text, 0, at)
+
+  pub fn since(text: String, at: Int) :: String, do: String.slice(text, at, String.byte_size(text) - at)
+
+  pub fn between(text: String, start: Int, stop: Int) :: String, do: String.slice(text, start, stop - start)
+end

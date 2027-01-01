@@ -1,0 +1,78 @@
+from compiler.types import { Type }
+from compiler.program import { Layout }
+from compiler.check import { Tree, Typed }
+
+mod Subject do
+  pub type T = {Layout.Place?, Typed.E}
+  pub type Moved = {Int, Type.T, Layout.Place?}
+
+  pub fn split(subject: Typed.E, arms: [Typed.Arm]) :: [Typed.Placed] do
+    case subject do
+      {_, _, {:tuple, _, placed}} -> if (List.any?(arms, fn arm -> names_whole?(arm) end)), do: [], else: placed
+      _ -> []
+    end
+  end
+
+  pub fn parts(subject: Typed.E, arms: [Typed.Arm]) :: [T] do
+    case split(subject, arms) do
+      [] -> [{nil, subject}]
+      placed -> List.map(placed, fn slot -> {Tree.slot_place(slot), Tree.placed_value(slot)} end)
+    end
+  end
+
+  pub fn pattern_at(pat: Typed.Pat, place: Layout.Place) :: Typed.Pat do
+    case pat do
+      {:tuple, _, _, given} -> given_at(given, place)
+      _ -> {:any}
+    end
+  end
+
+  pub fn arms_at(arms: [Typed.Arm], place: Layout.Place?) :: [Typed.Arm] do
+    case place do
+      nil -> arms
+      at -> List.map(arms, fn arm -> arm_at(arm, at) end)
+    end
+  end
+
+  pub fn guards(arms: [Typed.Arm]) :: [Typed.E] do
+    case arms do
+      [] -> []
+      [{_, guard, _} | rest] -> Tree.present(guard) ++ guards(rest)
+    end
+  end
+
+  pub fn value(part: T) :: Typed.E do
+    let {_, e} = part
+
+    e
+  end
+
+  pub fn moved_pattern(moved: Moved, pat: Typed.Pat) :: Typed.Pat do
+    let {_, _, place} = moved
+
+    case place do
+      nil -> pat
+      at -> pattern_at(pat, at)
+    end
+  end
+
+  fn names_whole?(arm: Typed.Arm) :: Bool do
+    case arm do
+      {{:bind, _, _}, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn given_at(given: [Typed.PatPlaced], place: Layout.Place) :: Typed.Pat do
+    case given do
+      [] -> {:any}
+      [{at, pat} | rest] -> if (at == place), do: pat, else: given_at(rest, place)
+    end
+  end
+
+  fn arm_at(arm: Typed.Arm, place: Layout.Place) :: Typed.Arm do
+    let {pat, guard, body} = arm
+
+    {pattern_at(pat, place), guard, body}
+  end
+end

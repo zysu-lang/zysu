@@ -1,0 +1,192 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program }
+from compiler.syntax.show import { TypeText }
+
+mod ModuleRegistry do
+  struct
+    file: String,
+    package: String,
+    loads: [Ast.Item]
+
+  pub fn all(files: Collect.Files, sink p: Program, found: [Problem]) :: Collect.Result do
+    case files do
+      [] -> {p, found}
+
+      [{file, package, items} | rest] ->
+        let source = %ModuleRegistry{file: file, package: package, loads: ImportForm.loads_of(p, items)}
+        let {next, more} = each(source, with_main(items), p, found)
+
+        all(rest, next, more)
+    end
+  end
+
+  fn with_main(items: [Ast.Item]) :: [Ast.Item] do
+    case Ast.functions(items) do
+      [] -> items
+
+      [first | rest] ->
+        items ++ [{:module, first.at, "Main", List.map([first | rest], fn d -> {:function, d} end), []}]
+    end
+  end
+
+  fn each(source: ModuleRegistry, items: [Ast.Item], sink p: Program, found: [Problem]) :: Collect.Result do
+    case items do
+      [] -> {p, found}
+
+      [item | rest] ->
+        let {next, more} = registered(source, item, p, found)
+
+        each(source, rest, next, more)
+    end
+  end
+
+  fn registered(source: ModuleRegistry, item: Ast.Item, sink p: Program, found: [Problem]) :: Collect.Result do
+    case item do
+      {:module, at, name, inner, notes} ->
+        case name_fault(p, source, name) do
+          nil ->
+            let {items, vars} = own_struct(name, inner)
+            let m = placed(source, name, items ++ Builtins.exported(source.package, name))
+
+            nested(Program.put(p, %Mod{m | notes: notes, vars: vars, at: at}), m, items, found)
+
+          message -> {p, found ++ Problem.at(source.file, at, message)}
+        end
+
+      {:named_struct, at, private, name, vars, fields, defaults, notes, derives} ->
+        let m = placed(source, name, [{:struct, at, private, fields, defaults, notes} | derives])
+
+        put_new(p, %Mod{m | scope: "", vars: vars}, at, found)
+
+      {:protocol, at, name, decls, slots} ->
+        let m = placed(source, name, List.map(decls, fn d -> {:function, d} end))
+        let names = AnnotationSlot.declared(slots)
+        let faults = Problem.all(source.file, AnnotationSlot.misnamed(slots, []))
+
+        put_new(p, %Mod{m | scope: "", role: :protocol, slots: names}, at, found ++ faults)
+
+      {:impl, at, name, target, held, decls, fills, structs} ->
+        let items = List.map(decls, fn d -> {:function, d} end) ++ structs
+        let short = Mod.full(name, TypeText.long(target))
+        let home = Map.get_or(p.homes, Mod.full(source.package, short), "")
+        let m = placed(source, unused(p, source.package, short), items)
+        let placed_impl = %Mod{m | role: {:impl, at, name, target, held}, fills: fills, home: home}
+        let {next, faults} = put_new(p, placed_impl, at, found)
+
+        nested(next, placed_impl, structs, faults)
+
+      _ ->
+        {p, found}
+    end
+  end
+
+  # Two files may use the same name for different types; gives the second another name so that both are checked.
+  fn unused(p: Program, package: String, short: String) :: String do
+    if (Program.get(p, Mod.full(package, short)) == nil), do: short, else: unused(p, package, short <> "'")
+  end
+
+  fn placed(source: ModuleRegistry, short: String, items: [Ast.Item]) :: Mod do
+    Mod.placed(source.package, short, source.file, items, source.loads)
+  end
+
+  fn name_fault(p: Program, source: ModuleRegistry, name: String) :: Msg.T? do
+    let full = Mod.full(source.package, name)
+
+    cond do
+      Text.last_dot(name) != nil -> Msg.of(:module_name_dot, [])
+      Program.get(p, full) != nil -> Msg.of(:module_duplicate, [full])
+      SimilarName.lowercase?(name) -> Msg.of(:module_lowercase, [SimilarName.capitalized(name)])
+      true -> nil
+    end
+  end
+
+  # `struct Point` inside `mod Point` is the module's own record.
+  pub fn own_struct(name: String, inner: [Ast.Item]) :: {[Ast.Item], [String]} do
+    let place = if (List.any?(inner, &Ast.struct?/1)) do
+      nil
+    else
+      List.find_index(inner, fn item -> struct_named?(item, name) end)
+    end
+
+    case place do
+      nil -> {inner, []}
+
+      index ->
+        case List.split_at(inner, index) do
+          {before, [{:named_struct, at, private, _, vars, fields, defaults, notes, derives} | rest]} ->
+            {before ++ [{:struct, at, private, fields, defaults, notes} | derives] ++ rest, vars}
+
+          _ -> {inner, []}
+        end
+    end
+  end
+
+  fn struct_named?(item: Ast.Item, name: String) :: Bool do
+    case item do
+      {:named_struct, _, _, found, _, _, _, _, _} -> found == name
+      _ -> false
+    end
+  end
+
+  fn nested(sink p: Program, owner: Mod, items: [Ast.Item], found: [Problem]) :: Collect.Result do
+    case items do
+      [] ->
+        {p, found}
+
+      [{:named_struct, at, private, name, vars, fields, defaults, notes, derives} | rest] ->
+        let m = inside(owner, name, [{:struct, at, private, fields, defaults, notes} | derives])
+        let {next, faults} = put_nested(p, owner, %Mod{m | home: owner.home, vars: vars}, at, found)
+
+        nested(next, owner, rest, faults)
+
+      [{:annotation, at, private, name, vars, key, places, words, fields, defaults} | rest] ->
+        let m = inside(owner, name, [{:struct, at, private, List.map(fields, &option/1), defaults, Ast.none()}])
+        let made = %Mod{m | annotation: {at, key, places, words}, vars: vars}
+        let {next, faults} = put_nested(p, owner, made, at, found)
+
+        nested(next, owner, rest, faults)
+
+      [_ | rest] ->
+        nested(p, owner, rest, found)
+    end
+  end
+
+  # `self` is the record below the annotation. The library cannot know it, so it receives a `ConstantValue`.
+  fn option(field: Ast.FieldDecl) :: Ast.FieldDecl do
+    let {name, t} = field
+
+    {name, of_self(t)}
+  end
+
+  fn of_self(t: Ast.Type) :: Ast.Type do
+    case t do
+      {:t_var, at, "self"} -> {:t_named, at, "@std.compile.annotations.ConstantValue.ConstantValue", []}
+      {:t_opt, at, inner} -> {:t_opt, at, of_self(inner)}
+      {:t_named, at, "List", [item]} -> {:t_named, at, "List", [of_self(item)]}
+      {:t_tuple, at, items} -> {:t_tuple, at, List.map(items, &of_self/1)}
+      _ -> t
+    end
+  end
+
+  fn inside(owner: Mod, name: String, items: [Ast.Item]) :: Mod do
+    let m = Mod.placed(owner.package, Mod.full(owner.short, name), owner.file, items, owner.loads)
+
+    %Mod{m | scope: owner.name}
+  end
+
+  fn put_nested(sink p: Program, owner: Mod, m: Mod, at: Int, found: [Problem]) :: Collect.Result do
+    if (Mod.type_arity(owner, Mod.short_of(m.short)) != nil) do
+      {p, found ++ twice(m, at)}
+    else
+      put_new(p, m, at, found)
+    end
+  end
+
+  fn put_new(sink p: Program, m: Mod, at: Int, found: [Problem]) :: Collect.Result do
+    if (Program.get(p, m.name) != nil), do: {p, found ++ twice(m, at)}, else: {Program.put(p, m), found}
+  end
+
+  fn twice(m: Mod, at: Int) :: [Problem], do: Problem.at(m.file, at, Msg.of(:name_in_use, [m.name]))
+end

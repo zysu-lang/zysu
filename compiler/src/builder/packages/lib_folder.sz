@@ -1,0 +1,62 @@
+from compiler.messages import { Msg }
+from builder.reporting import { Report }
+from compiler.pipeline import { Compile }
+from builder.project import { Attempt, Project }
+
+# Makes lib/ match zysu.lock. Files that the user changed are never lost.
+mod LibFolder do
+  pub type Changes = Compile.Result([Report.Change])
+
+  pub fn filled(tree: LockedTree, old: [Lock]) :: Changes do
+    Attempt.flat_map(tree.entries, fn entry -> placed(tree, entry, old) end)
+  end
+
+  fn placed(tree: LockedTree, entry: Lock, old: [Lock]) :: Changes do
+    let intact = List.member?(tree.intact, entry.name)
+
+    case if (intact), do: :same, else: LibraryStore.state(tree.store, entry.name, entry.hash) do
+      :same -> {:ok, []}
+      :missing -> installed(tree.store, entry, nil)
+      {:older, hash} -> installed(tree.store, entry, version_of(entry.name, hash, old))
+      {:changed, path} -> {:error, Msg.text(:library_changed, [path, entry.name])}
+    end
+  end
+
+  fn installed(store: LibraryStore, entry: Lock, before: String?) :: Changes do
+    let version = Lock.version_text(entry)
+
+    with :ok <- LibraryStore.installed(store, entry.name, entry.hash) do
+      case before do
+        nil -> {:ok, [{:added, entry.name, version}]}
+        same when same == version -> {:ok, [{:again, entry.name, version}]}
+        other -> {:ok, [{:gone, entry.name, other}, {:added, entry.name, version}]}
+      end
+    end
+  end
+
+  fn version_of(name: String, hash: String, old: [Lock]) :: String do
+    case List.find(old, fn entry -> entry.name == name and entry.hash == hash end) do
+      nil ->
+        case Project.read_at("lib/" <> name) do
+          {:ok, p} -> p.version
+          {:error, _} -> "?"
+        end
+
+      entry ->
+        Lock.version_text(entry)
+    end
+  end
+
+  pub fn cleaned(tree: LockedTree, old: [Lock]) :: [Report.Change] do
+    let unused = List.filter(old, fn entry ->
+      Lock.named(tree.entries, entry.name) == nil and LibraryStore.state(tree.store, entry.name, entry.hash) == :same
+    end)
+
+    List.map(unused, fn entry -> removed(entry) end)
+  end
+
+  fn removed(entry: Lock) :: Report.Change do
+    LibraryStore.removed(entry.name)
+    {:gone, entry.name, entry.version}
+  end
+end

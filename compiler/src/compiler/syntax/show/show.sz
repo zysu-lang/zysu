@@ -1,0 +1,27 @@
+from compiler.syntax import { Ast }
+
+mod Show do
+  pub fn file(items: [Ast.Item]) :: String, do: "(file" <> ItemText.spaced(items) <> ")"
+
+  pub fn joined(items: [t], separator: String, text: (t) -> String) :: String do
+    String.join(List.map(items, text), separator)
+  end
+
+  pub fn spaced(items: [t], text: (t) -> String) :: String do
+    String.concat(List.map(items, fn item -> " " <> text(item) end))
+  end
+
+  pub fn prefixed(prefix: String, text: String?) :: String do
+    case text do
+      nil -> ""
+      found -> prefix <> found
+    end
+  end
+
+  pub fn prefixed(prefix: String, item: t?, text: (t) -> String) :: String do
+    case item do
+      nil -> ""
+      found -> prefix <> text(found)
+    end
+  end
+end

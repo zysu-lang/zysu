@@ -1,0 +1,78 @@
+from compiler.syntax import { Ast, Decl }
+
+mod AtomCodec do
+  # Atoms written in a field type have no implementation, so they are encoded in place.
+  pub fn encoded(c: Codec, type_name: String, value: Ast.Expr, t: Ast.Type) :: Ast.Expr do
+    case Ast.atoms_in_place(t) do
+      nil -> {:remote, c.at, c.written, "encode", [value, Node.changed(c, "e")]}
+
+      atoms ->
+        let clauses = List.map_with_index(atoms, fn atom, index ->
+          let args = [
+            Node.changed(c, "e"),
+            Node.key(c, type_name, {"variant", index}),
+            Node.int(c, index),
+            Node.note(c, type_name, {"type", -1}),
+            Node.note(c, type_name, {"variant", index})
+          ]
+
+          Node.clause(c, Node.atom_pattern(c, tag(atom)), Node.helped(c, "enum", args))
+        end)
+        let none = Node.clause(c, Node.nothing_pattern(c), Node.helped(c, "null", [Node.changed(c, "e")]))
+
+        {:case, c.at, value, if (Ast.optional_type?(t)), do: [none | clauses], else: clauses}
+    end
+  end
+
+  fn tag(atom: Ast.Type) :: String do
+    case atom do
+      {:t_atom, _, name} -> name
+      _ -> ""
+    end
+  end
+
+  pub fn decoded(c: Codec, function: String, t: Ast.Type) :: Ast.Expr do
+    let read = case Ast.atoms_in_place(t) do
+      nil -> {:remote, c.at, c.written, "decode", [Node.changed(c, "d")]}
+      _ -> Node.local(c, function, [Node.changed(c, "d")])
+    end
+
+    {:typed, c.at, read, Node.result(c, t)}
+  end
+
+  # The functions that `decoded` calls.
+  pub fn decoders(c: Codec, type_name: String, function: String, label: String, t: Ast.Type) :: [Decl] do
+    case Ast.atoms_in_place(t) do
+      nil -> []
+
+      atoms ->
+        let which = function <> "_which"
+        let values = List.map(atoms, fn atom -> Node.ok(c, Node.atom(c, tag(atom))) end)
+        let begun = Node.helped(c, "begin_enum", [Node.changed(c, "d"), Node.text(c, label), Node.name(c, "u")])
+        let read = FunctionNode.chosen(c, which, values, FunctionNode.unknown_variant(c, label))
+        let opened = Node.block(
+          c,
+          [Node.bound(c, "u", Node.note(c, type_name, {"type", -1})), Node.then(c, begun, [read])]
+        )
+
+        [
+          %Decl{
+            at: c.at,
+            name: function,
+            params: [FunctionNode.decoder(c, :inout)],
+            ret: Node.result(c, t),
+            constraints: [FunctionNode.constraint(c)],
+            private: true,
+            body: if (Ast.optional_type?(t)), do: or_nothing(c, opened), else: opened
+          },
+          FunctionNode.which(c, which, type_name, "variant", List.length(atoms))
+        ]
+    end
+  end
+
+  fn or_nothing(c: Codec, opened: Ast.Expr) :: Ast.Expr do
+    let nothing = Node.block(c, [Node.ok(c, Node.nothing(c))])
+
+    {:if, c.at, Node.helped(c, "null?", [Node.changed(c, "d")]), nothing, opened}
+  end
+end

@@ -1,0 +1,62 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+mod Recursion do
+  struct
+    p: Program,
+    target: String,
+    known: %{String => Bool}
+
+  pub fn key(p: Program, given: Type.T) :: String? do
+    let t = Types.canonical(p, given)
+
+    case t do
+      {:named, _, _, _} -> Type.key(t)
+      {:record, name, args} -> "record " <> Type.label(name, args)
+      _ -> nil
+    end
+  end
+
+  pub fn recursive?(p: Program, t: Type.T) :: Bool do
+    case key(p, t) do
+      nil -> false
+
+      found ->
+        case Map.get(p.recursive, found) do
+          nil -> recursive?(p, t, found, p.recursive)
+          known -> known
+        end
+    end
+  end
+
+  # A type known not to be recursive cannot be on a cycle, so the search skips it.
+  pub fn recursive?(p: Program, t: Type.T, key: String, known: %{String => Bool}) :: Bool do
+    reached?(%Recursion{p: p, target: key, known: known}, held(p, t), Map.new())
+  end
+
+  fn reached?(search: Recursion, pending: [Type.T], sink seen: %{String => Bool}) :: Bool do
+    case pending do
+      [] -> false
+
+      [t | rest] ->
+        case key(search.p, t) do
+          nil -> reached?(search, held(search.p, t) ++ rest, seen)
+
+          found when found == search.target -> true
+
+          found ->
+            let done = Map.has?(seen, found) or not Map.get_or(search.known, found, true)
+
+            reached?(search, if (done), do: rest, else: held(search.p, t) ++ rest, Map.put(seen, found, true))
+        end
+    end
+  end
+
+  fn held(p: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(p, t) do
+      {:union, alts} -> alts
+      {:opt, wrapped} -> [wrapped]
+      _ -> Shape.items(p, t)
+    end
+  end
+end

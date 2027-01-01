@@ -1,0 +1,283 @@
+from std.io import { ByteSource }
+from std.net import { NetError, TcpSocket }
+
+mod Tls do
+  pub type Version = :tls12 | :tls13
+
+  pub type Certificate =
+    | :expired
+    | :not_yet_valid
+    | :unknown_issuer
+    | :self_signed
+    | :hostname_mismatch
+    | :not_a_ca
+    | :bad_usage
+    | :bad_signature
+    | :path_too_long
+    | :name_constraints
+    | :weak_key
+    | :weak_signature
+    | {:other, Int}
+
+  pub type Error =
+    | {:net, NetError}
+    | :closed
+    | :in_use
+    | :truncated
+    | :timeout
+    | {:certificate, Certificate}
+    | {:alert_received, Int}
+    | {:alert_sent, Int}
+    | :no_application_protocol
+    | :protocol_version
+    | :not_tls
+    | :insecure_peer
+    | :renegotiation_refused
+    | :certificate_required
+    | :no_trust_roots
+    | :bad_pem
+    | :bad_key
+    | :bad_config
+    | :no_memory
+    | {:library, Int}
+
+  pub unsupported fn client() :: Result(
+    TlsConfig,
+    Error
+  ), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn server(
+    chain_pem: Binary,
+    key_pem: Binary
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_alpn(
+    config: TlsConfig,
+    protocols: [String]
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_roots(
+    config: TlsConfig,
+    pem: Binary
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_versions(
+    config: TlsConfig,
+    versions: :tls12_and_tls13 | :tls13
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_server_name(
+    config: TlsConfig,
+    name: String
+  ) :: TlsConfig, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn name_for(
+    config: TlsConfig,
+    host: String
+  ) :: String, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_handshake_timeout(
+    config: TlsConfig,
+    ms: Int
+  ) :: TlsConfig, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn release(
+    config: TlsConfig
+  ) :: :ok, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn context(
+    config: TlsConfig
+  ) :: Int, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn released?(
+    config: TlsConfig
+  ) :: Bool, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn release_system_roots() :: :ok, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn library_memory() :: {
+    Int,
+    Int
+  }, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn connect(
+    sink socket: TcpSocket,
+    name: String,
+    config: TlsConfig
+  ) :: Result(TlsStream, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn accept(
+    sink socket: TcpSocket,
+    config: TlsConfig
+  ) :: Result(TlsStream, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn timeouts(
+    stream: TlsStream,
+    read_ms: Int,
+    write_ms: Int
+  ) :: Result(TlsStream, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn write_bytes(
+    stream: TlsStream,
+    bytes: Binary
+  ) :: Result(Int, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn write(
+    stream: TlsStream,
+    text: String
+  ) :: Result(Int, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn read(
+    stream: TlsStream,
+    max: Int
+  ) :: Result(Binary, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn readable(
+    stream: TlsStream
+  ) :: Result(:ok, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn rested(
+    stream: TlsStream
+  ) :: Result(:ok, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn lightened(
+    stream: TlsStream
+  ) :: :ok, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn read_into(
+    stream: TlsStream,
+    inout buffer: Binary,
+    at: Int,
+    room: Int
+  ) :: Result(Int, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn absorb(
+    stream: TlsStream,
+    bytes: Binary
+  ) :: Result(Binary, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn sealed(
+    stream: TlsStream,
+    bytes: Binary
+  ) :: Result(Binary, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn opened(
+    stream: TlsStream,
+    bytes: Binary
+  ) :: Result(Binary, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn send_sealed(
+    stream: TlsStream,
+    records: Binary
+  ) :: Result(Int, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn offer_sealed(
+    stream: TlsStream,
+    records: Binary
+  ) :: Result(Int, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn shutdown_write(
+    stream: TlsStream
+  ) :: :ok | {:error, Error}, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn close(
+    stream: TlsStream
+  ) :: :ok, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn alpn(
+    stream: TlsStream
+  ) :: String?, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn version(
+    stream: TlsStream
+  ) :: Version, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn cipher(
+    stream: TlsStream
+  ) :: String, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn group(
+    stream: TlsStream
+  ) :: String, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn server_name(
+    stream: TlsStream
+  ) :: String?, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn peer_certificates(
+    stream: TlsStream
+  ) :: [Binary], because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_client_auth(
+    config: TlsConfig,
+    mode: :request | :require,
+    roots_pem: Binary
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_client_certificate(
+    config: TlsConfig,
+    chain_pem: Binary,
+    key_pem: Binary
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_certificate(
+    config: TlsConfig,
+    chain_pem: Binary,
+    key_pem: Binary
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn renew_certificate(
+    config: TlsConfig,
+    chain_pem: Binary,
+    key_pem: Binary
+  ) :: Result(:ok, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_certificate_for(
+    config: TlsConfig,
+    names: [String],
+    chain_pem: Binary,
+    key_pem: Binary
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn with_ticket_keys(
+    config: TlsConfig,
+    keys: [Binary]
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn rotate_ticket_key(
+    config: TlsConfig,
+    key: Binary
+  ) :: Result(TlsConfig, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn session(
+    stream: TlsStream
+  ) :: Binary?, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn resumed?(
+    stream: TlsStream
+  ) :: Bool, because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+
+  pub unsupported fn resume(
+    sink socket: TcpSocket,
+    name: String,
+    config: TlsConfig,
+    saved: Binary
+  ) :: Result(TlsStream, Error), because: "TLS needs the BoringSSL support layer, which exists only for hosted targets so far"
+end
+
+impl ByteSource, for: TlsStream do
+  fn read_into(inout s, inout buffer, at, room) do
+    if (at < 0 or room < 1 or at + room > buffer.size) do
+      {:error, {:failed, "no room to read into"}}
+    else
+      case Tls.read_into(s, &buffer, at, room) do
+        {:ok, count} -> {:ok, count}
+        {:error, :truncated} -> {:error, :truncated}
+        {:error, :timeout} -> {:error, :timeout}
+        {:error, {:net, :timeout}} -> {:error, :timeout}
+        {:error, {:net, :connection_reset}} -> {:error, :reset}
+        {:error, why} -> {:error, {:failed, "#{why}"}}
+      end
+    end
+  end
+end

@@ -1,0 +1,246 @@
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+mod Operands do
+  type After = {Ids.T, Held, Ids.T}
+
+  # All the names held, and those held without being moved.
+  type Held = {Ids.T, Ids.T}
+
+  type Waiting = {Typed.E, After}
+
+  pub struct
+    roles: Role.Each,
+    made: [Typed.E],
+    gone: Ids.T,
+    temps: Ids.T,
+    # What earlier operands hold: names, and calls whose borrow depends on what follows.
+    held: Ids.T,
+    lending: [Typed.E]
+
+  pub fn one(context: Context, scope: Scope, e: Typed.E, use: Use) :: Walk.Out do
+    if (use.role == :keep and Borrow.makes_value?(context, scope, e)) do
+      let t = Typed.type_of(e)
+      let {made, walked, gone, temps} = Lambdas.lambda_of(context, scope, e, use.later, true)
+      let {holder, held} = Scope.owned_holder(walked, t)
+      let next = Scope.aliasing(held, Ids.one(holder), Lambdas.captured_owners(walked, e))
+
+      {Tree.block(t, [Tree.bound(holder, made), Tree.name(t, holder)]), next, gone, Ids.added(temps, holder)}
+    else
+      Walk.walk(context, scope, e, use)
+    end
+  end
+
+  pub fn all(
+    context: Context,
+    scope: Scope,
+    given: [Typed.E],
+    later: Ids.T,
+    roles: Role.Each
+  ) :: {[Typed.E], Scope, Ids.T, Ids.T} do
+    let items = unchanged(context, scope, given, roles, Role.outs(roles))
+    let done = %Operands{roles: roles, made: [], gone: Ids.none(), temps: Ids.none(), held: Ids.none(), lending: []}
+
+    each(context, scope, waiting(context, scope, items, Role.next(roles)), later, done)
+  end
+
+  # The first operand skips its names: in `a + b + c` it is the rest of the sum, and the walk would be quadratic.
+  # `roles` are those of the operands after the first.
+  fn waiting(context: Context, scope: Scope, items: [Typed.E], roles: Role.Each) :: [Waiting] do
+    case items do
+      [] -> []
+
+      [only] -> [{only, {Ids.none(), {Ids.none(), Ids.none()}, Ids.none()}}]
+
+      [first | rest] ->
+        let frees = List.map(rest, fn item -> FreeNames.of(item) end)
+        let {holds, lent} = List.unzip(held_after(context, scope, List.zip(rest, frees), roles))
+        let named = List.any?(items, fn item -> Borrow.whole_name(item) != nil end)
+        let writes = List.map(rest, fn item -> if (named), do: written(item, Ids.none()), else: Ids.none() end)
+        let held = List.zip(following(holds), following(lent))
+        let after_first = List.zip(following(frees), List.zip(held, following(writes)))
+
+        List.zip_with([first | rest], after_first, fn item, around ->
+          let {names, {kept, changed}} = around
+
+          {item, {names, kept, changed}}
+        end)
+    end
+  end
+
+  fn held_after(context: Context, scope: Scope, items: [{Typed.E, Ids.T}], roles: Role.Each) :: [Held] do
+    case items do
+      [] ->
+        []
+
+      [{item, free} | rest] ->
+        let taken = Role.now(roles) == :take and not Role.place?(roles) and not (scope.lambdas and has_lambda?(item))
+        let nothing = free == Ids.none() or keeps_nothing?(context, scope, item)
+        let holds = if (nothing), do: Ids.none(), else: free
+
+        [{holds, if (taken), do: Ids.none(), else: holds} | held_after(context, scope, rest, Role.next(roles))]
+    end
+  end
+
+  # An owned name can be moved if later operands only read it to build a new value. A part cannot: moving it would take
+  # the whole value apart.
+  fn held_names(scope: Scope, id: Int?, held: Held) :: Ids.T do
+    let {holds, lent} = held
+
+    case id do
+      nil -> holds
+      found -> if (Ids.has?(scope.owned, found) and Scope.part_of(scope, found) == nil), do: lent, else: holds
+    end
+  end
+
+  fn following(found: [Ids.T]) :: [Ids.T], do: FreeNames.after_each([Ids.none() | found])
+
+  pub fn changed?(context: Context, scope: Scope, item: Typed.E, rest: [Typed.E], outs: [Int]) :: Bool do
+    case Borrow.root(context, item) do
+      nil ->
+        false
+
+      root ->
+        let changes = List.any?([root | Ids.to_list(Scope.owners(scope, root))], fn id ->
+          List.member?(outs, id) or List.any?(rest, fn other -> written?(id, other) end)
+        end)
+
+        changes and Borrow.borrowed?(context, scope, item) and
+          not Trivial.by_value?(context.program, Typed.type_of(item))
+    end
+  end
+
+  fn unchanged(context: Context, scope: Scope, items: [Typed.E], roles: Role.Each, outs: [Int]) :: [Typed.E] do
+    case items do
+      [] ->
+        []
+
+      [item | rest] ->
+        let lent = Role.now(roles) == :keep and not Role.place?(roles)
+        let changes = lent and changed?(context, scope, item, rest, outs)
+        let t = Typed.type_of(item)
+        let first = if (changes), do: Typed.new(t, {:copy, item}), else: item
+
+        [first | unchanged(context, scope, rest, Role.next(roles), outs)]
+    end
+  end
+
+  fn each(
+    context: Context,
+    scope: Scope,
+    items: [Waiting],
+    later: Ids.T,
+    done: Operands
+  ) :: {[Typed.E], Scope, Ids.T, Ids.T} do
+    case items do
+      [{item, {names, holds, writes}} | rest] ->
+        let used_after = FreeNames.with_owners(scope, names)
+        let direct = case Borrow.whole_name(item) do
+          nil -> false
+          id -> not Ids.has?(writes, id)
+        end
+        let kept = held_names(scope, Borrow.whole_name(item), holds)
+        let needed = if (direct), do: FreeNames.with_owners(scope, kept), else: used_after
+        let lent = Ids.union(FreeNames.with_owners(scope, done.held), still_lent(context, scope, done.lending))
+        let after_item = Ids.union(lent, Ids.union(done.gone, Ids.union(needed, later)))
+        let inside = %Scope{scope | strict: Ids.union(done.gone, Ids.union(used_after, later))}
+        let use = %Use{later: after_item, role: Role.now(done.roles)}
+        let {made, next, gone, temps} = one(context, inside, item, use)
+        let {held, lending} = if (rest == []), do: {Ids.none(), []}, else: holding(context, next, made, done)
+        let more = %Operands{
+          roles: Role.next(done.roles),
+          made: [made | done.made],
+          gone: Ids.union(gone, done.gone),
+          temps: Ids.union(temps, done.temps),
+          held: held,
+          lending: lending
+        }
+
+        each(context, next, rest, later, more)
+
+      [] ->
+        {List.reverse(done.made), scope, done.gone, done.temps}
+    end
+  end
+
+  # Must agree with `written?`.
+  fn written(e: Typed.E, acc: Ids.T) :: Ids.T do
+    let {_, _, x} = e
+    let here = case x do
+      {:call_io, _, _, outs} -> FreeNames.kept_outs(outs, copy acc)
+
+      {:assign, found, _} -> Ids.added(acc, found)
+
+      {:address, inner} ->
+        case Borrow.whole_name(inner) do
+          nil -> acc
+          id -> Ids.added(acc, id)
+        end
+
+      _ -> acc
+    end
+
+    Tree.fold_children(x, here, fn child, found -> written(child, found) end)
+  end
+
+  fn written?(id: Int, e: Typed.E) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:call_io, _, _, outs} -> List.member?(outs, id)
+      {:assign, found, _} -> found == id
+      {:address, inner} -> Borrow.whole_name(inner) == id
+      _ -> false
+    end
+
+    here or Tree.fold_children(x, false, fn child, found -> found or written?(id, child) end)
+  end
+
+  # Adds one operand, so that earlier ones are not looked at again.
+  fn holding(context: Context, scope: Scope, e: Typed.E, done: Operands) :: {Ids.T, [Typed.E]} do
+    let {_, _, x} = e
+    let before = {done.held, done.lending}
+
+    case x do
+      {:text, _} -> before
+
+      {:concat, _, _} -> before
+
+      {:copy, _} -> before
+
+      {:list_concat, _, _} -> before
+
+      {:call, symbol, _} -> if (Borrow.lends?(context, symbol)), do: {done.held, [e | done.lending]}, else: before
+
+      {:call_io, symbol, _, _} -> if (Borrow.lends?(context, symbol)), do: {done.held, [e | done.lending]}, else: before
+
+      _ ->
+        if (keeps_nothing?(context, scope, e)), do: before, else: {Ids.union(FreeNames.of(e), done.held), done.lending}
+    end
+  end
+
+  fn still_lent(context: Context, scope: Scope, calls: [Typed.E]) :: Ids.T do
+    List.reduce(calls, Ids.none(), fn e, acc ->
+      let {_, _, x} = e
+      let lends = case x do
+        {:call, symbol, args} -> Borrow.lending_call?(context, scope, symbol, args)
+        {:call_io, symbol, args, _} -> Borrow.lending_call?(context, scope, symbol, args)
+        _ -> false
+      end
+
+      if (lends and not keeps_nothing?(context, scope, e)), do: Ids.union(FreeNames.reached(scope, e), acc), else: acc
+    end)
+  end
+
+  fn keeps_nothing?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    Trivial.by_value?(context.program, Typed.type_of(e)) and not (scope.lambdas and has_lambda?(e))
+  end
+
+  pub fn has_lambda?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:lambda, _, _, _} -> true
+      _ -> Tree.fold_children(x, false, fn child, found -> found or has_lambda?(child) end)
+    end
+  end
+end

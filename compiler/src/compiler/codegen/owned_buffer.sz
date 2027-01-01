@@ -1,0 +1,39 @@
+from compiler.llvm import { Code, Flow }
+
+mod OwnedBuffer do
+  pub struct
+    data: String,
+    count: String,
+    room: String,
+    borrowed: String
+
+  pub fn of_text(inout code: Code, at: String) :: OwnedBuffer do
+    let data_at = Code.field(&code, "%zy.text", at, 0)
+    let room_at = Code.field(&code, "%zy.text", at, 2)
+    let data = Code.load(&code, "ptr", data_at)
+    let room = Code.load(&code, "i64", room_at)
+
+    %OwnedBuffer{data: data, count: "", room: room, borrowed: if_owned(&code, room)}
+  end
+
+  pub fn of_array(inout code: Code, at: String) :: OwnedBuffer do
+    let buffer = dead_array(&code, at)
+
+    %OwnedBuffer{buffer | borrowed: if_owned(&code, buffer.room)}
+  end
+
+  pub fn dead_array(inout code: Code, at: String) :: OwnedBuffer do
+    let data_at = Code.field(&code, "%zy.array", at, 0)
+    let count_at = Code.field(&code, "%zy.array", at, 1)
+    let room_at = Code.field(&code, "%zy.array", at, 2)
+    let data = Code.load(&code, "ptr", data_at)
+    let count = Code.load(&code, "i64", count_at)
+    let room = Code.load(&code, "i64", room_at)
+
+    %OwnedBuffer{data: data, count: count, room: room, borrowed: ""}
+  end
+
+  fn if_owned(inout code: Code, room: String) :: String do
+    Flow.only_if(&code, Code.set(&code, "icmp sgt i64 #{room}, 0"))
+  end
+end

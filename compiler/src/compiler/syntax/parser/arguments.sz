@@ -1,0 +1,66 @@
+from compiler.syntax import { Ast }
+
+mod Arguments do
+  pub fn parse(tokens: Tokens) :: Parsed([Ast.Expr]) do
+    with {:ok, rest} <- Parsed.expect(tokens, :lparen, :expected_lparen) do
+      if (Tokens.at?(rest, :rparen)) do
+        {:ok, [], Tokens.drop(rest)}
+      else
+        Parsed.ended(list(rest, &argument/1, []), :rparen, :expected_rparen)
+      end
+    end
+  end
+
+  pub fn list(tokens: Tokens, item: (Tokens) -> Parsed(Ast.Expr), found: [Ast.Expr]) :: Parsed([Ast.Expr]) do
+    case tokens do
+      [{:key, at, _} | _] ->
+        with {:ok, fields, rest} <- Parsed.separated(tokens, &named/1) do
+          {:ok, List.reverse([{:record, at, "", nil, fields} | found]), rest}
+        end
+
+      _ ->
+        with {:ok, one, rest} <- item(tokens) do
+          if (Tokens.at?(rest, :comma)) do
+            list(Tokens.drop(rest), item, [one | found])
+          else
+            {:ok, List.reverse([one | found]), rest}
+          end
+        end
+    end
+  end
+
+  fn named(tokens: Tokens) :: Parsed(Ast.Field) do
+    case tokens do
+      [{:key, _, name} | rest] ->
+        with {:ok, value, rest} <- Expression.parse(rest) do
+          {:ok, {name, value}, rest}
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :positional_after_named)
+    end
+  end
+
+  fn argument(tokens: Tokens) :: Parsed(Ast.Expr) do
+    let value = Expression.parse(tokens)
+
+    case value do
+      {:ok, _, rest} when ended?(rest) -> value
+
+      _ ->
+        case type_argument(tokens) do
+          nil -> value
+          found -> found
+        end
+    end
+  end
+
+  fn type_argument(tokens: Tokens) :: Parsed(Ast.Expr)? do
+    case WrittenType.without_arrow(tokens) do
+      {:ok, t, rest} -> if (ended?(rest)), do: {:ok, {:type_arg, Ast.type_at(t), t}, rest}, else: nil
+      _ -> nil
+    end
+  end
+
+  fn ended?(tokens: Tokens) :: Bool, do: Tokens.at?(tokens, :comma) or Tokens.at?(tokens, :rparen)
+end

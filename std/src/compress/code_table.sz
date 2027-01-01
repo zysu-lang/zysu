@@ -1,0 +1,262 @@
+from std.internal.runtime import { Intrinsics }
+
+# Decoding tables for DEFLATE (RFC 1951, 3.2): the first bits of a code index the first table, and longer codes go on in
+# a second one. An entry has all that the decoder needs:
+#
+#   0 to 7    bits to consume: code and extra bits
+#   8 to 12   bits of the code alone, or index size of the second table
+#   13        end of block
+#   14        go on in the second table, at `value`
+#   15        not a symbol: one of the two above, or an invalid code
+#   16 to 30  value: byte, length, distance or table index
+#   31        the value is a literal byte
+#
+# In a second table the bits consumed by the first are not counted.
+mod CodeTable do
+  pub type Kind = :lengths | :bytes | :distances
+
+  pub fn first_bits(kind: Kind) :: Int do
+    case kind do
+      :lengths -> 7
+      :bytes -> 11
+      :distances -> 8
+    end
+  end
+
+  # Worst-case table sizes, as zlib's `enough` computes them.
+  pub fn room(kind: Kind) :: Int do
+    case kind do
+      :lengths -> 128
+      :bytes -> 2342
+      :distances -> 402
+    end
+  end
+
+  pub fn extra(bits: UInt64, entry: Int) :: Int do
+    let one: UInt64 = 1
+    let value: Int = (bits &&& ((one <<< (entry &&& 63)) - 1)) >>> ((entry >>> 8) &&& 15)
+
+    value
+  end
+
+  # Order of the code length codes (RFC 1951, 3.2.7).
+  pub fn order(at: Int) :: Int do
+    let orders = "\x10\x11\x12\x00\x08\x07\x09\x06\x0a\x05\x0b\x04\x0c\x03\x0d\x02\x0e\x01\x0f".bytes
+
+    UInt8.to_int(orders[at])
+  end
+
+  # Fills `table`. `work` needs 32 counters plus `count` symbols, 16 bits each. false when the lengths are not a valid
+  # code: over-subscribed, or incomplete. One single code of one bit is allowed.
+  pub fn made?(
+    kind: Kind,
+    lengths: Pointer(UInt8),
+    count: Int,
+    table: Pointer(UInt32),
+    work: Pointer(UInt16)
+  ) :: Bool do
+    let longest = counted(lengths, count, work)
+    let left = unused(work)
+
+    if (left < 0 or (left > 0 and longest > 0 and (kind == :lengths or longest != 1))) do
+      false
+    else
+      ordered(lengths, count, work)
+      filled(kind, table, work, longest)
+      true
+    end
+  end
+
+  fn counted(lengths: Pointer(UInt8), count: Int, counts: Pointer(UInt16)) :: Int do
+    let start: Pointer(UInt8) = counts
+    var at = 0
+    var longest = 15
+
+    Intrinsics.fill(start, 0, 32)
+    while (at < count) do
+      let length: Int = lengths[at]
+
+      counts[length] = counts[length] + 1
+      at = following(lengths, at)
+    end
+    while (longest > 0 and counts[longest] == 0) do
+      longest = longest - 1
+    end
+    longest
+  end
+
+  # Skips nine unused symbols at once. It reads 9 bytes ahead, also past the last symbol: the buffer has room.
+  fn following(lengths: Pointer(UInt8), at: Int) :: Int do
+    at + if (lengths[at] == 0 and Bytes.word64(lengths + at + 1) == 0), do: 9, else: 1
+  end
+
+  # Negative when the code is over-subscribed.
+  fn unused(counts: Pointer(UInt16)) :: Int do
+    var left = 1
+    var length = 1
+
+    while (length < 16 and left >= 0) do
+      left = left * 2 - at(counts, length)
+      length = length + 1
+    end
+    left
+  end
+
+  fn at(counts: Pointer(UInt16), length: Int) :: Int do
+    let here: Int = counts[length]
+
+    here
+  end
+
+  # Symbols sorted by code length and then by number, after the counters. Unused symbols go last.
+  fn ordered(lengths: Pointer(UInt8), count: Int, work: Pointer(UInt16)) :: :ok do
+    let places = work + 16
+    let sorted = work + 32
+    var length = 1
+    var next = 0
+
+    while (length < 16) do
+      places[length] = UInt16.wrap(next)
+      next = next + at(work, length)
+      length = length + 1
+    end
+    places[0] = UInt16.wrap(next)
+    var symbol = 0
+
+    while (symbol < count) do
+      let mine: Int = lengths[symbol]
+      let place: Int = places[mine]
+
+      sorted[place] = UInt16.wrap(symbol)
+      places[mine] = UInt16.wrap(place + 1)
+      symbol = following(lengths, symbol)
+    end
+    :ok
+  end
+
+  # Codes are bit-reversed, as they are read. For each longer length the table is doubled by copying, and then gets its
+  # new codes. It starts as all invalid, so a pattern without a code stays invalid.
+  fn filled(kind: Kind, table: Pointer(UInt32), counts: Pointer(UInt16), longest: Int) :: :ok do
+    let first = first_bits(kind)
+    let sorted = counts + 32
+    var code = 0
+    var place = 0
+    var length = 1
+
+    table[0] = 32768
+    while (length <= first) do
+      let half = 1 <<< (length - 1)
+      let upper: Pointer(UInt8) = table + half
+      let lower: Pointer(UInt8) = table
+      let stop = place + at(counts, length)
+
+      Intrinsics.copy(upper, lower, half * 4)
+      while (place < stop) do
+        table[code] = entry(kind, at(sorted, place), length)
+        code = after_code(code, length)
+        place = place + 1
+      end
+      length = length + 1
+    end
+    if (longest > first) do
+      longer(kind, table, counts, longest, {code, place})
+    end
+    :ok
+  end
+
+  fn longer(kind: Kind, table: Pointer(UInt32), counts: Pointer(UInt16), longest: Int, start: {Int, Int}) :: :ok do
+    let first = first_bits(kind)
+    let mask = (1 <<< first) - 1
+    let sorted = counts + 32
+    let {first_code, first_place} = start
+    var code = first_code
+    var place = first_place
+    var length = first + 1
+    var opened = -1
+    var second = 0
+    var bits = 0
+    var free = 1 <<< first
+
+    while (length <= longest) do
+      if (at(counts, length) == 0) do
+        length = length + 1
+      else
+        if ((code &&& mask) != opened) do
+          opened = code &&& mask
+          bits = second_bits(counts, length, first, longest)
+          second = free
+          free = free + (1 <<< bits)
+          table[opened] = UInt32.wrap((second <<< 16) ||| 49152 ||| (bits <<< 8) ||| first)
+        end
+        placed(table + second, code >>> first, length - first, bits, entry(kind, at(sorted, place), length - first))
+        counts[length] = counts[length] - 1
+        code = after_code(code, length)
+        place = place + 1
+      end
+    end
+    :ok
+  end
+
+  fn placed(table: Pointer(UInt32), code: Int, length: Int, bits: Int, entry: UInt32) :: :ok do
+    var at = code
+
+    while (at < 1 <<< bits) do
+      table[at] = entry
+      at = at + (1 <<< length)
+    end
+    :ok
+  end
+
+  fn second_bits(counts: Pointer(UInt16), length: Int, first: Int, longest: Int) :: Int do
+    var bits = length - first
+    var left = (1 <<< bits) - at(counts, length)
+
+    while (left > 0 and bits + first < longest) do
+      bits = bits + 1
+      left = left * 2 - at(counts, bits + first)
+    end
+    bits
+  end
+
+  fn after_code(code: Int, length: Int) :: Int do
+    var bit = 1 <<< (length - 1)
+
+    while ((code &&& bit) != 0) do
+      bit = bit >>> 1
+    end
+    if (bit == 0), do: 0, else: (code &&& (bit - 1)) + bit
+  end
+
+  fn entry(kind: Kind, symbol: Int, length: Int) :: UInt32 do
+    let meaning = case kind do
+      :lengths ->
+        (symbol <<< 16) ||| case symbol do
+          16 -> 2
+          17 -> 3
+          18 -> 7
+          _ -> 0
+        end
+
+      :bytes ->
+        cond do
+          symbol < 256 -> 2147483648 ||| (symbol <<< 16)
+          symbol == 256 -> 40960
+          symbol < 265 -> (symbol - 254) <<< 16
+          symbol < 285 -> more(((symbol - 261) &&& 3) + 4, (symbol - 261) >>> 2, 3)
+          symbol == 285 -> 258 <<< 16
+          true -> 32768
+        end
+
+      :distances ->
+        cond do
+          symbol < 4 -> (symbol + 1) <<< 16
+          symbol < 30 -> more((symbol &&& 1) + 2, (symbol >>> 1) - 1, 1)
+          true -> 32768
+        end
+    end
+
+    UInt32.wrap(meaning + length * 257)
+  end
+
+  fn more(high: Int, bits: Int, least: Int) :: Int, do: (((high <<< bits) + least) <<< 16) ||| bits
+end

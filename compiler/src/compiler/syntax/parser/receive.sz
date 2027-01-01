@@ -1,0 +1,27 @@
+from compiler.syntax import { Ast }
+
+mod Receive do
+  pub fn parse(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, rest} <- Parsed.expect(tokens, :do, :expected_do),
+         {:ok, clauses, rest} <- clauses(rest),
+         {:ok, timeout, rest} <- Parsed.optional(rest, :after, &timeout/1),
+         {:ok, rest} <- Parsed.expect(rest, :end, :expected_end) do
+      {:ok, {:receive, at, clauses, timeout}, rest}
+    end
+  end
+
+  fn clauses(tokens: Tokens) :: Parsed([Ast.Clause]) do
+    if (Tokens.at?(tokens, :after) or Tokens.at?(tokens, :end)) do
+      {:ok, [], tokens}
+    else
+      Clause.without_exception(tokens)
+    end
+  end
+
+  fn timeout(tokens: Tokens) :: Parsed(Ast.After) do
+    with {:ok, wait, rest} <- Parsed.ended(Expression.parse(tokens), :arrow, :expected_arrow),
+         {:ok, body, rest} <- Statement.list(rest) do
+      {:ok, {:timeout, wait, body}, rest}
+    end
+  end
+end

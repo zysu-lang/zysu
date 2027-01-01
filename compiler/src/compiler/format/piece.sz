@@ -1,0 +1,109 @@
+from compiler.syntax import { Token }
+from compiler.syntax.lexer import { LineBreak }
+
+# A token with its source text. A string is one piece, with its interpolations; a comment is a piece without a token.
+
+mod Piece do
+  pub struct
+    token: Token.T?,
+    text: String,
+    width: Int,
+    spaced: Bool = true
+
+  pub fn of(token: Token.T?, text: String) :: Piece, do: %Piece{token: token, text: text, width: String.length(text)}
+
+  pub fn of(word: Token.Keyword) :: Piece, do: of({:kw, 0, word}, Token.show(word))
+
+  pub fn of(symbol: Token.Symbol) :: Piece, do: of({:sym, 0, symbol}, Token.show(symbol))
+
+  pub fn is?(piece: Piece, wanted: Token.Symbol) :: Bool do
+    case piece.token do
+      {:sym, _, found} -> found == wanted
+      _ -> false
+    end
+  end
+
+  pub fn is?(piece: Piece, wanted: Token.Keyword) :: Bool do
+    case piece.token do
+      {:kw, _, found} -> found == wanted
+      _ -> false
+    end
+  end
+
+  pub fn short?(piece: Piece, word: String) :: Bool do
+    case piece.token do
+      {:kw_key, _, found} -> found == word
+      _ -> false
+    end
+  end
+
+  pub fn named?(piece: Piece) :: Bool do
+    case piece.token do
+      {:key, _, _} -> true
+      {:kw_key, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn module?(piece: Piece) :: Bool do
+    case piece.token do
+      {:module, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn comment?(piece: Piece) :: Bool, do: piece.token == nil
+
+  pub fn opens?(piece: Piece) :: Bool do
+    is?(piece, :lparen) or is?(piece, :lbracket) or is?(piece, :lbrace) or is?(piece, :map_open)
+  end
+
+  pub fn closes?(piece: Piece) :: Bool do
+    is?(piece, :rparen) or is?(piece, :rbracket) or is?(piece, :rbrace)
+  end
+
+  pub fn depth(piece: Piece) :: Int do
+    cond do
+      opens?(piece) -> 1
+      closes?(piece) -> -1
+      true -> 0
+    end
+  end
+
+  pub fn block_depth(piece: Piece) :: Int do
+    cond do
+      is?(piece, :fn) or is?(piece, :do) -> 1
+      is?(piece, :end) -> -1
+      true -> depth(piece)
+    end
+  end
+
+  # Whether a line break between them ends the statement.
+  pub fn parted?(last: Piece?, next: Piece) :: Bool do
+    case last do
+      nil -> true
+      piece -> comment?(piece) or comment?(next) or LineBreak.parts?(token_of(piece), token_of(next))
+    end
+  end
+
+  pub fn token_of(piece: Piece) :: Token.T do
+    case piece.token do
+      nil -> {:nl, 0}
+      token -> token
+    end
+  end
+
+  # Multi-line strings and the head of an assembly function keep their lines.
+  pub fn still?(piece: Piece) :: Bool do
+    case piece.token do
+      {:asm, _, _, _} -> true
+      {:asm_line, _, _} -> true
+      {:str_start, _} -> String.contains?(piece.text, "\n")
+      _ -> false
+    end
+  end
+
+  pub fn joins?(piece: Piece) :: Bool, do: is?(piece, :and) or is?(piece, :or)
+
+  pub fn adds?(piece: Piece) :: Bool, do: joins?(piece) or is?(piece, :scat) or is?(piece, :concat)
+end

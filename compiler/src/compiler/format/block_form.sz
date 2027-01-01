@@ -1,0 +1,157 @@
+mod BlockForm do
+  fn ended(indent: Int) :: Line, do: Line.at(indent, [Piece.of(:end)])
+
+  pub fn arm(pieces: [Piece], indent: Int) :: [Line]? do
+    case Pieces.index(pieces, fn rest -> Pieces.starts?(rest, :arrow) end) do
+      nil -> nil
+
+      arrow ->
+        let {head, body} = List.split_at(pieces, arrow + 1)
+
+        if (body == [] or declared?(pieces) or Pieces.outside?(head, :fn)) do
+          nil
+        else
+          Opening.opened(head, indent) ++ Opening.opened(body, indent + 2)
+        end
+    end
+  end
+
+  # Here an arrow belongs to a type or to something nested.
+  fn declared?(pieces: [Piece]) :: Bool do
+    case Pieces.unmarked(pieces) do
+      [%Piece{token: {:kw, _, word}} | _] ->
+        word == :let or word == :var or word == :fn or word == :type or word == :if or word == :with or
+          word == :case or word == :extern
+
+      _ -> false
+    end
+  end
+
+  pub fn answer(pieces: [Piece], indent: Int) :: [Line]? do
+    case Pieces.index(pieces, fn rest -> Pieces.answers?(rest, "do") end) do
+      nil -> nil
+
+      comma ->
+        if (Pieces.declares?(pieces)) do
+          let head = List.take(pieces, comma) ++ [Piece.of(:do)]
+
+          Opening.opened(head, indent) ++ Opening.opened(List.drop(pieces, comma + 2), indent + 2) ++ [ended(indent)]
+        else
+          nil
+        end
+    end
+  end
+
+  pub fn choice(pieces: [Piece], indent: Int) :: [Line]? do
+    let joined = Pieces.index(pieces, fn rest -> joined_choice?(rest) end)
+
+    case Pieces.index(pieces, &short_choice?/1) do
+      nil -> nil
+
+      start ->
+        let {head, answers} = List.split_at(pieces, start + 1 + group_size(List.drop(pieces, start + 1)))
+
+        # In a step of a `with`, the `do` would be read as the one of the `with`.
+        if (joined != nil or Pieces.outside?(head, :fn) or Pieces.outside?(head, :with)) do
+          nil
+        else
+          opened(head, List.drop(answers, 2), indent)
+        end
+    end
+  end
+
+  fn joined_choice?(pieces: [Piece]) :: Bool do
+    case pieces do
+      [mark, next | _] -> (Piece.is?(mark, :scat) or Piece.is?(mark, :concat)) and Piece.is?(next, :if)
+      _ -> false
+    end
+  end
+
+  fn short_choice?(pieces: [Piece]) :: Bool do
+    let test = List.drop(pieces, 1)
+    let short = Pieces.starts?(pieces, :if) and Pieces.starts?(test, :lparen)
+
+    short and Pieces.answers?(List.drop(test, group_size(test)), "do")
+  end
+
+  fn group_size(pieces: [Piece]) :: Int do
+    case Pieces.groups(pieces) do
+      [{_, stop} | _] -> stop + 1
+      [] -> 0
+    end
+  end
+
+  fn opened(head: [Piece], answers: [Piece], indent: Int) :: [Line] do
+    let start = Opening.opened(head ++ [Piece.of(:do)], indent)
+
+    case other_answer(answers, 0, 0) do
+      nil -> start ++ Opening.opened(answers, indent + 2) ++ [ended(indent)]
+
+      comma ->
+        let yes = Opening.opened(List.take(answers, comma), indent + 2)
+        let no = Opening.opened(List.drop(answers, comma + 2), indent + 2)
+
+        start ++ yes ++ [Line.at(indent, [Piece.of(:else)])] ++ no ++ [ended(indent)]
+    end
+  end
+
+  fn other_answer(answers: [Piece], at: Int, inside: Int) :: Int? do
+    case Pieces.index(List.drop(answers, at), fn rest ->
+      Pieces.starts?(rest, :if) or Pieces.answers?(rest, "else")
+    end) do
+      nil -> nil
+      found ->
+        let place = at + found
+
+        cond do
+          Pieces.starts?(List.drop(answers, place), :if) -> other_answer(answers, place + 1, inside + 1)
+          inside == 0 -> place
+          true -> other_answer(answers, place + 1, inside - 1)
+        end
+    end
+  end
+
+  pub fn steps(pieces: [Piece], indent: Int) :: [Line]? do
+    let start = Pieces.after_with(pieces)
+    let {head, rest} = List.split_at(pieces, start)
+    let parts = Division.values(Pieces.without_last(rest))
+
+    if (start == 0 or List.length(parts) < 2 or not Pieces.ends?(pieces, :do)) do
+      nil
+    else
+      let margin = indent + Pieces.width(head) + 1
+      let {steps, last} = List.split_at(parts, List.length(parts) - 1)
+      let rows = steps ++ [List.flatten(last) ++ [Piece.of(:do)]]
+
+      case List.flat_map(rows, fn row -> step(row, margin) end) do
+        [] -> nil
+        [first | others] -> [Line.at(indent, head ++ first.pieces) | others]
+      end
+    end
+  end
+
+  # A step with an `if` stays on one line, even when long: a step cannot have a block.
+  fn step(row: [Piece], margin: Int) :: [Line] do
+    if (Pieces.outside?(row, :if)), do: [Line.at(margin, row)], else: Opening.opened(row, margin)
+  end
+
+  pub fn function(pieces: [Piece], indent: Int) :: [Line]? do
+    case work(pieces) do
+      nil -> nil
+      {takes, body} -> [Line.at(indent, takes)] ++ Opening.opened(body, indent + 2) ++ [ended(indent)]
+    end
+  end
+
+  pub fn work(pieces: [Piece]) :: {[Piece], [Piece]}? do
+    let whole = Pieces.starts?(pieces, :fn) and Pieces.ends?(pieces, :end) and
+      List.length(Division.by(pieces, &ends?/1)) == 1
+
+    case Pieces.index(pieces, fn rest -> Pieces.starts?(rest, :arrow) end) do
+      _ when not whole -> nil
+      nil -> nil
+      arrow -> List.split_at(Pieces.without_last(pieces), arrow + 1)
+    end
+  end
+
+  fn ends?(piece: Piece) :: Bool, do: not Piece.is?(piece, :fn)
+end

@@ -1,0 +1,21 @@
+from compiler.syntax import { Lines }
+
+# The source line of the current code, counted from the start of its function, so that moving a function does not change
+# its text. 0 is unknown. It is written as a comment before the first call of the line.
+
+mod WrittenLine do
+  pub struct
+    source: Lines? = nil,
+    first: Int = 0,
+    at: Int = 0
+
+  pub fn comment(line: Int) :: String, do: ";@#{line}"
+
+  pub fn of(written: WrittenLine) :: Int do
+    case written.source do
+      nil -> 0
+      _ when written.at == 0 -> 0
+      source -> Int.max(0, Lines.line_at(source, written.at) - written.first + 1)
+    end
+  end
+end

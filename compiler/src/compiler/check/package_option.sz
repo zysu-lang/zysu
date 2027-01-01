@@ -1,0 +1,131 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Named, Program, Try, WrittenPackage }
+
+# Expands a package in a list of modules, as `commands` in `routers: [commands]`, to its annotated modules at any depth.
+mod PackageOption do
+  pub struct
+    program: Program,
+    module: Mod,
+    annotation: Mod,
+    known: LibraryModules
+
+  pub fn in_option(place: PackageOption, placed: %{String => Bool}, option: Ast.Option) :: {Ast.Option, [Msg.Fault]} do
+    let {at, written, value} = option
+    let name = case AnnotationWord.first(place.annotation) do
+      first when written == "" and first != nil -> first
+      _ -> written
+    end
+
+    case {value, Named.find(Declaration.fields(place.annotation), name)} do
+      {{:list, start, items, nil}, t} when t != nil and OptionReference.module_list?(place.program, t) ->
+        let {opened, faults} = opened(place, placed, items)
+
+        {{at, written, {:list, start, opened, nil}}, faults}
+
+      _ -> {option, []}
+    end
+  end
+
+  # Replaces the packages by their modules. Packages with errors are left out. `placed` are modules that belong
+  # elsewhere.
+  fn opened(place: PackageOption, placed: %{String => Bool}, items: [Ast.Expr]) :: {[Ast.Expr], [Msg.Fault]} do
+    let {packages, faults} = Try.split(List.map(WrittenPackage.in_list(items), fn one -> package(place, one) end))
+    let list = List.flat_map(items, fn item ->
+      if (WrittenPackage.path(item) == nil) do
+        [item]
+      else
+        List.flat_map(packages, fn one -> if (at(one) == Ast.start(item)), do: names(place, placed, one), else: [] end)
+      end
+    end)
+
+    {list, faults ++ apart(packages, [])}
+  end
+
+  fn at(one: WrittenPackage.Placed) :: Int do
+    let {found, _} = one
+
+    found
+  end
+
+  fn names(place: PackageOption, placed: %{String => Bool}, one: WrittenPackage.Placed) :: [Ast.Expr] do
+    let {at, package} = one
+
+    List.map(brought(place, placed, package), fn name ->
+      {:type_arg, at, {:t_named, at, Program.reference(name), []}}
+    end)
+  end
+
+  fn package(place: PackageOption, written: WrittenPackage.Placed) :: Try.T(WrittenPackage.Placed) do
+    let {at, path} = written
+
+    case WrittenPackage.meant(place.module.loads, path) do
+      [] -> {:error, at, Msg.of(:option_package_import, [path])}
+
+      [first, second | _] -> {:error, at, Msg.of(:option_package_many, [path, first, second])}
+
+      [found] ->
+        cond do
+          not Program.together?(place.program, place.module.package, found) ->
+            {:error, at, Msg.of(:option_package_library, [found])}
+
+          having(place, found) != [] -> {:ok, {at, found}}
+
+          any?(place.program, found) ->
+            {:error, at, Msg.of(:option_package_empty, [found, Mod.short_of(place.annotation.scope)])}
+
+          true -> {:error, at, Msg.of(:package_missing, [found])}
+        end
+    end
+  end
+
+  fn any?(program: Program, package: String) :: Bool do
+    List.any?(Program.modules(program, program.names), fn m -> WrittenPackage.holds?(package, m.package) end)
+  end
+
+  # Nested packages would list the same modules twice.
+  fn apart(left: [WrittenPackage.Placed], before: [String]) :: [Msg.Fault] do
+    case left do
+      [] -> []
+
+      [{at, package} | rest] ->
+        let around = List.find(before, fn other ->
+          WrittenPackage.holds?(other, package) or WrittenPackage.holds?(package, other)
+        end)
+
+        case around do
+          nil -> apart(rest, [package | before])
+
+          other ->
+            let both = if (WrittenPackage.holds?(other, package)), do: [package, other], else: [other, package]
+
+            Msg.faults(at, Msg.of(:option_package_twice, both))
+        end
+    end
+  end
+
+  # Modules that no package brings in: those named directly, and those inside a group that is named or brought.
+  pub fn placed(place: PackageOption, note: Ast.Note) :: %{String => Bool} do
+    let named = LibraryModules.named(place.program, place.module, note)
+    let brought = List.flat_map(WrittenPackage.in_note(note), fn one ->
+      let {_, path} = one
+
+      List.flat_map(WrittenPackage.meant(place.module.loads, path), fn package -> having(place, package) end)
+    end)
+
+    List.reduce(named, LibraryModules.below(place.known, named ++ brought), fn name, all ->
+      Map.put(all, name, true)
+    end)
+  end
+
+  # A cyclic group stays in, so that the cycle is reported.
+  pub fn brought(place: PackageOption, placed: %{String => Bool}, package: String) :: [String] do
+    List.filter(having(place, package), fn name ->
+      not Map.has?(placed, name) or LibraryModules.inside_itself?(place.known, name)
+    end)
+  end
+
+  pub fn having(place: PackageOption, package: String) :: [String] do
+    LibraryModules.having(place.known, place.module, package)
+  end
+end

@@ -1,0 +1,40 @@
+from std.internal.runtime import { Runtime }
+
+# There is no BoringSSL without a C library. No key can be made, so nothing that takes one is called.
+mod SigningCrypto do
+  pub type Found = {:key, Int} | :bad | :encrypted | :other
+
+  pub fn available?() :: Bool, do: false
+
+  pub fn rsa() :: Int, do: 6
+
+  pub fn ed25519() :: Int, do: 949
+
+  pub fn private_read(_pem: Binary) :: Found, do: :bad
+
+  pub fn curve_read(_pem: Binary) :: Found, do: :bad
+
+  pub fn public_read(_pem: Binary) :: Found, do: :bad
+
+  pub fn public_parsed(_der: Binary) :: Found, do: :bad
+
+  pub fn ed25519_public(_octets: Binary) :: Found, do: :bad
+
+  pub fn ed25519_drawn() :: Int, do: Runtime.no_match()
+
+  pub fn released(_key: Int) :: :ok, do: :ok
+
+  pub fn kind(_key: Int) :: Int, do: 0
+
+  pub fn bits(_key: Int) :: Int, do: 0
+
+  pub fn signed(_key: Int, _message: Binary) :: Binary, do: Runtime.no_match()
+
+  pub fn valid?(_key: Int, _message: Binary, _signature: Binary) :: Bool, do: false
+
+  pub fn public_der(_key: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn public_pem(_key: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn private_pem(_key: Int) :: Binary, do: Runtime.no_match()
+end

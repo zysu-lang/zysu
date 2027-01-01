@@ -1,0 +1,191 @@
+from std.internal.runtime import { Memory, Runtime }
+
+mod Binary do
+  pub fn new(count: Int) :: Binary do
+    if (count < 0) do
+      Runtime.out_of_bounds()
+    else
+      let made: Binary = %String{bytes: Memory.zeroed(count + 1), size: count, capacity: count + 1}
+
+      made
+    end
+  end
+
+  pub fn size(bytes: Binary) :: Int, do: bytes.size
+
+  pub fn at(bytes: Binary, index: Int) :: UInt8 do
+    if (index < 0 or index >= bytes.size) do
+      Runtime.out_of_bounds()
+    else
+      let data = bytes.bytes
+
+      data[index]
+    end
+  end
+
+  pub fn set(sink bytes: Binary, index: Int, byte: UInt8) :: Binary do
+    if (index < 0 or index >= bytes.size) do
+      Runtime.out_of_bounds()
+    else
+      let mine = own(bytes)
+      let data = mine.bytes
+
+      data[index] = byte
+      mine
+    end
+  end
+
+  pub fn put(sink bytes: Binary, index: Int, byte: UInt8 = 0) :: Binary do
+    if (index < 0 or index >= bytes.size) do
+      Runtime.out_of_bounds()
+    else
+      let mine = own(bytes)
+      let data = mine.bytes
+
+      data[index] = byte
+      mine
+    end
+  end
+
+  pub fn put_from(sink bytes: Binary, at: Int, source: Binary? = nil) :: Binary do
+    case source do
+      nil -> bytes
+
+      given ->
+        if (at < 0 or at + given.size > bytes.size) do
+          Runtime.out_of_bounds()
+        else
+          let mine = own(bytes)
+
+          Memory.copy_bytes(mine.bytes + at, given.bytes, given.size)
+          mine
+        end
+    end
+  end
+
+  pub fn shrink(sink bytes: Binary, size: Int) :: Binary do
+    if (size < 0 or size > bytes.size) do
+      Runtime.out_of_bounds()
+    else
+      let mine = own(bytes)
+      let cut: Binary = %String{bytes: mine.bytes, size: size, capacity: mine.capacity}
+
+      Memory.forget(mine)
+      if (cut.capacity > 0) do
+        let data = cut.bytes
+
+        data[size] = 0
+      end
+      cut
+    end
+  end
+
+  fn own(sink bytes: Binary) :: Binary do
+    if (bytes.capacity < 0 or (bytes.capacity > 0 and not Memory.shared?(bytes.bytes))) do
+      bytes
+    else
+      let made = Memory.allocate(bytes.size + 1)
+
+      Memory.copy_bytes(made, bytes.bytes, bytes.size)
+      made[bytes.size] = 0
+      let fresh: Binary = %String{bytes: made, size: bytes.size, capacity: bytes.size + 1}
+
+      fresh
+    end
+  end
+
+  pub compile fn slice(bytes: Binary, start: Int, count: Int) :: Binary do
+    let text: String = bytes
+    let part: Binary = String.slice(text, start, count)
+
+    part
+  end
+
+  pub compile fn concat(first: Binary, second: Binary) :: Binary do
+    let joined: Binary = Runtime.concat(text_of(first), text_of(second))
+
+    joined
+  end
+
+  pub compile fn from_string(text: String) :: Binary do
+    let made: Binary = Runtime.concat(text, "")
+
+    made
+  end
+
+  pub fn to_string(bytes: Binary) :: String? do
+    if (valid?(bytes.bytes, 0, bytes.size)), do: Runtime.concat(text_of(bytes), ""), else: nil
+  end
+
+  pub fn copy(bytes: Binary) :: Binary, do: from_string(text_of(bytes))
+
+  fn text_of(bytes: Binary) :: String do
+    let text: String = bytes
+
+    text
+  end
+
+  pub fn show(bytes: Binary) :: String do
+    let data = bytes.bytes
+
+    "<<" <> listed(data, 0, bytes.size, []) <> ">>"
+  end
+
+  fn listed(data: Pointer(UInt8), i: Int, count: Int, acc: [String]) :: String do
+    if (i >= count) do
+      String.concat(List.reverse(acc))
+    else
+      let byte: Int = data[i]
+
+      listed(data, i + 1, count, [if (i == 0), do: "#{byte}", else: ", #{byte}" | acc])
+    end
+  end
+
+  fn valid?(data: Pointer(UInt8), i: Int, count: Int) :: Bool do
+    if (i >= count) do
+      true
+    else
+      let step = utf8_step(data + i, count - i)
+
+      if (step == 0), do: false, else: valid?(data, i + step, count)
+    end
+  end
+
+  fn utf8_step(at: Pointer(UInt8), left: Int) :: Int do
+    let c: Int = at[0]
+    let need = cond do
+      c < 128 -> 1
+      c >= 240 -> 4
+      c >= 224 -> 3
+      c >= 194 -> 2
+      true -> 0
+    end
+
+    cond do
+      need == 1 -> 1
+      need == 0 or c > 244 or need > left -> 0
+      not continued?(at, 1, need) -> 0
+      c == 224 and second(at) < 160 -> 0
+      c == 237 and second(at) > 159 -> 0
+      c == 240 and second(at) < 144 -> 0
+      c == 244 and second(at) > 143 -> 0
+      true -> need
+    end
+  end
+
+  fn second(at: Pointer(UInt8)) :: Int do
+    let byte: Int = at[1]
+
+    byte
+  end
+
+  fn continued?(at: Pointer(UInt8), i: Int, need: Int) :: Bool do
+    if (i >= need) do
+      true
+    else
+      let byte: Int = at[i]
+
+      (byte &&& 192) == 128 and continued?(at, i + 1, need)
+    end
+  end
+end

@@ -1,0 +1,227 @@
+from compiler.types import { Type }
+from compiler.work import { Parallel }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program }
+from compiler.check import { Annotation, FunctionAnswer }
+from compiler.program.collect import { Collect, Problem }
+
+# Generates the code for annotations with `runs:` and `builds:`, before the functions of the program are collected.
+mod Entries do
+  pub fn any?(files: Collect.Files) :: Bool do
+    List.any?(files, fn file ->
+      let {_, _, items} = file
+
+      List.any?(items, fn item ->
+        case item do
+          {:module, _, _, inner, _} -> List.any?(inner, &asks?/1)
+          _ -> false
+        end
+      end)
+    end)
+  end
+
+  fn asks?(item: Ast.Item) :: Bool do
+    case item do
+      {:annotation, _, _, _, _, _, _, words, _, _} ->
+        List.any?(words, fn word ->
+          let {_, name, _} = word
+
+          List.member?(["runs", "builds", "keeps", "refuses"], name)
+        end)
+
+      _ -> false
+    end
+  end
+
+  pub struct
+    files: Collect.Files,
+    problems: [Problem] = [],
+    forgotten: [Problem] = [],
+    # Library checks of whole programs, which run once everything is read.
+    checks: [ProgramCheck] = []
+
+  # `p` only has types. `homes` says where derived code was written.
+  pub fn expand(p: Program, files: Collect.Files, scope: Forgotten, homes: %{String => String}? = nil) :: Entries do
+    let annotations = Annotation.all(p)
+    let noted = List.filter(Program.modules(p, p.names), fn m -> noted?(m) end)
+    let said = ImpliedSources.all(p, annotations, files, if (homes == nil), do: Map.new(), else: homes)
+    let found = Parallel.map(noted, 16, fn m -> ModuleEntries.of(p, annotations, m, said) end)
+    let {copied, uncopied} = ProgramCode.all(p, annotations, noted)
+    let {answers, unanswered} = ReasonAnswer.all(p, annotations, noted)
+    let plain = lists(p, annotations, found)
+    let places = misplaced(p, found, copied)
+
+    # With a cyclic group the modules cannot be listed, so programs are skipped.
+    let {programs, twice} = if (places == []), do: ProgramAnswers.chosen(plain, copied, answers), else: {copied, []}
+    let problems = List.flat_map(found, &faults/1) ++ places ++ unanswered ++ twice ++ uncopied
+    let known = ProgramAnswers.common(plain, programs, answers)
+    let wrong = if (problems == []), do: unfit(known, found, programs), else: problems
+
+    if (wrong == []) do
+      %Entries{
+        files: SampleFiles.written(
+          written(files, found, programs, ProgramLists.of(known, programs)),
+          SampledReason.written(p, annotations, answers)
+        ),
+        forgotten: Forgotten.all(scope, plain, found, programs),
+        checks: ProgramCheck.all(p, annotations, plain, programs)
+      }
+    else
+      # After an error, generates only entries without providers, so that no error comes from generated code.
+      let parts = List.map(found, &ModuleEntries.without_asking/1)
+
+      %Entries{
+        files: written(files, parts, programs, ProgramLists.plain(lists(p, annotations, parts))),
+        problems: wrong
+      }
+    end
+  end
+
+  fn lists(p: Program, annotations: [Mod], parts: [ModuleEntries]) :: ItemLists do
+    let providers = List.flat_map(parts, fn part -> part.providers end)
+
+    ItemLists.of(p, ProviderGraph.of(p, annotations, providers, []), parts)
+  end
+
+  # Errors between functions: missing providers, reasons and answers.
+  fn unfit(lists: ItemLists, parts: [ModuleEntries], programs: [ProgramCode]) :: [Problem] do
+    let refusals = List.flat_map(parts, fn part -> refusals(lists.program, part.entries, part.providers) end)
+    let found = ProviderGraph.problems(lists.graph, List.flat_map(parts, &askers/1)) ++
+      ReasonAnswer.problems(lists.program, lists.graph.answers, refusals)
+
+    if (found == []) do
+      let own = List.filter(programs, fn code -> List.member?(lists.split, code.library.name) end)
+
+      List.uniq(List.flat_map(own, fn code -> unanswered(lists, code) end)) ++ List.flat_map(programs, fn code ->
+        Swap.problems(code.swaps, code.module, lists.graph, ProgramCode.asked(code, lists))
+      end)
+    else
+      found
+    end
+  end
+
+  fn unanswered(lists: ItemLists, code: ProgramCode) :: [Problem] do
+    let swapped = %ItemLists{lists | graph: ProviderGraph.swapped(lists.graph, code.swaps)}
+    let entries = ItemLists.reached(swapped, code.named, code.library.name)
+    let asked = ProviderGraph.named(swapped.graph, ProgramCode.asked(code, swapped))
+
+    ReasonAnswer.problems(lists.program, ProgramCode.answers(code), refusals(lists.program, entries, asked))
+  end
+
+  fn written(
+    files: Collect.Files,
+    parts: [ModuleEntries],
+    programs: [ProgramCode],
+    lists: ProgramLists
+  ) :: Collect.Files do
+    let all = ProgramLists.all(lists)
+    let decls = Map.from_pairs(Parallel.map(parts, 16, fn part ->
+      {part.module.name, decls(part, all) ++ refusing(part, lists)}
+    end))
+    let implementations = List.map(programs, fn code ->
+      {code.module.file, ProgramCode.implementation(code, ProgramLists.for_program(lists, code))}
+    end)
+
+    List.map(files, fn file -> with_implementations(with_entries(file, decls), implementations) end)
+  end
+
+  fn askers(part: ModuleEntries) :: [Asker] do
+    List.map(part.entries, fn e ->
+      %Asker{name: part.module.short <> "." <> e.decl.name, module: part.module, sources: e.sources}
+    end)
+  end
+
+  fn refusals(p: Program, entries: [EntryCode], providers: [Provider]) :: [ReasonAnswer.Refusal] do
+    let own = List.flat_map(List.filter(entries, &EntryCode.refuses?/1), fn e ->
+      case FunctionAnswer.of(e.program, e.module, e.decl) do
+        {:result, _, bad} -> [refusal(e.module, e.decl.name, e.library.module.name, e.at, bad)]
+        _ -> []
+      end
+    end)
+
+    own ++ List.flat_map(List.filter(providers, fn one -> Provider.refuses?(one, p) end), fn one ->
+      case one.answer do
+        {:result, _, bad} -> [refusal(one.module, one.decl.name, one.library.module.name, one.at, bad)]
+        _ -> []
+      end
+    end)
+  end
+
+  fn refusal(m: Mod, name: String, library: String, at: Int, reason: Type.T) :: ReasonAnswer.Refusal do
+    %ReasonAnswer.Refusal{library: library, owner: m.short <> "." <> name, file: m.file, at: at, reason: reason}
+  end
+
+  fn decls(part: ModuleEntries, all: [ItemLists]) :: [Decl] do
+    let given = List.flat_map(List.take(all, 1), fn base ->
+      List.flat_map(part.providers, fn one ->
+        let told = EntryTypes.functions(one, base.program, base.graph)
+        let own = List.member?(base.split, one.library.module.name) and Provider.refuses?(one, base.program)
+
+        if (own), do: told, else: ProviderCode.answering(one, base.program, base.graph) ++ told
+      end)
+    end)
+
+    given ++ List.flat_map(all, fn lists -> ItemLists.decls(lists, part) end)
+  end
+
+  # Functions that refuse are written once for each different function that answers reasons.
+  fn refusing(part: ModuleEntries, lists: ProgramLists) :: [Decl] do
+    List.flat_map(lists.refusing, fn made ->
+      let {one, graph} = made
+
+      if (one.module.name == part.module.name), do: ProviderCode.answering(one, graph.program, graph), else: []
+    end)
+  end
+
+  # Groups that contain themselves, or else modules that appear twice in a program.
+  fn misplaced(p: Program, parts: [ModuleEntries], programs: [ProgramCode]) :: [Problem] do
+    let libraries = List.uniq(List.flat_map(parts, fn part ->
+      List.map(part.groups, fn group -> group.library.name end)
+    end))
+
+    case List.flat_map(libraries, fn library -> GroupTree.cycles(GroupTree.of(p, library, parts)) end) do
+      [] -> List.flat_map(programs, fn code -> ProgramCode.repeated(code, p, parts) end)
+      cycles -> cycles
+    end
+  end
+
+  fn noted?(m: Mod) :: Bool do
+    m.role == :plain and (m.notes != [] or List.any?(Ast.functions(m.items), fn d -> d.notes != [] end))
+  end
+
+  fn faults(part: ModuleEntries) :: [Problem], do: Problem.all(part.module.file, part.faults)
+
+  fn with_entries(file: {String, String, [Ast.Item]}, decls: %{String => [Decl]}) :: {String, String, [Ast.Item]} do
+    let {path, package, items} = file
+    let changed = List.map(items, fn item ->
+      case item do
+        {:module, at, name, inner, notes} ->
+          let more = Map.get_or(decls, Mod.full(package, name), [])
+
+          if (more == []), do: item, else: {:module, at, name, inner ++ List.map(more, &function/1), notes}
+
+        _ -> item
+      end
+    end)
+
+    let loose = if (Ast.functions(items) == []), do: [], else: Map.get_or(decls, Mod.full(package, "Main"), [])
+
+    {path, package, changed ++ List.map(loose, &function/1)}
+  end
+
+  fn function(d: Decl) :: Ast.Item, do: {:function, d}
+
+  fn with_implementations(
+    file: {String, String, [Ast.Item]},
+    implementations: [{String, Ast.Item}]
+  ) :: {String, String, [Ast.Item]} do
+    let {path, package, items} = file
+    let own = List.flat_map(implementations, fn one ->
+      let {home, item} = one
+
+      if (home == path), do: [item], else: []
+    end)
+
+    {path, package, if (own == []), do: items, else: items ++ own}
+  end
+end

@@ -1,0 +1,4 @@
+# Written by its name in an option of an annotation: `Users`.
+mod Module do
+  pub struct name: String
+end

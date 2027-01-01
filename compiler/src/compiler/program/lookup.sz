@@ -1,0 +1,24 @@
+mod Lookup do
+  pub fn functions(m: Mod, name: String) :: [Fun], do: List.filter(m.funs, fn f -> f.name == name end)
+
+  pub fn consts(m: Mod, name: String) :: [Const], do: List.filter(m.consts, fn c -> c.name == name end)
+
+  pub fn brought(p: Program, m: Mod, name: String, declared: (Mod, String) -> [t], private: (t) -> Bool) :: [t] do
+    let picks = List.filter(m.picks, fn pick -> local_name(pick) == name end)
+
+    List.flat_map(picks, fn pick ->
+      let {_, module, original} = pick
+
+      case Program.get(p, module) do
+        nil -> []
+        other -> List.filter(declared(other, original), fn one -> not private(one) end)
+      end
+    end)
+  end
+
+  pub fn local_name(pick: Mod.Picked) :: String do
+    let {local, _, _} = pick
+
+    local
+  end
+end

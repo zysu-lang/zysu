@@ -1,0 +1,118 @@
+from compiler.types import { Type }
+from compiler.layout import { Shape }
+from compiler.check import { Body, Tree, Typed }
+from compiler.program import { Fun, Program, Types }
+
+mod LastCalls do
+  pub type Call = {Int, String}
+
+  # Calls in tail position that can become jumps: at most a release may follow. An `inout` that is passed on refers to
+  # the caller's place, so nothing of this frame is needed.
+  pub fn of(p: Program, functions: %{String => Fun}, b: Body) :: [Call] do
+    if (jumpable?(b.fun)) do
+      List.filter(found(b.code, inouts(b), []), fn made ->
+        let {_, symbol} = made
+
+        jumps?(p, Map.get(functions, symbol), b.fun.ret)
+      end)
+    else
+      []
+    end
+  end
+
+  pub fn called(p: Program, functions: %{String => Fun}, b: Body) :: [String] do
+    let {_, symbols} = List.unzip(of(p, functions, b))
+
+    symbols
+  end
+
+  pub fn jumps?(p: Program, called: Fun?, ret: Type.T) :: Bool do
+    case called do
+      nil -> false
+      f -> jumpable?(f) and not raises?(f) and same?(p, f.ret, ret)
+    end
+  end
+
+  # `raise` stays a call, so that the function is in the stack trace.
+  pub fn raises?(f: Fun) :: Bool, do: f.module == "std.os.Processes" and f.name == "raised"
+
+  pub fn raises?(symbol: String) :: Bool, do: String.starts_with?(symbol, "zy_f_std_os_Processes.raised.")
+
+  # Functions called from outside keep the normal convention. Code can never take the address of a local, so pointers
+  # passed on do not point into this frame.
+  pub fn jumpable?(f: Fun) :: Bool do
+    String.starts_with?(f.symbol, "zy_f_") or String.starts_with?(f.symbol, "zy_d_")
+  end
+
+  fn same?(p: Program, a: Type.T, b: Type.T) :: Bool do
+    a == b or (Types.resolve(p, a) == Types.resolve(p, b) and Shape.of(p, a) == Shape.of(p, b))
+  end
+
+  pub fn inouts(b: Body) :: [Int] do
+    List.flat_map(List.zip(b.params, ParameterModes.declared(b)), fn param ->
+      let {id, mode} = param
+
+      if (mode == :changed), do: [id], else: []
+    end)
+  end
+
+  pub fn handed_on?(outs: [Int], inouts: [Int]) :: Bool do
+    List.all?(outs, fn id -> id < 0 or List.member?(inouts, id) end)
+  end
+
+  fn found(e: Typed.E, inouts: [Int], sink acc: [Call]) :: [Call] do
+    let {at, _, x} = e
+
+    case x do
+      {:call, symbol, _} -> [{at, symbol} | acc]
+      {:call_io, symbol, _, outs} -> if (handed_on?(outs, inouts)), do: [{at, symbol} | acc], else: acc
+      {:both, _, last} -> found(last, inouts, acc)
+      {:either, _, last} -> found(last, inouts, acc)
+      _ -> if (Tree.branching?(x)), do: found_in(Tree.results(x), inouts, acc), else: acc
+    end
+  end
+
+  fn found_in(items: [Typed.E], inouts: [Int], sink acc: [Call]) :: [Call] do
+    case items do
+      [] -> acc
+      [item | rest] -> found_in(rest, inouts, found(item, inouts, acc))
+    end
+  end
+
+  # Applies `change` to each tail call; the number identifies it in the body.
+  pub fn changed(e: Typed.E, next: Int, change: (Typed.E, Int) -> Typed.E) :: {Typed.E, Int} do
+    let {at, t, x} = e
+
+    case x do
+      {:both, first, last} ->
+        let {made, n} = changed(last, next, change)
+
+        {{at, t, {:both, first, made}}, n}
+
+      {:either, first, last} ->
+        let {made, n} = changed(last, next, change)
+
+        {{at, t, {:either, first, made}}, n}
+
+      _ when Tree.branching?(x) ->
+        let {made, n} = each_changed(Tree.results(x), next, change)
+
+        {{at, t, Tree.with_results(x, made)}, n}
+
+      _ -> {change(e, next), next + 1}
+    end
+  end
+
+  fn each_changed(items: [Typed.E], next: Int, change: (Typed.E, Int) -> Typed.E) :: {[Typed.E], Int} do
+    case items do
+      [] ->
+        {[], next}
+
+      [item | rest] ->
+        let {made, n} = changed(item, next, change)
+        let {others, last} = each_changed(rest, n, change)
+
+        {[made | others], last}
+    end
+  end
+end

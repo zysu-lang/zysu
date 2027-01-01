@@ -1,0 +1,64 @@
+from compiler.syntax import { Token }
+import std.collections.Slice as slices
+from compiler.syntax.lexer import { Lexer }
+
+mod Place do
+  pub type T = {Int, Int, Int}
+
+  pub fn start() :: T, do: {0, 0, 0}
+
+  pub fn move(src: String, source: T, to: Int) :: T do
+    let {at, line, col} = source
+
+    if (at >= to or at >= String.byte_size(src)) do
+      source
+    else
+      let b = String.byte_at(src, at)
+
+      cond do
+        b == 10 -> move(src, {at + 1, line + 1, 0}, to)
+        b >= 128 and b < 192 -> move(src, {at + 1, line, col}, to)
+        b >= 240 -> move(src, {at + 1, line, col + 2}, to)
+        true -> move(src, {at + 1, line, col + 1}, to)
+      end
+    end
+  end
+
+  pub fn offset(src: String, source: T, line: Int, col: Int) :: Int do
+    let {at, row, c} = source
+
+    if (at >= String.byte_size(src) or row > line or (row == line and c >= col)) do
+      at
+    else
+      offset(src, move(src, source, at + 1), line, col)
+    end
+  end
+
+  pub fn token_index(toks: Lexer.Tokens, at: Int, low: Int, high: Int) :: Int do
+    if (low >= high) do
+      low
+    else
+      let middle = (low + high) / 2
+
+      if (Token.off(slices.at(toks, middle)) < at) do
+        token_index(toks, at, middle + 1, high)
+      else
+        token_index(toks, at, low, middle)
+      end
+    end
+  end
+
+  pub fn line_start(src: String, at: Int) :: Int do
+    if (at <= 0), do: 0, else: if (String.byte_at(src, at - 1) != 10), do: line_start(src, at - 1), else: at
+  end
+
+  pub fn position(src: String, at: Int) :: Position do
+    let {_, line, col} = move(src, start(), at)
+
+    %Position{line: line, character: col}
+  end
+
+  pub fn span(src: String, begin_at: Int, end_at: Int) :: Protocol.Range do
+    %Protocol.Range{start: position(src, begin_at), stop: position(src, end_at)}
+  end
+end

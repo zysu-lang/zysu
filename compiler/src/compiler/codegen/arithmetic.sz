@@ -1,0 +1,87 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Numbers }
+from compiler.llvm import { Code, Flow, Value }
+
+mod Arithmetic do
+  pub fn signed(context: Context, inout code: Code, op: Ast.Op, a: Value, b: Value) :: Value do
+    case op do
+      :div -> divided(context, &code, a, b)
+      :add -> checked(context, &code, "sadd", a, b)
+      :sub -> checked(context, &code, "ssub", a, b)
+      _ -> checked(context, &code, "smul", a, b)
+    end
+  end
+
+  pub fn unsigned(context: Context, inout code: Code, op: Ast.Op, a: Value, b: Value) :: Value do
+    case op do
+      :div ->
+        not_zero(context, &code, b)
+        plain(&code, "udiv", a, b)
+
+      :add -> plain(&code, "add", a, b)
+
+      :sub -> plain(&code, "sub", a, b)
+
+      _ -> plain(&code, "mul", a, b)
+    end
+  end
+
+  pub fn float(inout code: Code, op: Ast.Op, a: Value, b: Value) :: Value do
+    case op do
+      :add -> plain(&code, "fadd", a, b)
+      :sub -> plain(&code, "fsub", a, b)
+      :mul -> plain(&code, "fmul", a, b)
+      _ -> plain(&code, "fdiv", a, b)
+    end
+  end
+
+  pub fn negated(context: Context, inout code: Code, value: Value) :: Value do
+    checked(context, &code, "ssub", %Value{kind: value.kind, ref: "0"}, value)
+  end
+
+  pub fn plain(inout code: Code, instruction: String, a: Value, b: Value) :: Value do
+    Code.value(&code, a.kind, "#{instruction} #{Value.show(a)}, #{b.ref}")
+  end
+
+  pub fn plain(inout code: Code, instruction: String, a: Value, b: String) :: Value do
+    Code.value(&code, a.kind, "#{instruction} #{Value.show(a)}, #{b}")
+  end
+
+  pub fn float_function(inout code: Code, name: String, values: [Value]) :: Value do
+    let symbol = "llvm.#{name}.f64"
+    let kinds = String.join(List.map(values, fn _ -> "double" end), ", ")
+
+    Code.declare(&code, symbol, "declare double @#{symbol}(#{kinds})")
+    let doubles = List.map(values, fn value -> %Value{value | kind: "double"} end)
+
+    Code.value(&code, "double", "call double @#{symbol}(#{Value.show(doubles)})")
+  end
+
+  fn checked(context: Context, inout code: Code, op: String, a: Value, b: Value) :: Value do
+    let name = "llvm.#{op}.with.overflow.#{a.kind}"
+    let pair = "{ #{a.kind}, i1 }"
+
+    Code.declare(&code, name, "declare #{pair} @#{name}(#{a.kind}, #{a.kind})")
+    let made = Code.value(&code, pair, "call #{pair} @#{name}(#{Value.show(a)}, #{a.kind} #{b.ref})")
+    let result = Code.extract(&code, made, 0)
+
+    Flow.fail_if(&code, Code.extract(&code, made, 1), Context.failure(context, "overflow"))
+    %Value{kind: a.kind, ref: result}
+  end
+
+  fn divided(context: Context, inout code: Code, a: Value, b: Value) :: Value do
+    not_zero(context, &code, b)
+    let smallest = -Numbers.most(NumberConversion.bits(a.kind)) - 1
+    let minus = Code.set(&code, "icmp eq #{Value.show(b)}, -1")
+    let lowest = Code.set(&code, "icmp eq #{Value.show(a)}, #{smallest}")
+
+    Flow.fail_if(&code, Code.set(&code, "and i1 #{minus}, #{lowest}"), Context.failure(context, "overflow"))
+    plain(&code, "sdiv", a, b)
+  end
+
+  fn not_zero(context: Context, inout code: Code, divisor: Value) :: :ok do
+    let zero = Code.set(&code, "icmp eq #{Value.show(divisor)}, 0")
+
+    Flow.fail_if(&code, zero, Context.failure(context, "div_by_zero"))
+  end
+end

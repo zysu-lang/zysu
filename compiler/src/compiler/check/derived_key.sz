@@ -1,0 +1,110 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Mod, Named, Program }
+
+mod DerivedKey do
+  pub type Result = {:ok, String?} | {:error, Msg.T}
+
+  pub fn of(program: Program, module: String, site: AnnotationSite, parent: Typed.E, own: Typed.E) :: Result do
+    let wanted = if (site.place == "field"), do: "field_key", else: "variant_key"
+
+    case function(program, module, wanted) do
+      nil -> {:error, Msg.of(:derive_key_missing, [module, wanted])}
+
+      f ->
+        case CallGraph.reach(program, f) do
+          {:error, _, reason} -> {:error, reason}
+          {:ok, graph} -> evaluated(%Evaluator{program: program, graph: graph}, f, site, parent, own)
+        end
+    end
+  end
+
+  fn function(program: Program, module: String, name: String) :: Fun? do
+    case Program.get(program, module) do
+      nil -> nil
+      m -> List.find(m.funs, fn f -> f.name == name end)
+    end
+  end
+
+  fn evaluated(evaluator: Evaluator, f: Fun, site: AnnotationSite, parent: Typed.E, own: Typed.E) :: Result do
+    var budget = %Budget{}
+    let key = with {:ok, first} <- Evaluator.evaluate(evaluator, &budget, parent),
+                   {:ok, second} <- Evaluator.evaluate(evaluator, &budget, own) do
+      Evaluator.invoke(evaluator, &budget, f.symbol, [first, info(evaluator.program, site), second])
+    end
+
+    case key do
+      {:ok, {:text, text}} -> {:ok, text}
+
+      {:ok, _} -> {:ok, nil}
+
+      {:stop, why} ->
+        {:error, Msg.of(:derive_key_stopped, [CallGraph.shown(evaluator.program, f), Msg.text(why)])}
+    end
+  end
+
+  fn info(program: Program, site: AnnotationSite) :: Value.T do
+    case Program.get(program, site.owner) do
+      nil -> {:nil}
+
+      m ->
+        let shape = %ShapeInfo{program: program, files: []}
+        let made = case site.place do
+          "field" -> ShapeInfo.field(shape, m, site.index, ShapeInfo.declared(m, site.index))
+          _ -> variant_info(shape, m, site.member, site.index)
+        end
+
+        Constant.value(program, made)
+    end
+  end
+
+  fn variant_info(shape: ShapeInfo, m: Mod, type_name: String, index: Int) :: Constant.T do
+    let inline = String.starts_with?(type_name, "#")
+    let alternatives = if (inline), do: atoms(m, type_name), else: Declaration.alternatives(m, type_name)
+
+    case List.at(alternatives, index) do
+      nil -> :nothing
+
+      written ->
+        let t = if (inline), do: :never, else: Declaration.alternative(m, type_name, index)
+
+        ShapeInfo.variant(shape, m, type_name, {written, index, index}, t)
+    end
+  end
+
+  fn atoms(m: Mod, type_name: String) :: [Ast.Type] do
+    case written_union(m, type_name) do
+      nil -> []
+
+      t ->
+        case Ast.atoms_in_place(t) do
+          nil -> []
+          found -> found
+        end
+    end
+  end
+
+  # A union of atoms written in place has the key #f<field> in a struct, and #v<alternative>:<payload>:<type> in a type.
+  fn written_union(m: Mod, type_name: String) :: Ast.Type? do
+    let parts = String.split(String.slice(type_name, 2, String.byte_size(type_name) - 2), ":")
+
+    case {String.starts_with?(type_name, "#f"), parts} do
+      {true, [field]} -> List.at(Named.values(Declaration.struct_fields(m)), number(field))
+
+      {_, [alternative, payload, name]} ->
+        case List.at(Declaration.alternatives(m, name), number(alternative)) do
+          {:t_tuple, _, [_ | payloads]} -> List.at(payloads, number(payload))
+          _ -> nil
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn number(text: String) :: Int do
+    case String.parse_int(text, 10) do
+      nil -> -1
+      found -> found
+    end
+  end
+end

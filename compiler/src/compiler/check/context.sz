@@ -1,0 +1,48 @@
+from compiler.types import { Type }
+from compiler.program import { Fun, Mod, Program, StandardLibrary, Types }
+
+mod Context do
+  pub struct
+    program: Program,
+    module: Mod,
+    function: Fun,
+    env: Unify.Env = [],
+    open: Bool = false,
+    want: Type.T? = nil,
+    tail: Bool = false,
+    # How many levels of nested calls may still type their arguments again. Limits the work.
+    turns: Int = 3,
+    constant: Bool = false,
+    running: Bool = false,
+    lambda: Bool = false,
+    # The next lambda comes from a `case` with `exception` or a time limit, which runs isolated; `apart` is set inside
+    # it.
+    apart_next: Bool = false,
+    apart: Bool = false,
+    starts: Bool = false,
+    gathers: Bool = false,
+    address: Type.T? = nil
+
+  pub fn wanting(context: Context, want: Type.T?) :: Context do
+    if (want == nil and context.want == nil and not context.tail) do
+      context
+    else
+      %Context{context | want: want, tail: false}
+    end
+  end
+
+  pub fn in_std?(context: Context) :: Bool, do: StandardLibrary.in_std?(context.module.package)
+
+  pub fn resolve(context: Context, t: Type.T) :: Type.T, do: Types.resolve(context.program, t)
+
+  pub fn resolve(context: Context, value: Typed.E) :: Type.T do
+    Types.resolve(context.program, Typed.type_of(value))
+  end
+
+  pub fn wanted(context: Context) :: Type.T? do
+    case context.want do
+      nil -> nil
+      t -> Narrowing.plain(context.program, t)
+    end
+  end
+end

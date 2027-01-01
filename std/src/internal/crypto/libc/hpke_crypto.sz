@@ -1,0 +1,198 @@
+from std.internal.runtime import { Runtime }
+
+# HPKE in BoringSSL (RFC 9180), base mode, one message per context: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and
+# AES-128-GCM. A key is the address of an EVP_HPKE_KEY, which BoringSSL zeroes when it frees it.
+mod HpkeCrypto do
+  extern "C", library: "boringssl" do
+    fn hpke_kem() :: Pointer(UInt8) as "EVP_hpke_p256_hkdf_sha256"
+    fn hpke_kdf() :: Pointer(UInt8) as "EVP_hpke_hkdf_sha256"
+    fn hpke_aead() :: Pointer(UInt8) as "EVP_hpke_aes_128_gcm"
+    fn key_new() :: Pointer(UInt8) as "EVP_HPKE_KEY_new"
+    fn key_free(key: Pointer(UInt8)) :: :ok as "EVP_HPKE_KEY_free"
+    fn key_drawn(key: Pointer(UInt8), kem: Pointer(UInt8)) :: Int32 as "EVP_HPKE_KEY_generate"
+    fn key_init(
+      key: Pointer(UInt8),
+      kem: Pointer(UInt8),
+      octets: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "EVP_HPKE_KEY_init"
+    fn key_derive(
+      key: Pointer(UInt8),
+      kem: Pointer(UInt8),
+      secret: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "EVP_HPKE_KEY_derive"
+    fn key_public(
+      key: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int
+    ) :: Int32 as "EVP_HPKE_KEY_public_key"
+    fn key_private(
+      key: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int
+    ) :: Int32 as "EVP_HPKE_KEY_private_key"
+    fn context_new() :: Pointer(UInt8) as "EVP_HPKE_CTX_new"
+    fn context_free(context: Pointer(UInt8)) :: :ok as "EVP_HPKE_CTX_free"
+    fn setup_sender(
+      context: Pointer(UInt8),
+      enc: Pointer(UInt8),
+      enc_size: Pointer(UInt8),
+      max: Int,
+      kem: Pointer(UInt8),
+      kdf: Pointer(UInt8),
+      aead: Pointer(UInt8),
+      public: Pointer(UInt8),
+      public_size: Int,
+      info: Pointer(UInt8),
+      info_size: Int
+    ) :: Int32 as "EVP_HPKE_CTX_setup_sender"
+    fn setup_recipient(
+      context: Pointer(UInt8),
+      key: Pointer(UInt8),
+      kdf: Pointer(UInt8),
+      aead: Pointer(UInt8),
+      enc: Pointer(UInt8),
+      enc_size: Int,
+      info: Pointer(UInt8),
+      info_size: Int
+    ) :: Int32 as "EVP_HPKE_CTX_setup_recipient"
+    fn context_seal(
+      context: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_HPKE_CTX_seal"
+    fn context_open(
+      context: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_HPKE_CTX_open"
+    fn errors_forgotten() :: :ok as "ERR_clear_error"
+  end
+
+  pub fn available?() :: Bool, do: true
+
+  pub fn drawn() :: Int do
+    case made(fn key -> key_drawn(key, hpke_kem()) == 1 end) do
+      0 -> Runtime.out_of_memory()
+      key -> key
+    end
+  end
+
+  pub fn private_of(octets: Binary) :: Int do
+    made(fn key -> key_init(key, hpke_kem(), octets.bytes, octets.size) == 1 end)
+  end
+
+  pub fn derived(secret: Binary) :: Int do
+    case made(fn key -> key_derive(key, hpke_kem(), secret.bytes, secret.size) == 1 end) do
+      0 -> Runtime.no_match()
+      key -> key
+    end
+  end
+
+  pub fn released(key: Int) :: :ok, do: key_free(address_pointer(key))
+
+  pub fn public(key: Int) :: Binary do
+    sized(65, fn out, size -> key_public(address_pointer(key), out, size, 65) == 1 end)
+  end
+
+  pub fn private(key: Int) :: Binary do
+    sized(32, fn out, size -> key_private(address_pointer(key), out, size, 32) == 1 end)
+  end
+
+  # `public` must already be a checked point.
+  pub fn sealed(public: Binary, data: Binary, info: Binary, ad: Binary) :: {Binary, Binary} do
+    let context = context_new()
+    let enc = Binary.new(65)
+    let out = CipherCrypto.room(data.size + 16)
+    let size = CipherCrypto.taken(8)
+    let ready = setup_sender(
+      context,
+      enc.bytes,
+      size,
+      enc.size,
+      hpke_kem(),
+      hpke_kdf(),
+      hpke_aead(),
+      public.bytes,
+      public.size,
+      info.bytes,
+      info.size
+    ) == 1
+    let done = ready and context_seal(context, out.bytes, size, out.size, data.bytes, data.size, ad.bytes, ad.size) == 1
+
+    CipherCrypto.released(size)
+    context_free(context)
+    errors_forgotten()
+    if (done), do: {enc, out}, else: Runtime.bad_argument()
+  end
+
+  pub fn opened(key: Int, enc: Binary, sealed: Binary, info: Binary, ad: Binary) :: Binary? do
+    if (sealed.size < 16) do
+      nil
+    else
+      let context = context_new()
+      let out = CipherCrypto.room(sealed.size - 16)
+      let size = CipherCrypto.taken(8)
+      let ready = setup_recipient(
+        context,
+        address_pointer(key),
+        hpke_kdf(),
+        hpke_aead(),
+        enc.bytes,
+        enc.size,
+        info.bytes,
+        info.size
+      ) == 1
+      let done = ready and opened_now(context, size, out, sealed, ad)
+
+      CipherCrypto.released(size)
+      context_free(context)
+      errors_forgotten()
+      if (done), do: out, else: nil
+    end
+  end
+
+  fn opened_now(context: Pointer(UInt8), size: Pointer(UInt8), out: Binary, sealed: Binary, ad: Binary) :: Bool do
+    context_open(context, out.bytes, size, out.size, sealed.bytes, sealed.size, ad.bytes, ad.size) == 1
+  end
+
+  fn made(fill: (Pointer(UInt8)) -> Bool) :: Int do
+    let key = key_new()
+    let at: Int = key
+
+    if (at == 0) do
+      Runtime.out_of_memory()
+    end
+    let filled = fill(key)
+
+    errors_forgotten()
+    if (filled) do
+      at
+    else
+      key_free(key)
+      0
+    end
+  end
+
+  fn sized(size: Int, write: (Pointer(UInt8), Pointer(UInt8)) -> Bool) :: Binary do
+    let out = Binary.new(size)
+    let cell = CipherCrypto.taken(8)
+    let done = write(out.bytes, cell)
+
+    CipherCrypto.released(cell)
+    if (done), do: out, else: Runtime.no_match()
+  end
+end

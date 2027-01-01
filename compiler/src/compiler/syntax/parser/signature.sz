@@ -1,0 +1,75 @@
+from compiler.syntax import { Ast, Decl }
+
+mod Signature do
+  pub fn parse(tokens: Tokens, in_impl: Bool) :: Parsed(Decl) do
+    with {:ok, at, name, rest} <- Parsed.function_name(tokens, :expected_declared_function_name),
+         {:ok, rest} <- Parsed.expect(rest, :lparen, :expected_lparen),
+         {:ok, parameters, rest} <- Parameter.list(rest, in_impl),
+         {:ok, returned, rest} <- returned(rest, in_impl),
+         {:ok, inbox, rest} <- inbox(rest, in_impl),
+         {:ok, constraints, rest} <- constraints(rest) do
+      let written = Parameter.declared(parameters)
+
+      {
+        :ok,
+        %Decl{
+          at: at,
+          name: name,
+          params: List.filter(written, fn param -> not type?(param) end),
+          ret: returned,
+          inbox: inbox,
+          constraints: constraints,
+          defaults: Parameter.defaults(parameters),
+          types: type_places(written, 0),
+          param_notes: Parameter.notes(parameters)
+        },
+        rest
+      }
+    end
+  end
+
+  fn returned(tokens: Tokens, in_impl: Bool) :: Parsed(Ast.Type?) do
+    if (in_impl or Tokens.at?(tokens, :dcolon)) do
+      Parsed.optional(tokens, :dcolon, &WrittenType.parse/1)
+    else
+      Parsed.unexpected(tokens, :expected_return_type)
+    end
+  end
+
+  fn inbox(tokens: Tokens, in_impl: Bool) :: Parsed(Ast.Type?) do
+    if (in_impl), do: {:ok, nil, tokens}, else: Parsed.optional(tokens, :receives, &WrittenType.parse/1)
+  end
+
+  pub fn constraints(tokens: Tokens) :: Parsed([Ast.Constraint]) do
+    if (Tokens.at?(tokens, :when)), do: constraints(Tokens.drop(tokens), []), else: {:ok, [], tokens}
+  end
+
+  fn constraints(tokens: Tokens, found: [Ast.Constraint]) :: Parsed([Ast.Constraint]) do
+    case tokens do
+      [{:key, _, variable} | rest] ->
+        with {:ok, required, rest} <- ModulePath.qualified(rest) do
+          case rest do
+            [{:sym, _, :comma}, {:key, _, _} | _] -> constraints(Tokens.drop(rest), [{variable, required} | found])
+            _ -> {:ok, List.reverse([{variable, required} | found]), rest}
+          end
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_constraint)
+    end
+  end
+
+  fn type?(param: Ast.Param) :: Bool do
+    let {:param, _, _, mode, _} = param
+
+    mode == :type
+  end
+
+  fn type_places(params: [Ast.Param], index: Int) :: [{Int, String}] do
+    case params do
+      [] -> []
+      [{:param, _, name, :type, _} | rest] -> [{index, name} | type_places(rest, index + 1)]
+      [_ | rest] -> type_places(rest, index + 1)
+    end
+  end
+end

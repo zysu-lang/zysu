@@ -1,0 +1,86 @@
+from std.internal.runtime import { Runtime }
+
+mod Int do
+  pub compile fn min(first: Int, second: Int) :: Int, do: if (first < second), do: first, else: second
+
+  pub compile fn max(first: Int, second: Int) :: Int, do: if (first > second), do: first, else: second
+
+  pub compile fn abs(number: Int) :: Int, do: if (number < 0), do: 0 - number, else: number
+
+  pub compile fn sign(number: Int) :: Int do
+    cond do
+      number < 0 -> -1
+      number > 0 -> 1
+      true -> 0
+    end
+  end
+
+  pub compile fn clamp(number: Int, low: Int, high: Int) :: Int, do: max(low, min(number, high))
+
+  pub compile fn pow(base: Int, exponent: Int) :: Int do
+    cond do
+      exponent > 0 -> raised(base, exponent, 1)
+      exponent == 0 or base == 1 -> 1
+      base == -1 -> if ((exponent &&& 1) == 1), do: -1, else: 1
+      base == 0 -> Runtime.div_by_zero()
+      true -> 0
+    end
+  end
+
+  pub compile fn gcd(first: Int, second: Int) :: Int do
+    if (second == 0), do: abs(first), else: gcd(second, first - first / second * second)
+  end
+
+  pub compile fn sqrt(number: Int) :: Int? do
+    if (number < 0) do
+      nil
+    else
+      let guess: Float = number
+      let start: Int = guess.sqrt
+
+      settled_root(number, start)
+    end
+  end
+
+  pub compile fn rem(number: Int, divisor: Int) :: Int, do: number - number / divisor * divisor
+
+  pub compile fn modulo(number: Int, divisor: Int) :: Int do
+    let r = rem(number, divisor)
+
+    if (r != 0 and (r < 0) != (divisor < 0)), do: r + divisor, else: r
+  end
+
+  pub compile fn lcm(first: Int, second: Int) :: Int do
+    if (first == 0 or second == 0), do: 0, else: abs(first / gcd(first, second) * second)
+  end
+
+  pub compile fn digits(number: Int) :: [Int], do: digit_list(abs(number), [])
+
+  pub compile fn between?(number: Int, low: Int, high: Int) :: Bool, do: number >= low and number <= high
+
+  pub compile fn even?(number: Int) :: Bool, do: (number &&& 1) == 0
+
+  pub compile fn odd?(number: Int) :: Bool, do: (number &&& 1) == 1
+
+  fn digit_list(number: Int, acc: [Int]) :: [Int] do
+    let rest = number / 10
+    let digit = number - rest * 10
+
+    if (rest == 0), do: [digit | acc], else: digit_list(rest, [digit | acc])
+  end
+
+  fn settled_root(number: Int, x: Int) :: Int do
+    cond do
+      x > 0 and x > number / x -> settled_root(number, x - 1)
+      x + 1 <= number / (x + 1) -> settled_root(number, x + 1)
+      true -> x
+    end
+  end
+
+  fn raised(base: Int, exponent: Int, acc: Int) :: Int do
+    let next = if ((exponent &&& 1) == 1), do: acc * base, else: acc
+    let rest = exponent >>> 1
+
+    if (rest == 0), do: next, else: raised(base * base, rest, next)
+  end
+end

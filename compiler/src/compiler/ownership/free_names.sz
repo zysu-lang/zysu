@@ -1,0 +1,137 @@
+from compiler.check import { BoundNames, Tree, Typed }
+
+mod FreeNames do
+  pub fn bound(pat: Typed.Pat) :: Ids.T, do: bound_into(pat, Ids.none())
+
+  pub fn bound_into(pat: Typed.Pat, acc: Ids.T) :: Ids.T do
+    BoundNames.fold(pat, acc, fn id, found -> Ids.added(found, id) end)
+  end
+
+  pub fn all_bound(arms: [Typed.Arm]) :: Ids.T, do: arms_bound(arms, Ids.none())
+
+  pub fn kept_outs(outs: [Int], sink acc: Ids.T) :: Ids.T do
+    case outs do
+      [] -> acc
+      [id | rest] -> kept_outs(rest, if (id >= 0), do: Ids.added(acc, id), else: acc)
+    end
+  end
+
+  # Names are bound once, so names bound inside a `:known` cannot appear outside it.
+  pub fn of(e: Typed.E) :: Ids.T do
+    let {used, defined} = scanned(e, {Ids.none(), Ids.none()})
+
+    Ids.minus(used, defined)
+  end
+
+  pub fn defined(e: Typed.E) :: Ids.T do
+    let {_, found} = scanned(e, {Ids.none(), Ids.none()})
+
+    found
+  end
+
+  pub fn reached(scope: Scope, e: Typed.E) :: Ids.T, do: with_owners(scope, of(e))
+
+  pub fn reached_by_all(scope: Scope, items: [Typed.E]) :: Ids.T do
+    List.reduce(items, Ids.none(), fn item, acc -> Ids.union(reached(scope, item), acc) end)
+  end
+
+  pub fn with_owners(scope: Scope, ids: Ids.T) :: Ids.T, do: aliases_onto(scope.aliases, ids, ids)
+
+  pub fn after_each(frees: [Ids.T]) :: [Ids.T], do: suffixed(List.reverse(frees), Ids.none(), [])
+
+  # The same for each suffix of a block. A name is only used after its binding, so it is removed there.
+  pub fn after_statements(items: [Typed.E], frees: [Ids.T]) :: [Ids.T] do
+    let {_, found} = List.reduce(List.reverse(List.zip(items, frees)), {Ids.none(), []}, fn one, done ->
+      let {{_, _, x}, free} = one
+      let {running, all} = done
+
+      {Ids.union(free, Ids.minus(running, bound_by(x, Ids.none()))), [running | all]}
+    end)
+
+    found
+  end
+
+  pub fn of_arms(scope: Scope, arms: [Typed.Arm]) :: Ids.T do
+    List.reduce(arms, Ids.none(), fn arm, acc -> Ids.union(of_arm(scope, arm), acc) end)
+  end
+
+  fn scanned(e: Typed.E, acc: {Ids.T, Ids.T}) :: {Ids.T, Ids.T} do
+    let {_, _, x} = e
+    let {used, defined} = acc
+    let here = case x do
+      {:known, names, _} -> {Ids.union(names, used), defined}
+      {:var, id} -> {Ids.added(used, id), defined}
+      {:take_var, id} -> {Ids.added(used, id), defined}
+      {:take_field, id, _, _} -> {Ids.added(used, id), defined}
+      {:assign, id, _} -> {Ids.added(used, id), defined}
+      {:drop, id, _} -> {Ids.added(used, id), defined}
+      {:release_rest, id, _, _} -> {Ids.added(used, id), defined}
+      {:call_io, _, _, outs} -> {kept_outs(outs, used), defined}
+      {:lambda, _, captured, _} -> {Ids.added_all(captured, used), defined}
+      _ -> {used, bound_by(x, defined)}
+    end
+
+    case x do
+      {:known, _, _} -> here
+      _ -> Tree.fold_children(x, here, fn child, inner -> scanned(child, inner) end)
+    end
+  end
+
+  pub fn bound_by(x: Typed.X, sink acc: Ids.T) :: Ids.T do
+    case x do
+      {:let, id, _} -> Ids.added(acc, id)
+      {:case, _, arms} -> arms_bound(arms, acc)
+      {:match, pat, _} -> bound_into(pat, acc)
+      {:for, id, _, _, _} -> Ids.added(acc, id)
+      {:for_range, id, _, _} -> Ids.added(acc, id)
+      {:with, holder, steps, _, _} -> steps_bound(steps, Ids.added(acc, holder))
+      _ -> acc
+    end
+  end
+
+  fn arms_bound(arms: [Typed.Arm], sink acc: Ids.T) :: Ids.T do
+    case arms do
+      [] -> acc
+      [{pat, _, _} | rest] -> arms_bound(rest, bound_into(pat, acc))
+    end
+  end
+
+  fn steps_bound(steps: [Typed.Step], sink acc: Ids.T) :: Ids.T do
+    case steps do
+      [] -> acc
+      [step | rest] -> steps_bound(rest, Ids.added_all(BoundNames.of_step(step), acc))
+    end
+  end
+
+  # The first alias of a name wins.
+  fn aliases_onto(aliases: [{Int, Ids.T}], ids: Ids.T, acc: Ids.T) :: Ids.T do
+    case aliases do
+      [] ->
+        acc
+
+      [{named, owners} | rest] ->
+        if (Ids.has?(ids, named)) do
+          aliases_onto(rest, Ids.removed(ids, named), Ids.union(owners, acc))
+        else
+          aliases_onto(rest, ids, acc)
+        end
+    end
+  end
+
+  fn suffixed(frees: [Ids.T], running: Ids.T, sink acc: [Ids.T]) :: [Ids.T] do
+    case frees do
+      [] -> acc
+      [f | rest] -> suffixed(rest, Ids.union(f, running), [running | acc])
+    end
+  end
+
+  fn of_arm(scope: Scope, arm: Typed.Arm) :: Ids.T do
+    let {pat, guard, body} = arm
+    let inside = case guard do
+      nil -> reached(scope, body)
+      g -> Ids.union(reached(scope, g), reached(scope, body))
+    end
+
+    Ids.minus(inside, bound(pat))
+  end
+end

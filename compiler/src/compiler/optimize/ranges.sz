@@ -1,0 +1,107 @@
+from compiler.syntax import { Decl }
+from compiler.work import { Parallel }
+from compiler.check import { Body, Tree, Typed }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+mod Ranges do
+  pub fn program(p: Program, bodies: [Body], entry: Fun) :: [Body] do
+    let free = List.filter(bodies, fn b -> free?(p, b.fun, entry.symbol) end)
+    let open = List.reduce(free, Map.new(), fn b, acc -> Map.put(acc, b.fun.symbol, true) end)
+    let known = List.map(bodies, fn b -> {b, Rebound.names(b)} end)
+    let {mine, others} = List.partition(known, fn pair -> open?(open, pair) end)
+    let start = RangeContext.new(p, open)
+    let fixed = gathered(start, others, {Map.new(), Map.new(), []})
+    let seeded = %RangeContext{start | results: ResultRange.all(start, others, Map.new())}
+    let first = round(seeded, mine, fixed)
+    let second = if (Map.empty?(first.params)), do: first, else: round(first, mine, fixed)
+
+    Parallel.map(known, 256, fn pair -> narrowed(second, pair) end)
+  end
+
+  pub fn outside_std?(p: Program, module: String) :: Bool do
+    case Program.get(p, module) do
+      nil -> false
+      m -> not StandardLibrary.in_std?(m.package)
+    end
+  end
+
+  fn free?(p: Program, f: Fun, entry: String) :: Bool do
+    f.symbol != entry and not f.foreign and not linked?(f.decl) and outside_std?(p, f.module)
+  end
+
+  fn linked?(d: Decl?) :: Bool do
+    case d do
+      nil -> true
+      found -> found.link != nil
+    end
+  end
+
+  fn open?(open: %{String => Bool}, pair: RangeContext.Known) :: Bool do
+    let {b, _} = pair
+
+    Map.has?(open, b.fun.symbol)
+  end
+
+  fn round(context: RangeContext, bodies: [RangeContext.Known], fixed: CallSites.Found) :: RangeContext do
+    let {calls, escaped, _} = gathered(context, bodies, copy fixed)
+    let next = %RangeContext{context | params: settled(context, bodies, calls, escaped)}
+
+    %RangeContext{next | results: ResultRange.all(next, bodies, copy context.results)}
+  end
+
+  fn gathered(context: RangeContext, bodies: [RangeContext.Known], sink acc: CallSites.Found) :: CallSites.Found do
+    case bodies do
+      [] ->
+        acc
+
+      [pair | rest] ->
+        let {b, _} = pair
+        let here = RangeContext.within(context, pair)
+        let {calls, escaped, _} = CallSites.scanned(here, b.code, RangeContext.start(here), acc)
+
+        gathered(context, rest, {calls, escaped, []})
+    end
+  end
+
+  fn settled(
+    context: RangeContext,
+    bodies: [RangeContext.Known],
+    calls: %{String => [Interval.T]},
+    escaped: %{String => Bool}
+  ) :: %{String => [Interval.T]} do
+    let made = Parallel.map(bodies, 256, fn pair ->
+      let {b, _} = pair
+      let symbol = b.fun.symbol
+      let known = Map.has?(context.open, symbol) and not Map.has?(escaped, symbol)
+
+      case if (known), do: Map.get(calls, symbol), else: nil do
+        nil -> []
+        given -> [{symbol, LoopRange.settled(context, pair, given)}]
+      end
+    end)
+
+    Map.from_pairs(List.flatten(made))
+  end
+
+  fn narrowed(context: RangeContext, pair: RangeContext.Known) :: Body do
+    let {b, _} = pair
+
+    if (computes?(b.code)) do
+      let here = RangeContext.within(context, pair)
+
+      %Body{b | code: Unchecked.rewritten(here, b.code, RangeContext.start(here))}
+    else
+      b
+    end
+  end
+
+  fn computes?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:int_op, _, _, _} -> true
+      {:lambda, _, _, code} -> computes?(code)
+      _ -> Tree.fold_children(x, false, fn child, found -> found or computes?(child) end)
+    end
+  end
+end

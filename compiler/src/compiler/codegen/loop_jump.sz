@@ -1,0 +1,93 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Value }
+from compiler.ownership import { ParameterMode }
+
+mod LoopJump do
+  pub struct
+    id: Int,
+    value: Value,
+    holds: Type.T,
+    kept: Bool
+
+  pub fn again(context: Context, inout code: Code, args: [Typed.E]) :: Value do
+    let values = Operands.values(context, &code, args)
+
+    Handover.cleared(context, &code, args)
+    let given = changing(context, List.zip(context.params, List.zip(values, args)))
+    let moved = List.filter(given, fn argument -> not argument.kept end)
+    let types = List.map(moved, fn argument -> argument.holds end)
+    let homes = List.map(moved, fn argument -> home(context.top, argument.id) end)
+    var settled = settled(context, &code, List.map(moved, fn argument -> argument.value end), types, homes)
+
+    for (argument in given) do
+      let value = case settled do
+        [next | rest] when not argument.kept ->
+          settled = rest
+          next
+
+        _ ->
+          argument.value
+      end
+
+      Variables.replace(context, &code, argument.id, value, argument.holds)
+    end
+    Code.jump(&code, context.top)
+    Value.unit()
+  end
+
+  # The slot where all jumps to a label leave the large value of this parameter.
+  pub fn home(top: String, id: Int) :: String, do: "#{top}.#{id}"
+
+  # A value may be in the home of another parameter, so they are copied before any home is written.
+  pub fn settled(context: Context, inout code: Code, values: [Value], types: [Type.T], homes: [String]) :: [Value] do
+    let layouts = List.map(List.zip(values, types), fn pair -> layout(context, pair) end)
+    let first = List.find_index(layouts, fn kind -> kind != "" end)
+    var staged: [Value] = []
+    var settled: [Value] = []
+
+    for (pair in List.with_index(List.zip(values, layouts))) do
+      let {{value, kind}, index} = pair
+      let waits = kind != "" and index != first
+      let turn = List.count(List.take(layouts, index), fn other -> other == kind end)
+
+      staged = [if (waits), do: moved(&code, value, "wait.#{turn}", kind), else: value | staged]
+    end
+    for (pair in List.zip(List.reverse(staged), List.zip(layouts, homes))) do
+      let {value, {kind, name}} = pair
+
+      settled = [if (kind == ""), do: value, else: moved(&code, value, name, kind) | settled]
+    end
+    List.reverse(settled)
+  end
+
+  # "" when it is not a large value in memory.
+  fn layout(context: Context, given: {Value, Type.T}) :: String do
+    let {value, t} = given
+
+    if (Value.pointer?(value) and Context.by_address?(context, t)), do: Context.held(context, t), else: ""
+  end
+
+  fn moved(inout code: Code, value: Value, name: String, layout: String) :: Value do
+    let slot = Code.shared_slot(&code, name, layout)
+
+    Address.copied(&code, slot, value.ref, layout)
+    Value.pointer(slot)
+  end
+
+  fn changing(context: Context, given: [{Int, {Value, Typed.E}}]) :: [LoopJump] do
+    let modes = Context.modes_of(context, context.symbol)
+    let mine = List.filter(List.with_index(given), fn pair ->
+      let {_, index} = pair
+
+      ParameterMode.at(modes, index) != :changed
+    end)
+
+    List.map(mine, fn pair ->
+      let {{id, {value, e}}, index} = pair
+      let kept = ParameterHomes.holds?(context.homes, e, index)
+
+      %LoopJump{id: id, value: value, holds: Typed.type_of(e), kept: kept}
+    end)
+  end
+end

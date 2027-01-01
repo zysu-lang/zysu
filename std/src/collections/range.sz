@@ -1,0 +1,22 @@
+mod Range do
+  pub fn new(first: Int, last: Int) :: Range, do: first..last
+
+  pub fn size(r: Range) :: Int, do: if (r.last < r.first), do: 0, else: r.last - r.first + 1
+
+  pub fn empty?(r: Range) :: Bool, do: r.last < r.first
+
+  pub fn contains?(r: Range, number: Int) :: Bool, do: number >= r.first and number <= r.last
+
+  pub fn to_list(r: Range) :: [Int], do: List.range(r.first, r.last + 1)
+
+  pub fn each(r: Range, visit: (Int) -> a) :: :ok do
+    for (i in r) do
+      visit(i)
+    end
+    :ok
+  end
+
+  pub fn map(r: Range, change: (Int) -> b) :: [b], do: List.map(to_list(r), change)
+
+  pub fn sum(r: Range) :: Int, do: if (r.last < r.first), do: 0, else: (r.first + r.last) * size(r) / 2
+end

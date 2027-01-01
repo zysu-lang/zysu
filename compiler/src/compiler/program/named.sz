@@ -1,0 +1,27 @@
+mod Named do
+  pub fn find(pairs: [{String, t}], name: String) :: t? do
+    case pairs do
+      [] -> nil
+      [{found, value} | rest] -> if (found == name), do: value, else: find(rest, name)
+    end
+  end
+
+  pub fn names(pairs: [{String, t}]) :: [String] do
+    let {found, _} = List.unzip(pairs)
+
+    found
+  end
+
+  pub fn values(pairs: [{String, t}]) :: [t] do
+    let {_, found} = List.unzip(pairs)
+
+    found
+  end
+
+  pub fn has?(pairs: [{String, t}], name: String) :: Bool do
+    case pairs do
+      [] -> false
+      [{found, _} | rest] -> found == name or has?(rest, name)
+    end
+  end
+end

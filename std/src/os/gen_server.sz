@@ -1,0 +1,92 @@
+from std.os import { Processes }
+from std.os.Processes import { ExitReason }
+
+mod GenServer do
+  pub type Message(m) = {:msg, m} | {:EXIT, AnyPid, ExitReason} | {:boot, Reply(:ok)}
+
+  pub type Init(s) = {:ok, s} | {:stop, ExitReason}
+
+  pub type Step(s) = {:cont, s} | {:stop, ExitReason, s}
+
+  pub struct Server(args, msg, state) do
+    init: (args) -> Init(state)
+    handle: (msg, state) -> Step(state)
+    terminate: (ExitReason, state) -> :ok
+  end
+
+  pub fn start(server: Server(a, m, s), args: a) :: Pid(Message(m)) do
+    let init = server.init
+    let handle = server.handle
+    let terminate = server.terminate
+    let pid: Pid(Message(m)) = spawn fn -> booting(init, handle, terminate, args) end
+    let probe: Pointer(:ok) = nil
+    let _ = Processes.tried(fn r -> {:boot, r} end, pid, -1, probe)
+
+    pid
+  end
+
+  pub fn cast(pid: Pid(Message(m)), msg: m) :: :ok do
+    send pid, {:msg, msg}
+  end
+
+  pub fn request(pid: Pid(Message(m)), build: (Reply(t)) -> m, timeout: Int = 5000) :: t do
+    let probe: Pointer(t) = nil
+
+    Processes.called(fn r -> {:msg, build(r)} end, pid, timeout, probe)
+  end
+
+  pub fn try_request(pid: Pid(Message(m)), build: (Reply(t)) -> m, timeout: Int = 5000) :: Result(t, ExitReason) do
+    let probe: Pointer(t) = nil
+
+    Processes.tried(fn r -> {:msg, build(r)} end, pid, timeout, probe)
+  end
+
+  pub fn stop(pid: Pid(Message(m))) :: :ok do
+    Processes.exit_signal(pid, :shutdown)
+  end
+
+  fn booting(
+    init: (a) -> Init(s),
+    handle: (m, s) -> Step(s),
+    terminate: (ExitReason, s) -> :ok,
+    args: a
+  ) :: :ok receives Message(m) do
+    Processes.trap_exits()
+    case init(args) do
+      {:ok, state} ->
+        # A server outlives the request that started it.
+        let _ = Processes.trace_as(0)
+
+        looping(handle, terminate, state)
+
+      {:stop, reason} ->
+        Processes.ended_with(reason)
+    end
+  end
+
+  fn looping(handle: (m, s) -> Step(s), terminate: (ExitReason, s) -> :ok, state: s) :: :ok receives Message(m) do
+    receive do
+      {:msg, msg} ->
+        case handle(msg, state) do
+          {:cont, next} ->
+            looping(handle, terminate, next)
+
+          {:stop, reason, next} ->
+            ending(terminate, reason, next)
+        end
+
+      {:EXIT, _, reason} ->
+        ending(terminate, reason, state)
+
+      {:boot, r} ->
+        reply r, :ok
+        looping(handle, terminate, state)
+    end
+  end
+
+  fn ending(terminate: (ExitReason, s) -> :ok, reason: ExitReason, state: s) :: Never do
+    let _ = terminate(reason, state)
+
+    Processes.ended_with(reason)
+  end
+end

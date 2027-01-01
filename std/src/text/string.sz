@@ -1,0 +1,493 @@
+from std.internal.runtime import { Memory, Runtime }
+
+mod String do
+  pub compile fn byte_size(text: String) :: Int, do: text.size
+
+  pub compile fn byte_at(text: String, index: Int) :: Int do
+    if (index < 0 or index >= text.size) do
+      Runtime.out_of_bounds()
+    else
+      let bytes = text.bytes
+      let byte: Int = bytes[index]
+
+      byte
+    end
+  end
+
+  pub compile fn slice(text: String, start: Int, count: Int) :: String do
+    if (start < 0 or count < 0 or start > text.size or count > text.size - start) do
+      Runtime.out_of_bounds()
+    else
+      Memory.view(text, text.bytes + start, count)
+    end
+  end
+
+  pub compile fn from_byte(byte: Int) :: String do
+    let small: UInt8? = byte
+
+    case small do
+      nil ->
+        Runtime.out_of_bounds()
+
+      found ->
+        let bytes = Memory.allocate(2)
+
+        bytes[0] = found
+        bytes[1] = 0
+        %String{bytes: bytes, size: 1, capacity: 2}
+    end
+  end
+
+  pub compile fn to_int(text: String) :: Int? do
+    let bytes = text.bytes
+
+    cond do
+      text.size == 0 -> nil
+      bytes[0] == 45 -> number(bytes + 1, text.size - 1, true)
+      bytes[0] == 43 -> number(bytes + 1, text.size - 1, false)
+      true -> number(bytes, text.size, false)
+    end
+  end
+
+  pub compile fn concat(parts: [String]) :: String do
+    let count = total_size(parts, 0)
+    let bytes = Memory.allocate(count + 1)
+
+    copied_parts(parts, bytes)
+    bytes[count] = 0
+    %String{bytes: bytes, size: count, capacity: count + 1}
+  end
+
+  pub compile fn compare(first: String, second: String) :: Int, do: compared(first, second, 0)
+
+  pub fn before?(first: String, second: String) :: Bool, do: compared(first, second, 0) < 0
+
+  pub compile fn starts_with?(text: String, prefix: String) :: Bool do
+    prefix.size <= text.size and same_at?(text, 0, prefix)
+  end
+
+  pub compile fn ends_with?(text: String, suffix: String) :: Bool do
+    suffix.size <= text.size and same_at?(text, text.size - suffix.size, suffix)
+  end
+
+  pub compile fn index_of(text: String, part: String) :: Int?, do: index_from(text, part, 0)
+
+  pub compile fn contains?(text: String, part: String) :: Bool, do: index_from(text, part, 0) != nil
+
+  pub compile fn split(text: String, separator: String) :: [String] do
+    if (separator.size == 0), do: [text], else: pieces(text, separator, 0)
+  end
+
+  pub compile fn join(parts: [String], separator: String) :: String do
+    let count = joined_size(parts, separator.size, 0)
+    let bytes = Memory.allocate(count + 1)
+
+    joined_into(parts, separator, bytes)
+    bytes[count] = 0
+    %String{bytes: bytes, size: count, capacity: count + 1}
+  end
+
+  pub compile fn replace(text: String, pattern: String, replacement: String) :: String do
+    if (pattern.size == 0), do: text, else: join(split(text, pattern), replacement)
+  end
+
+  pub compile fn lines(text: String) :: [String] do
+    let parts = split(text, "\n")
+
+    if (ends_with?(text, "\n")), do: List.take(parts, List.length(parts) - 1), else: parts
+  end
+
+  pub compile fn trim(text: String) :: String, do: trim_end(trim_start(text))
+
+  pub fn trim_start(text: String) :: String do
+    let start = skipped_forward(text, 0)
+
+    slice(text, start, text.size - start)
+  end
+
+  pub fn trim_end(text: String) :: String, do: slice(text, 0, skipped_back(text, text.size))
+
+  pub compile fn upper(text: String) :: String, do: mapped_bytes(text, 97, 122, -32)
+
+  pub compile fn lower(text: String) :: String, do: mapped_bytes(text, 65, 90, 32)
+
+  pub compile fn length(text: String) :: Int, do: characters(text, 0, 0)
+
+  pub compile fn repeat(text: String, count: Int) :: String do
+    if (count <= 0 or text.size == 0) do
+      ""
+    else
+      let total = text.size * count
+      let bytes = Memory.allocate(total + 1)
+
+      Memory.copy_bytes(bytes, text.bytes, text.size)
+      doubled(bytes, text.size, total)
+      bytes[total] = 0
+      %String{bytes: bytes, size: total, capacity: total + 1}
+    end
+  end
+
+  fn doubled(bytes: Pointer(UInt8), filled: Int, total: Int) :: :ok do
+    if (filled < total) do
+      let more = if (filled * 2 > total), do: total - filled, else: filled
+
+      Memory.copy_bytes(bytes + filled, bytes, more)
+      doubled(bytes, filled + more, total)
+    end
+    :ok
+  end
+
+  pub compile fn parse_int(text: String, base: Int) :: Int? do
+    cond do
+      base < 2 or base > 36 or text.size == 0 -> nil
+      byte(text, 0) == 45 -> signed_digits(text, 1, base, true)
+      byte(text, 0) == 43 -> signed_digits(text, 1, base, false)
+      true -> signed_digits(text, 0, base, false)
+    end
+  end
+
+  fn number(at: Pointer(UInt8), left: Int, negative: Bool) :: Int? do
+    if (left == 0) do
+      nil
+    else
+      case below_zero(at, left, 0) do
+        nil -> nil
+        found -> if (negative), do: found, else: flipped_sign(found)
+      end
+    end
+  end
+
+  fn below_zero(at: Pointer(UInt8), left: Int, total: Int) :: Int? do
+    if (left == 0), do: total, else: next_digit(at, left, total)
+  end
+
+  fn next_digit(at: Pointer(UInt8), left: Int, total: Int) :: Int? do
+    let byte: Int = at[0]
+    let digit = byte - 48
+
+    cond do
+      digit < 0 or digit > 9 -> nil
+      total < -922337203685477580 -> nil
+      total == -922337203685477580 and digit > 8 -> nil
+      true -> below_zero(at + 1, left - 1, total * 10 - digit)
+    end
+  end
+
+  fn flipped_sign(found: Int) :: Int?, do: if (found < -9223372036854775807), do: nil, else: 0 - found
+
+  fn total_size(parts: [String], total: Int) :: Int do
+    case parts do
+      [] -> total
+      [part | rest] -> total_size(rest, total + part.size)
+    end
+  end
+
+  fn copied_parts(parts: [String], at: Pointer(UInt8)) :: :ok do
+    case parts do
+      [] ->
+        :ok
+
+      [part | rest] ->
+        Memory.copy_bytes(at, part.bytes, part.size)
+        copied_parts(rest, at + part.size)
+    end
+  end
+
+  fn byte(text: String, i: Int) :: Int do
+    let bytes = text.bytes
+    let found: Int = bytes[i]
+
+    found
+  end
+
+  fn compared(first: String, second: String, i: Int) :: Int do
+    cond do
+      i == first.size and i == second.size -> 0
+      i == first.size -> -1
+      i == second.size -> 1
+      byte(first, i) < byte(second, i) -> -1
+      byte(first, i) > byte(second, i) -> 1
+      true -> compared(first, second, i + 1)
+    end
+  end
+
+  pub fn appended(sink base: String, part: String) :: String do
+    let needed = base.size + part.size + 1
+
+    if (base.capacity >= needed and not Memory.shared?(base.bytes)) do
+      let bytes = base.bytes
+
+      Memory.copy_bytes(bytes + base.size, part.bytes, part.size)
+      bytes[needed - 1] = 0
+      let grown = %String{bytes: bytes, size: base.size + part.size, capacity: base.capacity}
+
+      Memory.forget(base)
+      grown
+    else
+      let room = Runtime.grown_room(base, needed, 64)
+      let made = Memory.allocate(room)
+
+      Memory.copy_bytes(made, base.bytes, base.size)
+      Memory.copy_bytes(made + base.size, part.bytes, part.size)
+      made[needed - 1] = 0
+      %String{bytes: made, size: base.size + part.size, capacity: room}
+    end
+  end
+
+  pub fn byte_appended(sink base: String, byte: Int) :: String do
+    let small: UInt8? = byte
+
+    case small do
+      nil -> Runtime.out_of_bounds()
+      found -> small_appended(base, found)
+    end
+  end
+
+  fn small_appended(sink base: String, byte: UInt8) :: String do
+    let needed = base.size + 2
+
+    if (base.capacity >= needed and not Memory.shared?(base.bytes)) do
+      let bytes = base.bytes
+
+      bytes[base.size] = byte
+      bytes[needed - 1] = 0
+      let grown = %String{bytes: bytes, size: base.size + 1, capacity: base.capacity}
+
+      Memory.forget(base)
+      grown
+    else
+      let room = Runtime.grown_room(base, needed, 64)
+      let made = Memory.allocate(room)
+
+      Memory.copy_bytes(made, base.bytes, base.size)
+      made[base.size] = byte
+      made[needed - 1] = 0
+      %String{bytes: made, size: base.size + 1, capacity: room}
+    end
+  end
+
+  pub fn matches_at?(text: String, at: Int, part: String) :: Bool do
+    at >= 0 and at + part.size <= text.size and same_at?(text, at, part)
+  end
+
+  fn same_at?(text: String, at: Int, part: String) :: Bool, do: Memory.same?(text.bytes + at, part.bytes, part.size)
+
+  fn index_from(text: String, part: String, i: Int) :: Int? do
+    cond do
+      i + part.size > text.size -> nil
+      same_at?(text, i, part) -> i
+      true -> index_from(text, part, i + 1)
+    end
+  end
+
+  fn pieces(text: String, separator: String, start: Int) :: [String] do
+    let found = if (separator.size == 1) do
+      byte_from(text, byte(separator, 0), start)
+    else
+      found_from(text, separator, start)
+    end
+
+    if (found < 0) do
+      [slice(text, start, text.size - start)]
+    else
+      [slice(text, start, found - start) | pieces(text, separator, found + separator.size)]
+    end
+  end
+
+  fn found_from(text: String, part: String, i: Int) :: Int do
+    case index_from(text, part, i) do
+      nil -> -1
+      at -> at
+    end
+  end
+
+  fn byte_from(text: String, wanted: Int, i: Int) :: Int do
+    if (i >= text.size) do
+      -1
+    else
+      let bytes = text.bytes
+      let here: Int = bytes[i]
+
+      if (here == wanted), do: i, else: byte_from(text, wanted, i +% 1)
+    end
+  end
+
+  fn joined_size(parts: [String], separator: Int, total: Int) :: Int do
+    case parts do
+      [] -> total
+      [only] -> total + only.size
+      [part | rest] -> joined_size(rest, separator, total + part.size + separator)
+    end
+  end
+
+  fn joined_into(parts: [String], separator: String, at: Pointer(UInt8)) :: :ok do
+    case parts do
+      [] ->
+        :ok
+
+      [only] ->
+        Memory.copy_bytes(at, only.bytes, only.size)
+
+      [part | rest] ->
+        Memory.copy_bytes(at, part.bytes, part.size)
+        Memory.copy_bytes(at + part.size, separator.bytes, separator.size)
+        joined_into(rest, separator, at + part.size + separator.size)
+    end
+  end
+
+  fn blank?(b: Int) :: Bool, do: b == 32 or b == 9 or b == 10 or b == 13
+
+  fn skipped_forward(text: String, i: Int) :: Int do
+    if (i < text.size and blank?(byte(text, i))), do: skipped_forward(text, i + 1), else: i
+  end
+
+  fn skipped_back(text: String, i: Int) :: Int do
+    if (i > 0 and blank?(byte(text, i - 1))), do: skipped_back(text, i - 1), else: i
+  end
+
+  fn mapped_bytes(text: String, low: Int, high: Int, shift: Int) :: String do
+    let made = Memory.allocate(text.size + 1)
+
+    shifted_bytes(text, made, 0, low, high, shift)
+    made[text.size] = 0
+    %String{bytes: made, size: text.size, capacity: text.size + 1}
+  end
+
+  fn shifted_bytes(text: String, made: Pointer(UInt8), i: Int, low: Int, high: Int, shift: Int) :: :ok do
+    if (i >= text.size) do
+      :ok
+    else
+      let b = byte(text, i)
+      let changed: UInt8 = if (b >= low and b <= high), do: b + shift, else: b
+
+      made[i] = changed
+      shifted_bytes(text, made, i + 1, low, high, shift)
+    end
+  end
+
+  fn characters(text: String, i: Int, count: Int) :: Int do
+    if (i >= text.size) do
+      count
+    else
+      characters(text, i + 1, if ((byte(text, i) &&& 192) == 128), do: count, else: count + 1)
+    end
+  end
+
+  fn signed_digits(text: String, start: Int, base: Int, negative: Bool) :: Int? do
+    if (start >= text.size) do
+      nil
+    else
+      case based(text, start, base, 0) do
+        nil -> nil
+        found -> if (negative), do: found, else: flipped_sign(found)
+      end
+    end
+  end
+
+  fn based(text: String, i: Int, base: Int, total: Int) :: Int? do
+    if (i >= text.size) do
+      total
+    else
+      let d = digit_value(byte(text, i))
+
+      cond do
+        d < 0 or d >= base -> nil
+        total < (-9223372036854775807 - 1 + d) / base -> nil
+        true -> based(text, i + 1, base, total * base - d)
+      end
+    end
+  end
+
+  fn digit_value(b: Int) :: Int do
+    cond do
+      b >= 48 and b <= 57 -> b - 48
+      b >= 97 and b <= 122 -> b - 87
+      b >= 65 and b <= 90 -> b - 55
+      true -> -1
+    end
+  end
+
+  pub fn empty?(text: String) :: Bool, do: text.size == 0
+
+  pub compile fn chars(text: String) :: [String], do: List.reverse(split_chars(text, 0, []))
+
+  pub compile fn reverse(text: String) :: String, do: concat(List.reverse(chars(text)))
+
+  pub compile fn capitalize(text: String) :: String do
+    if (text.size == 0), do: text, else: upper(slice(text, 0, 1)) <> slice(text, 1, text.size - 1)
+  end
+
+  pub compile fn pad_start(text: String, width: Int, filler: String) :: String do
+    let missing = width - length(text)
+
+    if (missing <= 0 or filler.size == 0), do: text, else: repeat(filler, missing) <> text
+  end
+
+  pub compile fn pad_end(text: String, width: Int, filler: String) :: String do
+    let missing = width - length(text)
+
+    if (missing <= 0 or filler.size == 0), do: text, else: text <> repeat(filler, missing)
+  end
+
+  pub fn count(text: String, part: String) :: Int do
+    if (part.size == 0), do: 0, else: List.length(split(text, part)) - 1
+  end
+
+  pub fn last_index_of(text: String, part: String) :: Int?, do: last_from(text, part, text.size - part.size)
+
+  pub fn split_once(text: String, separator: String) :: {String, String}? do
+    case index_of(text, separator) do
+      nil -> nil
+      at -> {slice(text, 0, at), slice(text, at + separator.size, text.size - at - separator.size)}
+    end
+  end
+
+  pub fn strip_prefix(text: String, prefix: String) :: String? do
+    if (starts_with?(text, prefix)), do: slice(text, prefix.size, text.size - prefix.size), else: nil
+  end
+
+  pub fn strip_suffix(text: String, suffix: String) :: String? do
+    if (ends_with?(text, suffix)), do: slice(text, 0, text.size - suffix.size), else: nil
+  end
+
+  pub compile fn words(text: String) :: [String], do: List.reverse(word_list(text, 0, 0, []))
+
+  pub fn to_float(text: String) :: Float?, do: Float.parse(text)
+
+  fn split_chars(text: String, i: Int, acc: [String]) :: [String] do
+    if (i >= text.size) do
+      acc
+    else
+      let width = char_width(byte(text, i))
+      let size = if (i + width > text.size), do: text.size - i, else: width
+
+      split_chars(text, i + size, [slice(text, i, size) | acc])
+    end
+  end
+
+  fn char_width(b: Int) :: Int do
+    cond do
+      b >= 240 -> 4
+      b >= 224 -> 3
+      b >= 192 -> 2
+      true -> 1
+    end
+  end
+
+  fn last_from(text: String, part: String, i: Int) :: Int? do
+    cond do
+      i < 0 or part.size > text.size -> nil
+      same_at?(text, i, part) -> i
+      true -> last_from(text, part, i - 1)
+    end
+  end
+
+  fn word_list(text: String, i: Int, start: Int, acc: [String]) :: [String] do
+    cond do
+      i >= text.size -> if (i > start), do: [slice(text, start, i - start) | acc], else: acc
+      blank?(byte(text, i)) and i > start -> word_list(text, i + 1, i + 1, [slice(text, start, i - start) | acc])
+      blank?(byte(text, i)) -> word_list(text, i + 1, i + 1, acc)
+      true -> word_list(text, i + 1, start, acc)
+    end
+  end
+end

@@ -1,0 +1,102 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Named }
+
+mod ExpressionFaults do
+  type Part = {Ast.Expr, Type.T?, Scope}
+
+  pub fn gathered(context: Context, scope: Scope, e: Ast.Expr, at: Int, message: Msg.T) :: Scope.Value do
+    let first = Msg.faults(at, message)
+    let edge = List.fold(first, at, fn fault, farthest ->
+      let {where, _, _} = fault
+
+      if (where > farthest), do: where, else: farthest
+    end)
+
+    case parts(scope, e, context.want) do
+      [] -> {:error, at, message}
+
+      found ->
+        case first ++ List.flat_map(found, fn part -> later(context, edge, part) end) do
+          [] -> Msg.silent(at)
+          faults -> Msg.joined(faults)
+        end
+    end
+  end
+
+  fn later(context: Context, edge: Int, part: Part) :: [Msg.Fault] do
+    let {child, want, scope} = part
+
+    if (apart?(child) or Ast.start(child) <= edge) do
+      []
+    else
+      case Expression.check(context, scope, child, want) do
+        {:ok, _, _} -> []
+        {:error, at, message} -> Msg.faults(at, message)
+      end
+    end
+  end
+
+  fn apart?(e: Ast.Expr) :: Bool do
+    case e do
+      {:lambda, _, _, _} -> true
+      {:capture, _, _, _, _} -> true
+      {:inout, _, _} -> true
+      {:text, _, _} -> true
+      {:type_arg, _, _} -> true
+      _ -> ShortRecord.asks?(e)
+    end
+  end
+
+  fn given(args: [Ast.Expr]) :: [Ast.Expr] do
+    let {plain, by_name} = NamedArguments.split(args)
+
+    plain ++ Named.values(by_name)
+  end
+
+  fn parts(scope: Scope, e: Ast.Expr, want: Type.T?) :: [Part] do
+    case e do
+      {:if, _, test, yes, no} ->
+        let others = List.map(maybe(no), fn branch -> {branch, want, Presence.learned(scope, scope, test, false)} end)
+
+        [{test, nil, scope}, {yes, want, Presence.learned(scope, scope, test, true)} | others]
+
+      {:while, _, test, body} -> [{test, nil, scope}, {body, nil, Presence.learned(scope, scope, test, true)}]
+
+      {:binary, _, :and, left, right} -> [{left, nil, scope}, {right, nil, Presence.learned(scope, scope, left, true)}]
+
+      {:binary, _, :or, left, right} -> [{left, nil, scope}, {right, nil, Presence.learned(scope, scope, left, false)}]
+
+      _ -> List.map(children(e), fn child -> {child, nil, scope} end)
+    end
+  end
+
+  fn children(e: Ast.Expr) :: [Ast.Expr] do
+    case e do
+      {:binary, _, :pipe, left, {:call, _, _, args}} -> [left | given(args)]
+      {:binary, _, :pipe, left, {:remote, _, _, _, args}} -> [left | given(args)]
+      {:binary, _, :pipe, left, _} -> [left]
+      {:binary, _, _, left, right} -> [left, right]
+      {:call, _, _, args} -> given(args)
+      {:remote, _, _, _, args} -> given(args)
+      {:tuple, _, items} -> items
+      {:list, _, items, rest} -> items ++ maybe(rest)
+      {:record, _, _, base, fields} -> maybe(base) ++ Named.values(fields)
+      {:map, _, pairs} -> Ast.in_pairs(pairs)
+      {:index, _, target, position} -> [target, position]
+      {:assign, _, _, right} -> [right]
+      {:string, _, pieces} -> pieces
+      {:for, _, _, source, _} -> [source]
+      {:case, _, subject, _} -> [subject]
+      _ -> []
+    end
+  end
+
+  fn maybe(e: Ast.Expr?) :: [Ast.Expr] do
+    case e do
+      nil -> []
+      found -> [found]
+    end
+  end
+end

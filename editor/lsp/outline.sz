@@ -1,0 +1,391 @@
+import std.collections.Slice as slices
+from compiler.syntax.lexer import { Lexer }
+from compiler.syntax.show import { TypeText }
+from compiler.syntax import { Ast, Decl, Token }
+
+mod Outline do
+  pub fn of(src: String, items: [Ast.Item], toks: Lexer.Tokens) :: [DocumentSymbol] do
+    outline(src, toks, items, String.byte_size(src))
+  end
+
+  fn outline(src: String, toks: Lexer.Tokens, items: [Ast.Item], limit: Int) :: [DocumentSymbol] do
+    let ordered = List.sort_by(items, fn item -> item_start(src, toks, item) end)
+
+    walk(src, toks, ordered, limit, [])
+  end
+
+  fn walk(src: String, toks: Lexer.Tokens, items: [Ast.Item], limit: Int, acc: [DocumentSymbol]) :: [DocumentSymbol] do
+    case items do
+      [] ->
+        List.reverse(acc)
+
+      [item | rest] ->
+        let start = item_start(src, toks, item)
+        let next = case rest do
+          [] -> limit
+          [following | _] -> item_start(src, toks, following)
+        end
+        let stop = item_end(src, toks, start, next)
+        let next_acc = case symbol_of(src, toks, item, start, stop) do
+          nil -> acc
+          found -> [found | acc]
+        end
+
+        walk(src, toks, rest, limit, next_acc)
+    end
+  end
+
+  fn symbol_of(src: String, toks: Lexer.Tokens, item: Ast.Item, start: Int, stop: Int) :: DocumentSymbol? do
+    case item do
+      {:module, at, name, inner, _} ->
+        let {name_at, name_size} = after_name(toks, at)
+        let close = closing_at(toks, start, stop)
+        let kids = outline(src, toks, inner, close)
+
+        node(name, 2, spans(src, start, stop, name_at, name_size), kids)
+
+      {:type, at, _, name, _, _, _} ->
+        node(name, 26, spans(src, start, stop, at, String.byte_size(name)), [])
+
+      {:struct, at, _, fields, _, _} ->
+        let limit = fields_limit(src, toks, stop, [])
+        let kids = field_symbols(src, toks, fields, start, limit)
+
+        node("struct", 23, spans(src, start, stop, at, 6), kids)
+
+      {:named_struct, at, _, name, _, fields, _, _, derives} ->
+        let {name_at, name_size} = after_name(toks, at)
+        let close = closing_at(toks, start, stop)
+        let limit = fields_limit(src, toks, close, derives)
+        let kids = field_symbols(src, toks, fields, start, limit)
+
+        node(name, 23, spans(src, start, stop, name_at, name_size), kids)
+
+      {:function, d} ->
+        function_node(src, start, stop, d)
+
+      {:asm_function, d, _} ->
+        function_node(src, start, stop, d)
+
+      {:unsupported, d, _} ->
+        function_node(src, start, stop, d)
+
+      _ ->
+        other_symbol(src, toks, item, start, stop)
+    end
+  end
+
+  fn other_symbol(src: String, toks: Lexer.Tokens, item: Ast.Item, start: Int, stop: Int) :: DocumentSymbol? do
+    case item do
+      {:protocol, at, name, decls, _} ->
+        let {name_at, name_size} = after_name(toks, at)
+        let close = closing_at(toks, start, stop)
+        let kids = outline(src, toks, List.map(decls, fn d -> {:function, d} end), close)
+
+        node(name, 11, spans(src, start, stop, name_at, name_size), kids)
+
+      {:impl, at, name, target, _, decls, _, structs} ->
+        let {name_at, name_size} = after_name(toks, at)
+        let close = closing_at(toks, start, stop)
+        let own = List.map(decls, fn d -> {:function, d} end) ++ structs
+        let kids = outline(src, toks, own, close)
+        let shown = "#{name} for #{TypeText.long(target)}"
+
+        node(shown, 11, spans(src, start, stop, name_at, name_size), kids)
+
+      {:annotation, at, _, name, _, _, _, _, fields, _} ->
+        let {name_at, name_size} = after_name(toks, at)
+        let close = closing_at(toks, start, stop)
+        let kids = field_symbols(src, toks, fields, start, close)
+
+        node(name, 26, spans(src, start, stop, name_at, name_size), kids)
+
+      {:global, at, name, _, _, _} ->
+        node(name, 13, spans(src, start, stop, at, String.byte_size(name)), [])
+
+      {:const, c} ->
+        node(c.name, 14, spans(src, start, stop, c.at, String.byte_size(c.name)), [])
+
+      _ ->
+        nil
+    end
+  end
+
+  fn function_node(src: String, start: Int, stop: Int, d: Decl) :: DocumentSymbol do
+    case d.test do
+      nil -> node("#{d.name}/#{Decl.arity(d)}", 12, spans(src, start, stop, d.at, String.byte_size(d.name)), [])
+      name -> node(name, 12, spans(src, start, stop, d.at, String.byte_size("test")), [])
+    end
+  end
+
+  fn spans(src: String, start: Int, stop: Int, name_at: Int, name_size: Int) :: {Protocol.Range, Protocol.Range} do
+    {Place.span(src, start, stop), Place.span(src, name_at, name_at + name_size)}
+  end
+
+  fn node(
+    name: String,
+    kind: Int,
+    places: {Protocol.Range, Protocol.Range},
+    kids: [DocumentSymbol]
+  ) :: DocumentSymbol do
+    let {range, selection} = places
+    let children: [DocumentSymbol]? = if (List.length(kids) == 0), do: nil, else: kids
+
+    %DocumentSymbol{name: name, kind: kind, range: range, selectionRange: selection, children: children}
+  end
+
+  fn fields_limit(src: String, toks: Lexer.Tokens, close: Int, derives: [Ast.Item]) :: Int do
+    case derives do
+      [] ->
+        close
+
+      [first | _] ->
+        let at = item_start(src, toks, first)
+
+        Int.min(close, at)
+    end
+  end
+
+  fn field_symbols(
+    src: String,
+    toks: Lexer.Tokens,
+    fields: [Ast.FieldDecl],
+    since: Int,
+    limit: Int
+  ) :: [DocumentSymbol] do
+    let located = List.map(fields, fn field ->
+      let {name, t} = field
+
+      {field_key(toks, t, name, since), name}
+    end)
+    let ordered = List.sort_by(located, fn pair ->
+      let {at, _} = pair
+
+      at
+    end)
+
+    field_walk(src, toks, ordered, limit, [])
+  end
+
+  fn field_walk(
+    src: String,
+    toks: Lexer.Tokens,
+    fields: [{Int, String}],
+    limit: Int,
+    acc: [DocumentSymbol]
+  ) :: [DocumentSymbol] do
+    case fields do
+      [] ->
+        List.reverse(acc)
+
+      [{start, name} | rest] ->
+        let next = case rest do
+          [] -> limit
+          [{following, _} | _] -> following
+        end
+        let stop = item_end(src, toks, start, next)
+        let children: [DocumentSymbol]? = nil
+        let found = %DocumentSymbol{
+          name: name,
+          kind: 8,
+          range: Place.span(src, start, stop),
+          selectionRange: Place.span(src, start, start + String.byte_size(name)),
+          children: children
+        }
+
+        field_walk(src, toks, rest, limit, [found | acc])
+    end
+  end
+
+  fn field_key(toks: Lexer.Tokens, t: Ast.Type, name: String, since: Int) :: Int do
+    let type_at = Ast.type_at(t)
+    let count = slices.length(toks)
+    let index = Place.token_index(toks, type_at, 0, count)
+
+    case key_before(toks, index - 1, name, since) do
+      nil -> type_at
+      found -> found
+    end
+  end
+
+  fn key_before(toks: Lexer.Tokens, index: Int, name: String, since: Int) :: Int? do
+    if (index < 0) do
+      nil
+    else
+      let token = slices.at(toks, index)
+
+      if (Token.off(token) < since) do
+        nil
+      else
+        case token do
+          {:key, at, found} -> if (found == name), do: at, else: key_before(toks, index - 1, name, since)
+          {:kw_key, at, found} -> if (found == name), do: at, else: key_before(toks, index - 1, name, since)
+          _ -> key_before(toks, index - 1, name, since)
+        end
+      end
+    end
+  end
+
+  fn item_start(src: String, toks: Lexer.Tokens, item: Ast.Item) :: Int do
+    case item do
+      {:module, at, _, _, notes} -> started_at(src, toks, at, notes)
+      {:type, at, _, _, _, _, notes} -> started_at(src, toks, at, own_notes(notes))
+      {:struct, at, _, _, _, notes} -> started_at(src, toks, at, own_notes(notes))
+      {:named_struct, at, _, _, _, _, _, notes, _} -> started_at(src, toks, at, own_notes(notes))
+      {:function, d} -> started_at(src, toks, d.at, d.notes)
+      {:asm_function, d, _} -> started_at(src, toks, d.at, d.notes)
+      {:unsupported, d, _} -> started_at(src, toks, d.at, d.notes)
+      {:extern, at, _, _, _} -> started_at(src, toks, at, [])
+      {:protocol, at, _, _, _} -> started_at(src, toks, at, [])
+      {:impl, at, _, _, _, _, _, _} -> started_at(src, toks, at, [])
+      {:annotation, at, _, _, _, _, _, _, _, _} -> started_at(src, toks, at, [])
+      {:global, at, _, _, _, _} -> started_at(src, toks, at, [])
+      {:const, c} -> started_at(src, toks, c.at, c.notes)
+      {:derive, at, _} -> started_at(src, toks, at, [])
+      {:load, at, _, _, _} -> started_at(src, toks, at, [])
+      {:pick, at, _, _, _} -> started_at(src, toks, at, [])
+    end
+  end
+
+  fn own_notes(notes: Ast.Notes) :: [Ast.Note] do
+    let {own, _, _} = notes
+
+    own
+  end
+
+  fn started_at(src: String, toks: Lexer.Tokens, at: Int, notes: [Ast.Note]) :: Int do
+    let line = Place.line_start(src, at)
+    let index = Place.token_index(toks, line, 0, slices.length(toks))
+    let first = if (index < slices.length(toks)) do
+      let off = Token.off(slices.at(toks, index))
+
+      if (off <= at), do: off, else: at
+    else
+      at
+    end
+
+    case notes_start(notes) do
+      nil -> first
+      found -> Int.min(first, found)
+    end
+  end
+
+  fn notes_start(notes: [Ast.Note]) :: Int? do
+    case notes do
+      [] ->
+        nil
+
+      [first | rest] ->
+        let {:note, at, _, _, _} = first
+
+        case notes_start(rest) do
+          nil -> at
+          found -> Int.min(at, found)
+        end
+    end
+  end
+
+  fn item_end(src: String, toks: Lexer.Tokens, since: Int, limit: Int) :: Int do
+    case last_token(toks, since, limit) do
+      nil -> since
+      token -> token_end(src, token)
+    end
+  end
+
+  fn closing_at(toks: Lexer.Tokens, since: Int, stop: Int) :: Int do
+    case last_token(toks, since, stop) do
+      {:kw, at, :end} -> at
+      _ -> stop
+    end
+  end
+
+  fn last_token(toks: Lexer.Tokens, since: Int, limit: Int) :: Token.T? do
+    let count = slices.length(toks)
+    let stop = Place.token_index(toks, limit, 0, count)
+
+    before(toks, stop - 1, since)
+  end
+
+  fn before(toks: Lexer.Tokens, index: Int, since: Int) :: Token.T? do
+    if (index < 0) do
+      nil
+    else
+      let token = slices.at(toks, index)
+
+      if (Token.off(token) < since) do
+        nil
+      else
+        case token do
+          {:eof, _} -> before(toks, index - 1, since)
+          {:nl, _} -> before(toks, index - 1, since)
+          _ -> token
+        end
+      end
+    end
+  end
+
+  fn token_end(src: String, token: Token.T) :: Int do
+    Token.off(token) + token_width(src, token)
+  end
+
+  fn token_width(src: String, token: Token.T) :: Int do
+    case token do
+      {:name, _, text} -> String.byte_size(text)
+      {:module, _, text} -> String.byte_size(text)
+      {:key, _, text} -> String.byte_size(text) + 1
+      {:kw_key, _, text} -> String.byte_size(text) + 1
+      {:atom, _, text} -> String.byte_size(text) + 1
+      {:int, _, _} -> number_width(src, Token.off(token))
+      {:float, _, text} -> String.byte_size(text)
+      {:sym, _, symbol} -> String.byte_size(Token.show(symbol))
+      {:kw, _, word} -> String.byte_size(Token.show(word))
+      {:str_start, _} -> 1
+      {:str_text, _, text} -> String.byte_size(text)
+      {:str_end, _} -> 1
+      {:interp_start, _} -> 2
+      {:interp_end, _} -> 1
+      {:nl, _} -> 0
+      {:semi, _} -> 1
+      {:asm, _, arch, dialect} -> 9 + String.byte_size(arch) + String.byte_size(dialect)
+      {:asm_line, _, text} -> String.byte_size(text)
+      {:eof, _} -> 0
+    end
+  end
+
+  fn number_width(src: String, at: Int) :: Int do
+    scan_number(src, at) - at
+  end
+
+  fn scan_number(src: String, i: Int) :: Int do
+    if (i >= String.byte_size(src)) do
+      i
+    else
+      let b = String.byte_at(src, i)
+
+      if (number_byte?(b)), do: scan_number(src, i + 1), else: i
+    end
+  end
+
+  fn number_byte?(b: Int) :: Bool do
+    (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102) or b == 95
+  end
+
+  fn after_name(toks: Lexer.Tokens, since: Int) :: {Int, Int} do
+    let count = slices.length(toks)
+    let index = Place.token_index(toks, since + 1, 0, count)
+
+    named_after(toks, index, count)
+  end
+
+  fn named_after(toks: Lexer.Tokens, index: Int, count: Int) :: {Int, Int} do
+    if (index >= count) do
+      {0, 0}
+    else
+      case slices.at(toks, index) do
+        {:name, at, text} -> {at, String.byte_size(text)}
+        {:module, at, text} -> {at, String.byte_size(text)}
+        _ -> named_after(toks, index + 1, count)
+      end
+    end
+  end
+end

@@ -1,0 +1,86 @@
+from compiler.check import { Typed }
+from compiler.program import { Fun }
+from compiler.llvm import { Code, SpareBlock, Value }
+
+mod TailCall do
+  pub fn jumped(context: Context, inout code: Code, symbol: String, args: [Typed.E], outs: [Int]) :: Value do
+    let values = LentCall.values(context, &code, args, outs)
+    let given = Calls.passed(context, &code, values, args, Context.modes_of(context, symbol))
+
+    case Map.get(context.functions, symbol) do
+      nil ->
+        Code.finish(&code, "unreachable")
+
+      f ->
+        let passed = LentCall.converted(context, &code, List.zip(given, args), outs, f.params)
+
+        case Map.get(context.tails.fused, symbol) do
+          nil -> called(context, &code, f, passed)
+
+          member ->
+            Handover.cleared(context, &code, args)
+            to_member(context, &code, member, f, passed)
+        end
+    end
+    Value.unit()
+  end
+
+  fn to_member(context: Context, inout code: Code, member: FusedMember, f: Fun, passed: [Value]) :: :ok do
+    let top = "top#{member.index}"
+    let homes = List.map(member.params, fn id -> LoopJump.home(top, id) end)
+    let settled = LoopJump.settled(context, &code, passed, f.params, homes)
+
+    for (pair in List.zip(member.params, settled)) do
+      let {id, value} = pair
+
+      Code.store(&code, value, "%f#{member.index}.#{id}")
+    end
+    Code.jump(&code, top)
+  end
+
+  fn called(context: Context, inout code: Code, f: Fun, passed: [Value]) :: :ok do
+    let given = in_slots(&code, Map.get(context.tails.jumping, f.symbol), passed)
+    let target = "@\"#{TailGroups.body_symbol(f.symbol)}\""
+    let kind = Context.kind(context, f.ret)
+
+    cond do
+      ReturnPlace.by_address?(context, f) ->
+        let text = "musttail call void #{target}(#{Value.show([Value.pointer("%out") | given])})"
+
+        SpareBlock.marked_return(&code, text, "ret void")
+
+      kind == "{}" ->
+        SpareBlock.marked_return(&code, "musttail call void #{target}(#{Value.show(given)})", "ret void")
+
+      true ->
+        let result = Code.temp(&code)
+        let text = "#{result} = musttail call #{kind} #{target}(#{Value.show(given)})"
+
+        SpareBlock.marked_return(&code, text, "ret #{kind} #{result}")
+    end
+  end
+
+  fn in_slots(inout code: Code, slots: SharedSlots?, passed: [Value]) :: [Value] do
+    var given: [Value] = []
+
+    case slots do
+      nil ->
+        :ok
+
+      shared ->
+        for (pair in List.with_index(shared.kinds)) do
+          let {kind, slot} = pair
+
+          given = [in_slot(&code, kind, SharedSlots.passed_at(shared, passed, slot)) | given]
+        end
+    end
+    List.reverse(given)
+  end
+
+  fn in_slot(inout code: Code, kind: String, value: Value?) :: Value do
+    case value do
+      nil -> %Value{kind: kind, ref: "undef"}
+      found -> if (kind == "ptr"), do: copy found, else: Address.inline(&code, found, kind)
+    end
+  end
+end

@@ -1,0 +1,48 @@
+# Small functions without cycles need no stack test, but a long chain of them does. This picks which ones to test.
+mod CallDepth do
+  pub type Tested = %{String => Bool}
+
+  pub fn tested(calls: %{String => [String]}, known: Tested) :: Tested do
+    let {_, found} = List.reduce(List.sort(Map.keys(calls), &String.before?/2), {Map.new(), known}, fn symbol, state ->
+      let {_, next} = height(calls, symbol, state)
+
+      next
+    end)
+
+    found
+  end
+
+  pub fn of_std?(symbol: String) :: Bool, do: String.starts_with?(symbol, "zy_f_std_")
+
+  type State = {%{String => Int}, Tested}
+
+  # Each has under 4 KiB of slots, and the margin is 48 KiB.
+  fn most() :: Int, do: 8
+
+  # The longest chain of untested calls from here.
+  fn height(calls: %{String => [String]}, symbol: String, sink state: State) :: {Int, State} do
+    let {heights, tested} = state
+
+    case {Map.has?(tested, symbol), Map.get(heights, symbol)} do
+      {true, _} -> {0, {heights, tested}}
+
+      {_, found} when found != nil -> {found, {heights, tested}}
+
+      _ ->
+        # A cycle without tests becomes a loop, so it does not grow the stack.
+        let entered = {Map.put(heights, symbol, 0), tested}
+        let {below, {known, marked}} = List.reduce(Map.get_or(calls, symbol, []), {0, entered}, fn callee, seen ->
+          let {highest, now} = seen
+          let {own, next} = height(calls, callee, now)
+
+          {Int.max(highest, own), next}
+        end)
+
+        if (below + 1 >= most() and not of_std?(symbol)) do
+          {0, {known, Map.put(marked, symbol, true)}}
+        else
+          {below + 1, {Map.put(known, symbol, below + 1), marked}}
+        end
+    end
+  end
+end

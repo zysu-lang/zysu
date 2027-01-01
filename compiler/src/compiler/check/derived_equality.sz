@@ -1,0 +1,202 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+# One function for each type. Recursive parts use the stack, which is fast; after `left` levels DeepEquality takes over.
+mod DerivedEquality do
+  pub fn body(program: Program, need: Need.T, t: Type.T) :: Need.Made do
+    let a = Typed.variable(0, t)
+    let b = Typed.variable(1, t)
+
+    case need do
+      {:eq_chain, _} -> equal(program, t, a, b, Typed.variable(2, :int))
+      _ -> equal(program, t, a, b, levels())
+    end
+  end
+
+  # Deeper than any balanced tree, and still little stack.
+  pub fn levels() :: Typed.E, do: number(200)
+
+  fn number(value: Int) :: Typed.E, do: Typed.new(:int, {:int, false, "#{value}"})
+
+  pub fn arguments(need: Need.T, a: Typed.E, b: Typed.E, left: Typed.E) :: [Typed.E] do
+    case need do
+      {:eq_chain, _} -> [a, b, left]
+      _ -> [a, b]
+    end
+  end
+
+  fn equal(program: Program, t: Type.T, a: Typed.E, b: Typed.E, left: Typed.E) :: Need.Made do
+    case Types.resolve(program, t) do
+      :string -> {Derive.runtime(program, "text_eq", :bool, [a, b]), []}
+
+      {:opt, inner} -> optional(program, inner, a, b, left)
+
+      :range -> equal(program, {:tuple, [:int, :int]}, a, b, left)
+
+      {:tuple, types} ->
+        every(program, t, List.zip(Derive.items(program, types, a), Derive.items(program, types, b)), left)
+
+      {:record, name, args} ->
+        every(program, t, List.zip(Derive.fields(program, name, args, a), Derive.fields(program, name, args, b)), left)
+
+      {:list, item} -> list(program, item, a, b, left)
+
+      {:array, item} ->
+        listed(program, Derive.array_items(program, item, a), Derive.array_items(program, item, b), left)
+
+      {:map, item} ->
+        maps(program, item, {a, b}, truth(true), fn x, y -> deeper(program, Typed.type_of(x), x, y, left) end)
+
+      {:union, types} -> union(program, Derive.alternatives(program, types), a, b, left)
+
+      _ -> {same(a, b), []}
+    end
+  end
+
+  pub fn same(a: Typed.E, b: Typed.E) :: Typed.E, do: Typed.new(:bool, {:same, false, a, b})
+
+  fn truth(flag: Bool) :: Typed.E, do: Typed.new(:bool, {:bool, flag})
+
+  pub fn compared(program: Program, t: Type.T, a: Typed.E, b: Typed.E, left: Typed.E) :: Need.Made do
+    let head = Types.head(program, t)
+    let need = Need.equality(program, t)
+
+    cond do
+      Types.float?(program, t) -> {Typed.new(:bool, {:float_cmp, :eq, a, b}), []}
+      head != :opt and Types.word?(program, t) -> {same(a, b), []}
+      head == :string or head == :binary -> {Derive.runtime(program, "text_eq", :bool, [a, b]), []}
+      true -> Derive.asked(need, :bool, arguments(need, a, b, left))
+    end
+  end
+
+  fn deeper(program: Program, t: Type.T, a: Typed.E, b: Typed.E, left: Typed.E) :: Need.Made do
+    case TypeCycle.group(program, t) do
+      [] -> compared(program, t, a, b, levels())
+
+      [first | others] ->
+        let less = Typed.new(:int, {:bit_op, :wsub, 64, true, left, number(1)})
+        let {here, needs} = compared(program, t, a, b, less)
+        let {deep, more} = DeepEquality.started(DeepEquality.of(program, [first | others]), first, a, b)
+        let ended = Typed.new(:bool, {:int_cmp, :eq, left, number(0)})
+
+        {Typed.new(:bool, {:if, ended, deep, here}), needs ++ more}
+    end
+  end
+
+  # The recursive part goes last, as a tail call, so a chain is compared in a loop.
+  fn every(program: Program, whole: Type.T, pairs: [{Typed.E, Typed.E}], left: Typed.E) :: Need.Made do
+    let {back, others} = List.partition(pairs, fn pair ->
+      let {a, _} = pair
+
+      TypeCycle.back?(program, Typed.type_of(a), whole)
+    end)
+    let last = List.length(back) - 1
+    let plain = List.map(others, fn pair ->
+      let {a, b} = pair
+
+      compared(program, Typed.type_of(a), a, b, levels())
+    end)
+    let parts = List.map(List.with_index(back), fn pair ->
+      let {{a, b}, index} = pair
+
+      let t = Typed.type_of(a)
+
+      if (index == last), do: compared(program, t, a, b, left), else: deeper(program, t, a, b, left)
+    end)
+    let {codes, needs} = List.unzip(plain ++ parts)
+
+    {all(codes), List.flatten(needs)}
+  end
+
+  fn all(codes: [Typed.E]) :: Typed.E do
+    case codes do
+      [] -> truth(true)
+      [only] -> only
+      [first | rest] -> Typed.new(:bool, {:if, first, all(rest), truth(false)})
+    end
+  end
+
+  fn optional(program: Program, inner: Type.T, a: Typed.E, b: Typed.E, left: Typed.E) :: Need.Made do
+    let {deep, needs} = compared(program, inner, Typed.new(inner, {:cast, a}), Typed.new(inner, {:cast, b}), left)
+    let nothing = Typed.new(:nothing, {:nothing})
+    let present = Typed.new(:bool, {:if, same(b, nothing), truth(false), deep})
+
+    {Typed.new(:bool, {:if, same(a, nothing), same(b, nothing), present}), needs}
+  end
+
+  # Not a tail call: the lists made here must be released after it.
+  fn listed(program: Program, first: Need.Made, second: Need.Made, left: Typed.E) :: Need.Made do
+    let {a, needs} = first
+    let {b, more} = second
+    let {equal, others} = deeper(program, Typed.type_of(a), a, b, left)
+
+    {equal, needs ++ more ++ others}
+  end
+
+  # Map order does not matter: the values of `b` are read in the order of `a`. `yes` is the result for identical maps.
+  # NaN differs from itself, so maps that may contain one are always compared.
+  pub fn maps(
+    program: Program,
+    item: Type.T,
+    sides: {Typed.E, Typed.E},
+    yes: Typed.E,
+    pairs: (Typed.E, Typed.E) -> Need.Made
+  ) :: Need.Made do
+    let {a, b} = sides
+    let lists = {:list, {:tuple, [:string, item]}}
+    let {size, first} = Derive.library(program, "Map", "size", :int, a)
+    let {other, second} = Derive.library(program, "Map", "size", :int, b)
+    let {mine, third} = Derive.map_pairs(program, item, a)
+    let {theirs, fourth} = Derive.library(program, "Map", "pairs_like", lists, [b, a])
+    let {equal, more} = pairs(mine, theirs)
+    let counted = Typed.new(:bool, {:int_cmp, :eq, size, other})
+    let looked = Typed.new(:bool, {:if, counted, equal, truth(false)})
+    let whole = if (TypeCycle.back?(program, item, :float)) do
+      looked
+    else
+      Typed.new(:bool, {:if, same(a, b), yes, looked})
+    end
+
+    {whole, first ++ second ++ third ++ fourth ++ more}
+  end
+
+  pub fn only(value: Typed.E, pattern: Typed.Pat, code: Typed.E) :: Typed.E do
+    Typed.new(:bool, {:case, value, [{pattern, nil, code}, {{:any}, nil, truth(false)}]})
+  end
+
+  fn list(program: Program, item: Type.T, a: Typed.E, b: Typed.E, left: Typed.E) :: Need.Made do
+    let lists = {:list, item}
+    let x = Typed.variable(3, item)
+    let y = Typed.variable(5, item)
+    let {last, needs} = compared(program, item, x, y, left)
+    let {heads, more} = deeper(program, item, x, y, left)
+    let need = Need.equality(program, lists)
+    let next = arguments(need, Typed.variable(4, lists), Typed.variable(6, lists), left)
+    let step = Typed.new(:bool, {:if, heads, Typed.new(:never, {:again, next}), truth(false)})
+    let ended = {:list, [], nil}
+    let arms = [
+      {ended, nil, only(b, ended, truth(true))},
+      {Derive.cell(3, nil, item), nil, only(b, Derive.cell(5, nil, item), last)},
+      {Derive.cell(3, 4, item), nil, only(b, Derive.cell(5, 6, item), step)}
+    ]
+
+    {Typed.new(:bool, {:case, a, arms}), needs ++ more}
+  end
+
+  fn union(program: Program, types: [Type.T], a: Typed.E, b: Typed.E, left: Typed.E) :: Need.Made do
+    # All atoms share one arm, however many there are.
+    let {atoms, others} = List.partition(types, fn t -> Derive.atom(program, t) != nil end)
+    let {codes, needs} = List.unzip(List.map(others, fn t ->
+      compared(program, t, Derive.cast(program, t, a), Derive.cast(program, t, b), left)
+    end))
+    let arms = List.zip_with(others, codes, fn t, code ->
+      let pattern = Derive.pattern(program, t)
+
+      {pattern, nil, only(b, pattern, code)}
+    end)
+
+    let inside = Typed.new(:bool, {:case, a, arms ++ [{{:any}, nil, truth(atoms != [])}]})
+
+    {Typed.new(:bool, {:if, same(a, b), inside, truth(false)}), List.flatten(needs)}
+  end
+end

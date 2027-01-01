@@ -1,0 +1,152 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Named, Try }
+
+mod Messaging do
+  pub fn send_expr(context: Context, scope: Scope, at: Int, items: [Ast.Expr]) :: Scope.Value do
+    case items do
+      [target, value] ->
+        with {:ok, pid, s1} <- Expression.node(context, scope, target, nil) do
+          case Context.resolve(context, pid) do
+            {:pid, :nothing} -> {:error, at, Msg.of(:send_any_pid, [])}
+            {:pid, :never} -> {:error, at, Msg.of(:send_no_messages, [])}
+            {:pid, inbox} -> delivered(context, s1, at, {pid, inbox}, {value, []})
+            other -> {:error, at, Msg.of(:send_not_pid, [Type.show(other)])}
+          end
+        end
+
+      _ -> {:error, at, Msg.of(:send_arguments, [])}
+    end
+  end
+
+  pub fn reply_expr(context: Context, scope: Scope, at: Int, items: [Ast.Expr]) :: Scope.Value do
+    case items do
+      [target, value] ->
+        with {:ok, address, s1} <- Expression.node(context, scope, target, nil) do
+          case Context.resolve(context, address) do
+            {:reply, t} -> delivered(context, s1, at, {address, t}, {value, [target]})
+            other -> {:error, at, Msg.of(:reply_not_reply, [Type.show(other)])}
+          end
+        end
+
+      _ -> {:error, at, Msg.of(:reply_arguments, [])}
+    end
+  end
+
+  fn delivered(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    target: {Typed.E, Type.T},
+    written: {Ast.Expr, [Ast.Expr]}
+  ) :: Scope.Value do
+    let {address, wanted} = target
+    let {value, owned} = written
+    let {word, name, refusal} = if (owned == []) do
+      {"send", "deliver", :send_wrong_type}
+    else
+      {"reply", "replied_to", :reply_wrong_type}
+    end
+
+    with {:ok, message, s1} <- Expression.node(context, scope, value, asked(value, wanted)) do
+      let given = Typed.type_of(message)
+
+      if (Assignable.assignable?(context.program, given, wanted)) do
+        let {made, s2} = ProcessLibrary.called(context, s1, name, {:atom, "ok"}, [address, message])
+        let gone = if (ArgumentPassing.stays?(context, given)), do: owned, else: owned ++ [value]
+
+        with {:ok, next} <- given_away(context, s2, word, gone) do
+          {:ok, made, next}
+        end
+      else
+        {:error, at, Msg.of(refusal, [Type.show(wanted), Type.show(given)])}
+      end
+    end
+  end
+
+  fn asked(value: Ast.Expr, wanted: Type.T) :: Type.T?, do: if (ShortRecord.asks?(value)), do: wanted, else: nil
+
+  fn given_away(context: Context, scope: Scope, word: String, args: [Ast.Expr]) :: Try.T(Scope) do
+    let start: Try.T(Scope) = {:ok, scope}
+
+    List.fold(args, start, fn arg, given ->
+      with {:ok, before} <- given do
+        ArgumentPassing.given_away(context, before, {:word, word}, arg)
+      end
+    end)
+  end
+
+  pub fn call_expr(context: Context, scope: Scope, at: Int, word: Ast.Word, items: [Ast.Expr]) :: Scope.Value do
+    let {plain, fields} = NamedArguments.split(items)
+
+    case plain do
+      [target, build] ->
+        with {:ok, pid, s1} <- Expression.node(context, scope, target, nil),
+             {:ok, t} <- reply_type(context, s1, at, Context.resolve(context, pid), build),
+             {:ok, limit, s2} <- timeout(context, s1, at, fields),
+             {:ok, function, s3} <- Expression.node(context, s2, build, builder(context, pid, t)) do
+          let args = [function, pid, limit, Typed.new({:pointer, t}, {:nothing})]
+          let result = ProcessLibrary.type_named(context, "ReplyResult", [t])
+          let {name, returned} = if (word == :call), do: {"called", t}, else: {"tried", result}
+          let {made, next} = ProcessLibrary.called(context, s3, name, returned, args)
+
+          {:ok, Conversion.settled(context, made, context.want), next}
+        end
+
+      _ -> {:error, at, Msg.of(:call_arguments, [])}
+    end
+  end
+
+  fn reply_type(context: Context, scope: Scope, at: Int, pid: Type.T, build: Ast.Expr) :: Try.T(Type.T) do
+    case pid do
+      {:pid, :nothing} -> {:error, at, Msg.of(:call_any_pid, [])}
+
+      {:pid, :never} -> {:error, at, Msg.of(:call_no_messages, [])}
+
+      {:pid, inbox} ->
+        case ReplyType.of(context.program, inbox) do
+          :none -> {:error, at, Msg.of(:call_no_reply, [])}
+          :many -> chosen_reply(context, scope, at, inbox, build)
+          {:one, t} -> {:ok, t}
+        end
+
+      other -> {:error, at, Msg.of(:call_not_pid, [Type.show(other)])}
+    end
+  end
+
+  fn chosen_reply(context: Context, scope: Scope, at: Int, inbox: Type.T, build: Ast.Expr) :: Try.T(Type.T) do
+    let written: AskedReply.Written? = case build do
+      {:lambda, where, params, code} -> {where, params, code}
+      _ -> nil
+    end
+    let asked = {{:fn, [{:reply, {:var, "answer"}}], inbox}, written}
+
+    case Named.find(AskedReply.known(context, scope, asked, [], []), "answer") do
+      nil ->
+        case AskedReply.fault(context, scope, asked, []) do
+          nil -> {:error, at, Msg.of(:call_ambiguous_reply, [])}
+          {where, why} -> {:error, where, why}
+        end
+
+      t -> {:ok, t}
+    end
+  end
+
+  fn builder(context: Context, pid: Typed.E, t: Type.T) :: Type.T do
+    let inbox = case Context.resolve(context, pid) do
+      {:pid, found} -> found
+      _ -> :never
+    end
+
+    {:fn, [{:reply, t}], inbox}
+  end
+
+  fn timeout(context: Context, scope: Scope, at: Int, fields: [Ast.Field]) :: Scope.Value do
+    case fields do
+      [] -> {:ok, Typed.new(:int, {:int, false, "5000"}), scope}
+      [{"timeout", e}] -> Expression.node(context, scope, e, :int)
+      [{name, _} | _] -> {:error, at, Msg.of(:named_unknown, ["call", name, "timeout"])}
+    end
+  end
+end

@@ -1,0 +1,83 @@
+from compiler.messages import { Msg }
+from compiler.program.collect import { Problem }
+
+# The function that answers reasons: from the program's modules, else from the program it copies, else a loose one.
+mod ProgramAnswers do
+  pub fn chosen(lists: ItemLists, programs: [ProgramCode], answers: [ReasonAnswer]) :: {[ProgramCode], [Problem]} do
+    let loose = loose(lists, programs, answers)
+    let {made, wrong} = List.unzip(List.map(programs, fn code ->
+      let own = inside(lists, code, ProgramCode.home(code), answers)
+      let copied = inside(lists, code, ProgramCode.copied_home(code), answers)
+      let others = List.filter(loose, fn one -> one.library == code.library.name end)
+      let found = List.find([own, copied, others], fn some -> some != [] end)
+
+      case found do
+        [first | rest] -> {%ProgramCode{code | answer: first}, repeated(first, rest)}
+        _ -> {code, []}
+      end
+    end))
+
+    {made, List.uniq(List.flatten(wrong) ++ without_program(programs, loose))}
+  end
+
+  fn inside(
+    lists: ItemLists,
+    code: ProgramCode,
+    home: [NamedModules.Found],
+    answers: [ReasonAnswer]
+  ) :: [ReasonAnswer] do
+    let library = code.library.name
+    let modules = if (answers == []), do: [], else: ItemLists.modules(lists, home, library)
+
+    List.filter(answers, fn one -> one.library == library and List.member?(modules, one.module.name) end)
+  end
+
+  fn loose(lists: ItemLists, programs: [ProgramCode], answers: [ReasonAnswer]) :: [ReasonAnswer] do
+    let homed = List.flat_map(programs, fn code -> inside(lists, code, ProgramCode.home(code), answers) end)
+
+    List.filter(answers, fn one -> not List.any?(homed, fn other -> ReasonAnswer.same?(one, other) end) end)
+  end
+
+  # In a library without programs, they all apply to the same functions, so there may be only one.
+  fn without_program(programs: [ProgramCode], loose: [ReasonAnswer]) :: [Problem] do
+    let known = List.map(programs, fn code -> code.library.name end)
+    let left = List.filter(loose, fn one -> not List.member?(known, one.library) end)
+
+    List.flat_map(List.uniq(List.map(left, fn one -> one.library end)), fn library ->
+      case List.filter(left, fn one -> one.library == library end) do
+        [first | rest] -> repeated(first, rest)
+        [] -> []
+      end
+    end)
+  end
+
+  fn repeated(first: ReasonAnswer, rest: [ReasonAnswer]) :: [Problem] do
+    List.flat_map(rest, fn one ->
+      let names = [ReasonAnswer.shown(first), ReasonAnswer.shown(one)]
+
+      Problem.at(one.module.file, one.at, Msg.of(:reason_answer_twice, names))
+    end)
+  end
+
+  # Sets the function when all programs of a library share it; otherwise marks the library as split.
+  pub fn common(lists: ItemLists, programs: [ProgramCode], answers: [ReasonAnswer]) :: ItemLists do
+    let libraries = List.uniq(List.map(programs, fn code -> code.library.name end))
+    let split = List.filter(libraries, fn library ->
+      let names = List.map(of_library(programs, library), &ProgramCode.answer_name/1)
+
+      List.length(List.uniq(names)) > 1
+    end)
+    let same = List.flat_map(libraries, fn library ->
+      let first = List.take(of_library(programs, library), 1)
+
+      if (List.member?(split, library)), do: [], else: List.flat_map(first, &ProgramCode.answers/1)
+    end)
+    let others = List.filter(answers, fn one -> not List.member?(libraries, one.library) end)
+
+    %ItemLists{lists | graph: %ProviderGraph{lists.graph | answers: same ++ others}, split: split}
+  end
+
+  fn of_library(programs: [ProgramCode], library: String) :: [ProgramCode] do
+    List.filter(programs, fn code -> code.library.name == library end)
+  end
+end

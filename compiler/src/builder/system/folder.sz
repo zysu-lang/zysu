@@ -1,0 +1,46 @@
+from std.io import { File, FileInfo, IoError }
+
+# A missing folder is empty. Any other failure is an error: an unreadable folder is not an empty one.
+mod Folder do
+  pub type Names = {:ok, [String]} | {:error, IoError}
+  pub type Kind = :folder | :other | {:unread, IoError}
+
+  pub fn names(folder: String) :: Names do
+    case File.ls(folder) do
+      {:ok, names} -> {:ok, names}
+      {:error, why} -> if (absent?(why)), do: {:ok, []}, else: {:error, why}
+    end
+  end
+
+  pub fn kind(path: String) :: Kind do
+    case File.info(path) do
+      {:ok, %FileInfo{kind: :directory}} -> :folder
+      {:ok, _} -> :other
+      {:error, why} -> if (absent?(why)), do: :other, else: {:unread, why}
+    end
+  end
+
+  # ENOENT, ENOTDIR, and ELOOP, whose number depends on the system.
+  fn absent?(why: IoError) :: Bool do
+    let {no_entry, not_folder, loop_of_mac, loop_of_linux} = {2, 20, 62, 40}
+
+    case why do
+      {:os_error, code} -> List.member?([no_entry, not_folder, loop_of_mac, loop_of_linux], code)
+      _ -> false
+    end
+  end
+
+  # `around` plus the real path of this folder, or nil when it is already there: the link would never end.
+  pub fn entered(around: [String], folder: String) :: [String]? do
+    let real = place(folder)
+
+    if (List.member?(around, real)), do: nil, else: [real | around]
+  end
+
+  pub fn place(folder: String) :: String do
+    case Native.resolved(folder) do
+      real when real != nil and real != "" -> real
+      _ -> folder
+    end
+  end
+end

@@ -1,0 +1,243 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Bound, Decl }
+from compiler.program.collect import { TypeReference }
+from compiler.syntax.show import { ExpressionText, TypeText }
+from compiler.program import { Mod, Named, Program, StandardLibrary, Try, Types }
+from compiler.check import { Annotation, AnnotationUse, AnnotationWord, Comment, Constant, OptionReference, ShapeName }
+
+mod ParameterSource do
+  pub struct
+    name: String,
+    at: Int,
+    written: Ast.Type,
+    # `:never` when the written type has an error.
+    type_of: Type.T,
+    key: String,
+    noted: Int,
+    use: AnnotationUse,
+    # The library function that reads the value; or the provider, with the position of its name.
+    reader: String = "",
+    asked: {String, Int}? = nil,
+    # For a value given when the process starts: the option, and the message tag.
+    told: {String, String}? = nil,
+    optional: Bool,
+    default: Ast.Expr?,
+    doc: String,
+    index: Int = 0
+
+  type Given = {Ast.Note, AnnotationUse, {:reads, String} | {:asks, {String, Int}} | {:told, {String, String}}}
+
+  # In source order. The index counts those with the same key.
+  pub fn all(
+    p: Program,
+    annotations: [Mod],
+    m: Mod,
+    d: Decl,
+    implied: ImpliedSources? = nil
+  ) :: Try.T([ParameterSource]) do
+    let params = List.sort_by(d.params, fn param ->
+      let {:param, at, _, _, _} = param
+
+      at
+    end)
+
+    with {:ok, found} <- Try.all(List.map(params, fn param -> of(p, annotations, {m, d}, param, implied) end)) do
+      {:ok, numbered(found, [])}
+    end
+  end
+
+  fn numbered(sources: [ParameterSource], before: [String]) :: [ParameterSource] do
+    case sources do
+      [] -> []
+
+      [source | rest] ->
+        let index = List.count(before, fn key -> key == source.key end)
+
+        [%ParameterSource{source | index: index} | numbered(rest, [source.key | before])]
+    end
+  end
+
+  fn of(
+    p: Program,
+    annotations: [Mod],
+    function: {Mod, Decl},
+    param: Ast.Param,
+    implied: ImpliedSources?
+  ) :: Try.T(ParameterSource) do
+    let {m, d} = function
+    let {:param, at, name, _, written} = param
+    let owner = "#{m.short}.#{d.name}"
+    let uses = List.map(Decl.notes_of(d, name), fn note ->
+      with {:ok, use} <- AnnotationUse.of(p, annotations, m, "param", note) do
+        {:ok, {note, use}}
+      end
+    end)
+
+    with {:ok, found} <- Try.all(uses) do
+      let own = List.flat_map(found, fn one -> origin(p, one) end)
+
+      case {if (own == []), do: said(implied, name, at), else: own, written} do
+        {[{{:note, noted, _, key, _}, use, origin}], t} when t != nil ->
+          let plain = %ParameterSource{
+            name: name,
+            at: at,
+            written: t,
+            type_of: opened(p, m, t),
+            key: key,
+            noted: noted,
+            use: use,
+            optional: optional?(p, m, t),
+            default: Named.find(d.defaults, name),
+            doc: Comment.of_parameter(p, m, d, name, at)
+          }
+
+          case origin do
+            {:reads, reader} -> {:ok, %ParameterSource{plain | reader: reader}}
+            {:asks, asked} -> {:ok, %ParameterSource{plain | asked: asked}}
+            {:told, told} -> {:ok, %ParameterSource{plain | told: told}}
+          end
+
+        {[{{:note, _, _, first, _}, _, _}, {{:note, second_at, _, second, _}, _, _} | _], _} ->
+          {:error, second_at, Msg.of(:entry_two_sources, [owner, name, first, second])}
+
+        _ when implied != nil -> {:error, at, ImpliedSources.missing(implied, p, annotations, owner, name)}
+
+        _ -> {:error, at, Msg.of(:entry_no_source, [owner, name])}
+      end
+    end
+  end
+
+  fn said(implied: ImpliedSources?, name: String, at: Int) :: [Given] do
+    let annotation = if (implied == nil), do: nil, else: ImpliedSources.annotation(implied, name)
+    let reader = if (annotation == nil), do: nil, else: AnnotationWord.reads(annotation)
+
+    if (annotation == nil or reader == nil) do
+      []
+    else
+      let note: Ast.Note = {:note, at, nil, Text.or_empty(Annotation.key(annotation)), []}
+
+      [{note, %AnnotationUse{annotation: annotation, fields: []}, {:reads, reader}}]
+    end
+  end
+
+  fn origin(p: Program, one: {Ast.Note, AnnotationUse}) :: [Given] do
+    let {note, use} = one
+
+    case AnnotationWord.reads(use.annotation) do
+      nil ->
+        List.map(asked_for(use), fn asked -> {note, use, {:asks, asked}} end) ++
+          List.map(told_by(p, use), fn told -> {note, use, {:told, told}} end)
+
+      reader -> [{note, use, {:reads, reader}}]
+    end
+  end
+
+  fn told_by(p: Program, use: AnnotationUse) :: [{String, String}] do
+    case OptionReference.alternative(p, use.annotation) do
+      nil -> []
+
+      option ->
+        case Named.find(use.fields, option) do
+          {:record, _, _, _, [{_, {:string, _, [{:text, _, name}]}}]} -> [{option, name}]
+          _ -> []
+        end
+    end
+  end
+
+  fn asked_for(use: AnnotationUse) :: [{String, Int}] do
+    case AnnotationWord.asks(use.annotation) do
+      nil -> []
+
+      option ->
+        case Named.find(use.fields, option) do
+          nil -> []
+          value -> named_function(value, use.annotation.scope)
+        end
+    end
+  end
+
+  pub fn named_function(value: Ast.Expr, library: String) :: [{String, Int}] do
+    case value do
+      {
+        :record,
+        at,
+        record,
+        _,
+        [{"module", {:string, _, [{:text, _, module}]}}, {"name", {:string, _, [{:text, _, name}]}}]
+      } ->
+        if (OptionReference.constant?(record)), do: [{Provider.key(module, name, library), at}], else: []
+
+      _ -> []
+    end
+  end
+
+  pub fn value_name(source: ParameterSource) :: String do
+    case source.asked do
+      nil -> source.name <> "@given"
+      {key, _} -> Provider.value_name(key)
+    end
+  end
+
+  fn opened(p: Program, m: Mod, written: Ast.Type) :: Type.T do
+    case TypeReference.open(p, m, written) do
+      {:ok, t} -> t
+      _ -> :never
+    end
+  end
+
+  fn optional?(p: Program, m: Mod, written: Ast.Type) :: Bool do
+    case TypeReference.open(p, m, written) do
+      {:ok, t} -> Types.nil_in?(p, t)
+      _ -> Ast.optional_type?(written)
+    end
+  end
+
+  pub fn value_type(source: ParameterSource) :: Ast.Type do
+    case source.written do
+      {:t_opt, _, inner} -> inner
+      t -> t
+    end
+  end
+
+  pub fn late?(source: ParameterSource) :: Bool, do: AnnotationWord.late?(source.use.annotation)
+
+  pub fn info(source: ParameterSource, p: Program) :: Ast.Expr, do: info(source, p, [])
+
+  # The info at start-up. `asks` is the info of the provider.
+  pub fn whole_info(source: ParameterSource, p: Program, asks: Ast.Expr?) :: Ast.Expr do
+    let at = source.at
+    let asked = case asks do
+      nil -> []
+      found -> [{"asks", found}]
+    end
+
+    let holds = Constant.code(ShapeName.of(p, source.type_of), at)
+
+    info(source, p, [{"holds", holds}, {"doc", WrittenCode.text(at, source.doc)} | asked])
+  end
+
+  fn info(source: ParameterSource, p: Program, more: [Ast.Field]) :: Ast.Expr do
+    let at = source.at
+    let default = case source.default do
+      nil -> []
+      value -> [{"default", WrittenCode.text(at, ExpressionText.show(value))}]
+    end
+
+    {
+      :record,
+      at,
+      StandardLibrary.std_full(p, "ParamInfo"),
+      nil,
+      [
+        # `_id` is read as `id`.
+        {"name", WrittenCode.text(at, Bound.plain(source.name))},
+        {"source", WrittenCode.text(at, source.key)},
+        {"index", {:int, at, false, "#{source.index}"}},
+        {"type_text", WrittenCode.text(at, TypeText.short(source.written))},
+        {"optional", {:bool, at, source.optional}}
+      ] ++ default ++ more
+    }
+  end
+end

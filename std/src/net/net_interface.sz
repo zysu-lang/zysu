@@ -1,0 +1,120 @@
+from std.internal.os import { OsInterface, OsInterfaces }
+
+mod NetInterface do
+  pub struct
+    name: String,
+    index: Int,
+    up: Bool,
+    loopback: Bool,
+    multicast: Bool,
+    addresses: [{Ip.Address, Int}]
+
+  pub fn all() :: [NetInterface] do
+    let entries = OsInterfaces.entries()
+    let names = unique_names(entries, [])
+
+    list_map_interfaces(names, entries, [])
+  end
+
+  fn unique_names(entries: [OsInterface], sink seen: [String]) :: [String] do
+    case entries do
+      [] -> reversed_names(seen, [])
+      [e | rest] -> unique_names(rest, if (name_in?(seen, e.name)), do: seen, else: [e.name | seen])
+    end
+  end
+
+  fn name_in?(names: [String], name: String) :: Bool do
+    case names do
+      [] -> false
+      [n | rest] -> n == name or name_in?(rest, name)
+    end
+  end
+
+  fn reversed_names(items: [String], sink acc: [String]) :: [String] do
+    case items do
+      [] -> acc
+      [x | rest] -> reversed_names(rest, [x | acc])
+    end
+  end
+
+  fn list_map_interfaces(names: [String], entries: [OsInterface], sink acc: [NetInterface]) :: [NetInterface] do
+    case names do
+      [] -> reversed_interfaces(acc, [])
+
+      [n | rest] ->
+        let mine = entries_named(entries, n, [])
+        let flags = case mine do
+          [e | _] -> e.flags
+          [] -> 0
+        end
+        let index = case mine do
+          [e | _] -> e.index
+          [] -> 0
+        end
+        let made = %NetInterface{
+          name: n,
+          index: index,
+          up: (flags &&& OsInterfaces.up()) != 0,
+          loopback: (flags &&& OsInterfaces.loopback()) != 0,
+          multicast: (flags &&& OsInterfaces.multicast()) != 0,
+          addresses: addresses_of(mine, index, [])
+        }
+
+        list_map_interfaces(rest, entries, [made | acc])
+    end
+  end
+
+  fn entries_named(entries: [OsInterface], name: String, sink acc: [OsInterface]) :: [OsInterface] do
+    case entries do
+      [] -> acc
+      [e | rest] -> entries_named(rest, name, if (e.name == name), do: [e | acc], else: acc)
+    end
+  end
+
+  fn addresses_of(entries: [OsInterface], index: Int, sink acc: [{Ip.Address, Int}]) :: [{Ip.Address, Int}] do
+    case entries do
+      [] -> acc
+
+      [e | rest] ->
+        let address = if (e.family == 4), do: v4_from(e.address.bytes), else: v6_scoped(e.address, index)
+
+        addresses_of(rest, index, [{address, prefix_bits(e.netmask, 0, 0)} | acc])
+    end
+  end
+
+  fn v6_scoped(raw: Binary, index: Int) :: Ip.Address do
+    let b0: Int = raw.bytes[0]
+    let b1: Int = raw.bytes[1]
+    let link_local = b0 == 254 and (b1 &&& 192) == 128
+
+    {:v6, raw, if (link_local), do: index, else: 0}
+  end
+
+  fn prefix_bits(mask: Binary, i: Int, acc: Int) :: Int do
+    if (i >= mask.size) do
+      acc
+    else
+      let b: Int = mask.bytes[i]
+
+      prefix_bits(mask, i + 1, acc + bit_count(b, 0))
+    end
+  end
+
+  fn bit_count(b: Int, acc: Int) :: Int, do: if (b == 0), do: acc, else: bit_count(b >>> 1, acc + (b &&& 1))
+
+  fn reversed_interfaces(items: [NetInterface], sink acc: [NetInterface]) :: [NetInterface] do
+    case items do
+      [] -> acc
+      [x | rest] -> reversed_interfaces(rest, [x | acc])
+    end
+  end
+
+  fn v4_from(at: Pointer(UInt8)) :: Ip.Address do
+    let a: Int = at[0]
+    let b: Int = at[1]
+    let c: Int = at[2]
+    let d: Int = at[3]
+
+    {:v4, a, b, c, d}
+  end
+end

@@ -1,0 +1,161 @@
+from std.internal.runtime import { HeapSync }
+
+mod OsMemory do
+  extern "C" do
+    fn mmap(
+      address: Pointer(UInt8),
+      size: Int,
+      protection: Int32,
+      flags: Int32,
+      file: Int32,
+      offset: Int
+    ) :: Pointer(UInt8)
+    fn munmap(address: Pointer(UInt8), size: Int) :: Int32
+    fn mprotect(address: Pointer(UInt8), size: Int, protection: Int32) :: Int32
+    fn madvise(address: Pointer(UInt8), size: Int, advice: Int32) :: Int32
+    fn malloc(size: Int) :: Pointer(UInt8)
+    fn free(block: Pointer(UInt8)) :: :ok
+    fn getenv(name: Pointer(UInt8)) :: Pointer(UInt8)
+  end
+
+  pub fn page_size() :: Int, do: System.page_size()
+
+  pub fn map(size: Int) :: Pointer(UInt8) do
+    let found = map_once(size)
+    let at: Int = found
+
+    if (at != -1), do: found, else: asked_again(size)
+  end
+
+  fn asked_again(size: Int) :: Pointer(UInt8) do
+    HeapSync.maps_locked()
+    HeapSync.maps_unlocked(map_once(size))
+  end
+
+  # The caller holds the maps lock.
+  pub fn map_once(size: Int) :: Pointer(UInt8), do: mmap(nil, size, 3, System.anonymous_map(), -1, 0)
+
+  # Fails only for lack of addresses, as no memory is reserved.
+  pub fn map_lazily(size: Int) :: Pointer(UInt8), do: mmap(nil, size, 3, System.lazy_map(), -1, 0)
+
+  # For stacks and sparse tables. Tries again under the maps lock, because the heap briefly maps more than it keeps.
+  pub fn map_stack(size: Int) :: Pointer(UInt8) do
+    let found = map_lazily(size)
+    let at: Int = found
+
+    if (at != -1), do: found, else: stack_asked_again(size)
+  end
+
+  fn stack_asked_again(size: Int) :: Pointer(UInt8) do
+    HeapSync.maps_locked()
+    HeapSync.maps_unlocked(map_lazily(size))
+  end
+
+  pub fn unmap(address: Pointer(UInt8), size: Int) :: Int32 do
+    let before = System.error_number()
+    let gone = munmap(address, size)
+
+    System.error_number_set(before)
+    gone
+  end
+
+  pub fn file_map(
+    address: Pointer(UInt8),
+    size: Int,
+    protection: Int32,
+    flags: Int32,
+    file: Int32,
+    offset: Int
+  ) :: Pointer(UInt8) do
+    mmap(address, size, protection, flags, file, offset)
+  end
+
+  pub fn release_pages(address: Pointer(UInt8), size: Int) :: Int32, do: madvise(address, size, System.release_advice())
+
+  # Discards pages that will be reused much later. Call `wanted_again` before reusing them.
+  pub fn put_away(address: Pointer(UInt8), size: Int) :: :ok, do: advised(address, size, System.away_advice())
+
+  pub fn wanted_again(address: Pointer(UInt8), size: Int) :: :ok, do: advised(address, size, System.again_advice())
+
+  # Guard pages that do not split the mapping. Nonzero when not supported.
+  pub fn guard(address: Pointer(UInt8), size: Int) :: Int32 do
+    if (System.guard_advice() < 0) do
+      -1
+    else
+      let before = System.error_number()
+      let done = madvise(address, size, System.guard_advice())
+
+      System.error_number_set(before)
+      done
+    end
+  end
+
+  pub fn protect(address: Pointer(UInt8), size: Int, open: Bool) :: Int32 do
+    let allowed: Int32 = if (open), do: 3, else: 0
+    let before = System.error_number()
+    let done = mprotect(address, size, allowed)
+
+    System.error_number_set(before)
+    done
+  end
+
+  # For places where a 2 MB page would be mostly wasted.
+  pub fn small_pages(address: Pointer(UInt8), size: Int) :: :ok, do: advised(address, size, System.small_advice())
+
+  # Negative: this system does not need it.
+  fn advised(address: Pointer(UInt8), size: Int, advice: Int32) :: :ok do
+    if (advice >= 0) do
+      let before = System.error_number()
+      let _ = madvise(address, size, advice)
+
+      System.error_number_set(before)
+    end
+    :ok
+  end
+
+  pub fn remap(address: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    let before = System.error_number()
+    let moved = System.remap(address, old_size, new_size)
+
+    System.error_number_set(before)
+    moved
+  end
+
+  pub fn allocate(size: Int) :: Pointer(UInt8) do
+    let found = malloc(size)
+    let at: Int = found
+
+    if (at != 0), do: found, else: allocated_again(size)
+  end
+
+  fn allocated_again(size: Int) :: Pointer(UInt8) do
+    HeapSync.maps_locked()
+    HeapSync.maps_unlocked(malloc(size))
+  end
+
+  pub fn release(block: Pointer(UInt8)) :: :ok, do: free(block)
+
+  # Avoids malloc in runtime threads: for the first call of each one, glibc reserves 128 MB of addresses and keeps 64.
+  pub fn allocate_apart(size: Int) :: Pointer(UInt8) do
+    let total = size + 16
+    let block = map(total)
+    let head: Pointer(Int) = block
+    let at: Int = block
+
+    if (at == -1) do
+      nil
+    else
+      head[0] = total
+      block + 16
+    end
+  end
+
+  pub fn release_apart(block: Pointer(UInt8)) :: :ok do
+    let head: Pointer(Int) = block - 16
+    let _ = unmap(block - 16, head[0])
+
+    :ok
+  end
+
+  pub fn env(name: Pointer(UInt8)) :: Pointer(UInt8), do: getenv(name)
+end

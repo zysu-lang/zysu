@@ -1,0 +1,141 @@
+from std.io import { File }
+from compiler.parts import { Part }
+from builder.system import { Shell, Target }
+
+# Writes SUZYS2 in the first bytes of a program. A file with an unexpected layout is left as it is.
+mod Mark do
+  struct
+    first: Int = 0,
+    signature: Int = 0
+
+  fn name() :: String, do: "SUZYS2"
+
+  # The glibc loader refuses a name in the ELF header, so there it is a note: sizes, no description, and a type that
+  # readelf does not know.
+  pub fn parts(target: Target) :: [Part] do
+    let lines = [
+      ".section .note.suzys2,\\22a\\22,%note",
+      ".balign 4",
+      ".long 7, 0, 3",
+      ".asciz \\22#{name()}\\22",
+      ".balign 4"
+    ]
+    let text = String.concat(List.map(lines, fn line -> "module asm \"#{line}\"\n" end))
+
+    if (target.system == :linux_gnu), do: [%Part{key: "suzys2", text: text, native: true}], else: []
+  end
+
+  # `changed`: on macOS the signature must cover the pieces written after the link.
+  pub fn written(target: Target, program: String, changed: [{Int, Int}]) :: Shell.Done do
+    let done = case target.system do
+      :linux -> opened(program, fn file -> elf(file) end)
+      :macos -> opened(program, fn file -> macho(file, changed) end)
+      :linux_gnu -> true
+    end
+
+    if (done or changed == [] or target.system != :macos), do: :ok, else: {:error, ""}
+  end
+
+  fn opened(program: String, act: (File.File) -> Bool) :: Bool do
+    File.open(program, :read_write, fn file -> {:ok, act(file)} end) == {:ok, true}
+  end
+
+  # Bytes 9 to 15 of an ELF header are unused.
+  fn elf(file: File.File) :: Bool do
+    case CodeSignature.part(file, 0, 16) do
+      nil ->
+        false
+
+      head ->
+        let known = little(head, 0) == 1179403647 and zeros?(head, 9, 16)
+
+        known and CodeSignature.changed(file, 9, Binary.from_string(name()))
+    end
+  end
+
+  fn macho(file: File.File, changed: [{Int, Int}]) :: Bool do
+    case CodeSignature.part(file, 0, 32) do
+      nil ->
+        false
+
+      head ->
+        let known = little(head, 0) == 4277009103 and zeros?(head, 28, 32)
+        let size = little(head, 20)
+
+        case if (known), do: CodeSignature.part(file, 32, size), else: nil do
+          nil -> false
+          commands -> laid_out(file, read(commands, 0, %Mark{}), 32 + size, changed)
+        end
+    end
+  end
+
+  fn read(commands: Binary, at: Int, found: Mark) :: Mark? do
+    let left = Binary.size(commands) - at
+    let size = if (left < 8), do: 0, else: little(commands, at + 4)
+
+    cond do
+      left == 0 -> found
+      size < 16 or size > left -> nil
+      little(commands, at) == 25 -> read(commands, at + size, segment(commands, at, size, found))
+      little(commands, at) == 29 -> read(commands, at + size, %Mark{found | signature: little(commands, at + 8)})
+      true -> read(commands, at + size, found)
+    end
+  end
+
+  fn segment(commands: Binary, at: Int, size: Int, found: Mark) :: Mark do
+    let offsets = List.map(List.range(0, (size - 72) / 80), fn i -> little(commands, at + 72 + i * 80 + 48) end)
+
+    List.fold(offsets, found, fn offset, before ->
+      let sooner = offset > 0 and (before.first == 0 or offset < before.first)
+
+      if (sooner), do: %Mark{before | first: offset}, else: before
+    end)
+  end
+
+  fn laid_out(file: File.File, found: Mark?, stop: Int, changed: [{Int, Int}]) :: Bool do
+    case found do
+      nil ->
+        false
+
+      layout when layout.signature == 0 ->
+        named(file, layout, stop)
+
+      layout ->
+        case CodeSignature.found(file, layout.signature) do
+          nil ->
+            false
+
+          signature ->
+            let _ = named(file, layout, stop)
+
+            CodeSignature.renewed(signature, file, [{28, stop + String.byte_size(name()) - 28} | changed])
+        end
+    end
+  end
+
+  # Four letters in the reserved field, and the whole name after the load commands if there is room.
+  fn named(file: File.File, layout: Mark, stop: Int) :: Bool do
+    let size = String.byte_size(name())
+    let short = CodeSignature.changed(file, 28, Binary.from_string("SUZY"))
+
+    case CodeSignature.part(file, stop, size) do
+      nil ->
+        short
+
+      after_commands ->
+        let free = zeros?(after_commands, 0, size) and stop + size <= layout.first
+
+        if (free), do: CodeSignature.changed(file, stop, Binary.from_string(name())), else: short
+    end
+  end
+
+  fn zeros?(bytes: Binary, at: Int, stop: Int) :: Bool do
+    at == stop or (Binary.at(bytes, at) == 0 and zeros?(bytes, at + 1, stop))
+  end
+
+  fn little(bytes: Binary, at: Int) :: Int do
+    let low = UInt8.to_int(Binary.at(bytes, at)) ||| (UInt8.to_int(Binary.at(bytes, at + 1)) <<< 8)
+
+    low ||| (UInt8.to_int(Binary.at(bytes, at + 2)) <<< 16) ||| (UInt8.to_int(Binary.at(bytes, at + 3)) <<< 24)
+  end
+end

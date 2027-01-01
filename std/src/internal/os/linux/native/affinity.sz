@@ -1,0 +1,28 @@
+from std.internal.runtime import { Memory }
+
+mod Affinity do
+  pub fn read(pid: Int, mask: Pointer(UInt8), size: Int) :: Bool do
+    let address: Int = mask
+
+    Syscalls.invoke_kernel(:get_affinity, pid, size, address, 0, 0) >= 0
+  end
+
+  pub fn write(mask: Pointer(UInt8), size: Int) :: Bool do
+    let address: Int = mask
+
+    Syscalls.invoke_kernel(:set_affinity, 0, size, address, 0, 0) >= 0
+  end
+
+  pub fn current() :: Int do
+    let raw = Memory.allocate(8)
+    let word: Pointer(Int) = raw
+
+    word[0] = 0
+    let address: Int = raw
+    let outcome = Syscalls.invoke_kernel(:get_cpu, address, 0, 0, 0, 0)
+    let found = if (outcome < 0), do: -1, else: word[0]
+
+    Memory.release(raw, 8)
+    found
+  end
+end

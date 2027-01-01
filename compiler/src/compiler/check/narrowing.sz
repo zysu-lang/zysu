@@ -1,0 +1,122 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Program, Types }
+
+mod Narrowing do
+  pub type Open = {Type.T, [Type.T]?}
+
+  pub fn plain(program: Program, t: Type.T) :: Type.T do
+    case Types.resolve(program, t) do
+      {:opt, inner} -> Types.resolve(program, inner)
+      other -> other
+    end
+  end
+
+  pub fn present(program: Program, t: Type.T) :: Type.T do
+    case Types.resolve(program, t) do
+      {:opt, inner} -> inner
+      _ -> t
+    end
+  end
+
+  pub fn present_name(guard: Ast.Expr) :: String? do
+    case guard do
+      {:binary, _, :ne, {:name, _, name}, {:nothing, _}} -> name
+      {:binary, _, :ne, {:nothing, _}, {:name, _, name}} -> name
+      _ -> nil
+    end
+  end
+
+  pub fn opened(program: Program, t: Type.T) :: Open do
+    case Types.resolve(program, t) do
+      {:opt, _} -> {t, nil}
+      _ -> {t, leaves(program, t, 0, [])}
+    end
+  end
+
+  pub fn missed(program: Program, t: Type.T, pattern: Ast.Pat, guard: Ast.Expr?) :: Type.T do
+    let {left, _} = remaining(program, opened(program, t), pattern, guard)
+
+    left
+  end
+
+  pub fn remaining(program: Program, open: Open, pattern: Ast.Pat, guard: Ast.Expr?) :: Open do
+    let {t, left} = open
+
+    case guard do
+      nil ->
+        case left do
+          nil -> opened(program, without(t, present(program, t), pattern))
+          leaves -> uncovered(program, open, leaves, pattern)
+        end
+
+      test -> if (only_nil?(program, t, pattern, test)), do: opened(program, :nothing), else: open
+    end
+  end
+
+  fn only_nil?(program: Program, t: Type.T, pattern: Ast.Pat, guard: Ast.Expr) :: Bool do
+    case pattern do
+      {:p_name, _, name} -> present_name(guard) == name and Types.head(program, t) == :opt
+      _ -> false
+    end
+  end
+
+  fn without(t: Type.T, inner: Type.T, pattern: Ast.Pat) :: Type.T do
+    case pattern do
+      {:p_nothing, _} -> inner
+      {:p_name, _, _} -> :never
+      _ -> t
+    end
+  end
+
+  fn uncovered(program: Program, open: Open, leaves: [Type.T], pattern: Ast.Pat) :: Open do
+    if (List.any?(leaves, fn leaf -> covers?(program, pattern, leaf) end)) do
+      let kept = List.filter(leaves, fn leaf -> not covers?(program, pattern, leaf) end)
+      let left = case kept do
+        [] -> :never
+        [only] -> only
+        _ -> {:union, kept}
+      end
+
+      {left, kept}
+    else
+      open
+    end
+  end
+
+  fn leaves(program: Program, t: Type.T, depth: Int, sink tail: [Type.T]) :: [Type.T] do
+    case Types.resolve(program, t) do
+      {:union, alternatives} ->
+        if (TypeParts.too_deep?(depth)), do: [t | tail], else: leaves(program, alternatives, depth + 1, tail)
+
+      _ -> [t | tail]
+    end
+  end
+
+  fn leaves(program: Program, alternatives: [Type.T], depth: Int, sink tail: [Type.T]) :: [Type.T] do
+    case alternatives do
+      [] -> tail
+      [first | rest] -> leaves(program, first, depth, leaves(program, rest, depth, tail))
+    end
+  end
+
+  fn covers?(program: Program, pattern: Ast.Pat, t: Type.T) :: Bool do
+    case {pattern, Types.resolve(program, t)} do
+      {{:p_name, _, _}, _} -> true
+
+      {{:p_nothing, _}, found} -> found == :nothing
+
+      {{:p_atom, _, name}, {:atom, found}} -> found == name
+
+      {{:p_tuple, _, items}, {:tuple, types}} ->
+        List.length(items) == List.length(types) and
+          List.all?(List.zip(items, types), fn item ->
+            let {part, part_type} = item
+
+            covers?(program, part, part_type)
+          end)
+
+      _ -> false
+    end
+  end
+end

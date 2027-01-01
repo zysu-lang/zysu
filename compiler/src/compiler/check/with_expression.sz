@@ -1,0 +1,117 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Assignable, Types }
+
+mod WithExpression do
+  type Steps = Scope.Out({[Typed.Step], Type.T})
+
+  pub fn with_expr(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    written: {[Ast.Step], Ast.Expr},
+    otherwise: [Ast.Clause]?
+  ) :: Scope.Value do
+    let {steps, code} = written
+    let {holder, opened} = Scope.add(Scope.open(scope), "", :never)
+
+    with {:ok, {checked, missed}, s1} <- checked_steps(context, opened, steps, {[], :never}),
+         {:ok, body, s2} <- Expression.check(context, s1, code) do
+      let done = Scope.sourced(Scope.leave(s2, scope), scope)
+
+      case otherwise do
+        nil ->
+          with {:ok, t} <- Conversion.merged(context, at, Typed.type_of(body), missed) do
+            if (Types.boxed?(context.program, t) and Types.raw?(context.program, missed)) do
+              Expression.todo(at, :feature_with_optional_int)
+            else
+              let shape = {:with, holder, checked, Conversion.coerce(context, body, t), nil}
+
+              {:ok, Typed.new(t, shape), Scope.settle(done)}
+            end
+          end
+
+        clauses ->
+          let failed = Typed.variable(holder, missed)
+
+          with {:ok, handler, s3} <- CaseExpression.arms(context, done, failed, clauses, Typed.type_of(body)),
+               :ok <- steps_covered(context, at, List.zip(steps, checked), clauses) do
+            let t = Typed.type_of(handler)
+            let shape = {:with, holder, checked, Conversion.coerce(context, body, t), handler}
+
+            # What the `else` knows does not hold when it did not run.
+            {:ok, Typed.new(t, shape), Scope.kept(s3, done)}
+          end
+      end
+    end
+  end
+
+  fn checked_steps(context: Context, scope: Scope, steps: [Ast.Step], done: {[Typed.Step], Type.T}) :: Steps do
+    let {checked, missed} = done
+
+    case steps do
+      [] -> {:ok, {List.reverse(checked), missed}, scope}
+
+      [step | rest] ->
+        let {pattern, right} = case step do
+          {:match, found, _, value} -> {found, value}
+          {:let, found, value} -> {found, value}
+        end
+
+        with {:ok, value, s1} <- Expression.value(context, scope, right),
+             {:ok, made, s2} <- Pattern.pattern(context, Scope.sourced(s1, scope), pattern, Typed.type_of(value)) do
+          case step do
+            {:let, _, _} -> checked_steps(context, s2, rest, {[{:set, made, value} | checked], missed})
+
+            {:match, _, nil, _} when always?(context, Typed.type_of(value), pattern) ->
+              checked_steps(context, s2, rest, {[{:set, made, value} | checked], missed})
+
+            {:match, _, guard, _} ->
+              with {:ok, condition, s3} <- CaseExpression.guarded(context, s2, guard) do
+                let left = Narrowing.missed(context.program, Typed.type_of(value), pattern, guard)
+                let all = widened(context, missed, left)
+
+                checked_steps(context, s3, rest, {[{:try, made, condition, value} | checked], all})
+              end
+          end
+        end
+    end
+  end
+
+  # `{a, b}` always matches a pair, so this step cannot fail.
+  fn always?(context: Context, t: Type.T, pattern: Ast.Pat) :: Bool do
+    Coverage.missing(context.program, t, [pattern]) == nil
+  end
+
+  fn widened(context: Context, missed: Type.T, left: Type.T) :: Type.T do
+    let program = context.program
+
+    cond do
+      Assignable.assignable?(program, left, missed) -> missed
+
+      Assignable.assignable?(program, missed, left) -> left
+
+      Types.nil_in?(program, missed) or Types.nil_in?(program, left) ->
+        {:opt, widened(context, Types.without_nil(program, missed), Types.without_nil(program, left))}
+
+      true -> Type.either(missed, left)
+    end
+  end
+
+  fn steps_covered(context: Context, at: Int, steps: [{Ast.Step, Typed.Step}], clauses: [Ast.Clause]) :: Scope.Passed do
+    case steps do
+      [] -> :ok
+
+      [{{:match, pattern, guard, _}, {:try, _, _, value}} | rest] ->
+        let t = Typed.type_of(value)
+        let open = if (guard == nil), do: t, else: Narrowing.missed(context.program, t, pattern, guard)
+        let all = [{:clause, at, pattern, guard, []} | clauses]
+
+        with :ok <- CaseExpression.covered(context, at, open, all, :with_not_covered) do
+          steps_covered(context, at, rest, clauses)
+        end
+
+      [_ | rest] -> steps_covered(context, at, rest, clauses)
+    end
+  end
+end

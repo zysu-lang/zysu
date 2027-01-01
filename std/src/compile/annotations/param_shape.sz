@@ -1,0 +1,8 @@
+mod ParamShape do
+  pub struct ParamShape(p) do
+    info: ParamInfo
+    notes: [p]
+    # Where its annotation is, or the parameter when the annotation of the function gives its source.
+    at: SourceAt
+  end
+end

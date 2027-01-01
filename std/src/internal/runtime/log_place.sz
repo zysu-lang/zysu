@@ -1,0 +1,95 @@
+from std.io import { Log }
+from std.internal.arch import { CpuSpin }
+
+mod LogPlace do
+  pub type Place = (Log.Record) -> :ok
+
+  # `place` is the address of the log function, or 0. `held` is a lock, for reading or changing it.
+  var place: Int = 0
+  var least: Int = 1
+  var held: Int = 0
+
+  pub fn set(level: Int, sink to: Place?) :: :ok do
+    let _ = atomic_exchange(static_word_address(least), level)
+    let made = made(to)
+
+    lock()
+    let old = atomic_exchange(static_word_address(place), made)
+
+    unlock()
+    dropped(old)
+  end
+
+  fn made(sink to: Place?) :: Int do
+    case to do
+      nil ->
+        0
+
+      given ->
+        let cell: Pointer(Place) = Memory.allocate(span())
+        let at: Int = cell
+
+        # Any process may drop the last reference.
+        Memory.share(given)
+        cell[0] = given
+        at
+    end
+  end
+
+  fn dropped(at: Int) :: :ok do
+    if (at == 0) do
+      :ok
+    else
+      let cell: Pointer(Place) = address_pointer(at)
+      let raw: Pointer(UInt8) = cell
+
+      Memory.discard(cell, 0)
+      Memory.release(raw, span())
+    end
+  end
+
+  fn span() :: Int do
+    let empty: Pointer(Place) = nil
+
+    empty.stride
+  end
+
+  pub fn told?(level: Int) :: Bool, do: level >= atomic_load(static_word_address(least))
+
+  pub fn kept() :: Place? do
+    if (atomic_load(static_word_address(place)) == 0) do
+      nil
+    else
+      lock()
+      let found = copied(atomic_load(static_word_address(place)))
+
+      unlock()
+      found
+    end
+  end
+
+  fn copied(at: Int) :: Place? do
+    if (at == 0) do
+      nil
+    else
+      let cell: Pointer(Place) = address_pointer(at)
+
+      cell[0]
+    end
+  end
+
+  fn lock() :: :ok do
+    if (atomic_compare_exchange(static_word_address(held), 0, 1) == 0) do
+      :ok
+    else
+      CpuSpin.pause()
+      lock()
+    end
+  end
+
+  fn unlock() :: :ok do
+    let _ = atomic_exchange(static_word_address(held), 0)
+
+    :ok
+  end
+end

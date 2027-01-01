@@ -1,0 +1,164 @@
+from std.os import { Isolated }
+from std.os.Raised import { Reason }
+
+mod Failure do
+  pub struct
+    name: String,
+    file: String,
+    # Where the test begins, and the line that failed.
+    first: Int,
+    line: Int,
+    why: Why
+
+  pub type Why = {:compared, Comparison}
+    # The text of an `assert` that was false.
+    | {:untrue, String} | {:told, String}
+    # The reason, and the calls from the failure up to the test.
+    | {:broke, String, [String]} | {:late, Int}
+    # Past the limit and still running: nothing can stop it.
+    | {:stuck, Int}
+
+  # `Isolated` also stops an order to end, as an `await` that timed out, which would pass through `caught`.
+  pub fn of(name: String, file: String, first: Int, ms: Int, work: () -> :ok) :: Failure? do
+    case Isolated.run(-1, :ok, fn _ -> broken_by(name, file, first, ms, work) end) do
+      {{:done, failure}, _} -> failure
+      {{:ended, why}, _} -> %Failure{name: name, file: file, first: first, line: first, why: {:broke, ":#{why}", []}}
+      {:late, _} -> %Failure{name: name, file: file, first: first, line: first, why: {:late, ms}}
+    end
+  end
+
+  fn broken_by(name: String, file: String, first: Int, ms: Int, work: () -> :ok) :: Failure? do
+    case Isolated.caught(work, ms) do
+      {:zy_done, _} -> nil
+
+      {:zy_broke, reason, detail, again} ->
+        let {line, why} = case reason do
+          :test_failed -> refused(detail, file, first)
+          :timeout -> {first, {:late, ms}}
+          _ -> broken(reason, detail, again, file, first)
+        end
+
+        %Failure{name: name, file: file, first: first, line: line, why: why}
+    end
+  end
+
+  fn refused(detail: String, file: String, first: Int) :: {Int, Why} do
+    case String.lines(detail) do
+      [place, "", text] ->
+        {line_in(place, file, first), {:untrue, text}}
+
+      [place, op, before, left, right, text] ->
+        let found = %Comparison{op: op, before: before, left: left, right: right, text: text}
+
+        {line_in(place, file, first), {:compared, found}}
+
+      _ -> {first, {:told, detail}}
+    end
+  end
+
+  fn broken(reason: Reason, detail: String, again: Isolated.Again, file: String, first: Int) :: {Int, Why} do
+    let {_, _, log} = again
+    let places = List.flat_map(List.drop(String.lines(log), 1), fn frame -> place_of(frame) end)
+    let line = case List.find(places, fn found -> in_file?(found, file) end) do
+      nil -> first
+      {_, place} -> line_in(place, file, first)
+    end
+
+    let outside = List.filter(places, fn found -> not in_file?(found, file) end)
+    let named = List.map(outside, fn found ->
+      let {function, place} = found
+
+      "#{function}, #{place}"
+    end)
+
+    {line, {:broke, String.trim(":#{reason} #{detail}"), named}}
+  end
+
+  fn in_file?(found: {String, String}, file: String) :: Bool do
+    let {_, place} = found
+
+    String.starts_with?(place, file <> ":")
+  end
+
+  # `    at Price.discount (src/price.sz:3)`
+  fn place_of(frame: String) :: [{String, String}] do
+    case String.split_once(String.trim(frame), " (") do
+      {function, rest} when String.contains?(rest, ".sz:") ->
+        [{String.replace(function, "at ", ""), String.replace(rest, ")", "")}]
+
+      _ -> []
+    end
+  end
+
+  fn line_in(place: String, file: String, first: Int) :: Int do
+    case String.strip_prefix(place, file <> ":") do
+      nil -> first
+
+      text ->
+        case String.to_int(text) do
+          nil -> first
+          line -> line
+        end
+    end
+  end
+
+  pub fn shown(paper: Paper, failure: Failure) :: :ok do
+    let place = "#{failure.file}:#{failure.line}"
+    let used = Paper.mark_width(paper) + 2 + String.length(failure.name)
+    let gap = String.repeat(" ", Int.max(Paper.width() - used - String.length(place), 3))
+    let title = Paper.colored(paper, :bold, failure.name)
+
+    print(" #{Paper.mark(paper, false)} #{title}#{gap}#{Paper.colored(paper, :gray, place)}\n")
+    Excerpt.shown(paper, failure.file, failure.first, failure.line)
+    Excerpt.under(paper, explained(paper, failure))
+  end
+
+  fn explained(paper: Paper, failure: Failure) :: [String] do
+    case failure.why do
+      {:compared, found} -> Comparison.shown(paper, found, Excerpt.column(failure.file, failure.line, found.text))
+
+      {:untrue, text} -> below(paper, failure, text, Paper.said(paper, "is false", "deu false"))
+
+      {:told, why} -> [Paper.colored(paper, :red, why)]
+
+      {:late, ms} ->
+        [
+          Paper.colored(
+            paper,
+            :red,
+            Paper.said(paper, "still running after #{ms} ms", "ainda corria depois de #{ms} ms")
+          )
+        ]
+
+      {:stuck, ms} ->
+        let late = Paper.said(paper, "still running after #{ms} ms", "ainda corria depois de #{ms} ms")
+        let why = Paper.said(
+          paper,
+          "it only computes and never waits, so it cannot be stopped: the tests end here",
+          "ele so calcula e nunca espera, e assim nao ha como para-lo: os testes acabam aqui"
+        )
+
+        [Paper.colored(paper, :red, late), Paper.colored(paper, :red, why)]
+
+      {:broke, reason, places} ->
+        let at = Paper.said(paper, "at", "em")
+
+        [Paper.colored(paper, :red, "#{Paper.said(paper, "it broke with", "quebrou com")} #{reason}")] ++
+          List.map(places, fn place -> Paper.colored(paper, :gray, "#{at} #{place}") end)
+    end
+  end
+
+  fn below(paper: Paper, failure: Failure, text: String, said: String) :: [String] do
+    case Excerpt.column(failure.file, failure.line, text) do
+      nil -> [Paper.colored(paper, :red, "#{text}  #{said}")]
+
+      column ->
+        let room = String.repeat(" ", column)
+
+        [
+          room <> Paper.colored(paper, :gray, String.repeat("─", String.length(text))),
+          room <> Paper.colored(paper, :red, said)
+        ]
+    end
+  end
+end

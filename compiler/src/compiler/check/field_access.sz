@@ -1,0 +1,148 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Layout, Named, Types }
+
+mod FieldAccess do
+  pub fn field(context: Context, scope: Scope, at: Int, target: Ast.Expr, name: String) :: Scope.Value do
+    case ConstantRead.module_of(context, scope, target) do
+      nil -> of_value(context, scope, at, target, name)
+      m -> ConstantRead.of_module(context, scope, at, m, {target, name})
+    end
+  end
+
+  fn of_value(context: Context, scope: Scope, at: Int, target: Ast.Expr, name: String) :: Scope.Value do
+    with {:ok, value, next} <- Expression.value(context, scope, target) do
+      let t = Context.resolve(context, value)
+      let part = case t do
+        {:record, record, args} -> record_part(context, value, {record, args}, name)
+        _ -> built_in_part(context, value, t, name)
+      end
+
+      let source = Scope.unsaid_since(next, scope)
+
+      case part do
+        {:ok, found} when Typed.type_of(found) == :never and source != nil -> NamedValue.unknown(source, name)
+
+        {:error, _} when t == :never -> {:error, at, Msg.of(:value_type_unknown, [])}
+
+        {:ok, found} ->
+          let known = Presence.known?(scope, {:field, at, target, name})
+
+          {:ok, if (known), do: present(context, found), else: found, next}
+
+        {:error, message} -> {:error, at, message}
+      end
+    end
+  end
+
+  fn present(context: Context, value: Typed.E) :: Typed.E do
+    Conversion.coerce(context, value, Types.without_nil(context.program, Typed.type_of(value)))
+  end
+
+  fn record_part(
+    context: Context,
+    value: Typed.E,
+    record: {String, [Type.T]},
+    name: String
+  ) :: {:ok, Typed.E} | {:error, Msg.T} do
+    let {record_name, args} = record
+
+    case RecordFields.of(context.program, record_name) do
+      nil -> {:error, Msg.of(:not_a_record, [record_name])}
+
+      {m, written} ->
+        let declared = Types.instance_fields(m, written, args)
+
+        case RecordFields.index(declared, name) do
+          nil -> {:error, RecordFields.missing(m.name, declared, name)}
+
+          {index, t} ->
+            let {places, _} = Layout.record(context.program, Named.values(declared))
+
+            {:ok, Typed.new(t, {:field, value, Layout.at(places, index)})}
+        end
+    end
+  end
+
+  fn built_in_part(context: Context, value: Typed.E, t: Type.T, name: String) :: {:ok, Typed.E} | {:error, Msg.T} do
+    let shown = Type.show(Typed.type_of(value))
+    let parts = case t do
+      :range -> range_parts(context, value)
+      {:pointer, _} -> [{"stride", Typed.new(:int, {:stride, value})}]
+      _ -> if (Context.in_std?(context)), do: library_parts(value, t), else: []
+    end
+
+    case Named.find(parts, name) do
+      nil ->
+        cond do
+          t == :range -> {:error, Msg.of(:record_field_missing, ["Range", name])}
+
+          parts == [] or t == {:sized, 64, false} ->
+            {:error, Msg.of(:field_of_non_record, [shown, Conversion.nil_hint(context, t)])}
+
+          true -> {:error, Msg.of(:record_field_missing, [shown, name])}
+        end
+
+      found -> {:ok, found}
+    end
+  end
+
+  fn range_parts(context: Context, value: Typed.E) :: [{String, Typed.E}] do
+    let {places, _} = Layout.tuple(context.program, [:int, :int])
+
+    List.zip_with(["first", "last"], places, fn name, place -> {name, Typed.new(:int, {:item, value, place})} end)
+  end
+
+  fn library_parts(value: Typed.E, t: Type.T) :: [{String, Typed.E}] do
+    case t do
+      :string -> text_parts(value)
+
+      :binary -> text_parts(value)
+
+      {:array, item} ->
+        [
+          {"data", Typed.new({:pointer, item}, {:array_part, value, 0})},
+          {"size", Typed.new(:int, {:array_part, value, 1})},
+          {"capacity", Typed.new(:int, {:array_part, value, 2})}
+        ]
+
+      {:sized, 64, false} -> [{"float", Typed.new(:float, {:reinterpret, value})}]
+
+      :float ->
+        let functions = [
+          "floor",
+          "ceil",
+          "round",
+          "sqrt",
+          "exp",
+          "log",
+          "log2",
+          "log10",
+          "sin",
+          "cos",
+          "tan",
+          "asin",
+          "acos",
+          "atan"
+        ]
+
+        [
+          {"bits", Typed.new({:sized, 64, false}, {:reinterpret, value})},
+          {"abs", Typed.new(:float, {:float_fn, "fabs", value})} | List.map(functions, fn name ->
+            {name, Typed.new(:float, {:float_fn, name, value})}
+          end)
+        ]
+
+      _ -> []
+    end
+  end
+
+  fn text_parts(value: Typed.E) :: [{String, Typed.E}] do
+    [
+      {"bytes", Typed.new({:pointer, {:sized, 8, false}}, {:text_part, value, 0})},
+      {"size", Typed.new(:int, {:text_part, value, 1})},
+      {"capacity", Typed.new(:int, {:text_part, value, 2})}
+    ]
+  end
+end

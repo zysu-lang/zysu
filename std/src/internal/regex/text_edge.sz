@@ -1,0 +1,41 @@
+# Position conditions. Word characters are ASCII only, as in `\w`.
+mod TextEdge do
+  pub fn number(look: RegexTree.Look) :: Int do
+    case look do
+      :start -> 0
+      :stop -> 1
+      :line_start -> 2
+      :line_stop -> 3
+      :word -> 4
+      :not_word -> 5
+    end
+  end
+
+  pub fn word?(byte: Int) :: Bool do
+    (byte >= 97 and byte <= 122) or (byte >= 65 and byte <= 90) or (byte >= 48 and byte <= 57) or byte == 95
+  end
+
+  pub fn holds?(look: Int, before: Int, next: Int) :: Bool do
+    case look do
+      0 -> before < 0
+      1 -> next < 0
+      2 -> before < 0 or before == 10
+      3 -> next < 0 or next == 10
+      4 -> word?(before) != word?(next)
+      _ -> word?(before) == word?(next)
+    end
+  end
+
+  pub fn byte(bytes: Pointer(UInt8), size: Int, at: Int) :: Int do
+    if (at < 0 or at >= size) do
+      -1
+    else
+      let found: Int = bytes[at]
+
+      found
+    end
+  end
+
+  # A match never starts inside a character.
+  pub fn starts?(next: Int) :: Bool, do: next < 128 or next > 191
+end

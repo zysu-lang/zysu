@@ -1,0 +1,46 @@
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Mod, Program, Try }
+
+mod Exposure do
+  pub fn kept(p: Program, m: Mod, at: Int, what: String, types: [Type.T]) :: Try.Done do
+    if (m.home != "") do
+      :ok
+    else
+      case exposed(p, m, types) do
+        nil -> :ok
+        name -> {:error, at, Msg.of(:public_uses_private, [what, name, name])}
+      end
+    end
+  end
+
+  fn exposed(p: Program, m: Mod, types: [Type.T]) :: String? do
+    case types do
+      [] -> nil
+
+      [t | rest] ->
+        case exposed(p, m, t) do
+          nil -> exposed(p, m, rest)
+          name -> name
+        end
+    end
+  end
+
+  fn exposed(p: Program, m: Mod, t: Type.T) :: String? do
+    case t do
+      {:named, module, name, _} when module == m.name and TypeOwner.private_in?(p, module, name) -> name
+      {:record, name, _} when own_private_record?(p, m, name) -> name
+      {:pointer, _} -> nil
+      {:pid, _} -> nil
+      {:reply, _} -> nil
+      _ -> exposed(p, m, TypeParts.of(t))
+    end
+  end
+
+  fn own_private_record?(p: Program, m: Mod, name: String) :: Bool do
+    case Program.get(p, name) do
+      nil -> false
+      owner -> Mod.owns_record?(m, owner) and Mod.private_record?(owner)
+    end
+  end
+end

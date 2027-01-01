@@ -1,0 +1,52 @@
+mod Numbers do
+  # Also accepts inf and nan, which the value of a const may be.
+  pub fn float(digits: String) :: Float do
+    case {digits, Float.parse(digits)} do
+      {"inf", _} -> 1.0 / 0.0
+      {"-inf", _} -> -1.0 / 0.0
+      {"nan", _} -> 0.0 / 0.0
+      {_, nil} -> 0.0
+      {_, found} -> found
+    end
+  end
+
+  pub fn fits?(negative: Bool, digits: String, bits: Int, signed: Bool) :: Bool do
+    case String.to_int(if (negative), do: "-" <> digits, else: digits) do
+      nil -> not negative and not signed and bits == 64
+      v -> if (signed), do: v >= -most(bits) - 1 and v <= most(bits), else: v >= 0 and (bits == 64 or v <= mask(bits))
+    end
+  end
+
+  # The bits as an Int: negative for the upper half of UInt64.
+  pub fn bits_of(negative: Bool, digits: String) :: Int do
+    case String.to_int(if (negative), do: "-" <> digits, else: digits) do
+      nil -> wrapped(digits, 0, 0)
+      number -> number
+    end
+  end
+
+  fn wrapped(digits: String, i: Int, value: Int) :: Int do
+    if (i == String.byte_size(digits)) do
+      value
+    else
+      wrapped(digits, i + 1, value *% 10 +% (String.byte_at(digits, i) - 48))
+    end
+  end
+
+  pub fn most(bits: Int) :: Int do
+    cond do
+      bits == 8 -> 127
+      bits == 16 -> 32767
+      bits == 32 -> 2147483647
+      true -> 9223372036854775807
+    end
+  end
+
+  pub fn mask(bits: Int) :: Int do
+    cond do
+      bits == 8 -> 255
+      bits == 16 -> 65535
+      true -> 4294967295
+    end
+  end
+end

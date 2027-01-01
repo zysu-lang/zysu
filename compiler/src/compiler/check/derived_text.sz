@@ -1,0 +1,179 @@
+from compiler.types import { Type }
+from compiler.program import { Named, Program, Types }
+
+mod DerivedText do
+  # The parts of a text: known text, or a value with its own function. Collection items receive the text so far and
+  # extend it in place.
+  pub type Part =
+    | {:said, Need.Made}
+    | {:value, Typed.E}
+    | {:items, String, Type.T, Need.Made}
+    | {:pairs, String, Type.T, Need.Made}
+
+  pub fn shown(program: Program, t: Type.T, value: Typed.E) :: Need.Made do
+    case Types.resolve(program, t) do
+      :string -> {value, []}
+      {:atom, name} -> known(name)
+      {:opt, inner} -> optional(inner, value, fn found -> Derive.asked({:show, inner}, :string, [found]) end)
+      {:union, types} -> union(program, types, value, fn found -> {:show, found} end)
+      _ -> inspected(program, t, value)
+    end
+  end
+
+  # Values of any depth use DeepText, which does not recurse.
+  pub fn inspected(program: Program, t: Type.T, value: Typed.E) :: Need.Made do
+    case TypeCycle.group(program, t) do
+      [] -> shallow(program, t, value)
+      [first | others] -> DeepText.started(DeepText.of(program, [first | others]), first, value)
+    end
+  end
+
+  fn shallow(program: Program, t: Type.T, value: Typed.E) :: Need.Made do
+    case Types.resolve(program, t) do
+      :nothing -> known("nil")
+      :bool -> {Typed.new(:string, {:if, value, Typed.text("true"), Typed.text("false")}), []}
+      {:opt, inner} -> optional(inner, value, fn found -> inspect(found) end)
+      {:union, types} -> union(program, types, value, fn found -> {:inspect, found} end)
+      _ -> concat(List.map(parts(program, t, value), fn part -> whole(part) end))
+    end
+  end
+
+  pub fn parts(program: Program, t: Type.T, value: Typed.E) :: [Part] do
+    case Types.resolve(program, t) do
+      :string -> [written("\""), {:said, {value, []}}, written("\"")]
+
+      {:atom, name} -> [written(":" <> name)]
+
+      :range ->
+        let ends = List.map(Derive.items(program, [:int, :int], value), fn one ->
+          {:said, number(program, :int, one)}
+        end)
+
+        List.intersperse(ends, written(".."))
+
+      {:tuple, types} -> [written("{") | listed(Derive.items(program, types, value))] ++ [written("}")]
+
+      {:record, name, args} ->
+        let short = Declaration.short_name(program, name)
+        let inside = fields(program, name, Derive.fields(program, name, args, value))
+
+        [written("%" <> short <> "{") | inside] ++ [written("}")]
+
+      {:list, item} -> [{:items, "[", item, {value, []}}, written("]")]
+
+      {:array, item} -> [{:items, "[", item, Derive.array_items(program, item, value)}, written("]")]
+
+      {:map, item} -> [{:pairs, "%{", item, Derive.map_pairs(program, item, value)}, written("}")]
+
+      {:fn, _, _} -> [written("#fn")]
+
+      other -> [{:said, number(program, other, value)}]
+    end
+  end
+
+  # `hidden` fields, such as passwords, show a word in place of the value.
+  fn fields(program: Program, name: String, values: [Typed.E]) :: [Part] do
+    let {names, hidden} = case Program.get(program, name) do
+      nil -> {[], []}
+      m -> {Named.names(Declaration.fields(m)), Declaration.hidden(m)}
+    end
+
+    if (hidden == []) do
+      listed(values)
+    else
+      List.intersperse(List.zip_with(names, values, fn field, value ->
+        if (List.member?(hidden, field)), do: written("#hidden"), else: {:value, value}
+      end), written(", "))
+    end
+  end
+
+  fn listed(values: [Typed.E]) :: [Part] do
+    List.intersperse(List.map(values, fn value -> {:value, value} end), written(", "))
+  end
+
+  fn whole(part: Part) :: Need.Made do
+    case part do
+      {:said, made} -> made
+      {:value, value} -> inspect(value)
+      {:items, open, item, made} -> collection({:items, item}, open, made)
+      {:pairs, open, item, made} -> collection({:pairs, item}, open, made)
+    end
+  end
+
+  fn collection(need: Need.T, open: String, items: Need.Made) :: Need.Made do
+    let {list, needs} = items
+    let {shown, more} = Derive.asked(need, :string, [list, Typed.text(open)])
+
+    {shown, needs ++ more}
+  end
+
+  fn number(program: Program, t: Type.T, value: Typed.E) :: Need.Made do
+    case t do
+      :int -> {Derive.runtime(program, "show_int", :string, [value]), []}
+      :float -> library(program, "Float", value)
+      :binary -> library(program, "Binary", value)
+      {:sized, 64, false} -> library(program, "UInt64", value)
+      {:sized, _, _} -> number(program, :int, Typed.new(:int, {:convert, value}))
+      _ -> known("")
+    end
+  end
+
+  fn library(program: Program, module: String, value: Typed.E) :: Need.Made do
+    Derive.library(program, module, "show", :string, value)
+  end
+
+  fn known(text: String) :: Need.Made, do: {Typed.text(text), []}
+
+  pub fn written(text: String) :: Part, do: {:said, known(text)}
+
+  pub fn inspect(value: Typed.E) :: Need.Made, do: Derive.asked({:inspect, Typed.type_of(value)}, :string, [value])
+
+  pub fn concat(parts: [Need.Made]) :: Need.Made do
+    Derive.folded(parts, Typed.text(""), fn left, right -> Typed.new(:string, {:concat, left, right}) end)
+  end
+
+  fn optional(inner: Type.T, value: Typed.E, show: (Typed.E) -> Need.Made) :: Need.Made do
+    let {shown, needs} = show(Typed.variable(2, inner))
+    let none = {{:word, Typed.new(:nothing, {:nothing})}, nil, Typed.text("nil")}
+
+    {Typed.new(:string, {:case, value, [none, {{:bind, 2, inner}, nil, shown}]}), needs}
+  end
+
+  fn union(program: Program, types: [Type.T], value: Typed.E, need: (Type.T) -> Need.T) :: Need.Made do
+    let found = Derive.alternatives(program, types)
+    let {codes, needs} = List.unzip(List.map(found, fn t ->
+      case {Derive.atom(program, t), need(t)} do
+        {nil, asked} -> Derive.asked(asked, :string, [Derive.cast(program, t, value)])
+        {name, {:show, _}} -> known(name)
+        {name, _} -> known(":" <> name)
+      end
+    end))
+    let arms = List.zip_with(found, codes, fn t, code -> {Derive.pattern(program, t), nil, code} end)
+
+    {Typed.new(:string, {:case, value, arms}), List.flatten(needs)}
+  end
+
+  pub fn items(item: Type.T) :: Need.Made, do: each(item, inspect(Typed.variable(2, item)))
+
+  pub fn pairs(program: Program, t: Type.T) :: Need.Made do
+    let pair = {:tuple, [:string, t]}
+    let parts = Derive.items(program, [:string, t], Typed.variable(2, pair))
+
+    each(pair, concat(List.intersperse(List.map(parts, fn part -> inspect(part) end), known(" => "))))
+  end
+
+  # A loop that appends each item, so long lists use no stack and copy nothing.
+  fn each(item: Type.T, code: Need.Made) :: Need.Made do
+    let {shown, needs} = code
+    let {last, _} = concat([{Typed.variable(1, :string), []}, {shown, []}])
+    let {more, _} = concat([{last, []}, known(", ")])
+    let again = Typed.new(:never, {:again, [Typed.variable(3, {:list, item}), more]})
+    let arms = [
+      {{:list, [], nil}, nil, Typed.variable(1, :string)},
+      {Derive.cell(2, nil, item), nil, last},
+      {Derive.cell(2, 3, item), nil, again}
+    ]
+
+    {Typed.new(:string, {:case, Typed.variable(0, {:list, item}), arms}), needs}
+  end
+end

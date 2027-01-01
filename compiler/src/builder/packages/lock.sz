@@ -1,0 +1,142 @@
+from std.io import { File }
+from std.text import { Toml }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from std.codec import { DecodeError }
+from compiler.pipeline import { Compile }
+from builder.versions import { Span, Version }
+from builder.project import { Attempt, Dependency, Edit, GitName, Project, TomlError }
+
+mod Lock do
+  pub struct
+    name: String,
+    version: String,
+    source: Pick.Source,
+    revision: Revision,
+    hash: String
+
+  pub fn file() :: String, do: "zysu.lock"
+
+  pub fn read() :: Compile.Result([Lock]) do
+    case File.read(file()) do
+      {:ok, text} -> parsed(text)
+      {:error, _} -> if (File.exists?(file())), do: {:error, Msg.text(:cannot_read_file, [file()])}, else: {:ok, []}
+    end
+  end
+
+  fn parsed(text: String) :: Compile.Result([Lock]) do
+    case Toml.decode(WrittenLock, text) do
+      {:error, why} -> damaged(place(why))
+      {:ok, %WrittenLock{format: nil}} -> damaged("format")
+      {:ok, written} -> all(written.libraries)
+    end
+  end
+
+  fn damaged(what: String) :: {:error, String}, do: {:error, Msg.text(:lock_damaged, [what])}
+
+  fn place(why: DecodeError) :: String do
+    case {why.kind, why.line} do
+      {:syntax, line} when line != nil -> "#{line}: #{TomlError.text(why)}"
+      _ -> String.join(List.map(List.take(why.path, 2), &name_of/1), ".")
+    end
+  end
+
+  fn name_of(step: DecodeError.Step) :: String do
+    case step do
+      {:field, name} -> name
+      {:key, name} -> name
+      {:variant, name} -> name
+      {:index, at} -> "#{at}"
+    end
+  end
+
+  fn all(libraries: %{String => WrittenLibrary}?) :: Compile.Result([Lock]) do
+    case libraries do
+      nil -> {:ok, []}
+      found -> Attempt.map(List.sort(Map.pairs(found), &before?/2), &entry/1)
+    end
+  end
+
+  fn before?(a: {String, WrittenLibrary}, b: {String, WrittenLibrary}) :: Bool do
+    let {first, _} = a
+    let {second, _} = b
+
+    String.before?(first, second)
+  end
+
+  fn entry(written: {String, WrittenLibrary}) :: Compile.Result(Lock) do
+    let {name, library} = written
+    let revision = %Revision{address: library.git, commit: library.commit}
+    let valid = Project.package_name?(name) and Version.full(library.version) != nil and
+      GitName.hash?(library.hash) and GitName.address?(revision.address) and GitName.commit?(revision.commit)
+    let entry = %Lock{name: name, version: library.version, source: :tag, revision: revision, hash: library.hash}
+
+    case {library.registry, library.rev} do
+      _ when not valid -> damaged("libraries." <> name)
+
+      {true, true} -> damaged("libraries." <> name)
+
+      {true, false} -> {:ok, %Lock{entry | source: :registry}}
+
+      {false, true} -> {:ok, %Lock{entry | source: :commit}}
+
+      {false, false} ->
+        {:ok, %Lock{entry | revision: Revision.tagged(library.git, library.commit, library.version)}}
+    end
+  end
+
+  pub fn named(entries: [Lock], name: String) :: Lock?, do: List.find(entries, fn entry -> entry.name == name end)
+
+  pub fn fits?(entry: Lock, wanted: Dependency) :: Bool do
+    let locked = entry.revision
+
+    case {entry.source, wanted.origin} do
+      {:registry, {:registry, versions}} -> accepted?(versions, entry)
+      {:tag, {:version, address, versions}} -> Git.same?(locked.address, address) and accepted?(versions, entry)
+      {:commit, {:rev, address, commit}} -> Git.same?(locked.address, address) and locked.commit == commit
+      _ -> false
+    end
+  end
+
+  fn accepted?(versions: String, entry: Lock) :: Bool do
+    case Span.of(versions) do
+      nil -> false
+      span -> in_span?(span, Version.full(entry.version))
+    end
+  end
+
+  fn in_span?(span: Span, version: Version?) :: Bool do
+    case version do
+      nil -> false
+      found -> Span.has?(span, found)
+    end
+  end
+
+  pub fn version_text(entry: Lock) :: String do
+    let commit = String.slice(entry.revision.commit, 0, 7)
+
+    if (entry.source == :commit), do: "#{entry.version} (#{commit})", else: entry.version
+  end
+
+  pub fn write(entries: [Lock]) :: Shell.Done do
+    if (entries == []) do
+      let _ = File.rm(file())
+
+      :ok
+    else
+      let ordered = List.sort(entries, fn a, b -> String.before?(a.name, b.name) end)
+
+      Shell.replaced(file(), "format = 1\n" <> String.concat(List.map(ordered, &shown/1)))
+    end
+  end
+
+  fn shown(entry: Lock) :: String do
+    let registry = if (entry.source == :registry), do: ["registry = true"], else: []
+    let rev = if (entry.source == :commit), do: ["rev = true"], else: []
+    let address = "git = #{Edit.quoted(entry.revision.address)}"
+    let version = "version = \"#{entry.version}\""
+    let place = ["commit = \"#{entry.revision.commit}\"", "hash = \"#{entry.hash}\""]
+
+    "\n[libraries.#{entry.name}]\n#{String.join(registry ++ [address, version] ++ rev ++ place, "\n")}\n"
+  end
+end

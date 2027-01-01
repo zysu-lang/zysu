@@ -1,0 +1,56 @@
+mod OsWait do
+  pub fn io_capacity() :: Int, do: 128
+
+  extern "C" do
+    fn os_sync_wait_on_address(address: Pointer(Int), value: UInt64, size: Int, flags: UInt32) :: Int32
+    fn os_sync_wait_on_address_with_timeout(
+      address: Pointer(Int),
+      value: UInt64,
+      size: Int,
+      flags: UInt32,
+      clock: UInt32,
+      timeout: UInt64
+    ) :: Int32
+    fn os_sync_wake_by_address_any(address: Pointer(Int), size: Int, flags: UInt32) :: Int32
+    fn os_sync_wake_by_address_all(address: Pointer(Int), size: Int, flags: UInt32) :: Int32
+  end
+
+  # Preserves errno: the heap lock may wait between a failed C call and the read of its errno.
+  pub fn wait_word(word: Pointer(Int), expected: UInt32) :: Int do
+    let before = System.error_number()
+    let value: UInt64 = expected
+    let made = os_sync_wait_on_address(word, value, 4, 0)
+
+    System.error_number_set(before)
+    let widened: Int = made
+
+    widened
+  end
+
+  pub fn wait_word_for(word: Pointer(Int), expected: UInt32, timeout: Pointer(Int)) :: Bool do
+    let before = System.error_number()
+    let value: UInt64 = expected
+    let span: UInt64 = UInt64.wrap(timeout[0] * 1000000000 + timeout[1])
+    let timed_out = os_sync_wait_on_address_with_timeout(word, value, 4, 0, 32, span) < 0 and
+      System.error_number() == 60
+
+    System.error_number_set(before)
+    timed_out
+  end
+
+  pub fn wake_word(word: Pointer(Int), count: UInt32) :: Int do
+    let before = System.error_number()
+    let made = if (count <= 1) do
+      os_sync_wake_by_address_any(word, 4, 0)
+    else
+      os_sync_wake_by_address_all(word, 4, 0)
+    end
+
+    System.error_number_set(before)
+    let widened: Int = made
+
+    widened
+  end
+
+  pub fn woke?(result: Int) :: Bool, do: result == 0
+end

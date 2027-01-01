@@ -1,0 +1,21 @@
+# The hard limit of open files (`ulimit -Hn`).
+mod FileLimit do
+  fn open_files() :: Int, do: 7
+
+  pub fn most() :: Int do
+    let page = OsMemory.map_once(OsMemory.page_size())
+    let at: Int = page
+
+    if (at == -1) do
+      0
+    else
+      let words: Pointer(Int) = page
+      let known = Syscalls.invoke_kernel(:limits, 0, open_files(), 0, at, 0) == 0
+      let hard = if (known), do: words[1], else: 0
+      let _ = OsMemory.unmap(page, OsMemory.page_size())
+
+      # RLIM_INFINITY is negative as an Int.
+      if (hard < 0), do: 9223372036854775807, else: hard
+    end
+  end
+end

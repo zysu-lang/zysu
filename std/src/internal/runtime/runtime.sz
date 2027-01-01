@@ -1,0 +1,451 @@
+from std.internal.os import { CpuTls, CpuUnwind, OsProcess, OsThreads, StackTrace }
+
+mod Runtime do
+  pub fn output(target: Int, text: String) :: :ok, do: written(target, text.bytes, text.size, false)
+
+  pub fn output_line(target: Int, text: String) :: :ok do
+    let line = concat(text, "\n")
+
+    written(target, line.bytes, line.size, false)
+  end
+
+  pub fn output_direct(target: Int, text: String) :: :ok, do: written(target, text.bytes, text.size, true)
+
+  fn written(output: Int, at: Pointer(UInt8), left: Int, direct: Bool) :: :ok do
+    if (left <= 0) do
+      :ok
+    else
+      let sent = if (direct), do: Output.direct(output, at, left), else: Output.write(output, at, left)
+
+      if (sent <= 0), do: :ok, else: written(output, at + sent, left - sent, direct)
+    end
+  end
+
+  pub fn concat(first: String, second: String) :: String do
+    let total = first.size + second.size
+    let bytes = Memory.allocate(total + 1)
+
+    Memory.copy_bytes(bytes, first.bytes, first.size)
+    Memory.copy_bytes(bytes + first.size, second.bytes, second.size)
+    bytes[total] = 0
+    %String{bytes: bytes, size: total, capacity: total + 1}
+  end
+
+  # Packs `count` 32-bit numbers: the triples, and the rows from last to first. The compiler calls it by name for
+  # consts.
+  pub fn concat(numbers: {[{Int, Int, Int}], [[{Int, Int}]], Int}) :: Binary do
+    let {triples, rows, count} = numbers
+    let bytes = Memory.allocate(count * 4 + 1)
+    let words: Pointer(Int32) = bytes
+    var at = 0
+
+    for (triple in triples) do
+      let {first, second, third} = triple
+
+      words[at] = Int32.wrap(first)
+      words[at + 1] = Int32.wrap(second)
+      words[at + 2] = Int32.wrap(third)
+      at = at + 3
+    end
+    var start = count
+
+    for (row in rows) do
+      for (_ in row) do
+        start = start - 2
+      end
+      at = start
+      for (pair in row) do
+        let {first, second} = pair
+
+        words[at] = Int32.wrap(first)
+        words[at + 1] = Int32.wrap(second)
+        at = at + 2
+      end
+    end
+    bytes[count * 4] = 0
+    let made: Binary = %String{bytes: bytes, size: count * 4, capacity: count * 4 + 1}
+
+    made
+  end
+
+  pub fn concat_into(sink first: String, second: String) :: String do
+    let total = first.size + second.size
+
+    if (first.capacity >= total + 1 and not Memory.shared?(first.bytes)) do
+      let bytes = first.bytes
+
+      Memory.copy_bytes(bytes + first.size, second.bytes, second.size)
+      bytes[total] = 0
+      let grown = %String{bytes: bytes, size: total, capacity: first.capacity}
+
+      Memory.forget(first)
+      grown
+    else
+      let room = grown_room(first, total + 1, 32)
+      let bytes = Memory.allocate(room)
+
+      Memory.copy_bytes(bytes, first.bytes, first.size)
+      Memory.copy_bytes(bytes + first.size, second.bytes, second.size)
+      bytes[total] = 0
+      %String{bytes: bytes, size: total, capacity: room}
+    end
+  end
+
+  # With enough room the copy is only because the text is shared, so keep its capacity.
+  pub fn grown_room(text: String, needed: Int, spare: Int) :: Int do
+    cond do
+      text.capacity >= needed -> text.capacity
+      text.capacity * 2 > needed + spare -> text.capacity * 2
+      true -> needed + spare
+    end
+  end
+
+  pub fn text_eq(first: String, second: String) :: Bool do
+    first.size == second.size and Memory.same?(first.bytes, second.bytes, first.size)
+  end
+
+  pub fn show_int(number: Int) :: String do
+    let negative = number < 0
+    let below_zero = if (negative), do: number, else: 0 - number
+    let count = width(below_zero, 0) + (if (negative), do: 1, else: 0)
+    let bytes = Memory.allocate(count + 1)
+
+    if (negative) do
+      bytes[0] = 45
+    end
+    digits(bytes + count - 1, below_zero)
+    bytes[count] = 0
+    %String{bytes: bytes, size: count, capacity: count + 1}
+  end
+
+  pub fn int_appended(sink first: String, number: Int) :: String do
+    let negative = number < 0
+    let below_zero = if (negative), do: number, else: 0 - number
+    let count = width(below_zero, 0) + (if (negative), do: 1, else: 0)
+    let total = first.size + count
+
+    if (first.capacity >= total + 1 and not Memory.shared?(first.bytes)) do
+      let bytes = first.bytes
+
+      written(bytes + first.size, count, negative, below_zero)
+      bytes[total] = 0
+      let grown = %String{bytes: bytes, size: total, capacity: first.capacity}
+
+      Memory.forget(first)
+      grown
+    else
+      let room = grown_room(first, total + 1, 32)
+      let bytes = Memory.allocate(room)
+
+      Memory.copy_bytes(bytes, first.bytes, first.size)
+      written(bytes + first.size, count, negative, below_zero)
+      bytes[total] = 0
+      %String{bytes: bytes, size: total, capacity: room}
+    end
+  end
+
+  fn written(at: Pointer(UInt8), count: Int, negative: Bool, below_zero: Int) :: :ok do
+    if (negative) do
+      at[0] = 45
+    end
+    digits(at + count - 1, below_zero)
+  end
+
+  fn width(below_zero: Int, count: Int) :: Int, do: count + counted_digits(below_zero, -10, 1)
+
+  fn counted_digits(below_zero: Int, limit: Int, n: Int) :: Int do
+    cond do
+      below_zero > limit -> n
+      n == 18 -> 19
+      true -> counted_digits(below_zero, limit *% 10, n +% 1)
+    end
+  end
+
+  fn digits(at: Pointer(UInt8), below_zero: Int) :: :ok do
+    let rest = below_zero / 10
+    let digit: UInt8? = 48 + rest * 10 - below_zero
+
+    case digit do
+      nil -> :ok
+      d -> at[0] = d
+    end
+    if (rest == 0), do: :ok, else: digits(at - 1, rest)
+  end
+
+  pub fn arguments(count: Int, values: Pointer(Pointer(UInt8))) :: [String] do
+    let task = CpuTls.task_current()
+    let at: Int = task
+
+    if (at == 0) do
+      StackGuard.main_prepared()
+    end
+    collected(values, count - 1, [])
+  end
+
+  fn collected(values: Pointer(Pointer(UInt8)), i: Int, acc: [String]) :: [String] do
+    if (i < 1) do
+      acc
+    else
+      let bytes = values[i]
+      let size = Memory.c_length(bytes)
+
+      collected(values, i - 1, [%String{bytes: bytes, size: size, capacity: 0} | acc])
+    end
+  end
+
+  pub fn c_text(text: String) :: Pointer(UInt8) do
+    let bytes = Memory.allocate(text.size + 1)
+
+    Memory.copy_bytes(bytes, text.bytes, text.size)
+    bytes[text.size] = 0
+    bytes
+  end
+
+  pub fn finished() :: :ok, do: Memory.finished()
+
+  pub fn c_done(raw: Pointer(UInt8), text: String) :: :ok, do: Memory.release(raw, text.size + 1)
+
+  pub fn from_c(raw: Pointer(UInt8)) :: String do
+    let size = Memory.c_length(raw)
+    let bytes = Memory.allocate(size + 1)
+
+    Memory.copy_bytes(bytes, raw, size + 1)
+    %String{bytes: bytes, size: size, capacity: size + 1}
+  end
+
+  pub fn stop(code: Int) :: Never do
+    Memory.finished()
+    quit(code)
+  end
+
+  var stop_said: Int = 0
+
+  # Ends the whole program. Pass the full message in `line`, as one write is never mixed. Only the first thread reports.
+  pub fn stop_told(code: Int, line: String) :: Never do
+    if (atomic_compare_exchange(static_word_address(stop_said), 0, 1) == 0) do
+      output_direct(2, line)
+      stop(code)
+    else
+      ended_by_another()
+    end
+  end
+
+  fn ended_by_another() :: Never do
+    OsThreads.relax()
+    ended_by_another()
+  end
+
+  pub fn overflow() :: Never, do: fail("overflow")
+
+  pub fn div_by_zero() :: Never, do: fail("div_by_zero")
+
+  pub fn no_match() :: Never, do: fail("no_match")
+
+  pub fn out_of_bounds() :: Never, do: fail("out_of_bounds")
+
+  pub fn out_of_memory() :: Never, do: fail("out_of_memory")
+
+  pub fn bad_argument() :: Never, do: raise(:bad_argument)
+
+  # In a const, `detail` becomes the compile error.
+  pub fn bad_argument(detail: String) :: Never, do: raise(:bad_argument, detail)
+
+  var failure_hook: Pointer(Int) = nil
+
+  pub fn hook_failures(cell: Pointer(Int)) :: :ok do
+    failure_hook = cell
+    :ok
+  end
+
+  pub type FailureHook = (String) -> :ok
+
+  # Reports the failure, or returns the text for `told_on` if an `exception` may still take it.
+  pub fn told_failure(reason: String) :: String do
+    let held = reason != "out_of_memory" and ProcessIo.listened?()
+
+    case StackTrace.print(2, reason, held) do
+      nil ->
+        end_told(reason)
+        ""
+
+      text ->
+        text
+    end
+  end
+
+  pub fn told_on(sink text: String) :: String do
+    if (text != "" and ProcessIo.listened?()) do
+      text
+    else
+      told_late(text)
+      ""
+    end
+  end
+
+  pub fn told_late(text: String) :: :ok, do: output(2, text)
+
+  fn fail(reason: String) :: Never do
+    let told = told_failure(reason)
+
+    unwound(reason_code(reason), if (told == ""), do: nil, else: note("", "", told))
+  end
+
+  # One write, so that it is not mixed. Without memory it cannot build the line.
+  pub fn end_told(reason: String) :: :ok do
+    if (reason == "out_of_memory") do
+      output_direct(2, "process ended with :out_of_memory\n")
+    else
+      output_direct(2, "process ended with :")
+      output_direct(2, reason)
+      output_direct(2, "\n")
+    end
+  end
+
+  fn reason_code(reason: String) :: Int do
+    cond do
+      reason == "overflow" -> 1
+      reason == "div_by_zero" -> 2
+      reason == "no_match" -> 3
+      reason == "out_of_bounds" -> 4
+      reason == "stack_overflow" -> 6
+      true -> 5
+    end
+  end
+
+  pub fn stack_overflowed() :: Never do
+    CpuTls.limit_off()
+    fail("stack_overflow")
+  end
+
+  pub fn ended() :: Never, do: unwound(100, nil)
+
+  pub fn ended(sink told: String) :: Never, do: unwound(100, if (told == ""), do: nil, else: note("", "", told))
+
+  pub fn ended_saying(name: String, detail: String, sink told: String) :: Never do
+    unwound(100, note(name, detail, told))
+  end
+
+  # Three texts, released by `note_gone`. The last one comes from `told_failure`.
+  pub fn note(name: String, detail: String, sink told: String) :: Pointer(String) do
+    let layout: Pointer(String) = nil
+    let note: Pointer(String) = Memory.allocate(layout.stride * 3)
+
+    Memory.share(name)
+    Memory.share(detail)
+    Memory.share(told)
+    note[0] = name
+    note[1] = detail
+    note[2] = told
+    note
+  end
+
+  pub fn note_gone(note: Pointer(String)) :: :ok do
+    let at: Int = note
+
+    if (at != 0) do
+      let layout: Pointer(String) = nil
+      let raw: Pointer(UInt8) = note
+
+      Memory.discard(note, 0)
+      Memory.discard(note, 1)
+      Memory.discard(note, 2)
+      Memory.release(raw, layout.stride * 3)
+    end
+    :ok
+  end
+
+  pub fn note_told(note: Pointer(String)) :: :ok do
+    let at: Int = note
+
+    if (at != 0), do: told_late(note[2]), else: :ok
+  end
+
+  pub fn failed_on(code: Int) :: Never, do: unwound(code, nil)
+
+  pub fn failure_note(w: Pointer(Int)) :: Pointer(String) do
+    let note: Pointer(String) = ProcessCore.word_at(w[1204])
+
+    note
+  end
+
+  # The code of a stopped failure: one of `reason_code`, or 100 when the process was told to end.
+  pub fn failure_closed(w: Pointer(Int)) :: Int do
+    let code = w[1200]
+
+    StackTrace.released(w)
+    FrameWalk.closed(w)
+    code
+  end
+
+  fn reason_named(code: Int) :: String do
+    cond do
+      code >= 100 -> "#"
+      code == 1 -> "overflow"
+      code == 2 -> "div_by_zero"
+      code == 3 -> "no_match"
+      code == 4 -> "out_of_bounds"
+      code == 6 -> "stack_overflow"
+      true -> "out_of_memory"
+    end
+  end
+
+  fn unwound(code: Int, note: Pointer(String)) :: Never do
+    let w = FrameWalk.opened()
+    let at: Int = w
+
+    if (at == 0) do
+      note_told(note)
+      note_gone(note)
+      failed_end(reason_named(code))
+    end
+    w[1200] = code
+    let noted: Int = note
+
+    w[1204] = noted
+    w[1201] = CpuUnwind.personality()
+    if (StackTrace.prepared(w)) do
+      let _ = resumed(w)
+    end
+    closed_and_finished(w)
+  end
+
+  fn resumed(w: Pointer(Int)) :: :ok as "zy_unwind_resume" do
+    CpuUnwind.capture(w)
+    let pad = FrameWalk.pad_found(w)
+
+    if (pad != 0) do
+      if (sanitizing_address?()), do: SchedulerCore.frames_left(), else: :ok
+      CpuUnwind.resume(w, pad, w)
+    end
+    closed_and_finished(w)
+  end
+
+  fn closed_and_finished(w: Pointer(Int)) :: Never do
+    let code = w[1200]
+
+    note_told(failure_note(w))
+    note_gone(failure_note(w))
+    StackTrace.released(w)
+    FrameWalk.closed(w)
+    failed_end(reason_named(code))
+  end
+
+  fn failed_end(reason: String) :: Never do
+    let cell = failure_hook
+    let raw: Int = cell
+
+    Output.abandoned()
+    if (raw != 0) do
+      let hooks: Pointer(FailureHook) = cell
+      let hook = hooks[0]
+
+      hook(reason)
+    end
+    quit(1)
+  end
+
+  fn quit(code: Int) :: Never do
+    OsProcess.exit(code)
+    quit(code)
+  end
+end

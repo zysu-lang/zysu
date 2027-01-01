@@ -1,0 +1,182 @@
+from compiler.messages import { Msg }
+from std.collections import { Slice }
+from compiler.syntax import { Token, Utf8 }
+
+mod Lexer do
+  pub type Tokens = Slice(Token.T)
+  pub type Checked(t) = {:ok, t} | {:error, Int, Msg.T}
+
+  pub struct
+    text: String,
+    size: Int,
+    keywords: %{String => Token.Keyword},
+    symbols: %{String => Token.Symbol}
+
+  pub fn run(text: String) :: Checked(Tokens) do
+    let size = String.byte_size(text)
+    let bad = Utf8.first_bad(text, 0)
+
+    if (bad < size) do
+      {:error, bad, Msg.of(:invalid_utf8, [])}
+    else
+      let lexer = %Lexer{text: text, size: size, keywords: Token.keywords(), symbols: Token.symbols()}
+
+      with {:ok, found} <- scan(lexer, Reading.new()) do
+        let tokens = LineBreak.joined(WordName.settled(found), 0, Array.new())
+
+        case Nesting.fault(tokens) do
+          nil -> {:ok, Slice.of(tokens)}
+          {at, message} -> {:error, at, message}
+        end
+      end
+    end
+  end
+
+  pub fn scan(lexer: Lexer, sink reading: Reading) :: Checked(Array(Token.T)) do
+    if (reading.mode == :code and reading.at >= lexer.size) do
+      Reading.finished(reading)
+    else
+      with {:ok, further} <- next(lexer, reading) do
+        scan(lexer, further)
+      end
+    end
+  end
+
+  fn next(lexer: Lexer, sink reading: Reading) :: Checked(Reading) do
+    if (reading.mode == :text) do
+      QuotedText.read(lexer, reading)
+    else
+      let {accepted, stop} = longest(lexer, reading.at, :start, :none, reading.at)
+
+      token(lexer, accepted, stop, reading)
+    end
+  end
+
+  fn longest(lexer: Lexer, at: Int, state: Transition.State, best: Accept, stop: Int) :: {Accept, Int} do
+    let following = Transition.next(state, class_at(lexer, at, lexer.size))
+
+    if (following == :stop) do
+      {best, stop}
+    else
+      case Accept.of(following) do
+        :none -> longest(lexer, at + 1, following, best, stop)
+        found -> longest(lexer, at + 1, following, found, at + 1)
+      end
+    end
+  end
+
+  fn token(lexer: Lexer, accepted: Accept, stop: Int, sink reading: Reading) :: Checked(Reading) do
+    let at = reading.at
+
+    case accepted do
+      :skip -> {:ok, %Reading{reading | at: stop}}
+
+      :newline -> {:ok, Reading.push(reading, {:nl, at}, stop)}
+
+      :semicolon -> {:ok, Reading.push(reading, {:semi, at}, stop)}
+
+      :quote -> {:ok, QuotedText.opened(reading, stop)}
+
+      :module -> {:ok, module(lexer, stop, reading)}
+
+      :name -> name(lexer, marked_end(lexer, stop), reading)
+
+      :atom ->
+        let last = if (arrow?(lexer, stop - 1)), do: stop - 1, else: marked_end(lexer, stop)
+
+        {:ok, Reading.push(reading, {:atom, at, part(lexer, at + 1, last)}, last)}
+
+      :sym -> symbol(lexer, stop, reading)
+
+      :colon when typed_pattern?(lexer, at) -> {:ok, Reading.push(reading, {:sym, at, :colon}, stop)}
+
+      :colon -> {:error, at, Msg.of(:lone_colon, [])}
+
+      {:int, base} -> NumberLiteral.whole(lexer, base, stop, reading)
+
+      :float -> NumberLiteral.float(lexer, stop, reading)
+
+      {:bad, message} -> {:error, at, message}
+
+      {:bad_last, message} -> {:error, stop - 1, message}
+
+      :none -> {:error, at, Msg.of(:unexpected_character, [])}
+    end
+  end
+
+  # `let {a, b}: {Int, Int} = pair`: the colon touches the pattern and a space follows, like a key.
+  fn typed_pattern?(lexer: Lexer, at: Int) :: Bool do
+    let before = if (at == 0), do: 0, else: String.byte_at(lexer.text, at - 1)
+
+    (before == 125 or before == 93) and key_end?(lexer, at)
+  end
+
+  # A hyphen can be part of an atom, but not when it starts an arrow: `:a->1`.
+  fn arrow?(lexer: Lexer, at: Int) :: Bool do
+    class_at(lexer, at, lexer.size) == :minus and class_at(lexer, at + 1, lexer.size) == :gt
+  end
+
+  fn marked_end(lexer: Lexer, stop: Int) :: Int do
+    let last = class_at(lexer, stop - 1, lexer.size)
+    let marked = last == :question or last == :bang
+
+    if (marked and class_at(lexer, stop, lexer.size) == :equals), do: stop - 1, else: stop
+  end
+
+  fn module(lexer: Lexer, stop: Int, sink reading: Reading) :: Reading do
+    let at = reading.at
+    let name = part(lexer, at, stop)
+
+    if (key_end?(lexer, stop)) do
+      Reading.push(reading, {:key, at, name}, stop + 1)
+    else
+      Reading.push(reading, {:module, at, name}, stop)
+    end
+  end
+
+  fn name(lexer: Lexer, stop: Int, sink reading: Reading) :: Checked(Reading) do
+    cond do
+      stop - reading.at == 3 and AssemblyBlock.starts?(lexer, reading.at) -> AssemblyBlock.read(lexer, reading)
+      QuotedText.raw?(lexer, reading.at, stop) -> QuotedText.read_raw(lexer, stop, reading)
+      true -> {:ok, plain_name(lexer, stop, reading)}
+    end
+  end
+
+  fn plain_name(lexer: Lexer, stop: Int, sink reading: Reading) :: Reading do
+    let at = reading.at
+    let known = Map.get_part(lexer.keywords, lexer.text, at, stop - at)
+
+    if (key_end?(lexer, stop)) do
+      let name = part(lexer, at, stop)
+
+      Reading.push(reading, if (known == nil), do: {:key, at, name}, else: {:kw_key, at, name}, stop + 1)
+    else
+      case known do
+        nil -> Reading.push(reading, {:name, at, part(lexer, at, stop)}, stop)
+        word -> Reading.push(reading, {:kw, at, word}, stop)
+      end
+    end
+  end
+
+  fn symbol(lexer: Lexer, stop: Int, sink reading: Reading) :: Checked(Reading) do
+    let at = reading.at
+
+    case Map.get_part(lexer.symbols, lexer.text, at, stop - at) do
+      nil -> {:error, at, Msg.of(:unexpected_character, [])}
+      :lbrace -> {:ok, Reading.push(Reading.deeper(reading, 1), {:sym, at, :lbrace}, stop)}
+      :map_open -> {:ok, Reading.push(Reading.deeper(reading, 1), {:sym, at, :map_open}, stop)}
+      :rbrace -> {:ok, QuotedText.brace_closed(reading, stop)}
+      found -> {:ok, Reading.push(reading, {:sym, at, found}, stop)}
+    end
+  end
+
+  fn key_end?(lexer: Lexer, stop: Int) :: Bool do
+    class_at(lexer, stop, lexer.size) == :colon and stop + 1 < lexer.size and String.byte_at(lexer.text, stop + 1) == 32
+  end
+
+  pub fn class_at(lexer: Lexer, at: Int, limit: Int) :: Character.Class do
+    if (at < limit), do: Character.class_of(String.byte_at(lexer.text, at)), else: :eof
+  end
+
+  pub fn part(lexer: Lexer, start: Int, stop: Int) :: String, do: String.slice(lexer.text, start, stop - start)
+end

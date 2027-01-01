@@ -1,0 +1,29 @@
+from compiler.llvm import { Value }
+mod Value do
+  pub struct
+    kind: String,
+    ref: String
+
+  pub fn unit() :: Value, do: %Value{kind: "{}", ref: "zeroinitializer"}
+
+  pub fn pointer(ref: String) :: Value, do: %Value{kind: "ptr", ref: ref}
+
+  pub fn int(ref: String) :: Value, do: %Value{kind: "i64", ref: ref}
+
+  pub fn flag(on: Bool) :: Value, do: %Value{kind: "i1", ref: if (on), do: "true", else: "false"}
+
+  pub fn unit?(value: Value) :: Bool, do: value.kind == "{}"
+
+  pub fn pointer?(value: Value) :: Bool, do: value.kind == "ptr"
+
+  pub fn first(values: [Value]) :: Value do
+    case values do
+      [] -> unit()
+      [value | _] -> value
+    end
+  end
+
+  pub fn show(value: Value) :: String, do: "#{value.kind} #{value.ref}"
+
+  pub fn show(values: [Value]) :: String, do: String.join(List.map(values, fn value -> show(value) end), ", ")
+end

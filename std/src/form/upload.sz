@@ -1,0 +1,176 @@
+from std.text import { Base64 }
+from std.io import { File, IoError }
+from std.internal.runtime import { Memory }
+from std.os.Processes import { ExitReason }
+from std.internal.form import { PrivateFile }
+from std.os import { Mailbox, Processes, Random }
+
+# A received file, with a random name and mode 0600. Deleted when its process ends, unless `keep` named it. It stays if
+# the whole program is killed.
+mod Upload do
+  pub type Message =
+    | {:write, Binary, Reply(File.Result(:ok))}
+    | {:keep, String, Reply(File.Result(:ok))}
+    | {:drop, Reply(File.Result(:ok))}
+    | {:DOWN, AnyPid, ExitReason}
+
+  type Made = {:made, File.Result(String)}
+
+  # Do not trust `filename` and `content_type`: the sender wrote them. `filename` has no folders, but may be empty, very
+  # long, or have quotes, HTML or line breaks: escape it. `first` has up to 12 bytes from the start.
+  pub struct
+    path: String,
+    keeper: Pid(Message),
+    filename: String?,
+    content_type: String,
+    size: Int = 0,
+    first: Binary
+
+  # `folder` must be on the same disk as the final place, because `keep` renames the file.
+  pub fn new(
+    folder: String,
+    filename: String? = nil,
+    content_type: String = "application/octet-stream"
+  ) :: File.Result(Upload) do
+    let owner = self_of()
+    let box: Mailbox(Made) = Mailbox.open()
+    let to = Mailbox.pid(box)
+    let keeper: Pid(Message) = spawn fn -> made(folder, owner, to) end
+
+    case Mailbox.take(box, -1) do
+      {:value, {:made, {:ok, path}}} ->
+        {
+          :ok,
+          %Upload{
+            path: path,
+            keeper: keeper,
+            filename: without_folders(filename),
+            content_type: content_type,
+            first: Binary.new(0)
+          }
+        }
+
+      {:value, {:made, {:error, why}}} -> {:error, why}
+
+      :empty -> gone()
+    end
+  end
+
+  # Some senders give a whole path, as C:\photos\a.jpg or ../../a.
+  fn without_folders(filename: String?) :: String? do
+    case filename do
+      nil ->
+        nil
+
+      text ->
+        let name = after_last(after_last(text, "/"), "\\")
+
+        if (name == "." or name == ".."), do: "", else: name
+    end
+  end
+
+  fn after_last(text: String, mark: String) :: String do
+    case String.last_index_of(text, mark) do
+      nil -> text
+      at -> String.slice(text, at + 1, String.byte_size(text) - at - 1)
+    end
+  end
+
+  pub fn write(inout u: Upload, bytes: Binary) :: File.Result(:ok) do
+    let size = u.size + bytes.size
+    let more = Int.min(12 - u.first.size, bytes.size)
+    let first = if (more == 0), do: u.first, else: Binary.concat(u.first, Binary.slice(bytes, 0, more))
+
+    with {:ok, _} <- asked(u, fn r -> {:write, bytes, r} end) do
+      u.size = size
+      u.first = first
+      {:ok, :ok}
+    end
+  end
+
+  # Whether the content type is an image of `image_type` and the first bytes agree. The rest is not checked.
+  pub fn image?(u: Upload) :: Bool do
+    case {HeaderValue.read(u.content_type), image_type(u.first)} do
+      {{:ok, {said, _}}, found} -> found == said
+      _ -> false
+    end
+  end
+
+  pub fn image_type(first: Binary) :: String? do
+    cond do
+      has?(first, 0, "\x89PNG\r\n\x1a\n") -> "image/png"
+      has?(first, 0, "\xff\xd8\xff") -> "image/jpeg"
+      has?(first, 0, "GIF87a") or has?(first, 0, "GIF89a") -> "image/gif"
+      has?(first, 0, "RIFF") and has?(first, 8, "WEBP") -> "image/webp"
+      true -> nil
+    end
+  end
+
+  fn has?(first: Binary, at: Int, mark: String) :: Bool do
+    first.size >= at + mark.size and Memory.same?(first.bytes + at, mark.bytes, mark.size)
+  end
+
+  # Renames it to `target`, replacing what is there, and it is no longer deleted. On an error it stays as it was.
+  pub fn keep(u: Upload, target: String) :: File.Result(:ok), do: asked(u, fn r -> {:keep, target, r} end)
+
+  pub fn drop(u: Upload) :: File.Result(:ok), do: asked(u, fn r -> {:drop, r} end)
+
+  fn asked(u: Upload, question: (Reply(File.Result(:ok))) -> Message) :: File.Result(:ok) do
+    case try_call(u.keeper, question, timeout: -1) do
+      {:ok, done} -> done
+      {:error, _} -> gone()
+    end
+  end
+
+  fn gone() :: {:error, IoError}, do: {:error, {:os_error, 2}}
+
+  # Only this process writes and deletes. If the owner wrote, a write could create the file again after its deletion.
+  fn made(folder: String, owner: AnyPid, to: Pid(Made)) :: :ok receives Message do
+    Processes.monitor(owner)
+    let start = folder <> "/upload-" <> name()
+
+    case PrivateFile.made(start) do
+      {:error, code} ->
+        send to, {:made, {:error, {:os_error, code}}}
+        :ok
+
+      {:ok, path} ->
+        send to, {:made, {:ok, path}}
+        kept(path)
+    end
+  end
+
+  fn name() :: String do
+    case Random.bytes(16) do
+      nil -> ""
+      bytes -> String.replace(String.replace(Base64.encode_url(bytes), "-", "a"), "_", "b")
+    end
+  end
+
+  fn kept(path: String) :: :ok receives Message do
+    receive do
+      {:write, bytes, r} ->
+        reply r, File.append_binary(path, bytes)
+        kept(path)
+
+      {:keep, target, r} ->
+        let done = File.rename(path, target)
+
+        let moved = done == {:ok, :ok}
+
+        reply r, done
+        if (moved), do: :ok, else: kept(path)
+
+      {:drop, r} ->
+        reply r, File.rm(path)
+        :ok
+
+      {:DOWN, _, _} ->
+        let _ = File.rm(path)
+
+        :ok
+    end
+  end
+
+  fn self_of() :: AnyPid, do: self()
+end

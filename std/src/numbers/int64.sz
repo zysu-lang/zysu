@@ -1,0 +1,19 @@
+mod Int64 do
+  pub fn from_int(number: Int) :: Int64? do
+    let small: Int64? = number
+
+    small
+  end
+
+  pub fn wrap(number: Int) :: Int64 do
+    let cut: Int64 = number
+
+    cut
+  end
+
+  pub fn to_int(number: Int64) :: Int do
+    let wide: Int = number
+
+    wide
+  end
+end

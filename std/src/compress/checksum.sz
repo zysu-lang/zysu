@@ -1,0 +1,152 @@
+from std.internal.runtime import { Memory }
+from std.internal.compress import { AdlerSum, CrcAbility, CrcFold }
+
+# CRC-32 (RFC 1952, section 8) and Adler-32 (RFC 1950, section 9). They find accidents, not deliberate changes.
+mod Checksum do
+  # :crc32 uses the CPU instructions; {:crc32, table} is for a CPU without them.
+  pub type Kind = :crc32 | {:crc32, Binary} | :adler32 | :none
+
+  pub type Frame = :gzip | :zlib | :none
+
+  pub fn of(frame: Frame) :: Kind do
+    case frame do
+      :gzip -> if (CrcAbility.found?()), do: :crc32, else: tabled()
+      :zlib -> :adler32
+      :none -> :none
+    end
+  end
+
+  pub fn tabled() :: Kind, do: {:crc32, table()}
+
+  pub fn whole(kind: Kind, bytes: Binary) :: Int, do: added(kind, start(kind), bytes.bytes, bytes.size)
+
+  pub fn start(kind: Kind) :: Int, do: if (kind == :adler32), do: 1, else: 0
+
+  pub fn added(kind: Kind, sum: Int, at: Pointer(UInt8), count: Int) :: Int do
+    case kind do
+      :crc32 -> folded(sum ^^^ 4294967295, at, count) ^^^ 4294967295
+
+      {:crc32, table} ->
+        let words: Pointer(UInt32) = table.bytes
+
+        crc(words, sum, at, count)
+
+      :adler32 -> adler(sum, at, count)
+
+      :none -> 0
+    end
+  end
+
+  # The instructions take 16 bytes at a time. A tail of 4 to 15 bytes is padded with leading zeros, with the state xored
+  # into its first four bytes, which does not change the result. A shorter tail goes bit by bit.
+  fn folded(state: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let left = count &&& 15
+    let here = if (count < 16), do: state, else: CrcFold.folded(state, bytes, count - left)
+
+    cond do
+      left == 0 -> here
+      left < 4 -> by_bit(here, bytes + count - left, left)
+      true -> padded(here, bytes + count - left, left)
+    end
+  end
+
+  fn padded(state: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let block = Binary.new(16)
+    let start = block.bytes + 16 - count
+
+    Memory.copy_bytes(start, bytes, count)
+    Bytes.put_word32(start, Bytes.word32(start) ^^^ state)
+    CrcFold.folded(0, block.bytes, 16)
+  end
+
+  fn by_bit(state: Int, bytes: Pointer(UInt8), left: Int) :: Int do
+    if (left == 0) do
+      state
+    else
+      let byte: Int = bytes[0]
+      let mixed = state ^^^ byte
+
+      by_bit((mixed >>> 8) ^^^ row(mixed &&& 255, 8), bytes + 1, left - 1)
+    end
+  end
+
+  # Slicing-by-8: table 0 is the one of the RFC, and table N is for a byte N places before the end.
+  fn table() :: Binary do
+    let made = Binary.new(8192)
+    let words: Pointer(UInt32) = made.bytes
+    var at = 0
+
+    while (at < 256) do
+      words[at] = UInt32.wrap(row(at, 8))
+      at = at + 1
+    end
+    while (at < 2048) do
+      let before: Int = words[at - 256]
+      let low: Int = words[before &&& 255]
+
+      words[at] = UInt32.wrap((before >>> 8) ^^^ low)
+      at = at + 1
+    end
+    made
+  end
+
+  fn row(value: Int, left: Int) :: Int do
+    cond do
+      left == 0 -> value
+      (value &&& 1) == 1 -> row((value >>> 1) ^^^ 3988292384, left - 1)
+      true -> row(value >>> 1, left - 1)
+    end
+  end
+
+  fn crc(table: Pointer(UInt32), sum: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    var value = sum ^^^ 4294967295
+    var at = 0
+
+    while (count - at >= 8) do
+      let word = Bytes.word64(bytes + at) ^^^ value
+      let a: Int = table[1792 + (word &&& 255)]
+      let b: Int = table[1536 + ((word >>> 8) &&& 255)]
+      let c: Int = table[1280 + ((word >>> 16) &&& 255)]
+      let d: Int = table[1024 + ((word >>> 24) &&& 255)]
+      let e: Int = table[768 + ((word >>> 32) &&& 255)]
+      let f: Int = table[512 + ((word >>> 40) &&& 255)]
+      let g: Int = table[256 + ((word >>> 48) &&& 255)]
+      let h: Int = table[(word >>> 56) &&& 255]
+
+      value = a ^^^ b ^^^ c ^^^ d ^^^ e ^^^ f ^^^ g ^^^ h
+      at = at + 8
+    end
+    while (at < count) do
+      let byte: Int = bytes[at]
+      let word: Int = table[(value ^^^ byte) &&& 255]
+
+      value = (value >>> 8) ^^^ word
+      at = at + 1
+    end
+    value ^^^ 4294967295
+  end
+
+  # 5552 is the most bytes that the 32-bit sums take before the modulo.
+  fn adler(sum: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    var low = sum &&& 65535
+    var high = sum >>> 16
+    var at = 0
+
+    while (count - at >= 16) do
+      let some = Int.min(5552, (count - at) &&& -16)
+      let sums = AdlerSum.both(bytes + at, some)
+
+      high = Int.rem(high + low * some + ((sums >>> 32) &&& 4294967295), 65521)
+      low = Int.rem(low + (sums &&& 4294967295), 65521)
+      at = at + some
+    end
+    while (at < count) do
+      let byte: Int = bytes[at]
+
+      low = low + byte
+      high = high + low
+      at = at + 1
+    end
+    (Int.rem(high, 65521) <<< 16) ||| Int.rem(low, 65521)
+  end
+end

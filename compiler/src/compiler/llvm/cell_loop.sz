@@ -1,0 +1,36 @@
+from compiler.llvm import { CellLoop, Code, Flow, Value }
+mod CellLoop do
+  pub struct
+    cursor: String,
+    top: String,
+    inside: String,
+    done: String,
+    cell: String = ""
+
+  pub fn open(inout code: Code, cursor: String) :: CellLoop do
+    let top = Code.label(&code)
+    let inside = Code.label(&code)
+
+    run(&code, %CellLoop{cursor: cursor, top: top, inside: inside, done: Code.label(&code)})
+  end
+
+  pub fn next(inout code: Code, loop: CellLoop, node: String) :: :ok do
+    let tail = Code.load(&code, "ptr", Code.field(&code, node, loop.cell, 1))
+
+    Code.store(&code, Value.pointer(tail), loop.cursor)
+  end
+
+  pub fn close(inout code: Code, loop: CellLoop) :: :ok do
+    Code.jump(&code, loop.top)
+    Code.start(&code, loop.done)
+  end
+
+  fn run(inout code: Code, loop: CellLoop) :: CellLoop do
+    Flow.meet(&code, loop.top)
+    let cell = Code.load(&code, "ptr", loop.cursor)
+
+    Code.branch(&code, Code.set(&code, "icmp eq ptr #{cell}, null"), loop.done, loop.inside)
+    Code.start(&code, loop.inside)
+    %CellLoop{loop | cell: cell}
+  end
+end

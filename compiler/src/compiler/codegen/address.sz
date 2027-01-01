@@ -1,0 +1,65 @@
+from compiler.types import { Type }
+from compiler.llvm import { Code, Value }
+
+mod Address do
+  pub fn spilled(inout code: Code, value: Value) :: Value do
+    if (Value.pointer?(value)), do: copy value, else: Value.pointer(stored(&code, value))
+  end
+
+  pub fn stored(inout code: Code, value: Value) :: String do
+    let slot = Code.arm_slot(&code, "given", value.kind)
+
+    Code.store(&code, value, slot)
+    slot
+  end
+
+  pub fn inline(inout code: Code, value: Value, layout: String) :: Value do
+    if (Value.pointer?(value)), do: Code.loaded(&code, layout, value.ref), else: copy value
+  end
+
+  pub fn inlined(context: Context, inout code: Code, value: Value, t: Type.T, kind: String) :: Value do
+    if (kind != "ptr" and Context.by_address?(context, t)), do: inline(&code, value, kind), else: copy value
+  end
+
+  pub fn pinned(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    if (Context.by_address?(context, t)), do: spilled(&code, value), else: copy value
+  end
+
+  pub fn put(context: Context, inout code: Code, value: Value, place: Place) :: :ok do
+    if (Value.pointer?(value) and Context.by_address?(context, place.holds)) do
+      copied(&code, place.at, value.ref, place.kind)
+    else
+      Code.store(&code, value, place.at)
+    end
+  end
+
+  pub fn duplicate(inout code: Code, at: String, layout: String) :: Value do
+    let slot = Code.temporary(&code, layout)
+
+    copied(&code, slot, at, layout)
+    Value.pointer(slot)
+  end
+
+  pub fn copied(inout code: Code, target: String, source: String, layout: String) :: :ok do
+    copied_bytes(&code, target, source, size_of(layout))
+  end
+
+  pub fn copied_bytes(inout code: Code, target: String, source: String, bytes: String) :: :ok do
+    memcpy_declared(&code)
+    Code.line(&code, bytes_text(target, source, bytes))
+  end
+
+  pub fn memcpy_declared(inout code: Code) :: :ok do
+    Code.declare(&code, "llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+  end
+
+  pub fn copy_text(target: String, source: String, layout: String) :: String do
+    bytes_text(target, source, size_of(layout))
+  end
+
+  fn bytes_text(target: String, source: String, bytes: String) :: String do
+    "call void @llvm.memcpy.p0.p0.i64(ptr #{target}, ptr #{source}, i64 #{bytes}, i1 false)"
+  end
+
+  pub fn size_of(layout: String) :: String, do: "ptrtoint (ptr getelementptr (#{layout}, ptr null, i32 1) to i64)"
+end

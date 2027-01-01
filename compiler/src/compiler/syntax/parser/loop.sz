@@ -1,0 +1,64 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod Loop do
+  pub fn while_loop(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, test, rest} <- Conditional.condition("while", tokens), {:ok, body, rest} <- Statement.do_block(rest) do
+      {:ok, {:while, at, test, body}, rest}
+    end
+  end
+
+  pub fn for_loop(tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, pattern, rest} <- item(tokens),
+         {:ok, source, rest} <- Expression.parse(rest),
+         {:ok, rest} <- Parsed.expect(rest, :rparen, Msg.text(:expected_condition_close, ["for"])),
+         {:ok, body, rest} <- Statement.do_block(rest) do
+      {:ok, repeated(pattern, source, body), rest}
+    end
+  end
+
+  fn item(tokens: Tokens) :: Parsed(Ast.Pat) do
+    case tokens do
+      [{:sym, _, :lparen}, {:name, at, name}, {:kw, _, :in} | rest] ->
+        {:ok, {:p_name, at, name}, rest}
+
+      [{:sym, _, :lparen} | rest] when opens?(rest) ->
+        with {:ok, e, rest} <- Expression.parse(rest),
+             {:ok, pattern} <- Pattern.of(e),
+             {:ok, rest} <- Parsed.expect(rest, :in, :expected_for_in) do
+          {:ok, pattern, rest}
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_for_in)
+    end
+  end
+
+  # Anything else gets an error that explains `for`.
+  fn opens?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:kw, _, _} | _] -> false
+      [{:name, _, _} | _] -> false
+      _ -> true
+    end
+  end
+
+  # A destructured item gets a name that no program can write, and a `let` with its pattern as first line of the body,
+  # so it follows all the rules of `let`.
+  fn repeated(pattern: Ast.Pat, source: Ast.Expr, body: Ast.Expr) :: Ast.Expr do
+    case pattern do
+      {:p_name, at, name} ->
+        {:for, at, name, source, body}
+
+      _ ->
+        let at = Ast.pat_at(pattern)
+        let apart = {:bind, at, :let, pattern, {:name, at, Ast.item_name()}}
+        let items = case body do
+          {:block, _, found} -> found
+          one -> [one]
+        end
+
+        {:for, at, Ast.item_name(), source, {:block, Ast.at(body), [apart | items]}}
+    end
+  end
+end

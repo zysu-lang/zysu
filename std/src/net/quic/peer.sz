@@ -1,0 +1,6 @@
+mod QuicPeer do
+  pub struct
+    task: Pid(Quic.Msg),
+    alpn: String,
+    streams: Int
+end

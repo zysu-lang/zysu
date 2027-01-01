@@ -1,0 +1,45 @@
+from std.codec import { DecodeError }
+from std.text.TomlNode import { Table }
+
+mod TomlFrame do
+  pub type Member = {DecodeError.Step, TomlNode}
+
+  pub struct
+    line: Int,
+    left: [Member] = [],
+    step: DecodeError.Step? = nil,
+    strict: Bool = false,
+    # The "value" of an alternative that holds a record: see `JsonDecoder`.
+    apart: Bool = false
+
+  pub fn of(line: Int, table: Table) :: TomlFrame do
+    let written = List.sort(Map.pairs(table), fn a, b -> earlier?(a, b) end)
+
+    %TomlFrame{line: line, left: List.map(written, fn entry -> member(entry) end)}
+  end
+
+  pub fn of(line: Int, items: [TomlNode]) :: TomlFrame do
+    %TomlFrame{line: line, left: List.map_with_index(items, fn item, index -> element(item, index) end)}
+  end
+
+  pub fn step(name: String) :: DecodeError.Step do
+    let bare = name != "" and TomlCursor.bare?(name)
+
+    if (bare), do: {:field, name}, else: {:key, name}
+  end
+
+  fn earlier?(a: {String, TomlNode}, b: {String, TomlNode}) :: Bool do
+    let {_, first} = a
+    let {_, second} = b
+
+    first.line < second.line
+  end
+
+  fn member(entry: {String, TomlNode}) :: Member do
+    let {name, node} = entry
+
+    {step(name), node}
+  end
+
+  fn element(item: TomlNode, index: Int) :: Member, do: {{:index, index}, item}
+end

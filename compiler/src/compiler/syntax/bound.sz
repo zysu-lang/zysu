@@ -1,0 +1,37 @@
+mod Bound do
+  pub type Named = {Int, String}
+
+  pub fn marked?(name: String) :: Bool, do: String.starts_with?(name, "_") and name != "_"
+
+  pub fn plain(name: String) :: String do
+    if (marked?(name)), do: String.slice(name, 1, String.byte_size(name) - 1), else: copy name
+  end
+
+  pub fn names(pattern: Ast.Pat) :: [Named] do
+    case pattern do
+      {:p_name, at, name} -> [{at, name}]
+
+      {:p_prefix, _, _, rest} -> names(rest)
+
+      {:p_tuple, _, items} -> List.flat_map(items, &names/1)
+
+      {:p_list, _, items, rest} -> List.flat_map(items, &names/1) ++ of_rest(rest)
+
+      {:p_record, _, _, fields} ->
+        List.flat_map(fields, fn field ->
+          let {_, value} = field
+
+          names(value)
+        end)
+
+      _ -> []
+    end
+  end
+
+  fn of_rest(rest: Ast.Pat?) :: [Named] do
+    case rest do
+      nil -> []
+      found -> names(found)
+    end
+  end
+end

@@ -1,0 +1,133 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Mod, Named, Program }
+
+mod PatternSpace do
+  pub type T = {:wild} | {:ctor, String, [T]} | {:lit, String} | {:starts, String} | {:or, [T]}
+
+  pub fn of(program: Program, pattern: Ast.Pat, t: Type.T) :: T do
+    case pattern do
+      {:p_name, _, _} -> {:wild}
+      {:p_nothing, _} -> constant(program, t, "nil")
+      {:p_atom, _, name} -> constant(program, t, "a:" <> name)
+      {:p_bool, _, value} -> constant(program, t, if (value), do: "b:true", else: "b:false")
+      {:p_int, _, negative, digits} -> {:lit, "i:#{negative}:#{digits}"}
+      {:p_text, _, text} -> {:lit, "s:" <> text}
+      {:p_prefix, _, text, _} -> {:starts, "s:" <> text}
+      {:p_tuple, _, items} -> tuple(program, t, items)
+      {:p_list, _, items, tail} -> list(program, t, items, tail)
+      {:p_record, _, name, fields} -> record(program, t, name, fields)
+    end
+  end
+
+  fn outside(open: Bool, key: String) :: T, do: if (open), do: {:lit, key}, else: {:or, []}
+
+  fn constant(program: Program, t: Type.T, key: String) :: T do
+    let {found, open} = Constructors.of(program, t)
+
+    if (Named.has?(found, key)), do: {:ctor, key, []}, else: outside(open, key)
+  end
+
+  fn tuple(program: Program, t: Type.T, items: [Ast.Pat]) :: T do
+    let {found, open} = Constructors.resolved(program, t)
+    let spaces = List.map(found, fn constructor -> in_tuple(program, constructor, items) end)
+
+    case List.filter(spaces, fn space -> space != {:or, []} end) do
+      [] -> outside(open, "t")
+      fitting -> {:or, fitting}
+    end
+  end
+
+  fn in_tuple(program: Program, constructor: Constructors.T, items: [Ast.Pat]) :: T do
+    let {key, types} = constructor
+
+    if (String.starts_with?(key, "t:") and List.length(types) == List.length(items)) do
+      let args = List.zip_with(items, types, fn item, t -> of(program, item, t) end)
+
+      if (List.member?(args, {:or, []})), do: {:or, []}, else: {:ctor, key, args}
+    else
+      {:or, []}
+    end
+  end
+
+  fn list(program: Program, t: Type.T, items: [Ast.Pat], tail: Ast.Pat?) :: T do
+    let {found, open} = Constructors.of(program, t)
+
+    case {Named.find(found, "[|]"), items} do
+      {[_, whole], []} ->
+        case tail do
+          nil -> {:ctor, "[]", []}
+          rest -> of(program, rest, whole)
+        end
+
+      {[item, whole], [head | others]} ->
+        {:ctor, "[|]", [of(program, head, item), list(program, whole, others, tail)]}
+
+      _ -> outside(open, "list")
+    end
+  end
+
+  fn record(program: Program, t: Type.T, name: String, fields: [Ast.PatField]) :: T do
+    let {found, open} = Constructors.of(program, t)
+    let named = List.find(found, fn constructor ->
+      let {key, _} = constructor
+
+      key == "r:" <> name or String.ends_with?(key, "." <> name) or (name == "_" and String.starts_with?(key, "r:"))
+    end)
+
+    case named do
+      nil -> outside(open, "r:" <> name)
+
+      {key, types} ->
+        let declared = case Program.get(program, after_kind(key)) do
+          nil -> []
+          m -> Named.names(Declaration.fields(m))
+        end
+
+        {
+          :ctor,
+          key,
+          List.zip_with(declared, types, fn field, field_type -> given(program, field, field_type, fields) end)
+        }
+    end
+  end
+
+  fn given(program: Program, field: String, t: Type.T, fields: [Ast.PatField]) :: T do
+    case Named.find(fields, field) do
+      nil -> {:wild}
+      pattern -> of(program, pattern, t)
+    end
+  end
+
+  fn after_kind(key: String) :: String, do: String.slice(key, 2, String.byte_size(key) - 2)
+
+  pub fn shown(space: T) :: String do
+    case space do
+      {:ctor, "nil", _} -> "nil"
+
+      {:ctor, "[]", _} -> "[]"
+
+      {:ctor, "[|]", args} -> "[" <> shown_items(args) <> "]"
+
+      {:ctor, key, args} ->
+        case String.slice(key, 0, 2) do
+          "a:" -> ":" <> after_kind(key)
+          "b:" -> after_kind(key)
+          "t:" -> "{" <> String.join(List.map(args, fn arg -> shown(arg) end), ", ") <> "}"
+          "r:" -> "%" <> Mod.short_of(after_kind(key)) <> "{}"
+          _ -> "_"
+        end
+
+      _ -> "_"
+    end
+  end
+
+  fn shown_items(args: [T]) :: String do
+    case args do
+      [head, {:ctor, "[]", _}] -> shown(head)
+      [head, {:ctor, "[|]", rest}] -> shown(head) <> ", " <> shown_items(rest)
+      [head, tail] -> shown(head) <> " | " <> shown(tail)
+      _ -> "_"
+    end
+  end
+end

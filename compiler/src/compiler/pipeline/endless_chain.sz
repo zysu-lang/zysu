@@ -1,0 +1,68 @@
+from compiler.check import { GrowingTypes, Need, Unify }
+
+# The first types of an endless generic function: `Int -> [Int] -> [[Int]]`. The last is too large to be useful.
+mod EndlessChain do
+  type Source = {String, Unify.Env}
+
+  # If a need has no end, only that is reported: the other errors come from it.
+  pub fn told(
+    steps: InstanceBodies.Steps,
+    asked: [Need.T],
+    need: Need.T,
+    problems: [Compile.Problem]
+  ) :: [Compile.Problem] do
+    let endless = List.filter(problems, &endless?/1)
+
+    if (endless == []) do
+      problems
+    else
+      let chain = GrowingTypes.shown(need, path(sources(steps, asked, Map.new()), need, []))
+
+      List.map(endless, fn problem -> with_chain(problem, chain) end)
+    end
+  end
+
+  fn endless?(problem: Compile.Problem) :: Bool do
+    let {_, {_, key, _}} = problem
+
+    key == :instance_endless
+  end
+
+  fn with_chain(problem: Compile.Problem, chain: String) :: Compile.Problem do
+    case problem do
+      {file, {at, key, [name | _]}} when chain != "" -> {file, {at, key, [name, chain]}}
+      _ -> problem
+    end
+  end
+
+  fn sources(steps: InstanceBodies.Steps, left: [Need.T], sink found: %{String => Need.T}) :: %{String => Need.T} do
+    case left do
+      [] -> found
+
+      [need | rest] ->
+        case Map.get(steps, Need.symbol(need)) do
+          {:ok, {_, more}} ->
+            let unknown = List.filter(more, fn one -> not Map.has?(found, Need.symbol(one)) end)
+            let known = List.reduce(unknown, found, fn one, table -> Map.put(table, Need.symbol(one), need) end)
+
+            sources(steps, unknown ++ rest, known)
+
+          _ -> sources(steps, rest, found)
+        end
+    end
+  end
+
+  fn path(sources: %{String => Need.T}, need: Need.T, after_it: [Need.T]) :: [Need.T] do
+    let symbol = Need.symbol(need)
+    let here = [need | after_it]
+
+    case Map.get(sources, symbol) do
+      nil -> here
+
+      source ->
+        let closes = List.any?(here, fn one -> Need.symbol(one) == Need.symbol(source) end)
+
+        if (closes), do: here, else: path(sources, source, here)
+    end
+  end
+end

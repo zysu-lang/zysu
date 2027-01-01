@@ -1,0 +1,159 @@
+from compiler.text import { Text }
+from compiler.syntax import { Decl }
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.optimize import { Accumulator }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Fun, Mod, Program }
+from compiler.check import { Body, Derive, Need, ShapeCode, Unify }
+
+mod InstanceBodies do
+  pub type Found = {:ok, {[Body], [Need.T]}} | {:error, [Compile.Problem]}
+
+  pub type Step = {:ok, Accumulator.Split} | {:error, [Compile.Problem]}
+  pub type Steps = %{String => Step}
+
+  # `asked` are the direct needs of the program. `bodies` and `made` are newest first.
+  struct
+    asked: [Need.T],
+    seen: %{String => Bool},
+    bodies: [Body],
+    made: [Need.T] = []
+
+  pub fn requested(p: Program, checked: CheckedModules) :: Found do
+    let needs = List.reverse(checked.needs)
+    let steps = steps(p, needs, Map.new())
+
+    requested(p, steps, needs, %InstanceBodies{asked: needs, seen: Map.new(), bodies: checked.bodies})
+  end
+
+  # Computes ahead, in parallel, what `requested` will ask for, in the same order. Limited batches: an endless instance
+  # after an error must not delay that error.
+  fn steps(p: Program, needs: [Need.T], sink known: Steps) :: Steps do
+    let {first, later} = unknown(needs, known, Map.new(), [])
+
+    if (first == []) do
+      known
+    else
+      let made = Parallel.map(first, 32, fn need -> {Need.symbol(need), step(p, need)} end)
+      let all = List.reduce(made, known, fn pair, table ->
+        let {symbol, found} = pair
+
+        Map.put(table, symbol, found)
+      end)
+
+      steps(p, opened(made, later), all)
+    end
+  end
+
+  fn at_a_time() :: Int, do: 512
+
+  fn unknown(
+    needs: [Need.T],
+    known: Steps,
+    sink taken: %{String => Bool},
+    sink first: [Need.T]
+  ) :: {[Need.T], [Need.T]} do
+    case needs do
+      [need | rest] when Map.size(taken) < at_a_time() ->
+        let symbol = Need.symbol(need)
+
+        if (Map.has?(known, symbol) or Map.has?(taken, symbol)) do
+          unknown(rest, known, taken, first)
+        else
+          unknown(rest, known, Map.put(taken, symbol, true), [need | first])
+        end
+
+      _ -> {List.reverse(first), needs}
+    end
+  end
+
+  fn opened(made: [{String, Step}], later: [Need.T]) :: [Need.T] do
+    case made do
+      [] -> later
+      [{_, {:error, _}} | _] -> []
+      [{_, {:ok, {_, needs}}} | rest] -> needs ++ opened(rest, later)
+    end
+  end
+
+  fn step(p: Program, need: Need.T) :: Step do
+    with {:ok, {b, more}} <- body(p, need) do
+      let {split, extra} = Accumulator.split(p, b)
+
+      {:ok, {split, extra ++ more}}
+    end
+  end
+
+  fn requested(p: Program, steps: Steps, needs: [Need.T], sink done: InstanceBodies) :: Found do
+    case needs do
+      [] ->
+        {:ok, {done.bodies, done.made}}
+
+      [need | rest] when Map.has?(done.seen, Need.symbol(need)) ->
+        requested(p, steps, rest, done)
+
+      [need | rest] ->
+        let symbol = Need.symbol(need)
+        let found = case Map.get(steps, symbol) do
+          nil -> step(p, need)
+          known -> known
+        end
+
+        case found do
+          {:error, problems} -> {:error, EndlessChain.told(steps, done.asked, need, problems)}
+
+          {:ok, {split, more}} ->
+            requested(
+              p,
+              steps,
+              more ++ rest,
+              %InstanceBodies{
+                done | bodies: List.reverse(split) ++ done.bodies,
+                made: [need | done.made],
+                seen: Map.put(done.seen, symbol, true)
+              }
+            )
+        end
+    end
+  end
+
+  fn body(p: Program, need: Need.T) :: CheckedModules.Made do
+    case need do
+      {:instance, f, env} -> instance(p, f, env)
+      _ -> {:ok, Derive.body(p, need)}
+    end
+  end
+
+  fn instance(p: Program, f: Fun, env: Unify.Env) :: CheckedModules.Made do
+    case Program.get(p, f.module) do
+      nil ->
+        {:error, [Diagnostics.problem(f.module, :internal_module_missing, [f.module])]}
+
+      m ->
+        case f.decl do
+          nil -> {:error, [Diagnostics.problem(m.file, :internal_function_without_body, [f.name])]}
+          d -> checked(p, m, f, d, env)
+        end
+    end
+  end
+
+  fn checked(p: Program, m: Mod, f: Fun, d: Decl, env: Unify.Env) :: CheckedModules.Made do
+    let {_, types} = List.unzip(env)
+
+    case List.find(types, &TypeParts.endless?/1) do
+      nil when ShapeCode.shape?(f) ->
+        case ShapeCode.written(p, d, env) do
+          {:ok, written} -> CheckedModules.function(p, m, f, written, env)
+          {:error, at, message} -> {:error, Diagnostics.problems(m.file, at, message)}
+        end
+
+      nil ->
+        CheckedModules.function(p, m, f, d, env)
+
+      t ->
+        let message = Msg.of(:instance_endless, [f.name, Text.shortened(Type.show(t), 40)])
+
+        {:error, Diagnostics.problems(m.file, d.at, message)}
+    end
+  end
+end

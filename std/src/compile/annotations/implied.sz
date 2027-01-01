@@ -1,0 +1,6 @@
+# A parameter whose source comes from the annotation of its function, as `id` in @get("/users/:id").
+mod Implied do
+  pub struct
+    param: String,
+    key: String
+end

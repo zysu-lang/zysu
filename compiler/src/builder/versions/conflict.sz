@@ -1,0 +1,77 @@
+mod Conflict do
+  pub type Fact = {:needs, String, [Version], Need} | {:only, String, [Version]}
+  pub type Request = {String, Need}
+
+  pub fn facts(rules: Array(Rule), broken: Int, lists: %{String => [Version]}) :: [Fact] do
+    let causes = root_causes(rules, [broken], [], [])
+    let requests = List.uniq(List.flat_map(causes, &request/1))
+    let needs = List.map(requests, fn request -> need_fact(request, causes) end)
+    let {of_project, of_libraries} = List.partition(needs, &of_project?/1)
+    let only = causes
+      |> List.flat_map(&without_version/1)
+      |> List.uniq()
+      |> List.filter(fn library -> not List.any?(requests, fn request -> asked_by?(request, library) end) end)
+      |> List.map(fn library -> only(library, lists) end)
+
+    of_project ++ of_libraries ++ only
+  end
+
+  fn root_causes(rules: Array(Rule), pending: [Int], seen: [Int], sink found: [Rule.Cause]) :: [Rule.Cause] do
+    case pending do
+      [] ->
+        List.reverse(found)
+
+      [id | rest] ->
+        case Array.at(rules, id).cause do
+          _ when List.member?(seen, id) -> root_causes(rules, rest, seen, found)
+          {:learned, first, second} -> root_causes(rules, [first, second | rest], [id | seen], found)
+          cause -> root_causes(rules, rest, [id | seen], [cause | found])
+        end
+    end
+  end
+
+  fn request(cause: Rule.Cause) :: [Request] do
+    case cause do
+      {:needs, asker, _, need} -> [{asker, need}]
+      _ -> []
+    end
+  end
+
+  fn asked_by?(request: Request, library: String) :: Bool do
+    let {asker, _} = request
+
+    asker == library
+  end
+
+  fn need_fact(asked: Request, causes: [Rule.Cause]) :: Fact do
+    let {asker, need} = asked
+    let same = List.filter(causes, fn cause -> List.member?(request(cause), asked) end)
+
+    {:needs, asker, List.sort(List.flat_map(same, &versions_in/1), &Version.before?/2), need}
+  end
+
+  fn versions_in(cause: Rule.Cause) :: [Version] do
+    case cause do
+      {:needs, _, versions, _} -> versions
+      _ -> []
+    end
+  end
+
+  fn of_project?(fact: Fact) :: Bool do
+    case fact do
+      {:needs, _, [], _} -> true
+      _ -> false
+    end
+  end
+
+  fn without_version(cause: Rule.Cause) :: [String] do
+    case cause do
+      {:no_version, library} -> [library]
+      _ -> []
+    end
+  end
+
+  fn only(library: String, lists: %{String => [Version]}) :: Fact do
+    {:only, library, Map.get_or(lists, library, [])}
+  end
+end

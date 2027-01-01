@@ -1,0 +1,96 @@
+from compiler.check import { Tree, Typed }
+
+mod Lambdas do
+  pub struct
+    kept: [Int],
+    renames: [{Int, Int}],
+    lets: [Typed.E],
+    gone: Ids.T
+  pub fn lent_lambda?(scope: Scope, id: Int, init: Typed.E) :: Bool do
+    let {_, _, x} = init
+
+    case x do
+      {:lambda, _, captured, _} ->
+        not Ids.has?(scope.taken, id) and not Ids.has?(scope.mutable, id) and steady?(scope, captured)
+
+      _ -> false
+    end
+  end
+
+  pub fn lambda_of(context: Context, scope: Scope, e: Typed.E, later: Ids.T, lent: Bool) :: Walk.Out do
+    case e do
+      {_, _, {:lambda, _, captured, _}} -> lambda_node(context, scope, e, later, lent and steady?(scope, captured))
+      _ -> Walk.walk(context, scope, e, Use.take(later))
+    end
+  end
+
+  # A lambda that captures only plain values borrows nothing and can be moved.
+  pub fn borrows?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    case e do
+      {_, _, {:lambda, _, captured, _}} -> not List.all?(captured, fn id -> Scope.trivial?(context, scope, id) end)
+      _ -> false
+    end
+  end
+
+  pub fn captured_owners(scope: Scope, e: Typed.E) :: Ids.T do
+    case e do
+      {_, _, {:lambda, _, captured, _}} when steady?(scope, captured) ->
+        List.reduce(captured, Ids.none(), fn id, acc -> Ids.union(Scope.owners(scope, id), acc) end)
+
+      _ -> Ids.none()
+    end
+  end
+
+  pub fn lambda_node(context: Context, scope: Scope, e: Typed.E, later: Ids.T, lent: Bool) :: Walk.Out do
+    case e do
+      {at, t, {:lambda, ids, captured, code}} ->
+        let start = %Lambdas{kept: [], renames: [], lets: [], gone: Ids.none()}
+        let {taken, outer} = if (lent), do: {start, scope}, else: captures(context, scope, captured, later, start)
+        let body = List.reduce(taken.renames, code, fn pair, acc -> Tree.renamed(acc, pair) end)
+        let inner = Scope.inside_lambda(context, outer, ids, t, body)
+        let {made, done, _, _} = Statements.block(context, inner, [body], Use.take(Ids.none()), Ids.from_list(ids))
+        let kept = List.reverse(taken.kept)
+        let node = {at, t, if (lent), do: {:lambda_lent, ids, captured, made}, else: {:lambda, ids, kept, made}}
+        let full = if (taken.lets == []), do: node, else: Tree.block(t, List.reverse(taken.lets) ++ [node])
+
+        {full, %Scope{outer | next: done.next}, taken.gone, Ids.none()}
+
+      _ ->
+        Walk.walk(context, scope, e, Use.take(later))
+    end
+  end
+
+  fn steady?(scope: Scope, ids: [Int]) :: Bool, do: List.all?(ids, fn id -> Scope.steady?(scope, id) end)
+
+  fn captures(context: Context, scope: Scope, captured: [Int], later: Ids.T, done: Lambdas) :: {Lambdas, Scope} do
+    case captured do
+      [] ->
+        {done, scope}
+
+      [id | rest] ->
+        let used = Ids.union(later, Ids.from_list(rest))
+
+        cond do
+          Scope.trivial?(context, scope, id) ->
+            captures(context, scope, rest, used, %Lambdas{done | kept: [id | done.kept]})
+
+          LastUse.movable?(scope, id, used) and not Ids.has?(scope.inouts, id) ->
+            let moved = %Lambdas{done | kept: [id | done.kept], gone: Ids.added(done.gone, id)}
+
+            captures(context, scope, rest, used, moved)
+
+          true ->
+            let t = Scope.known_type(scope, id)
+            let {holder, next} = Scope.holder(scope, t)
+            let copied = Tree.bound(holder, Typed.new(t, {:copy, Tree.name(t, id)}))
+            let more = %Lambdas{
+              done | kept: [holder | done.kept],
+              renames: [{id, holder} | done.renames],
+              lets: [copied | done.lets]
+            }
+
+            captures(context, next, rest, used, more)
+        end
+    end
+  end
+end

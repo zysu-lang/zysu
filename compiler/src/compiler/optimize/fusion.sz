@@ -1,0 +1,199 @@
+from compiler.types import { Type }
+from compiler.check import { Body, Need, Tree, Typed }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+mod Fusion do
+  pub type Kind = :map | :filter | :fold | :map_filter | :sort | :map_owned | :filter_owned | :sort_owned
+
+  pub struct
+    p: Program,
+    module: String,
+    known: [{Kind, String}]
+
+  pub fn run(p: Program, b: Body) :: {Body, [Need.T]} do
+    let module = StandardLibrary.std_full(p, "List")
+    let known = case Program.get(p, module) do
+      nil -> []
+      m -> List.flat_map(names(), fn entry -> symbols_of(m.funs, entry) end)
+    end
+    let fusion = %Fusion{p: p, module: module, known: known}
+    let ready = knows?(fusion, :fold) and knows?(fusion, :map) and knows?(fusion, :filter)
+
+    if (ready and makes_list?(fusion, b.code)) do
+      let joined = changed(b.code, fn e -> FusionRules.joined(fusion, e) end)
+      let code = changed(joined, fn e -> FusionRules.handed_over(fusion, e) end)
+
+      {%Body{b | code: code}, needed(fusion, code, [])}
+    else
+      {b, []}
+    end
+  end
+
+  pub fn knows?(fusion: Fusion, kind: Kind) :: Bool do
+    List.any?(fusion.known, fn entry ->
+      let {found, _} = entry
+
+      found == kind
+    end)
+  end
+
+  pub fn kind_of(fusion: Fusion, symbol: String) :: Kind? do
+    let found = List.find(fusion.known, fn entry ->
+      let {_, base} = entry
+
+      symbol == base or String.starts_with?(symbol, base <> ".i.")
+    end)
+
+    case found do
+      nil -> nil
+      {kind, _} -> kind
+    end
+  end
+
+  pub fn library(fusion: Fusion, t: Type.T, kind: Kind, args: [Typed.E]) :: {Typed.E, [Need.T]} do
+    let named = List.find(names(), fn entry ->
+      let {found, _} = entry
+
+      found == kind
+    end)
+
+    case named do
+      nil -> {Tree.unit(), []}
+      {_, name} -> Need.library(fusion.p, fusion.module, name, t, args)
+    end
+  end
+
+  fn names() :: [{Kind, String}] do
+    [
+      {:map, "map"},
+      {:filter, "filter"},
+      {:fold, "reduce"},
+      {:fold, "fold"},
+      {:map_filter, "map_filter"},
+      {:sort, "sort"},
+      {:map_owned, "map_owned"},
+      {:filter_owned, "filter_owned"},
+      {:sort_owned, "sort_owned"}
+    ]
+  end
+
+  fn symbols_of(funs: [Fun], entry: {Kind, String}) :: [{Kind, String}] do
+    let {kind, name} = entry
+    let found = List.find(funs, fn f ->
+      f.name == name and f.decl != nil and (kind != :fold or List.length(f.params) == 3)
+    end)
+
+    case found do
+      nil -> []
+      f -> [{kind, f.symbol}]
+    end
+  end
+
+  fn makes_list?(fusion: Fusion, e: Typed.E) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:call, symbol, _} -> List.member?([:map, :filter, :map_filter, :sort], kind_of(fusion, symbol))
+      _ -> false
+    end
+
+    here or List.any?(inside(x), fn child -> makes_list?(fusion, child) end)
+  end
+
+  fn inside(x: Typed.X) :: [Typed.E] do
+    case x do
+      {:lambda, _, _, code} -> [code]
+      {:lambda_lent, _, _, code} -> [code]
+      _ -> Tree.children(x)
+    end
+  end
+
+  fn needed(fusion: Fusion, e: Typed.E, sink acc: [Need.T]) :: [Need.T] do
+    let {_, t, x} = e
+    let here = case x do
+      {:call, symbol, args} ->
+        case kind_of(fusion, symbol) do
+          nil ->
+            acc
+
+          kind ->
+            let {_, more} = library(fusion, t, kind, args)
+
+            acc ++ more
+        end
+
+      _ ->
+        acc
+    end
+
+    List.reduce(inside(x), here, fn child, found -> needed(fusion, child, found) end)
+  end
+
+  fn changed(e: Typed.E, change: (Typed.E) -> Typed.E) :: Typed.E do
+    let {at, t, x} = e
+    let inner = Tree.mapped(x, fn child -> changed(child, change) end)
+    let here = case inner do
+      {:block, items} -> {:block, absorbed(items, change)}
+      _ -> inner
+    end
+
+    change({at, t, here})
+  end
+
+  fn absorbed(items: [Typed.E], change: (Typed.E) -> Typed.E) :: [Typed.E] do
+    case items do
+      [first, second | rest] ->
+        case into_next(first, second, rest, change) do
+          nil -> [first | absorbed([second | rest], change)]
+          joined -> absorbed([joined | rest], change)
+        end
+
+      _ ->
+        items
+    end
+  end
+
+  fn into_next(first: Typed.E, second: Typed.E, rest: [Typed.E], change: (Typed.E) -> Typed.E) :: Typed.E? do
+    case first do
+      {_, _, {:let, id, {at, t, {:call, symbol, args}}}} ->
+        if (uses(id, rest) == 0), do: in_call(second, id, {at, t, {:call, symbol, args}}, change), else: nil
+
+      _ -> nil
+    end
+  end
+
+  fn in_call(e: Typed.E, id: Int, value: Typed.E, change: (Typed.E) -> Typed.E) :: Typed.E? do
+    case e do
+      {at, t, {:let, name, inner}} ->
+        case in_call(inner, id, value, change) do
+          nil -> nil
+          made -> {at, t, {:let, name, made}}
+        end
+
+      {at, t, {:call, symbol, [{_, _, {:var, used}} | others]}} when used == id and uses(id, others) == 0 ->
+        let given = {at, t, {:call, symbol, [value | others]}}
+        let made = change(given)
+
+        if (made == given), do: nil, else: made
+
+      _ ->
+        nil
+    end
+  end
+
+  fn uses(id: Int, items: [Typed.E]) :: Int do
+    List.reduce(items, 0, fn item, count -> uses_in(id, item, count) end)
+  end
+
+  fn uses_in(id: Int, e: Typed.E, count: Int) :: Int do
+    let {_, _, x} = e
+    let here = case x do
+      {:var, found} -> found == id
+      {:lambda, _, captured, _} -> List.member?(captured, id)
+      {:lambda_lent, _, captured, _} -> List.member?(captured, id)
+      _ -> false
+    end
+    let start = if (here), do: count + 1, else: count
+
+    Tree.fold_children(x, start, fn child, total -> uses_in(id, child, total) end)
+  end
+end

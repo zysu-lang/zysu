@@ -1,0 +1,430 @@
+from std.internal.runtime import { Memory }
+
+# `FixedMap` in the compiler builds the same blocks for a map in a const: keep `hash`, capacity and probing equal.
+mod Map do
+  pub compile fn new() :: %{String => t} do
+    let header = Memory.zeroed(4 * 8)
+    let parts: Pointer(Pointer(UInt8)) = header
+    let info: Pointer(Int) = Memory.zeroed(3 * 8)
+
+    info[1] = 8
+    let raw_info: Pointer(UInt8) = info
+
+    parts[0] = raw_info
+    parts[1] = Memory.zeroed(8 * 1)
+    parts[2] = key_block(8)
+    let entries: %{String => t} = header
+
+    entries
+  end
+
+  pub compile fn put(sink entries: %{String => t}, key: String, value: t) :: %{String => t} do
+    let mine = owned(entries)
+    let info = info_of(mine)
+    let grown = if ((info[0] + 1) * 2 > info[1]), do: resized(mine, info[1] * 2), else: mine
+    let room = info_of(grown)
+    let values = values_of(grown, room)
+    let used = used_of(grown)
+    let keys = keys_of(grown)
+    let i = slot(grown, key, hash(key, 0, 1939669891) &&& (room[1] - 1), room[1])
+
+    if (used[i] == 0) do
+      used[i] = 1
+      keys[i] = key
+      room[0] = room[0] + 1
+    else
+      Memory.discard(values, i)
+    end
+    values[i] = value
+    grown
+  end
+
+  pub compile fn get(entries: %{String => t}, key: String) :: t? do
+    let info = info_of(entries)
+    let i = slot(entries, key, hash(key, 0, 1939669891) &&& (info[1] - 1), info[1])
+    let used = used_of(entries)
+
+    if (used[i] == 0) do
+      nil
+    else
+      let values = values_of(entries, info)
+
+      Memory.lent(entries, values[i])
+    end
+  end
+
+  pub compile fn has?(entries: %{String => t}, key: String) :: Bool do
+    let info = info_of(entries)
+    let used = used_of(entries)
+
+    used[slot(entries, key, hash(key, 0, 1939669891) &&& (info[1] - 1), info[1])] == 1
+  end
+
+  pub compile fn pairs(entries: %{String => t}) :: [{String, t}] do
+    let info = info_of(entries)
+
+    gathered(entries, info, info[1] - 1, [])
+  end
+
+  # In the order of `order`, without missing keys. `==` needs it: each map keeps its own order of insertion.
+  pub compile fn pairs_like(entries: %{String => t}, order: %{String => t}) :: [{String, t}] do
+    looked_up(entries, info_of(entries), order, info_of(order)[1] - 1, [])
+  end
+
+  fn looked_up(
+    entries: %{String => t},
+    info: Pointer(Int),
+    order: %{String => t},
+    i: Int,
+    acc: [{String, t}]
+  ) :: [{String, t}] do
+    let wanted = used_of(order)
+
+    cond do
+      i < 0 -> acc
+
+      wanted[i] == 0 -> looked_up(entries, info, order, i - 1, acc)
+
+      true ->
+        let keys = keys_of(order)
+        let j = slot(entries, keys[i], hash(keys[i], 0, 1939669891) &&& (info[1] - 1), info[1])
+        let used = used_of(entries)
+
+        if (used[j] == 0) do
+          looked_up(entries, info, order, i - 1, acc)
+        else
+          let values = values_of(entries, info)
+
+          looked_up(entries, info, order, i - 1, [{keys[i], values[j]} | acc])
+        end
+    end
+  end
+
+  pub fn copy(entries: %{String => t}) :: %{String => t}, do: entries
+
+  pub compile fn size(entries: %{String => t}) :: Int do
+    let info = info_of(entries)
+
+    info[0]
+  end
+
+  pub compile fn keys(entries: %{String => t}) :: [String], do: List.map(pairs(entries), fn pair -> key_of(pair) end)
+
+  pub compile fn values(entries: %{String => t}) :: [t], do: List.map(pairs(entries), fn pair -> value_of(pair) end)
+
+  pub compile fn from_pairs(items: [{String, t}]) :: %{String => t}, do: added(new(), items)
+
+  pub compile fn update(sink entries: %{String => t}, key: String, start: t, change: (t) -> t) :: %{String => t} do
+    let current = case get(entries, key) do
+      nil -> start
+      found -> found
+    end
+
+    put(entries, key, change(current))
+  end
+
+  pub compile fn delete(sink entries: %{String => t}, key: String) :: %{String => t} do
+    let mine = owned(entries)
+    let info = info_of(mine)
+    let mask = info[1] - 1
+    let i = slot(mine, key, hash(key, 0, 1939669891) &&& mask, info[1])
+    let used = used_of(mine)
+
+    if (used[i] == 0) do
+      mine
+    else
+      used[i] = 0
+      info[0] = info[0] - 1
+      Memory.discard(keys_of(mine), i)
+      Memory.discard(values_of(mine, info), i)
+      closed_gap(mine, info, i, (i + 1) &&& mask, mask)
+      mine
+    end
+  end
+
+  fn owned(sink entries: %{String => t}) :: %{String => t} do
+    let header: Pointer(UInt8) = entries
+
+    if (Memory.shared?(header)) do
+      let fresh = added(new(), pairs(entries))
+
+      Memory.retiring(entries, fresh)
+    else
+      entries
+    end
+  end
+
+  fn gathered(entries: %{String => t}, info: Pointer(Int), i: Int, acc: [{String, t}]) :: [{String, t}] do
+    if (i < 0) do
+      acc
+    else
+      let used = used_of(entries)
+
+      if (used[i] == 0) do
+        gathered(entries, info, i - 1, acc)
+      else
+        let keys = keys_of(entries)
+        let values = values_of(entries, info)
+
+        gathered(entries, info, i - 1, [{keys[i], values[i]} | acc])
+      end
+    end
+  end
+
+  fn resized(sink entries: %{String => t}, capacity: Int) :: %{String => t} do
+    let info = info_of(entries)
+    let old_capacity = info[1]
+    let old_used = used_of(entries)
+    let old_keys = keys_of(entries)
+    let old_values = values_of(entries, info)
+    let parts = parts_of(entries)
+
+    parts[1] = Memory.zeroed(capacity * 1)
+    parts[2] = key_block(capacity)
+    info[1] = capacity
+    info[2] = 0
+    let values = values_of(entries, info)
+
+    moved(entries, old_used, old_keys, old_values, values, 0, old_capacity, capacity)
+    let raw_keys: Pointer(UInt8) = old_keys
+    let raw_values: Pointer(UInt8) = old_values
+
+    Memory.release(old_used, old_capacity)
+    Memory.release(raw_keys, old_capacity * old_keys.stride)
+    Memory.release(raw_values, old_capacity * old_values.stride)
+    entries
+  end
+
+  fn moved(
+    entries: %{String => t},
+    used: Pointer(UInt8),
+    keys: Pointer(String),
+    values: Pointer(t),
+    target: Pointer(t),
+    i: Int,
+    count: Int,
+    capacity: Int
+  ) :: :ok do
+    if (i >= count) do
+      :ok
+    else
+      if (used[i] == 1) do
+        let key = Memory.take(keys, i)
+        let j = slot(entries, key, hash(key, 0, 1939669891) &&& (capacity - 1), capacity)
+        let now_used = used_of(entries)
+        let now_keys = keys_of(entries)
+
+        now_used[j] = 1
+        now_keys[j] = key
+        target[j] = Memory.take(values, i)
+      end
+      moved(entries, used, keys, values, target, i + 1, count, capacity)
+    end
+  end
+
+  fn slot(entries: %{String => t}, key: String, i: Int, capacity: Int) :: Int do
+    let used = used_of(entries)
+    let keys = keys_of(entries)
+
+    if (used[i] == 0 or keys[i] == key), do: i, else: slot(entries, key, (i + 1) &&& (capacity - 1), capacity)
+  end
+
+  fn hash(key: String, i: Int, h: Int) :: Int do
+    if (i >= key.size) do
+      h
+    else
+      let bytes = key.bytes
+      let byte: Int = bytes[i]
+
+      hash(key, i + 1, ((h ^^^ byte) * 435) &&& 2147483647)
+    end
+  end
+
+  fn parts_of(entries: %{String => t}) :: Pointer(Pointer(UInt8)) do
+    let parts: Pointer(Pointer(UInt8)) = entries
+
+    parts
+  end
+
+  fn info_of(entries: %{String => t}) :: Pointer(Int) do
+    let parts = parts_of(entries)
+    let info: Pointer(Int) = parts[0]
+
+    info
+  end
+
+  fn used_of(entries: %{String => t}) :: Pointer(UInt8) do
+    let parts = parts_of(entries)
+
+    parts[1]
+  end
+
+  fn keys_of(entries: %{String => t}) :: Pointer(String) do
+    let parts = parts_of(entries)
+    let keys: Pointer(String) = parts[2]
+
+    keys
+  end
+
+  fn values_of(entries: %{String => t}, info: Pointer(Int)) :: Pointer(t) do
+    let parts = parts_of(entries)
+
+    if (info[2] == 0) do
+      let none: Pointer(t) = nil
+
+      parts[3] = Memory.zeroed(info[1] * none.stride)
+      info[2] = 1
+    end
+    let values: Pointer(t) = parts[3]
+
+    values
+  end
+
+  fn key_block(capacity: Int) :: Pointer(UInt8) do
+    let none: Pointer(String) = nil
+
+    Memory.zeroed(capacity * none.stride)
+  end
+
+  fn key_of(pair: {String, t}) :: String do
+    let {key, _} = pair
+
+    key
+  end
+
+  fn value_of(pair: {String, t}) :: t do
+    let {_, value} = pair
+
+    value
+  end
+
+  fn added(sink entries: %{String => t}, items: [{String, t}]) :: %{String => t} do
+    case items do
+      [] -> entries
+      [{key, value} | rest] -> added(put(entries, key, value), rest)
+    end
+  end
+
+  fn closed_gap(entries: %{String => t}, info: Pointer(Int), hole: Int, j: Int, mask: Int) :: :ok do
+    let used = used_of(entries)
+
+    if (used[j] == 0) do
+      :ok
+    else
+      let keys = keys_of(entries)
+      let home = hash(keys[j], 0, 1939669891) &&& mask
+      let outside = if (j > hole), do: home <= hole or home > j, else: home <= hole and home > j
+
+      if (outside) do
+        let values = values_of(entries, info)
+
+        keys[hole] = Memory.take(keys, j)
+        values[hole] = Memory.take(values, j)
+        used[hole] = 1
+        used[j] = 0
+        closed_gap(entries, info, j, (j + 1) &&& mask, mask)
+      else
+        closed_gap(entries, info, hole, (j + 1) &&& mask, mask)
+      end
+    end
+  end
+
+  pub compile fn empty?(entries: %{String => t}) :: Bool, do: size(entries) == 0
+
+  pub fn get_part(entries: %{String => t}, text: String, at: Int, count: Int) :: t? do
+    let info = info_of(entries)
+    let i = part_slot(entries, text, at, count, part_hash(text, at, at + count, 1939669891) &&& (info[1] - 1), info[1])
+    let used = used_of(entries)
+
+    if (used[i] == 0) do
+      nil
+    else
+      let values = values_of(entries, info)
+
+      Memory.lent(entries, values[i])
+    end
+  end
+
+  fn part_slot(entries: %{String => t}, text: String, at: Int, count: Int, i: Int, capacity: Int) :: Int do
+    let used = used_of(entries)
+    let keys = keys_of(entries)
+
+    if (used[i] == 0 or same_part?(keys[i], text, at, count)) do
+      i
+    else
+      part_slot(entries, text, at, count, (i + 1) &&& (capacity - 1), capacity)
+    end
+  end
+
+  fn same_part?(key: String, text: String, at: Int, count: Int) :: Bool do
+    key.size == count and Memory.same?(key.bytes, text.bytes + at, count)
+  end
+
+  fn part_hash(text: String, i: Int, stop: Int, h: Int) :: Int do
+    if (i >= stop) do
+      h
+    else
+      let bytes = text.bytes
+      let byte: Int = bytes[i]
+
+      part_hash(text, i + 1, stop, ((h ^^^ byte) * 435) &&& 2147483647)
+    end
+  end
+
+  pub compile fn get_or(entries: %{String => t}, key: String, fallback: t) :: t do
+    let info = info_of(entries)
+    let i = slot(entries, key, hash(key, 0, 1939669891) &&& (info[1] - 1), info[1])
+    let used = used_of(entries)
+
+    if (used[i] == 0) do
+      fallback
+    else
+      let values = values_of(entries, info)
+
+      Memory.lent(entries, values[i])
+    end
+  end
+
+  pub compile fn merge(first: %{String => t}, second: %{String => t}) :: %{String => t} do
+    added(copy(first), pairs(second))
+  end
+
+  pub compile fn filter(entries: %{String => t}, keep: (String, t) -> Bool) :: %{String => t} do
+    kept_into(new(), pairs(entries), keep)
+  end
+
+  pub compile fn map_values(entries: %{String => a}, change: (a) -> b) :: %{String => b} do
+    changed_into(new(), pairs(entries), change)
+  end
+
+  pub compile fn count(entries: %{String => t}, test: (String, t) -> Bool) :: Int do
+    counted_pairs(pairs(entries), test, 0)
+  end
+
+  fn kept_into(sink made: %{String => t}, items: [{String, t}], keep: (String, t) -> Bool) :: %{String => t} do
+    case items do
+      [] -> made
+      [{key, value} | rest] -> kept_into(if (keep(key, value)), do: put(made, key, value), else: made, rest, keep)
+    end
+  end
+
+  fn changed_into(sink made: %{String => b}, items: [{String, a}], change: (a) -> b) :: %{String => b} do
+    case items do
+      [] -> made
+      [{key, value} | rest] -> changed_into(put(made, key, change(value)), rest, change)
+    end
+  end
+
+  fn counted_pairs(items: [{String, t}], test: (String, t) -> Bool, n: Int) :: Int do
+    case items do
+      [] -> n
+      [pair | rest] -> counted_pairs(rest, test, if (kept_pair(pair, test)), do: n + 1, else: n)
+    end
+  end
+
+  fn kept_pair(pair: {String, t}, keep: (String, t) -> Bool) :: Bool do
+    let {key, value} = pair
+
+    keep(key, value)
+  end
+end

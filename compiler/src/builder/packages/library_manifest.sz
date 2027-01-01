@@ -1,0 +1,108 @@
+from std.io import { File }
+from std.os import { Process }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile, Package }
+from builder.project import { Dependency, Library, Project }
+
+mod LibraryManifest do
+  pub fn of(store: LibraryStore, library: String, version: Version) :: Compile.Result(Project) do
+    with {:ok, pick} <- LibraryCatalog.pick(store, library, version) do
+      let label = "#{pick.revision.address} #{Revision.label(pick.revision)}: zysu.toml"
+
+      with {:ok, text} <- text(store, pick, label) do
+        checked(label, text, pick.name)
+      end
+    end
+  end
+
+  fn text(store: LibraryStore, pick: Pick, label: String) :: Compile.Result(String) do
+    case LibraryStore.hash_of(store, pick.revision.commit) do
+      nil when store.offline -> {:error, Msg.text(:library_offline, [pick.name, pick.revision.address])}
+      nil -> downloaded(store, pick.name, pick.revision, label)
+      hash -> in_folder(LibraryStore.folder(store, hash), pick.name, label)
+    end
+  end
+
+  pub fn downloaded(store: LibraryStore, name: String, wanted: Revision, label: String) :: Compile.Result(String) do
+    with {:ok, repository} <- GitDownload.one(name, wanted, store.scratch) do
+      with {:error, _} <- Git.file(repository, wanted.commit, "zysu.toml", store.scratch) do
+        {:error, Msg.text(:dependency_no_toml, [name, label])}
+      end
+    end
+  end
+
+  fn in_folder(folder: String, name: String, label: String) :: Compile.Result(String) do
+    case File.read(folder <> "/zysu.toml") do
+      {:ok, text} -> {:ok, text}
+      {:error, _} -> {:error, Msg.text(:dependency_no_toml, [name, label])}
+    end
+  end
+
+  fn checked(label: String, text: String, name: String) :: Compile.Result(Project) do
+    with {:ok, p} <- Project.parsed(label, text, name) do
+      cond do
+        p.name != name -> {:error, Msg.text(:dependency_name_differs, ["zysu.toml", name, label, p.name])}
+        Project.outside?(p) -> {:error, Msg.text(:dependency_entry_outside, [label, p.root])}
+        true -> without_local(label, p)
+      end
+    end
+  end
+
+  fn without_local(label: String, p: Project) :: Compile.Result(Project) do
+    case List.find(p.dependencies, &Dependency.local?/1) do
+      nil -> {:ok, p}
+      local -> {:error, Msg.text(:dependency_local_in_git, [label, p.name, local.name])}
+    end
+  end
+
+  pub fn agreed(store: LibraryStore, pick: Pick, hash: String) :: Shell.Done do
+    cond do
+      pick.source != :registry -> :ok
+      pick.hash != hash -> {:error, Msg.text(:registry_hash, [pick.name, pick.version, pick.revision.address])}
+      true -> as_published(store, pick, hash)
+    end
+  end
+
+  fn as_published(store: LibraryStore, pick: Pick, hash: String) :: Shell.Done do
+    let label = "#{pick.name} #{pick.version}: zysu.toml"
+
+    with {:ok, text} <- in_folder(LibraryStore.folder(store, hash), pick.name, label),
+         {:ok, p} <- checked(label, text, pick.name),
+         {:ok, entry} <- Registry.entry(store, pick.name) do
+      if (List.any?(entry.releases, fn release -> describes?(release, pick, p) end)) do
+        :ok
+      else
+        {:error, Msg.text(:registry_differs, [pick.name, pick.version, pick.revision.address])}
+      end
+    end
+  end
+
+  fn describes?(release: Release, pick: Pick, p: Project) :: Bool do
+    release.commit == pick.revision.commit and release.needs == p.dependencies and
+      Version.show(release.version) == p.version
+  end
+
+  pub fn library(entry: Lock, asker: String, place: String) :: Compile.Result(Library) do
+    let folder = "lib/" <> entry.name
+    let file = folder <> "/zysu.toml"
+
+    with {:ok, text} <- in_folder(place, entry.name, file), {:ok, p} <- checked(file, text, entry.name) do
+      {
+        :ok,
+        %Library{
+          name: entry.name,
+          version: Lock.version_text(entry),
+          origin: entry.revision.address,
+          folder: folder,
+          place: Package.joined(Process.cwd(), folder),
+          file: file,
+          asked: asker,
+          root: Package.joined(folder, p.root),
+          asks: p.dependencies
+        }
+      }
+    end
+  end
+end

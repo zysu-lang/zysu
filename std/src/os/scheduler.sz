@@ -1,0 +1,13 @@
+from std.internal.runtime import { Tasks }
+
+mod Scheduler do
+  pub type Task = () -> :ok
+
+  pub fn run(shared task: Task) :: :ok, do: Tasks.run(task)
+
+  pub fn run(shared many: [Task]) :: :ok, do: Tasks.run(many)
+
+  pub fn run(shared many: Array(Task)) :: :ok, do: Tasks.run(many)
+
+  pub fn yield() :: :ok, do: Tasks.yield()
+end

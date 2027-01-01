@@ -1,0 +1,223 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, OtherLanguage }
+from compiler.program import { Mod, Program, StandardLibrary, Try, Types }
+
+mod TypeReference do
+  # `vars` are the type variables allowed here; nil allows any.
+  struct
+    program: Program,
+    module: Mod,
+    vars: [String]?
+
+  pub fn type_of(p: Program, m: Mod, vars: [String], t: Ast.Type) :: Try.T(Type.T) do
+    read(%TypeReference{program: p, module: m, vars: vars}, t)
+  end
+
+  # For function signatures: each new variable is a type parameter.
+  pub fn open(p: Program, m: Mod, t: Ast.Type) :: Try.T(Type.T) do
+    read(%TypeReference{program: p, module: m, vars: nil}, t)
+  end
+
+  fn read(place: TypeReference, t: Ast.Type) :: Try.T(Type.T) do
+    case t do
+      {:t_named, at, name, args} ->
+        with {:ok, types} <- read(place, args, []) do
+          named(place, at, name, types)
+        end
+
+      {:t_var, at, name} ->
+        if (known?(place.vars, name)) do
+          {:ok, {:var, name}}
+        else
+          {:error, at, missing(name)}
+        end
+
+      {:t_atom, _, name} ->
+        {:ok, atom(name)}
+
+      {:t_tuple, _, items} ->
+        with {:ok, types} <- read(place, items, []) do
+          {:ok, {:tuple, types}}
+        end
+
+      {:t_fn, _, params, returned} ->
+        function(place, params, returned)
+
+      {:t_union, _, alternatives} ->
+        with {:ok, types} <- union(place, alternatives, []) do
+          {:ok, {:union, types}}
+        end
+
+      {:t_opt, at, inner} ->
+        optional(place, at, inner)
+    end
+  end
+
+  fn read(place: TypeReference, items: [Ast.Type], found: [Type.T]) :: Try.T([Type.T]) do
+    case items do
+      [] -> {:ok, List.reverse(found)}
+
+      [first | rest] ->
+        with {:ok, t} <- read(place, first) do
+          read(place, rest, [t | found])
+        end
+    end
+  end
+
+  fn known?(vars: [String]?, name: String) :: Bool do
+    case vars do
+      nil -> true
+      some -> List.member?(some, name)
+    end
+  end
+
+  fn missing(name: String) :: Msg.T do
+    case OtherLanguage.type_name(name) do
+      nil -> Msg.of(:type_variable_missing, [name])
+      ours -> Msg.of(:type_name_case, [name, ours])
+    end
+  end
+
+  fn atom(name: String) :: Type.T do
+    case name do
+      "true" -> :bool
+      "false" -> :bool
+      "nil" -> :nothing
+      _ -> {:atom, name}
+    end
+  end
+
+  fn function(place: TypeReference, params: [Ast.TypeParam], returned: Ast.Type) :: Try.T(Type.T) do
+    let {_, written} = List.unzip(params)
+
+    with {:ok, types} <- read(place, written, []), {:ok, t} <- read(place, returned) do
+      {:ok, {:fn, types, t}}
+    end
+  end
+
+  fn optional(place: TypeReference, at: Int, inner: Ast.Type) :: Try.T(Type.T) do
+    if (Ast.optional_type?(inner)) do
+      {:error, at, Msg.of(:optional_twice, [])}
+    else
+      with {:ok, t} <- read(place, inner) do
+        {:ok, {:opt, t}}
+      end
+    end
+  end
+
+  fn union(place: TypeReference, alternatives: [Ast.Type], found: [Type.T]) :: Try.T([Type.T]) do
+    case alternatives do
+      [] -> {:ok, List.reverse(found)}
+
+      [first | rest] ->
+        with {:ok, t} <- read(place, first) do
+          if (alternative?(place.program, t)) do
+            union(place, rest, [t | found])
+          else
+            {:error, Ast.type_at(first), refused(place.program, t)}
+          end
+        end
+    end
+  end
+
+  # An unknown name is accepted here; `DeclaredType.unions` checks it again later.
+  fn alternative?(p: Program, t: Type.T) :: Bool do
+    let head = Types.head(p, t)
+
+    head == :atom or head == :tuple or head == :union or (named?(t) and (head == :named or head == :never))
+  end
+
+  fn refused(p: Program, t: Type.T) :: Msg.T do
+    if (named?(t)) do
+      Msg.of(:union_alternative_named, [Type.show(t), Type.show(Types.resolve(p, t))])
+    else
+      Msg.of(:union_alternatives, [])
+    end
+  end
+
+  fn named?(t: Type.T) :: Bool do
+    case t do
+      {:named, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn named(place: TypeReference, at: Int, name: String, types: [Type.T]) :: Try.T(Type.T) do
+    let {module, known} = library(place, name)
+
+    cond do
+      known == "List" or known == "Array" or known == "Map" -> collection(at, known, types)
+
+      known == "Result" and module == StandardLibrary.std_full(place.program, "Result") -> result(at, types)
+
+      name == "Pointer" and not StandardLibrary.in_std?(place.module.package) ->
+        {:error, at, Msg.of(:pointer_only_std, [])}
+
+      name == "Pointer" or name == "Pid" or name == "Reply" or name == "AnyPid" -> handle(at, name, types)
+
+      true ->
+        case if (types == []), do: plain(name), else: nil do
+          nil -> TypeOwner.declared(place.program, place.module, at, name, types)
+          t -> {:ok, t}
+        end
+    end
+  end
+
+  fn library(place: TypeReference, name: String) :: {String, String} do
+    case TypeOwner.owner(place.program, place.module, name) do
+      nil -> {"", ""}
+      {module, short, _} -> if (std_module?(place.program, module)), do: {module, short}, else: {"", ""}
+    end
+  end
+
+  fn std_module?(p: Program, name: String) :: Bool do
+    case Program.get(p, name) do
+      nil -> false
+      m -> StandardLibrary.in_std?(m.package)
+    end
+  end
+
+  fn plain(name: String) :: Type.T? do
+    case name do
+      "Int" -> :int
+      "Float" -> :float
+      "Bool" -> :bool
+      "String" -> :string
+      "Binary" -> :binary
+      "Range" -> :range
+      "Never" -> :never
+      _ -> Type.sized(name)
+    end
+  end
+
+  fn collection(at: Int, name: String, types: [Type.T]) :: Try.T(Type.T) do
+    case {name, types} do
+      {"List", [item]} -> {:ok, {:list, item}}
+      {"Array", [item]} -> {:ok, {:array, item}}
+      {"Map", [:string, item]} -> {:ok, {:map, item}}
+      {"Map", _} -> {:error, at, Msg.of(:map_string_keys, [])}
+      _ -> {:error, at, Msg.of(:sequence_needs_item_type, [name, name])}
+    end
+  end
+
+  fn result(at: Int, types: [Type.T]) :: Try.T(Type.T) do
+    case types do
+      [e] -> {:ok, {:union, [{:atom, "ok"}, {:tuple, [{:atom, "error"}, e]}]}}
+      [t, e] -> {:ok, {:union, [{:tuple, [{:atom, "ok"}, t]}, {:tuple, [{:atom, "error"}, e]}]}}
+      _ -> {:error, at, Msg.of(:result_arity, [])}
+    end
+  end
+
+  fn handle(at: Int, name: String, types: [Type.T]) :: Try.T(Type.T) do
+    case {name, types} do
+      {"Pointer", [item]} -> {:ok, {:pointer, item}}
+      {"Pid", [item]} -> {:ok, {:pid, item}}
+      {"Reply", [item]} -> {:ok, {:reply, item}}
+      {"AnyPid", []} -> {:ok, {:pid, :nothing}}
+      {"AnyPid", _} -> {:error, at, TypeOwner.wrong_count(name, [], types)}
+      {"Pid", _} -> {:error, at, TypeOwner.wrong_count(name, [{"message", ""}], types)}
+      _ -> {:error, at, TypeOwner.wrong_count(name, [{"t", ""}], types)}
+    end
+  end
+end

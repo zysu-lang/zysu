@@ -1,0 +1,31 @@
+# Decides whether a woken connection sleeps again. A ping wakes it several times: it stays awake `together_ms` for all
+# of them. After real work, or many wake-ups, it stays awake longer. The work is compared only before sleeping, so a
+# busy one pays nothing.
+mod Naps do
+  pub struct
+    count: Int = 0,
+    since: Int = 0,
+    # `work` when it was last checked, and the time until which it stays awake because of it.
+    work: Int = 0,
+    until: Int = 0
+
+  # Shorter would also cost busy connections, which are woken once per period to renew the deadline.
+  pub fn quiet_ms() :: Int, do: 5000
+
+  pub fn together_ms() :: Int, do: 200
+
+  fn most() :: Int, do: 8
+
+  fn window_ms() :: Int, do: 5000
+
+  # `now` is in ms. `work` is a growing counter, and `small` how much of it a ping may add. true: sleep now.
+  pub fn again(naps: Naps, now: Int, work: Int, small: Int) :: {Naps, Bool} do
+    cond do
+      work - naps.work > small -> {%Naps{naps | work: work, until: now + quiet_ms()}, false}
+      now < naps.until -> {%Naps{naps | work: work}, false}
+      now - naps.since > window_ms() -> {%Naps{count: 1, since: now, work: work}, true}
+      naps.count < most() -> {%Naps{naps | count: naps.count + 1, work: work}, true}
+      true -> {%Naps{naps | work: work}, false}
+    end
+  end
+end

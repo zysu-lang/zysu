@@ -1,0 +1,42 @@
+from std.internal.crypto import { Sha256Block }
+
+# PBKDF2 with HMAC-SHA-256 (RFC 8018, 5.2).
+mod Pbkdf2 do
+  pub fn sha256(password: Binary, salt: Binary, rounds: Int, size: Int) :: Binary do
+    let key = Hmac.ready(password)
+    let part = fn index: Int -> repeated(key, Hmac.signed(key, Binary.concat(salt, numbered(index))), rounds) end
+    let parts = List.map(List.range(1, (size + 31) / 32 + 1), part)
+
+    Binary.slice(List.reduce(parts, Binary.new(0), fn one, all -> Binary.concat(all, one) end), 0, size)
+  end
+
+  fn numbered(index: Int) :: Binary do
+    List.reduce([0, 1, 2, 3], Binary.new(4), fn at, made ->
+      Binary.set(made, at, UInt8.wrap(index >>> (24 - at * 8)))
+    end)
+  end
+
+  fn repeated(key: Hmac, first: Binary, rounds: Int) :: Binary do
+    let words = Sha256Block.from_binary(first)
+
+    Sha256Block.to_binary(Sha256Block.with_room(fn room -> again(key, words, words, rounds - 1, room) end))
+  end
+
+  # Reuses both key states, so a round costs two blocks instead of four.
+  fn again(
+    key: Hmac,
+    last: Sha256Block.Words,
+    total: Sha256Block.Words,
+    left: Int,
+    room: Pointer(UInt32)
+  ) :: Sha256Block.Words do
+    if (left == 0) do
+      total
+    else
+      let inner = Sha256Block.after_digest(key.inner.words, last, room)
+      let next = Sha256Block.after_digest(key.outer.words, inner, room)
+
+      again(key, next, Sha256Block.mixed(total, next), left - 1, room)
+    end
+  end
+end

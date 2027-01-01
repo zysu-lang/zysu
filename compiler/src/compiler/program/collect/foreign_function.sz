@@ -1,0 +1,95 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Fun, Mod, Program, StandardLibrary, Try, Types }
+
+mod ForeignFunction do
+  pub type Origin = {String, String}
+
+  fn libraries() :: [String], do: ["boringssl", "security", "tsan", "asan"]
+
+  pub fn external(p: Program, m: Mod, d: Decl, origin: Origin, f: Fun) :: Try.T(Fun) do
+    let {language, library} = origin
+    let internal = StandardLibrary.internal?(m.package)
+    let of_public_std = StandardLibrary.in_std?(m.package) and not internal
+
+    cond do
+      d.defaults != [] -> {:error, d.at, Msg.of(:named_not_here, ["extern"])}
+
+      language == "zysu" -> {:error, d.at, Msg.of(:extern_reserved, [])}
+
+      of_public_std and not String.starts_with?(link_name(d), "llvm.") ->
+        {:error, d.at, Msg.of(:extern_public_std, [m.name])}
+
+      language != "C" -> {:error, d.at, Msg.of(:extern_unknown, [language])}
+
+      library != "" and not internal -> {:error, d.at, Msg.of(:extern_library_only_std, [library])}
+
+      library != "" and not List.member?(libraries(), library) ->
+        {:error, d.at, Msg.of(:extern_library_unknown, [library, String.join(libraries(), ", ")])}
+
+      not plain_signature?(p, f) or Types.head(p, f.ret) == :binary ->
+        {:error, d.at, Msg.of(:extern_plain_types, [d.name])}
+
+      true -> {:ok, %Fun{f | symbol: link_name(d), decl: nil, foreign: true}}
+    end
+  end
+
+  pub fn assembled(p: Program, m: Mod, d: Decl, block: Ast.Asm, f: Fun) :: Try.T(Fun) do
+    let {:asm, at, arch, dialect, _} = block
+    let symbol = if (d.link == nil), do: f.symbol, else: link_name(d)
+
+    cond do
+      d.defaults != [] -> {:error, d.at, Msg.of(:named_not_here, ["asm"])}
+      not StandardLibrary.internal?(m.package) -> {:error, at, Msg.of(:asm_only_std, [])}
+      not known_dialect?(arch, dialect) -> {:error, at, Msg.of(:asm_dialect_unknown, [arch, dialect])}
+      not plain_signature?(p, f) -> {:error, d.at, Msg.of(:extern_plain_types, [d.name])}
+      true -> {:ok, %Fun{f | symbol: symbol, decl: nil, foreign: true}}
+    end
+  end
+
+  fn known_dialect?(arch: String, dialect: String) :: Bool do
+    case arch do
+      "x86_64" -> dialect == "att" or dialect == "intel"
+      "aarch64" -> dialect == "gnu"
+      _ -> false
+    end
+  end
+
+  # C only gets numbers and addresses; a function without a result returns an atom.
+  fn plain_signature?(p: Program, f: Fun) :: Bool do
+    List.all?(f.params, fn t -> plain?(p, t) end) and (plain?(p, f.ret) or Types.head(p, f.ret) == :atom)
+  end
+
+  fn plain?(p: Program, t: Type.T) :: Bool do
+    case Types.head(p, t) do
+      :int -> true
+      :bool -> true
+      :float -> true
+      :binary -> true
+      :sized -> true
+      :pointer -> true
+      _ -> false
+    end
+  end
+
+  fn link_name(d: Decl) :: String do
+    case d.link do
+      nil -> d.name
+      link -> link
+    end
+  end
+
+  pub fn linked_libraries(p: Program) :: %{String => String} do
+    let blocks = List.flat_map(Program.modules(p, p.names), fn m -> List.flat_map(m.items, &linked/1) end)
+
+    Map.from_pairs(blocks)
+  end
+
+  fn linked(item: Ast.Item) :: [{String, String}] do
+    case item do
+      {:extern, _, _, library, decls} when library != "" -> List.map(decls, fn d -> {link_name(d), library} end)
+      _ -> []
+    end
+  end
+end

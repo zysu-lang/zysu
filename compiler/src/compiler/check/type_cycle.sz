@@ -1,0 +1,129 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+# Finds recursive types. Functions are not followed: generated code never looks at captures.
+
+mod TypeCycle do
+  type Visits = %{String => :open | :closed}
+  type Nodes = %{String => {Type.T, [String]}}
+  type Sources = %{String => [String]}
+
+  pub fn any?(p: Program, t: Type.T) :: Bool do
+    var visits: Visits = Map.new()
+
+    returns?(p, [t], &visits)
+  end
+
+  pub fn back?(p: Program, origin: Type.T, target: Type.T) :: Bool do
+    met?(p, [origin], Type.key(Types.canonical(p, target)), Map.new())
+  end
+
+  # The mutually recursive types of this one, in a fixed order. [] when it is not recursive.
+  pub fn group(p: Program, t: Type.T) :: [Type.T] do
+    let origin = Type.key(Types.canonical(p, t))
+
+    if (met?(p, parts(p, t), origin, Map.new())), do: grouped(p, t, origin), else: []
+  end
+
+  fn grouped(p: Program, t: Type.T, origin: String) :: [Type.T] do
+    let nodes = reached(p, [t], Map.new())
+    let sources = List.fold(Map.pairs(nodes), Map.new(), fn pair, found -> added(pair, found) end)
+    let leading = leading(sources, sources_of(sources, origin), Map.new())
+
+    List.flat_map(List.sort(Map.keys(leading), &String.before?/2), fn key ->
+      case Map.get(nodes, key) do
+        nil -> []
+        {one, _} -> [one]
+      end
+    end)
+  end
+
+  fn reached(p: Program, pending: [Type.T], sink found: Nodes) :: Nodes do
+    case pending do
+      [] -> found
+
+      [t | rest] ->
+        let one = Types.canonical(p, t)
+        let key = Type.key(one)
+
+        if (Map.has?(found, key)) do
+          reached(p, rest, found)
+        else
+          let next = parts(p, one)
+          let keys = List.map(next, fn part -> Type.key(Types.canonical(p, part)) end)
+
+          reached(p, next ++ rest, Map.put(found, key, {one, keys}))
+        end
+    end
+  end
+
+  fn added(node: {String, {Type.T, [String]}}, sink sources: Sources) :: Sources do
+    let {key, {_, next}} = node
+
+    List.fold(next, sources, fn part, found -> Map.put(found, part, [key | sources_of(found, part)]) end)
+  end
+
+  fn sources_of(sources: Sources, key: String) :: [String] do
+    case Map.get(sources, key) do
+      nil -> []
+      found -> found
+    end
+  end
+
+  fn leading(sources: Sources, pending: [String], sink found: %{String => Bool}) :: %{String => Bool} do
+    case pending do
+      [] -> found
+      [key | rest] when Map.has?(found, key) -> leading(sources, rest, found)
+      [key | rest] -> leading(sources, sources_of(sources, key) ++ rest, Map.put(found, key, true))
+    end
+  end
+
+  fn returns?(p: Program, types: [Type.T], inout visits: Visits) :: Bool do
+    case types do
+      [] -> false
+      [t | rest] -> one_returns?(p, t, &visits) or returns?(p, rest, &visits)
+    end
+  end
+
+  fn one_returns?(p: Program, t: Type.T, inout visits: Visits) :: Bool do
+    let key = Type.key(Types.canonical(p, t))
+
+    case Map.get(visits, key) do
+      nil ->
+        visits = Map.put(visits, key, :open)
+        let found = returns?(p, parts(p, t), &visits)
+
+        visits = Map.put(visits, key, :closed)
+        found
+
+      visit ->
+        visit == :open
+    end
+  end
+
+  fn met?(p: Program, pending: [Type.T], target: String, sink seen: %{String => Bool}) :: Bool do
+    case pending do
+      [] -> false
+
+      [t | rest] ->
+        let key = Type.key(Types.canonical(p, t))
+        let next = if (Map.has?(seen, key)), do: rest, else: parts(p, t) ++ rest
+
+        key == target or met?(p, next, target, Map.put(seen, key, true))
+    end
+  end
+
+  # Generated code sees an array as a list, and a map as a list of pairs.
+  fn parts(p: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(p, t) do
+      {:union, types} -> types
+      {:opt, inner} -> [inner]
+      {:list, item} -> [item]
+      {:array, item} -> [{:list, item}]
+      {:map, item} -> [{:list, {:tuple, [:string, item]}}]
+      {:tuple, types} -> types
+      {:record, name, args} -> Types.record_types(p, name, args)
+      _ -> []
+    end
+  end
+end

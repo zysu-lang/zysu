@@ -1,0 +1,187 @@
+from compiler.types import { Type }
+from compiler.check import { Body, BoundNames, Tree, Typed }
+
+mod Desugar do
+  type Handler = {Int, Typed.E}
+
+  pub fn body(b: Body) :: Body do
+    if (sugared?(b.code)) do
+      let {code, _} = desugared(b.code, BoundNames.highest_in(b) + 1)
+
+      %Body{b | code: code}
+    else
+      b
+    end
+  end
+
+  fn desugared(e: Typed.E, next: Int) :: {Typed.E, Int} do
+    let {made, n, _} = sugar(e, next)
+
+    {made, n}
+  end
+
+  fn sugared?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:cond, _} -> true
+      {:with, _, _, _, _} -> true
+      {:concat, _, {_, _, {:concat, _, _}}} -> true
+      {:lambda, _, _, code} -> sugared?(code)
+      _ -> Tree.fold_children(x, false, fn child, found -> found or sugared?(child) end)
+    end
+  end
+
+  fn sugar(e: Typed.E, next: Int) :: {Typed.E, Int, Bool} do
+    let {at, t, x} = e
+
+    case x do
+      {:cond, tests} ->
+        let {made, n} = conds(t, tests, next)
+
+        {Typed.placed(made, at), n, true}
+
+      {:with, holder, steps, code, otherwise} ->
+        let {made_code, n1} = desugared(code, next)
+        let {made_other, n2} = optional_desugared(otherwise, n1)
+        let {made, n3} = withs(t, steps, made_code, handler(holder, made_other), n2)
+
+        {Typed.placed(made, at), n3, true}
+
+      {:concat, _, {_, _, {:concat, _, _}}} ->
+        let texts = concatenated(e, [])
+        let short = List.length(texts) <= most_texts()
+        let {made, n, _} = each_sugar(if (short), do: texts, else: Tree.children(x), next, [], false)
+
+        {List.reduce(List.drop(made, 1), Tree.nth(made, 0), fn piece, done ->
+          {at, :string, {:concat, done, piece}}
+        end), n, true}
+
+      {:lambda, ids, captured, code} ->
+        let {made, n1, changed} = sugar(code, next)
+
+        if (changed), do: {{at, t, {:lambda, ids, captured, made}}, n1, true}, else: {e, n1, false}
+
+      _ ->
+        let {kids, n1, changed} = each_sugar(Tree.children(x), next, [], false)
+
+        if (changed), do: {{at, t, Tree.rebuilt(x, kids)}, n1, true}, else: {e, n1, false}
+    end
+  end
+
+  # `a <> (b <> c)` becomes `(a <> b) <> c`, so one text grows in place. Longer chains stay balanced: depth uses stack.
+  fn most_texts() :: Int, do: 64
+
+  fn concatenated(e: Typed.E, sink following: [Typed.E]) :: [Typed.E] do
+    case e do
+      {_, _, {:concat, first, second}} -> concatenated(first, concatenated(second, following))
+      _ -> [e | following]
+    end
+  end
+
+  fn each_sugar(items: [Typed.E], next: Int, sink acc: [Typed.E], changed: Bool) :: {[Typed.E], Int, Bool} do
+    case items do
+      [] ->
+        {List.reverse(acc), next, changed}
+
+      [item | rest] ->
+        let {made, n, here} = sugar(item, next)
+
+        each_sugar(rest, n, [made | acc], changed or here)
+    end
+  end
+
+  fn optional_desugared(e: Typed.E?, next: Int) :: {Typed.E?, Int} do
+    case e do
+      nil -> {nil, next}
+      found -> desugared(found, next)
+    end
+  end
+
+  fn conds(t: Type.T, tests: [Typed.Test], next: Int) :: {Typed.E, Int} do
+    case tests do
+      [] ->
+        {Typed.new(t, {:cond, []}), next}
+
+      [{test, body} | rest] ->
+        let {made_test, n1} = desugared(test, next)
+        let {made_body, n2} = desugared(body, n1)
+        let {other, n3} = conds(t, rest, n2)
+
+        {Typed.new(t, {:if, made_test, made_body, other}), n3}
+    end
+  end
+
+  fn handler(holder: Int, otherwise: Typed.E?) :: Handler? do
+    case otherwise do
+      nil -> nil
+      found -> {holder, found}
+    end
+  end
+
+  fn withs(t: Type.T, steps: [Typed.Step], code: Typed.E, otherwise: Handler?, next: Int) :: {Typed.E, Int} do
+    case steps do
+      [] ->
+        {code, next}
+
+      [{:set, pat, value} | rest] ->
+        let {made_value, n1} = desugared(value, next)
+        let {inner, n2} = withs(t, rest, code, otherwise, n1)
+
+        {Typed.new(t, {:block, [Typed.new(:unit, {:match, pat, made_value}), inner]}), n2}
+
+      [{:try, pat, guard, value} | rest] ->
+        let {made_value, n0} = desugared(value, next)
+        let {made_guard, n1} = optional_desugared(guard, n0)
+        let {inner, n2} = withs(t, rest, code, otherwise, n1)
+        let vt = Typed.type_of(made_value)
+        let other = n2
+        let failed = refused(pat, made_guard, vt, other)
+        let {handled, n3} = case otherwise do
+          nil ->
+            {Typed.new(t, {:cast, failed}), n2 + 1}
+
+          {holder, handler} ->
+            let ht = holder_type(handler)
+            let kept = Typed.new(:unit, {:let, holder, Typed.new(ht, {:cast, failed})})
+            let whole = Typed.new(t, {:block, [kept, handler]})
+
+            if (tries?(rest)), do: FreshNames.copied(whole, n2 + 1), else: {whole, n2 + 1}
+        end
+
+        {Typed.new(t, {:case, made_value, [{pat, made_guard, inner}, {{:bind, other, vt}, nil, handled}]}), n3}
+    end
+  end
+
+  # The last step that can fail keeps the original `else`; earlier ones get copies.
+  fn tries?(steps: [Typed.Step]) :: Bool do
+    List.any?(steps, fn step ->
+      case step do
+        {:try, _, _, _} -> true
+        {:set, _, _} -> false
+      end
+    end)
+  end
+
+  fn refused(pat: Typed.Pat, guard: Typed.E?, t: Type.T, id: Int) :: Typed.E do
+    case pat do
+      {:bind, found, _} when found == tested_nil(guard) -> Typed.new(:nothing, {:nothing})
+      _ -> Typed.new(t, {:var, id})
+    end
+  end
+
+  fn tested_nil(guard: Typed.E?) :: Int? do
+    case guard do
+      {_, _, {:same, true, {_, _, {:var, id}}, {_, _, {:nothing}}}} -> id
+      {_, _, {:same, true, {_, _, {:nothing}}, {_, _, {:var, id}}}} -> id
+      _ -> nil
+    end
+  end
+
+  fn holder_type(handler: Typed.E) :: Type.T do
+    case handler do
+      {_, _, {:case, {_, ht, {:var, _}}, _}} -> ht
+      other -> Typed.type_of(other)
+    end
+  end
+end

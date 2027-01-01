@@ -1,0 +1,138 @@
+from compiler.check import { Body }
+
+mod LoopRange do
+  pub fn settled(context: RangeContext, pair: RangeContext.Known, given: [Interval.T]) :: [Interval.T] do
+    let {b, _} = pair
+    let inside = RangeContext.within(context, pair)
+    let alone = %RangeContext{inside | open: Map.new(), tracked: true}
+
+    if (CallSites.sites(alone, b, given) == []), do: given, else: grown(alone, b, given, given, 4)
+  end
+
+  pub fn joined(a: [Interval.T], b: [Interval.T]) :: [Interval.T] do
+    List.zip_with(a, b, fn x, y -> Interval.wider(x, y) end)
+  end
+
+  pub fn pace(found: [CallSites.Site], i: Int) :: Interval.T?, do: deltas(found, i, nil, true)
+
+  fn deltas(found: [CallSites.Site], i: Int, acc: Interval.T?, moving: Bool) :: Interval.T? do
+    case found do
+      [] ->
+        acc
+
+      [{_, steps} | rest] ->
+        case List.at(steps, i) do
+          {:shift, delta} -> deltas(rest, i, Interval.joined(acc, delta), moving)
+          :same -> if (moving), do: nil, else: deltas(rest, i, Interval.joined(acc, {0, 0}), moving)
+          _ -> nil
+        end
+    end
+  end
+
+  fn grown(context: RangeContext, b: Body, given: [Interval.T], now: [Interval.T], left: Int) :: [Interval.T] do
+    let next = after_turn(context, b, given, now)
+
+    cond do
+      inside?(next, now) ->
+        let tight = inside?(after_turn(context, b, given, next), next)
+
+        shaped(context, b, given, if (tight), do: next, else: now)
+
+      left == 0 ->
+        List.map(given, fn _ -> Interval.whole() end)
+
+      true ->
+        grown(context, b, given, List.zip_with(now, next, fn before, turned -> widened(before, turned) end), left - 1)
+    end
+  end
+
+  fn after_turn(context: RangeContext, b: Body, given: [Interval.T], now: [Interval.T]) :: [Interval.T] do
+    List.reduce(CallSites.sites(context, b, now), given, fn site, acc ->
+      let {bounds, _} = site
+
+      joined(acc, bounds)
+    end)
+  end
+
+  fn inside?(a: [Interval.T], b: [Interval.T]) :: Bool do
+    List.all?(List.zip(a, b), fn pair ->
+      let {x, y} = pair
+
+      Interval.inside?(x, y)
+    end)
+  end
+
+  fn widened(now: Interval.T, next: Interval.T) :: Interval.T do
+    let {lo, hi} = now
+    let {next_lo, next_hi} = next
+
+    {if (next_lo < lo), do: Interval.lowest(), else: lo, if (next_hi > hi), do: Interval.highest(), else: hi}
+  end
+
+  fn shaped(context: RangeContext, b: Body, given: [Interval.T], final: [Interval.T]) :: [Interval.T] do
+    let found = CallSites.sites(context, b, final)
+    let ends = List.zip(given, final)
+    let turns = List.map_with_index(ends, fn pair, i -> turns(pair, pace(found, i)) end)
+
+    case List.min(List.flat_map(turns, fn count -> present(count) end)) do
+      nil -> final
+      count -> List.map_with_index(ends, fn pair, i -> after_turns(pair, deltas(found, i, {0, 0}, false), count) end)
+    end
+  end
+
+  fn present(count: Int?) :: [Int] do
+    case count do
+      nil -> []
+      n -> [n]
+    end
+  end
+
+  fn turns(pair: {Interval.T, Interval.T}, pace: Interval.T?) :: Int? do
+    let {{first_lo, first_hi}, {last_lo, last_hi}} = pair
+
+    case pace do
+      nil ->
+        nil
+
+      {lo, hi} ->
+        let rises = lo >= 1 and last_hi < Interval.highest() and first_lo > Interval.lowest()
+        let falls = hi <= -1 and hi > Interval.lowest() and last_lo > Interval.lowest() and
+          first_hi < Interval.highest()
+
+        cond do
+          rises -> count(Interval.subtracted(last_hi, first_lo), lo)
+          falls -> count(Interval.subtracted(first_hi, last_lo), 0 - hi)
+          true -> nil
+        end
+    end
+  end
+
+  fn count(distance: Int?, pace: Int) :: Int? do
+    case distance do
+      nil -> nil
+      found -> if (found < 0), do: 1, else: Interval.added(found / pace, 1)
+    end
+  end
+
+  fn after_turns(pair: {Interval.T, Interval.T}, delta: Interval.T?, count: Int) :: Interval.T do
+    let {{first_lo, first_hi}, last} = pair
+
+    case delta do
+      {lo, hi} when not Interval.finite?(last) ->
+        let low = moved(first_lo, Interval.smaller(lo, 0), count, Interval.lowest())
+        let high = moved(first_hi, Interval.larger(hi, 0), count, Interval.highest())
+
+        Interval.narrowed(last, {low, high})
+
+      _ ->
+        last
+    end
+  end
+
+  fn moved(start: Int, pace: Int, count: Int, missing: Int) :: Int do
+    case Interval.multiplied(count, pace) do
+      nil -> missing
+      distance -> Interval.or_else(Interval.added(start, distance), missing)
+    end
+  end
+end

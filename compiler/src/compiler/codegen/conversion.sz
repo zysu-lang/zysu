@@ -1,0 +1,233 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Constants, FieldKinds, Value }
+from compiler.layout import { Alternatives, LayoutChange, Shape }
+
+mod Conversion do
+  pub fn converted(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let same_box = kept_box?(context, value, source, target)
+
+    cond do
+      Context.by_address?(context, target) and Context.by_address?(context, source) ->
+        between_places(context, &code, value, source, target)
+
+      Context.by_address?(context, target) ->
+        let content = if (same_box), do: copy value, else: Boxing.opened(context, &code, value, source)
+
+        placed(context, &code, content, source, target)
+
+      same_box and not Context.by_address?(context, source) ->
+        copy value
+
+      true ->
+        let content = Boxing.opened(context, &code, value, source)
+
+        settled(context, &code, content, source, target)
+    end
+  end
+
+  # Takes ownership of `value`: the result gets its content and the old box is freed.
+  pub fn consumed(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let made = converted(context, &code, value, source, target)
+    let holds = OptionalConversion.inner(context, source)
+
+    if (Context.boxed?(context, value.kind, holds) and not kept_box?(context, value, source, target)) do
+      Boxing.emptied(context, &code, value.ref, holds)
+    end
+    made
+  end
+
+  pub fn converted(
+    context: Context,
+    inout code: Code,
+    values: [Value],
+    sources: [Type.T],
+    targets: [Type.T]
+  ) :: [Value] do
+    case {values, sources, targets} do
+      {[value | more], [source | others], [target | rest]} ->
+        let first = converted(context, &code, value, source, target)
+
+        [first | converted(context, &code, more, others, rest)]
+
+      _ ->
+        copy values
+    end
+  end
+
+  fn between_places(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let origin = Context.open(context, source)
+    let to = Context.open(context, target)
+
+    if (origin == to and not LayoutChange.deep?(context.program, source, target)) do
+      Address.spilled(&code, value)
+    else
+      placed(context, &code, Address.inline(&code, value, origin), source, target)
+    end
+  end
+
+  fn kept_box?(context: Context, value: Value, source: Type.T, target: Type.T) :: Bool do
+    Value.pointer?(value) and LayoutChange.same_box?(context.program, source, target)
+  end
+
+  fn placed(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let change = %Change{source: source, target: target, kind: Context.open(context, target)}
+
+    Address.spilled(&code, changed(context, &code, value, change))
+  end
+
+  fn settled(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let open = Context.open(context, target)
+
+    cond do
+      not Shape.indirect?(context.program, target) ->
+        changed(context, &code, value, %Change{source: source, target: target, kind: Context.kind(context, target)})
+
+      atom_of?(context, source, target) ->
+        let tag = LayoutChange.alternative(context.program, target, source)
+
+        Value.pointer(Boxing.static_box(&code, open, tag))
+
+      true ->
+        let made = changed(context, &code, value, %Change{source: source, target: target, kind: open})
+
+        Boxing.in_box(context, &code, made, target)
+    end
+  end
+
+  fn atom_of?(context: Context, source: Type.T, target: Type.T) :: Bool do
+    let index = LayoutChange.alternative(context.program, target, source)
+    let alt = Shape.nth(Alternatives.of(context.program, target), index)
+
+    Types.head(context.program, source) == :atom and Alternatives.atoms?(context.program, alt)
+  end
+
+  pub fn changed(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    let p = context.program
+    let source = change.source
+    let target = change.target
+    let want = change.kind
+
+    cond do
+      LayoutChange.relist?(p, source, target) -> SequenceConversion.list(context, &code, value, source, target)
+
+      LayoutChange.rearray?(p, source, target) -> SequenceConversion.array(context, &code, value, source, target)
+
+      LayoutChange.remap?(p, source, target) -> MapConversion.map(context, &code, value, source, target)
+
+      LayoutChange.adapt?(p, source, target) -> FunctionAdapter.adapted(context, &code, value, source, target)
+
+      LayoutChange.reordered?(p, source, target) -> UnionConversion.retagged(context, &code, value, change)
+
+      value.kind == want and not LayoutChange.deep?(p, source, target) -> copy value
+
+      OptionalConversion.optional?(context, source) and wrapped_as?(value.kind, want) ->
+        OptionalConversion.unwrapped(context, &code, value, source, target)
+
+      wrapped_as?(value.kind, want) -> by_kind(&code, value, want)
+
+      Types.head(p, source) == :never -> %Value{kind: want, ref: "undef"}
+
+      Value.unit?(value) and want != "{}" -> from_unit(context, &code, target, want)
+
+      want == "{}" -> Value.unit()
+
+      OptionalConversion.optional?(context, target) -> OptionalConversion.wrapped(context, &code, value, change)
+
+      OptionalConversion.optional?(context, source) ->
+        OptionalConversion.unwrapped(context, &code, value, source, target)
+
+      Alternatives.enum?(p, target) -> UnionConversion.injected(context, &code, value, change)
+
+      Alternatives.enum?(p, source) -> UnionConversion.taken(context, &code, value, change)
+
+      want == "ptr" -> Boxing.boxed(context, &code, value, source)
+
+      Value.pointer?(value) -> Address.inline(&code, value, want)
+
+      true -> rebuilt(context, &code, value, change)
+    end
+  end
+
+  pub fn toward(context: Context, inout code: Code, value: Value, t: Type.T, kind: String) :: Value do
+    cond do
+      value.kind == kind -> copy value
+      kind == "ptr" -> Boxing.boxed(context, &code, value, t)
+      Value.pointer?(value) -> Address.inline(&code, value, kind)
+      true -> reboxed(context, &code, value, Context.items(context, t), kind)
+    end
+  end
+
+  pub fn by_kind(inout code: Code, value: Value, want: String) :: Value do
+    if (wrapped_as?(value.kind, want)) do
+      %Value{kind: want, ref: Code.extract(&code, value, 1)}
+    else
+      copy value
+    end
+  end
+
+  fn wrapped_as?(kind: String, want: String) :: Bool do
+    String.starts_with?(kind, "{ i1, ") and FieldKinds.at(kind, 1) == want
+  end
+
+  fn from_unit(context: Context, inout code: Code, target: Type.T, want: String) :: Value do
+    case Types.resolve(context.program, target) do
+      {:atom, name} -> %Value{kind: want, ref: "#{Constants.atom(&code, name)}"}
+      _ -> Code.zero(want)
+    end
+  end
+
+  fn reboxed(context: Context, inout code: Code, value: Value, items: [Type.T], kind: String) :: Value do
+    var whole = %Value{kind: kind, ref: "undef"}
+
+    for (pair in List.with_index(items)) do
+      let {t, index} = pair
+      let to = FieldKinds.at(kind, index)
+      let part = toward(context, &code, Code.part(&code, value, index), t, to)
+
+      whole = Code.insert(&code, whole, Address.inlined(context, &code, part, t, to), index)
+    end
+    whole
+  end
+
+  fn rebuilt(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    let sources = Context.items(context, change.source)
+    let targets = Context.items(context, change.target)
+    var whole = %Value{kind: change.kind, ref: "undef"}
+
+    for (pair in List.with_index(targets)) do
+      let {t, index} = pair
+      let to = FieldKinds.at(change.kind, index)
+      let given = Code.part(&code, value, index)
+      let made = case List.at(sources, index) do
+        nil -> given
+        source -> part(context, &code, given, %Change{source: source, target: t, kind: to})
+      end
+      let fitted = toward(context, &code, made, t, to)
+
+      whole = Code.insert(&code, whole, Address.inlined(context, &code, fitted, t, to), index)
+    end
+    if (targets == []), do: copy value, else: whole
+  end
+
+  fn part(context: Context, inout code: Code, given: Value, change: Change) :: Value do
+    let p = context.program
+
+    if (given.kind == change.kind and Types.canonical(p, change.source) == Types.canonical(p, change.target)) do
+      copy given
+    else
+      converted(context, &code, unboxed(context, &code, given, change.source), change.source, change.target)
+    end
+  end
+
+  fn unboxed(context: Context, inout code: Code, given: Value, t: Type.T) :: Value do
+    if (Context.boxed?(context, given.kind, t) and Context.open(context, t) != "{}") do
+      let content = Boxing.opened(context, &code, given, t)
+
+      Boxing.emptied(context, &code, given.ref, t)
+      content
+    else
+      copy given
+    end
+  end
+end

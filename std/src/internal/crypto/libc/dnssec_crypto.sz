@@ -1,0 +1,192 @@
+from std.internal.os import { OsMemory }
+
+mod DnssecCrypto do
+  extern "C", library: "boringssl" do
+    fn evp_digest(
+      data: Pointer(UInt8),
+      size: Int,
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      kind: Pointer(UInt8),
+      engine: Pointer(UInt8)
+    ) :: Int32 as "EVP_Digest"
+    fn evp_sha1() :: Pointer(UInt8) as "EVP_sha1"
+    fn evp_sha256() :: Pointer(UInt8) as "EVP_sha256"
+    fn evp_sha384() :: Pointer(UInt8) as "EVP_sha384"
+    fn evp_sha512() :: Pointer(UInt8) as "EVP_sha512"
+    fn bn_bin2bn(data: Pointer(UInt8), size: Int, into: Pointer(UInt8)) :: Pointer(UInt8) as "BN_bin2bn"
+    fn bn_free(n: Pointer(UInt8)) :: :ok as "BN_free"
+    fn rsa_new() :: Pointer(UInt8) as "RSA_new"
+    fn rsa_set0_key(
+      rsa: Pointer(UInt8),
+      n: Pointer(UInt8),
+      e: Pointer(UInt8),
+      d: Pointer(UInt8)
+    ) :: Int32 as "RSA_set0_key"
+    fn rsa_verify(
+      nid: Int32,
+      digest: Pointer(UInt8),
+      digest_size: Int,
+      sig: Pointer(UInt8),
+      sig_size: Int,
+      rsa: Pointer(UInt8)
+    ) :: Int32 as "RSA_verify"
+    fn rsa_free(rsa: Pointer(UInt8)) :: :ok as "RSA_free"
+    fn ec_key_new(nid: Int32) :: Pointer(UInt8) as "EC_KEY_new_by_curve_name"
+    fn ec_key_group(key: Pointer(UInt8)) :: Pointer(UInt8) as "EC_KEY_get0_group"
+    fn ec_point_new(group: Pointer(UInt8)) :: Pointer(UInt8) as "EC_POINT_new"
+    fn ec_point_oct2point(
+      group: Pointer(UInt8),
+      point: Pointer(UInt8),
+      data: Pointer(UInt8),
+      size: Int,
+      ctx: Pointer(UInt8)
+    ) :: Int32 as "EC_POINT_oct2point"
+    fn ec_point_free(point: Pointer(UInt8)) :: :ok as "EC_POINT_free"
+    fn ec_key_set_public(key: Pointer(UInt8), point: Pointer(UInt8)) :: Int32 as "EC_KEY_set_public_key"
+    fn ec_key_free(key: Pointer(UInt8)) :: :ok as "EC_KEY_free"
+    fn ecdsa_sig_new() :: Pointer(UInt8) as "ECDSA_SIG_new"
+    fn ecdsa_sig_set0(sig: Pointer(UInt8), r: Pointer(UInt8), s: Pointer(UInt8)) :: Int32 as "ECDSA_SIG_set0"
+    fn ecdsa_do_verify(
+      digest: Pointer(UInt8),
+      size: Int,
+      sig: Pointer(UInt8),
+      key: Pointer(UInt8)
+    ) :: Int32 as "ECDSA_do_verify"
+    fn ecdsa_sig_free(sig: Pointer(UInt8)) :: :ok as "ECDSA_SIG_free"
+    fn ed25519_verify(
+      message: Pointer(UInt8),
+      size: Int,
+      sig: Pointer(UInt8),
+      key: Pointer(UInt8)
+    ) :: Int32 as "ED25519_verify"
+  end
+
+  pub fn available?() :: Bool, do: true
+
+  pub fn digest(kind: Int, data: Binary) :: Binary? do
+    let md = cond do
+      kind == 1 -> evp_sha1()
+      kind == 2 -> evp_sha256()
+      kind == 4 -> evp_sha384()
+      kind == 5 -> evp_sha512()
+      true -> nil
+    end
+
+    if (dead?(md)) do
+      nil
+    else
+      let out = Binary.new(64)
+      let size_cell = OsMemory.allocate(8)
+      let size: Pointer(UInt32) = size_cell
+
+      size[0] = 0
+      let ok: Int = evp_digest(data.bytes, data.size, out.bytes, size_cell, md, nil)
+      let n: Int = size[0]
+
+      OsMemory.release(size_cell)
+      if (ok == 1), do: Binary.slice(out, 0, n), else: nil
+    end
+  end
+
+  pub fn supported?(algorithm: Int) :: Bool do
+    algorithm == 8 or algorithm == 10 or algorithm == 13 or algorithm == 14 or algorithm == 15
+  end
+
+  pub fn verify(algorithm: Int, key: Binary, data: Binary, sig: Binary) :: Bool do
+    cond do
+      algorithm == 8 -> rsa_checked(key, data, sig, 2, 672)
+
+      algorithm == 10 -> rsa_checked(key, data, sig, 5, 674)
+
+      algorithm == 13 -> ecdsa_checked(key, data, sig, 2, 415, 32)
+
+      algorithm == 14 -> ecdsa_checked(key, data, sig, 4, 715, 48)
+
+      algorithm == 15 ->
+        key.size == 32 and sig.size == 64 and int_of(ed25519_verify(data.bytes, data.size, sig.bytes, key.bytes)) == 1
+
+      true -> false
+    end
+  end
+
+  fn rsa_checked(key: Binary, data: Binary, sig: Binary, kind: Int, nid: Int) :: Bool do
+    if (key.size < 3) do
+      false
+    else
+      let first: Int = key.bytes[0]
+      let long = first == 0
+      let hi: Int = key.bytes[1]
+      let lo: Int = key.bytes[2]
+      let e_size = if (long), do: hi * 256 + lo, else: first
+      let e_at = if (long), do: 3, else: 1
+      let n_size = key.size - e_at - e_size
+
+      if (e_size == 0 or n_size <= 0 or n_size > 512) do
+        false
+      else
+        case digest(kind, data) do
+          nil -> false
+
+          hashed ->
+            let rsa = rsa_new()
+            let e = bn_bin2bn(key.bytes + e_at, e_size, nil)
+            let n = bn_bin2bn(key.bytes + e_at + e_size, n_size, nil)
+            let set: Int = rsa_set0_key(rsa, n, e, nil)
+            let ok = if (set == 1) do
+              int_of(rsa_verify(Int32.wrap(nid), hashed.bytes, hashed.size, sig.bytes, sig.size, rsa))
+            else
+              0
+            end
+
+            if (set != 1) do
+              bn_free(n)
+              bn_free(e)
+            end
+            rsa_free(rsa)
+            ok == 1
+        end
+      end
+    end
+  end
+
+  fn ecdsa_checked(key: Binary, data: Binary, sig: Binary, kind: Int, nid: Int, width: Int) :: Bool do
+    if (key.size != 2 * width or sig.size != 2 * width) do
+      false
+    else
+      case digest(kind, data) do
+        nil -> false
+
+        hashed ->
+          let ec = ec_key_new(Int32.wrap(nid))
+          let group = ec_key_group(ec)
+          let point = ec_point_new(group)
+          let encoded = Binary.concat(Binary.from_string("\x04"), key)
+          let decoded: Int = ec_point_oct2point(group, point, encoded.bytes, encoded.size, nil)
+          let keyed = if (decoded == 1), do: int_of(ec_key_set_public(ec, point)), else: 0
+          let s = ecdsa_sig_new()
+          let r_n = bn_bin2bn(sig.bytes, width, nil)
+          let s_n = bn_bin2bn(sig.bytes + width, width, nil)
+          let set: Int = ecdsa_sig_set0(s, r_n, s_n)
+          let ok = if (keyed == 1 and set == 1), do: int_of(ecdsa_do_verify(hashed.bytes, hashed.size, s, ec)), else: 0
+
+          ecdsa_sig_free(s)
+          ec_point_free(point)
+          ec_key_free(ec)
+          ok == 1
+      end
+    end
+  end
+
+  fn int_of(v: Int32) :: Int do
+    let n: Int = v
+
+    n
+  end
+
+  fn dead?(p: Pointer(UInt8)) :: Bool do
+    let raw: Int = p
+
+    raw == 0
+  end
+end

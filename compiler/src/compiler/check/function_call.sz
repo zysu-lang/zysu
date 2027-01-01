@@ -1,0 +1,185 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Fun, Named, TypeVariables }
+
+mod FunctionCall do
+  pub struct
+    at: Int,
+    function: Fun,
+    args: [Ast.Expr],
+    values: [Typed.E],
+    extra: [Typed.E],
+    strict: Bool = false
+
+  pub fn checked(context: Context, scope: Scope, made: FunctionCall, env: Unify.Env) :: Scope.Value do
+    let f = made.function
+    let bound = Dispatch.projected(context, f, Dispatch.returning(context, f, Inbox.bound(context, f, env)))
+    let types = List.map(f.params, fn t -> Unify.subst(t, bound) end)
+    let ids = ArgumentPassing.outs(scope, made.args)
+    let changes = List.any?(ids, fn id -> id >= 0 end)
+    let own = List.all?(List.with_index(ids), fn pair ->
+      let {id, index} = pair
+
+      id < 0 or id == index
+    end)
+    let kept = if (changes and f.decl == nil), do: [], else: List.with_index(made.args)
+    let values = List.zip_with(made.values, types, fn value, t -> Conversion.coerce(context, value, t) end)
+
+    with :ok <- closed(context, made, types),
+         :ok <- allowed(context, made.at, f),
+         :ok <- ConstantRun.allowed(context, made.at, f),
+         :ok <- given_as(context, made, types),
+         :ok <- Dispatch.constraints_hold(context, made.at, f, bound),
+         :ok <- Inbox.shared(context, made.at, f, bound),
+         :ok <- Inbox.addressed(context, made.at, made.values, types),
+         :ok <- ArgumentPassing.lent_out(context, scope, f, made.args, types),
+         :ok <- ConstantArgument.given(context, scope, f, made.args),
+         {:ok, taken} <- ArgumentPassing.taken(context, Inbox.asked(context, scope, made.at, f, bound), f, kept),
+         {:ok, node, next} <- target(%Context{context | tail: context.tail and own}, taken, made, bound, values) do
+      if (changes) do
+        let {with_changes, last} = ArgumentPassing.with_outs(next, f, node, ids)
+        let changed = List.filter(ids, fn id -> id >= 0 end)
+
+        {:ok, with_changes, List.fold(changed, last, fn id, acc -> Scope.write(acc, id) end)}
+      else
+        {:ok, node, next}
+      end
+    end
+  end
+
+  # `Id(Never)` is not `Id(User)`, even if it looked fine when the argument was read.
+  fn closed(context: Context, made: FunctionCall, types: [Type.T]) :: Scope.Passed do
+    let open = List.any?(List.zip(made.args, List.zip(made.values, types)), fn one ->
+      let {arg, {value, t}} = one
+      let given = Typed.type_of(value)
+
+      given != :unit and Assignable.unsaid?(given) and not Assignable.unsaid?(t) and Arguments.asks?(arg) and
+        not Assignable.made_again?(context.program, given, t)
+    end)
+
+    if (made.strict and open), do: {:error, made.at, Msg.of(:argument_open, [])}, else: :ok
+  end
+
+  # A later argument may widen the type of an earlier one, as `nil` does to the `t` of `Task(t)`. Tasks cannot be
+  # converted, so all arguments are checked again with the final types.
+  fn given_as(context: Context, made: FunctionCall, types: [Type.T]) :: Scope.Passed do
+    let f = made.function
+
+    let last = List.zip_with(f.params, types, fn param, t -> if (TypeVariables.open?(param)), do: t, else: :never end)
+
+    if (f.generic), do: given_as(context, made, List.zip(made.values, last), 0), else: :ok
+  end
+
+  fn given_as(context: Context, made: FunctionCall, left: [{Typed.E, Type.T}], index: Int) :: Scope.Passed do
+    case left do
+      [] -> :ok
+
+      [{value, t} | rest] ->
+        let given = Typed.type_of(value)
+
+        # Accepts what is still undetermined: `[]`, or `fn r -> {:get, r} end` before the reply type is known.
+        if (
+          given == t or
+          given == :unit or
+          Assignable.unsaid?(t) or
+          Assignable.unsaid?(given) or
+          Assignable.made_again?(context.program, given, t)
+        ) do
+          given_as(context, made, rest, index + 1)
+        else
+          let at = case List.at(made.args, index) do
+            nil -> made.at
+            arg -> Ast.at(arg)
+          end
+
+          case Inbox.refused(context, value, t) do
+            nil -> {:error, at, Msg.of(:parameter_mismatch, [Type.show(t), Type.show(given)])}
+            why -> {:error, at, why}
+          end
+        end
+    end
+  end
+
+  fn allowed(context: Context, at: Int, f: Fun) :: Scope.Passed do
+    case Inbox.raw(context, f) do
+      nil -> :ok
+      why -> {:error, at, why}
+    end
+  end
+
+  fn target(context: Context, scope: Scope, made: FunctionCall, env: Unify.Env, values: [Typed.E]) :: Scope.Value do
+    let f = made.function
+    let passed = values ++ made.extra
+
+    cond do
+      f.decl == nil -> {:ok, c_call(context, f, passed), Scope.called(scope, made.at, f.symbol)}
+
+      not f.generic -> {:ok, own_call(context, f, passed), Scope.called(scope, made.at, f.symbol)}
+
+      true ->
+        case {f.ret, context.open or not Unify.unbound?(f.ret, env)} do
+          {{:var, name}, false} -> {:error, made.at, Msg.of(:result_type_unknown, [name, f.name])}
+
+          _ ->
+            let full = Need.completed(f, env)
+            let instance = Need.instance(f, full)
+            let needed = Scope.need(scope, {:instance, instance, full})
+
+            with :ok <- if (ShapeCode.shape?(f)), do: ShapeCode.refused(context.program, made.at, full), else: :ok do
+              let asked = unsaid(context, needed, made, env)
+
+              {:ok, own_call(context, instance, passed), Scope.called(asked, made.at, instance.symbol)}
+            end
+        end
+    end
+  end
+
+  # A result type that is still open is fine until the value is used, as with `Map.new()`. `NamedValue` reports the
+  # first use.
+  fn unsaid(context: Context, scope: Scope, made: FunctionCall, env: Unify.Env) :: Scope do
+    let f = made.function
+
+    if (context.env != [] or not Unify.unbound?(f.ret, env)) do
+      scope
+    else
+      let open = List.filter(TypeVariables.vars_of([f.ret], []), fn name -> not Named.has?(env, name) end)
+      let shown = Unify.subst(f.ret, env ++ List.map(open, fn name -> {name, {:var, "Type"}} end))
+
+      %Scope{scope | unsaid: [{made.at, CallGraph.shown(context.program, f), Type.show(shown)} | scope.unsaid]}
+    end
+  end
+
+  fn own_call(context: Context, f: Fun, passed: [Typed.E]) :: Typed.E do
+    if (context.tail and f.symbol == context.function.symbol) do
+      Typed.new(:never, {:again, passed})
+    else
+      Typed.new(f.ret, {:call, f.symbol, passed})
+    end
+  end
+
+  fn c_call(context: Context, f: Fun, passed: [Typed.E]) :: Typed.E do
+    let fixed = List.map(f.params, fn t -> c_kind(Context.resolve(context, t), false) end)
+    let kinds = if (f.variadic), do: fixed ++ ["..."], else: fixed
+
+    Typed.new(f.ret, {:call_c, f.symbol, passed, kinds, c_kind(Context.resolve(context, f.ret), true)})
+  end
+
+  fn c_kind(t: Type.T, returned: Bool) :: String do
+    case t do
+      :float -> "d"
+      :binary -> "bin"
+      {:sized, 64, _} -> "l"
+      {:sized, bits, signed} -> if (returned), do: (if (signed), do: "s", else: "u") <> width(bits), else: "w"
+      _ -> "l"
+    end
+  end
+
+  fn width(bits: Int) :: String do
+    case bits do
+      8 -> "b"
+      16 -> "h"
+      _ -> "w"
+    end
+  end
+end

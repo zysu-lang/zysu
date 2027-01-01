@@ -1,0 +1,57 @@
+mod TypeForm do
+  # A type on one line has no leading bar.
+  pub fn without_first_bar(pieces: [Piece]) :: [Piece] do
+    case parts(pieces) do
+      nil -> pieces
+      {head, union} -> head ++ union
+    end
+  end
+
+  # One alternative on each line. If all are atoms, as many as fit.
+  pub fn alternatives(pieces: [Piece], indent: Int) :: [Line]? do
+    case parts(pieces) do
+      # After a comment, the alternatives continue without the type name.
+      nil when Pieces.starts?(pieces, :bar) -> rows(Division.by(List.drop(pieces, 1), &bar?/1), indent)
+
+      nil -> nil
+
+      {head, union} ->
+        let alternatives = Division.by(union, &bar?/1)
+
+        if (List.length(alternatives) < 2), do: nil, else: [Line.at(indent, head) | rows(alternatives, indent + 2)]
+    end
+  end
+
+  fn parts(pieces: [Piece]) :: {[Piece], [Piece]}? do
+    let equals = Pieces.index(pieces, fn rest -> Pieces.starts?(rest, :assign) end)
+
+    case equals do
+      nil -> nil
+
+      _ when not Pieces.starts?(Pieces.unmarked(pieces), :type) -> nil
+
+      at ->
+        let {head, union} = List.split_at(pieces, at + 1)
+
+        {head, if (Pieces.starts?(union, :bar)), do: List.drop(union, 1), else: union}
+    end
+  end
+
+  fn rows(parts: [[Piece]], indent: Int) :: [Line] do
+    let rows = List.map(parts, fn part ->
+      [Piece.of(:bar) | if (Pieces.ends?(part, :bar)), do: Pieces.without_last(part), else: part]
+    end)
+    let shown = if (List.all?(rows, &atom?/1)), do: BracketForm.filled(rows, indent), else: rows
+
+    List.flat_map(shown, fn row -> Opening.opened(row, indent) end)
+  end
+
+  fn bar?(piece: Piece) :: Bool, do: Piece.is?(piece, :bar)
+
+  fn atom?(row: [Piece]) :: Bool do
+    case row do
+      [_, %Piece{token: {:atom, _, _}}] -> true
+      _ -> false
+    end
+  end
+end

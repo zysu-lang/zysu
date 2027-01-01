@@ -1,0 +1,86 @@
+from std.os import { Process }
+from builder.project import { Options }
+from builder.system import { Cache, Target }
+from builder.toolchain import { Profile, Sanitizer }
+
+mod Plan do
+  pub struct
+    form: Form,
+    target: Target,
+    profile: Profile.Kind,
+    lto: Profile.Lto,
+    sanitizer: Sanitizer.Kind?,
+    jobs: Int,
+    clang: String,
+    home: String,
+    cache: String,
+    name: String,
+    out: String,
+    fresh: Bool,
+    inputs: Inputs? = nil,
+    warnings: [String] = []
+
+  pub type Form = :object | :program
+
+  pub fn of(o: Options, target: Target, form: Form, sanitizer: Sanitizer.Kind?) :: Plan do
+    let profile = Profile.of(o.profile)
+    let lto = if (Process.env("ZYSU_LTO") == "off"), do: :none, else: Profile.lto(profile)
+    let out = case form do
+      :program -> program(o, target)
+      :object -> object(o, target)
+    end
+
+    %Plan{
+      form: form,
+      target: target,
+      profile: profile,
+      lto: lto,
+      sanitizer: sanitizer,
+      jobs: jobs(o),
+      clang: o.clang,
+      home: o.home,
+      cache: cache(o, target),
+      name: name(o),
+      out: out,
+      fresh: o.fresh
+    }
+  end
+
+  pub fn store(plan: Plan) :: Cache do
+    if (plan.fresh), do: Cache.alone("#{plan.cache}/fresh"), else: Cache.opened(plan.cache <> "/store")
+  end
+
+  pub fn cache(o: Options, target: Target) :: String do
+    "build/cache/#{Target.name(target)}/#{Profile.name(Profile.of(o.profile))}"
+  end
+
+  pub fn name(o: Options) :: String, do: if (o.name == ""), do: "app", else: o.name
+
+  pub fn program(o: Options, target: Target) :: String do
+    case o.out do
+      nil when Target.here?(target) -> "build/bin/#{name(o)}"
+      nil -> "build/bin/#{Target.name(target)}/#{name(o)}"
+      path -> path
+    end
+  end
+
+  fn object(o: Options, target: Target) :: String do
+    case o.out do
+      nil -> "#{cache(o, target)}/#{name(o)}.o"
+      path -> path
+    end
+  end
+
+  fn jobs(o: Options) :: Int do
+    if (o.jobs > 0), do: o.jobs, else: processors()
+  end
+
+  fn processors() :: Int do
+    let {_, said} = Process.capture("nproc 2>/dev/null || sysctl -n hw.ncpu")
+
+    case String.to_int(String.trim(said)) do
+      nil -> 1
+      count -> if (count > 0), do: count, else: 1
+    end
+  end
+end

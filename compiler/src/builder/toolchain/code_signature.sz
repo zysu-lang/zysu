@@ -1,0 +1,84 @@
+from std.io import { File }
+from builder.system import { Sha256 }
+
+# The ad hoc signature that a macOS linker writes: one SHA-256 for each page. The system kills a program when a page
+# does not match, so a page that changes needs a new hash.
+mod CodeSignature do
+  pub struct
+    hashes: Int,
+    page: Int,
+    limit: Int
+
+  pub fn found(file: File.File, at: Int) :: CodeSignature? do
+    case part(file, at, 20) do
+      nil ->
+        nil
+
+      head ->
+        let alone = big(head, 0) == 4208856256 and big(head, 8) == 1 and big(head, 12) == 0
+
+        if (alone), do: directory(file, at + big(head, 16)), else: nil
+    end
+  end
+
+  # The only blob accepted is an ad hoc code directory with SHA-256.
+  fn directory(file: File.File, at: Int) :: CodeSignature? do
+    case part(file, at, 44) do
+      nil ->
+        nil
+
+      head ->
+        let ad_hoc = big(head, 0) == 4208856066 and (big(head, 12) &&& 2) != 0
+        let sha256 = byte(head, 36) == 32 and byte(head, 37) == 2
+        let paged = byte(head, 39) >= 12 and byte(head, 39) <= 16
+
+        if (ad_hoc and sha256 and paged) do
+          %CodeSignature{hashes: at + big(head, 16), page: 1 <<< byte(head, 39), limit: big(head, 32)}
+        else
+          nil
+        end
+    end
+  end
+
+  # `changed` has the start and size of each piece that was written.
+  pub fn renewed(s: CodeSignature, file: File.File, changed: [{Int, Int}]) :: Bool do
+    let pages = List.flat_map(changed, fn piece ->
+      let {at, size} = piece
+
+      List.range(at / s.page, (at + size - 1) / s.page + 1)
+    end)
+
+    List.all?(List.uniq(pages), fn index -> page_renewed?(s, file, index) end)
+  end
+
+  fn page_renewed?(s: CodeSignature, file: File.File, index: Int) :: Bool do
+    let start = index * s.page
+    let left = s.limit - start
+
+    case part(file, start, if (left < s.page), do: left, else: s.page) do
+      nil -> false
+      bytes -> changed(file, s.hashes + index * 32, Sha256.digest(bytes))
+    end
+  end
+
+  pub fn part(file: File.File, at: Int, size: Int) :: Binary? do
+    if (size <= 0 or File.seek(file, at, :start) != {:ok, at}) do
+      nil
+    else
+      case File.read_from(file, size) do
+        {:ok, bytes} -> if (Binary.size(bytes) == size), do: bytes, else: nil
+        {:error, _} -> nil
+      end
+    end
+  end
+
+  pub fn changed(file: File.File, at: Int, bytes: Binary) :: Bool do
+    File.seek(file, at, :start) == {:ok, at} and File.write_to(file, bytes) == {:ok, :ok}
+  end
+
+  fn big(bytes: Binary, at: Int) :: Int do
+    (byte(bytes, at) <<< 24) ||| (byte(bytes, at + 1) <<< 16) ||| (byte(bytes, at + 2) <<< 8) ||| byte(bytes, at + 3)
+  end
+
+  fn byte(bytes: Binary, at: Int) :: Int, do: UInt8.to_int(Binary.at(bytes, at))
+end

@@ -1,0 +1,31 @@
+# Searches from `start` to `stop`. Conditions also see the text around it.
+mod Span do
+  # :first: the preferred match. :any: only whether there is one. :whole: must match the whole span.
+  pub type Aim = :first | :any | :whole
+
+  pub struct
+    code: StepCode,
+    text: String,
+    start: Int,
+    stop: Int,
+    aim: Aim = :first,
+    fixed: Bool = false
+
+  pub fn byte(span: Span, at: Int) :: Int do
+    let bytes = span.text.bytes
+    let byte: Int = bytes[at]
+
+    byte
+  end
+
+  pub fn starts?(span: Span, at: Int) :: Bool do
+    (at == span.start or not span.fixed) and TextEdge.starts?(TextEdge.byte(span.text.bytes, span.text.size, at))
+  end
+
+  pub fn holds?(span: Span, look: Int, at: Int) :: Bool do
+    let bytes = span.text.bytes
+    let size = span.text.size
+
+    TextEdge.holds?(look, TextEdge.byte(bytes, size, at - 1), TextEdge.byte(bytes, size, at))
+  end
+end

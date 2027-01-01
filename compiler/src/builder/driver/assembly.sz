@@ -1,0 +1,109 @@
+from std.io import { File }
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from compiler.syntax import { Lines }
+from compiler.pipeline import { Diagnostics }
+
+mod Assembly do
+  struct
+    name: String,
+    file: String,
+    lines: [String],
+    intel: Bool,
+    block: String
+
+  pub fn explained(ll: String, said: String, refusal: (String) -> String?) :: String do
+    let found = List.flat_map(units(ll), fn unit -> explanation(unit, refusal(unit.block)) end)
+
+    if (found == []), do: said, else: String.join(found, "\n")
+  end
+
+  fn units(ll: String) :: [Assembly] do
+    List.flat_map(List.drop(String.split(ll, "\n; zysu.asm "), 1), fn text -> unit(text) end)
+  end
+
+  fn unit(text: String) :: [Assembly] do
+    case String.split_once(text, "\n") do
+      nil -> []
+      {header, body} -> unit(String.split(header, "\t"), first_function(body))
+    end
+  end
+
+  fn unit(header: [String], block: String) :: [Assembly] do
+    case header do
+      [name, file, lines, dialect] ->
+        [%Assembly{name: name, file: file, lines: String.split(lines, ","), intel: dialect == "intel", block: block}]
+
+      _ ->
+        []
+    end
+  end
+
+  fn first_function(text: String) :: String do
+    case String.split_once(text, "\n}\n") do
+      nil -> text
+      {body, _} -> body <> "\n}\n"
+    end
+  end
+
+  fn explanation(unit: Assembly, refusal: String?) :: [String] do
+    case String.split_once(Text.or_empty(refusal), "<inline asm>:") do
+      nil -> []
+      {_, place} -> placed(unit, String.split(place, ":"))
+    end
+  end
+
+  fn placed(unit: Assembly, said: [String]) :: [String] do
+    case said do
+      [line, column, reason | more] ->
+        [located(unit, number(line), number(column), message(String.join([reason | more], ":")))]
+
+      _ ->
+        []
+    end
+  end
+
+  fn message(said: String) :: String do
+    case String.split_once(said, "error: ") do
+      nil -> first_line(said)
+      {_, reason} -> first_line(reason)
+    end
+  end
+
+  # LLVM puts a tab before the line, and in the Intel dialect also a line of its own above it.
+  fn located(unit: Assembly, said_line: Int, said_column: Int, message: String) :: String do
+    let line = if (unit.intel), do: said_line - 1, else: said_line
+    let column = if (line == 1), do: said_column - 1, else: said_column
+    let start = number(Text.or_empty(List.at(unit.lines, if (line > 1), do: line - 1, else: 0)))
+
+    case File.read(unit.file) do
+      {:error, _} ->
+        "#{unit.file}: " <> Msg.text(:asm_error, [message, unit.name])
+
+      {:ok, source} ->
+        let at = within_line(source, start, start + column - 1)
+        let problems = Diagnostics.problems(unit.file, at, Msg.of(:asm_error, [message, unit.name]))
+
+        Diagnostics.rendered([{unit.file, source}], problems)
+    end
+  end
+
+  fn within_line(source: String, start: Int, wanted: Int) :: Int do
+    let stop = Lines.line_end(source, start)
+
+    cond do
+      wanted < start -> start
+      wanted > stop -> stop
+      true -> wanted
+    end
+  end
+
+  fn first_line(text: String) :: String, do: String.concat(List.take(String.split(text, "\n"), 1))
+
+  fn number(text: String) :: Int do
+    case String.to_int(String.trim(text)) do
+      nil -> 0
+      found -> found
+    end
+  end
+end

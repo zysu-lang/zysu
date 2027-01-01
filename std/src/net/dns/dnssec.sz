@@ -1,0 +1,313 @@
+from std.os.Clock import { monotonic_ms }
+from std.internal.crypto import { DnssecCrypto }
+
+mod DnssecVerdict do
+  pub struct
+    status: Dnssec.Status,
+    refused: Bool,
+    lasts: Int
+end
+
+# Validates an answer (RFC 4035, 5). DnssecChain finds the zone and its keys, DnssecSignature checks signatures, and
+# DnssecDenial checks proofs of absence. When in doubt the answer is bogus.
+mod Dnssec do
+  pub type Status = :secure | :insecure | :bogus | :indeterminate | :not_a_cut
+
+  fn unlimited() :: Int, do: 2147483647
+
+  pub fn validate(inout r: DnsResolver, m: DnsMessage, qname: String, qtype: Int) :: DnssecVerdict do
+    r = %DnsResolver{
+      r | dnssec_spent: 0,
+      dnssec_verified: 0,
+      dnssec_hashed: 0,
+      dnssec_until: monotonic_ms() + DnssecChain.most_waits() * r.timeout_ms
+    }
+    cond do
+      m.rcode != DnsMessage.noerror() and m.rcode != DnsMessage.nxdomain() -> verdict(:unanchored, 0)
+
+      not DnssecCrypto.available?() -> verdict(:unreachable, 0)
+
+      true ->
+        let trust = trust_of(&r, m, String.lower(DnsMessage.canonical(qname)), qtype)
+
+        verdict(trust, if (trust == :secure), do: lasting(m), else: unlimited())
+    end
+  end
+
+  # An answer with aliases is as good as its worst part (RFC 6672, 5.3.3).
+  pub fn weaker(a: Status, b: Status) :: Status, do: if (status_rank(a) >= status_rank(b)), do: a, else: b
+
+  pub fn root_anchors() :: [{String, Int, Int, Int, String, Int, Int}] do
+    List.map(DnssecAnchors.root(), fn a ->
+      let {tag, algorithm, kind, digest, since, until} = a
+
+      {".", tag, algorithm, kind, digest, since, until}
+    end)
+  end
+
+  fn verdict(trust: DnssecZone.Trust, lasts: Int) :: DnssecVerdict do
+    case trust do
+      :secure -> %DnssecVerdict{status: :secure, refused: false, lasts: lasts}
+      :insecure -> %DnssecVerdict{status: :insecure, refused: false, lasts: lasts}
+      :unanchored -> %DnssecVerdict{status: :indeterminate, refused: false, lasts: lasts}
+      :unreachable -> %DnssecVerdict{status: :indeterminate, refused: true, lasts: lasts}
+      :bogus -> %DnssecVerdict{status: :bogus, refused: true, lasts: lasts}
+    end
+  end
+
+  # Nothing can improve it, so stop: more work would only help an attacker.
+  fn refused?(t: DnssecZone.Trust) :: Bool, do: t == :bogus or t == :unreachable
+
+  fn status_rank(s: Status) :: Int do
+    case s do
+      :secure -> 0
+      :insecure -> 1
+      :indeterminate -> 2
+      _ -> 3
+    end
+  end
+
+  fn trust_rank(t: DnssecZone.Trust) :: Int do
+    case t do
+      :secure -> 0
+      :insecure -> 1
+      :unanchored -> 2
+      :unreachable -> 3
+      :bogus -> 4
+    end
+  end
+
+  fn worst(a: DnssecZone.Trust, b: DnssecZone.Trust) :: DnssecZone.Trust do
+    if (trust_rank(a) >= trust_rank(b)), do: a, else: b
+  end
+
+  fn trust_of(inout r: DnsResolver, m: DnsMessage, qname: String, qtype: Int) :: DnssecZone.Trust do
+    let data = List.filter(m.answers, fn rec -> rec.rtype != DnssecSignature.rrsig() end)
+    let sets = DnssecSets.of(data)
+    let foreign = List.any?(m.answers, fn rec -> rec.class != DnsMessage.class_in() end)
+
+    if (foreign or List.length(sets) > DnssecSets.most()) do
+      :bogus
+    else
+      let given = sets_trust(&r, m, sets, DnssecSignature.found(m.answers), :secure)
+      let last = alias_end(data, qname, qtype, 0)
+      let there = List.any?(data, fn rec ->
+        DnsMessage.same_name?(rec.name, last) and (rec.rtype == qtype or qtype == DnssecDenial.any())
+      end)
+
+      # An alias target that is not in this answer is queried and validated separately.
+      let asked_later = m.rcode == DnsMessage.noerror() and last != qname
+
+      if (refused?(given) or m.rcode == DnsMessage.noerror() and there or asked_later) do
+        given
+      else
+        worst(given, denial_trust(&r, m, last, qtype))
+      end
+    end
+  end
+
+  fn alias_end(data: [DnsRecord], name: String, qtype: Int, hops: Int) :: String do
+    let found = List.find(data, fn rec -> rec.rtype == DnsMessage.cname() and DnsMessage.same_name?(rec.name, name) end)
+
+    if (qtype == DnsMessage.cname() or hops > 16) do
+      name
+    else
+      case found do
+        nil -> name
+
+        rec ->
+          case rec.data do
+            {:name, target} -> alias_end(data, String.lower(DnsMessage.canonical(target)), qtype, hops + 1)
+            _ -> name
+          end
+      end
+    end
+  end
+
+  fn sets_trust(
+    inout r: DnsResolver,
+    m: DnsMessage,
+    sets: [[DnsRecord]],
+    sigs: [DnssecSig],
+    acc: DnssecZone.Trust
+  ) :: DnssecZone.Trust do
+    case sets do
+      [] -> acc
+
+      [set | rest] ->
+        let trust = worst(acc, set_trust(&r, m, set, sigs))
+
+        if (refused?(trust)), do: trust, else: sets_trust(&r, m, rest, sigs, trust)
+    end
+  end
+
+  fn set_trust(inout r: DnsResolver, m: DnsMessage, set: [DnsRecord], sigs: [DnssecSig]) :: DnssecZone.Trust do
+    case set do
+      [] -> :bogus
+
+      [first | _] ->
+        let mine = List.filter(DnssecSignature.covering(sigs, set), fn s ->
+          DnssecChain.may_sign?(r, s.signer, first.name, first.rtype)
+        end)
+
+        case mine do
+          [] -> if (made_of_dname?(m, first)), do: :secure, else: unsigned_trust(&r, first.name, first.rtype)
+          [s | _] -> signed_trust(&r, m, set, mine, s.signer)
+        end
+    end
+  end
+
+  fn signed_trust(
+    inout r: DnsResolver,
+    m: DnsMessage,
+    set: [DnsRecord],
+    sigs: [DnssecSig],
+    signer: String
+  ) :: DnssecZone.Trust do
+    let zone = DnssecChain.signer(&r, signer, 0)
+
+    cond do
+      zone.trust != :secure -> zone.trust
+
+      not DnsMessage.same_name?(zone.apex, signer) -> :bogus
+
+      true ->
+        case DnssecSignature.verified(&r, set, sigs, zone.keys, signer) do
+          nil -> :bogus
+          sig -> if (DnssecSignature.expanded?(sig)), do: wildcard_trust(&r, m, zone, sig), else: :secure
+        end
+    end
+  end
+
+  # Proves that no closer name matched than the wildcard (RFC 4035, 5.3.4).
+  fn wildcard_trust(inout r: DnsResolver, m: DnsMessage, zone: DnssecZone, sig: DnssecSig) :: DnssecZone.Trust do
+    let {proofs, _} = DnssecChain.proofs_of(&r, m.authority, zone)
+    var left = DnssecDenial.most_hashes() - r.dnssec_hashed
+    let proof = DnssecDenial.no_closer(proofs, zone.apex, sig.owner, sig.labels, &left)
+
+    r = %DnsResolver{r | dnssec_hashed: DnssecDenial.most_hashes() - left}
+    proof_trust(proof)
+  end
+
+  fn proof_trust(proof: DnssecDenial.Proof) :: DnssecZone.Trust do
+    case proof do
+      :proved -> :secure
+      :opt_out -> :insecure
+      :costly -> :insecure
+      :unproved -> :bogus
+    end
+  end
+
+  # Unsigned data is only acceptable in a zone proved to be unsigned. A DS belongs to the parent zone.
+  fn unsigned_trust(inout r: DnsResolver, name: String, rtype: Int) :: DnssecZone.Trust do
+    let zone = DnssecChain.enclosing(&r, if (rtype == DnssecDenial.ds()), do: DnssecNames.parent(name), else: name)
+
+    if (zone.trust == :secure), do: :bogus, else: zone.trust
+  end
+
+  # A CNAME made from a DNAME has no signature, but the DNAME is here too and is validated (RFC 6672, 5.3.1).
+  fn made_of_dname?(m: DnsMessage, rec: DnsRecord) :: Bool do
+    rec.rtype == DnsMessage.cname() and List.any?(m.answers, fn d ->
+      d.rtype == DnssecDenial.dname() and DnssecNames.below?(rec.name, d.name) and sent_to?(rec, d)
+    end)
+  end
+
+  fn sent_to?(rec: DnsRecord, dname: DnsRecord) :: Bool do
+    case {rec.data, DnsMessage.name_at(dname.rdata, 0)} do
+      {{:name, target}, {:ok, {base, _}}} ->
+        let all = DnssecNames.labels(rec.name)
+        let kept = List.take(all, List.length(all) - List.length(DnssecNames.labels(dname.name)))
+
+        DnsMessage.same_name?(target, DnssecNames.joined(kept ++ DnssecNames.labels(base)))
+
+      _ -> false
+    end
+  end
+
+  # The zone must prove what is missing. Tries the nearest signer; without a proof the zone may still be unsigned.
+  fn denial_trust(inout r: DnsResolver, m: DnsMessage, name: String, qtype: Int) :: DnssecZone.Trust do
+    let signers = List.filter(List.map(DnssecSignature.found(m.authority), fn s -> proof_signer(s) end), fn s ->
+      s != "" and DnssecChain.may_sign?(r, s, name, qtype)
+    end)
+
+    case nearest(signers) do
+      nil -> unsigned_trust(&r, name, qtype)
+
+      signer ->
+        let zone = DnssecChain.signer(&r, signer, 0)
+
+        if (zone.trust == :secure and DnsMessage.same_name?(zone.apex, signer)) do
+          let {proofs, _} = DnssecChain.proofs_of(&r, m.authority, zone)
+          var left = DnssecDenial.most_hashes() - r.dnssec_hashed
+          let proof = if (m.rcode == DnsMessage.nxdomain()) do
+            DnssecDenial.no_name(proofs, zone.apex, name, &left)
+          else
+            DnssecDenial.no_data(proofs, zone.apex, name, qtype, &left)
+          end
+
+          r = %DnsResolver{r | dnssec_hashed: DnssecDenial.most_hashes() - left}
+          if (proof == :unproved), do: unsigned_trust(&r, name, qtype), else: proof_trust(proof)
+        else
+          if (zone.trust == :secure), do: :bogus, else: zone.trust
+        end
+    end
+  end
+
+  fn proof_signer(s: DnssecSig) :: String do
+    if (s.covered == DnssecDenial.nsec() or s.covered == DnssecDenial.nsec3()), do: s.signer, else: ""
+  end
+
+  fn nearest(signers: [String]) :: String? do
+    let {found, _} = List.reduce(signers, {"", -1}, fn s, best ->
+      let {_, longest} = best
+      let count = List.length(DnssecNames.labels(s))
+
+      if (count > longest), do: {s, count}, else: best
+    end)
+
+    if (found == ""), do: nil, else: found
+  end
+
+  fn lasting(m: DnsMessage) :: Int do
+    List.reduce(DnssecSignature.found(m.answers ++ m.authority), unlimited(), fn s, least ->
+      let own = DnssecSignature.lasts(s)
+
+      if (own < least), do: own, else: least
+    end)
+  end
+end
+
+mod DnssecSets do
+  # Real answers have few sets; more are an attack.
+  pub fn most() :: Int, do: 32
+
+  pub fn of(records: [DnsRecord]) :: [[DnsRecord]] do
+    let named = List.map(records, fn rec -> {"#{String.lower(DnsMessage.canonical(rec.name))}/#{rec.rtype}", rec} end)
+    let ordered = List.sort(named, fn a, b ->
+      let {x, _} = a
+      let {y, _} = b
+
+      String.compare(x, y) < 0
+    end)
+
+    gathered(ordered, "", [], [])
+  end
+
+  fn gathered(
+    named: [{String, DnsRecord}],
+    key: String,
+    sink set: [DnsRecord],
+    sink acc: [[DnsRecord]]
+  ) :: [[DnsRecord]] do
+    case named do
+      [] -> if (set == []), do: acc, else: [set | acc]
+
+      [{k, rec} | rest] ->
+        cond do
+          k == key -> gathered(rest, k, [rec | set], acc)
+          set == [] -> gathered(rest, k, [rec], acc)
+          true -> gathered(rest, k, [rec], [set | acc])
+        end
+    end
+  end
+end

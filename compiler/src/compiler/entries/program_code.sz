@@ -1,0 +1,195 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program }
+from compiler.program.collect import { Problem }
+from compiler.check import { AnnotationUse, AnnotationWord }
+
+# An annotation with `builds: P`: implements P by passing the entries of the named modules to `opened`.
+mod ProgramCode do
+  pub struct
+    module: Mod,
+    library: Mod,
+    use: AnnotationUse,
+    at: Int,
+    contract: {String, String},
+    named: [NamedModules.Found],
+    # The annotation given to the library. A copy uses that of the original program.
+    note: AnnotationUse,
+    swaps: [Swap],
+    origin: ProgramCode.Origin? = nil,
+    answer: ReasonAnswer? = nil
+
+  pub type Origin = {String, [NamedModules.Found]}
+
+  # Modules that may contain the function for the reasons, including the program itself. Modules of a copied program
+  # come first in `named`, and do not count.
+  pub fn home(code: ProgramCode) :: [NamedModules.Found] do
+    let copied = case code.origin do
+      nil -> 0
+      {_, named} -> List.length(named)
+    end
+
+    [{code.module.name, code.at} | List.drop(code.named, copied)]
+  end
+
+  pub fn copied_home(code: ProgramCode) :: [NamedModules.Found] do
+    case code.origin do
+      nil -> []
+      {name, named} -> [{name, code.at} | named]
+    end
+  end
+
+  pub fn answers(code: ProgramCode) :: [ReasonAnswer] do
+    case code.answer do
+      nil -> []
+      found -> [found]
+    end
+  end
+
+  pub fn answer_name(code: ProgramCode) :: String do
+    case code.answer do
+      nil -> ""
+      found -> ReasonAnswer.name(found)
+    end
+  end
+
+  # Errors are about copies. If the protocol does not fit, the annotation declaration reports it.
+  pub fn all(p: Program, annotations: [Mod], modules: [Mod]) :: {[ProgramCode], [Problem]} do
+    let found = List.flat_map(modules, fn m ->
+      List.flat_map(m.notes, fn note ->
+        let {:note, at, _, _, _} = note
+
+        case AnnotationUse.of(p, annotations, m, "mod", note) do
+          {:ok, use} -> of(p, m, at, use)
+          _ -> []
+        end
+      end)
+    end)
+    let {codes, wrong} = List.unzip(List.map(found, fn code -> copied(p, code, found) end))
+
+    {codes, List.flatten(wrong)}
+  end
+
+  fn of(p: Program, m: Mod, at: Int, use: AnnotationUse) :: [ProgramCode] do
+    case {Program.get(p, use.annotation.scope), AnnotationWord.builds(use.annotation)} do
+      {library, name} when library != nil and name != nil ->
+        case contract(p, library, name) do
+          nil -> []
+
+          contract ->
+            let code = %ProgramCode{
+              module: m,
+              library: library,
+              use: use,
+              at: at,
+              contract: contract,
+              named: NamedModules.of(p, without_copy(use)),
+              note: use,
+              swaps: Swap.all(use)
+            }
+
+            [code]
+        end
+
+      _ -> []
+    end
+  end
+
+  fn without_copy(use: AnnotationUse) :: AnnotationUse do
+    let option = AnnotationWord.copies(use.annotation)
+
+    %AnnotationUse{use | fields: List.filter(use.fields, fn field ->
+      let {name, _} = field
+
+      name != option
+    end)}
+  end
+
+  fn copies(p: Program, code: ProgramCode) :: NamedModules.Found? do
+    case AnnotationWord.copies(code.use.annotation) do
+      nil -> nil
+
+      option ->
+        let own = List.filter(code.use.fields, fn field ->
+          let {name, _} = field
+
+          name == option
+        end)
+
+        List.first(NamedModules.of(p, %AnnotationUse{code.use | fields: own}))
+    end
+  end
+
+  # A copy has the entries of the original, and then its own.
+  fn copied(p: Program, code: ProgramCode, all: [ProgramCode]) :: {ProgramCode, [Problem]} do
+    case copies(p, code) do
+      nil ->
+        {code, []}
+
+      {name, at} ->
+        let same = List.find(all, fn other -> other.module.name == name and other.library.name == code.library.name end)
+        let shown = case Program.get(p, name) do
+          nil -> name
+          m -> m.short
+        end
+
+        case same do
+          nil -> {code, Problem.at(code.module.file, at, Msg.of(:copy_not_program, [shown, code.library.short]))}
+
+          other when copies(p, other) != nil ->
+            {code, Problem.at(code.module.file, at, Msg.of(:copy_of_copy, [shown]))}
+
+          other ->
+            let named = other.named ++ code.named
+
+            {%ProgramCode{code | named: named, note: other.use, origin: {name, other.named}}, []}
+        end
+    end
+  end
+
+  fn contract(p: Program, library: Mod, written: String) :: {String, String}? do
+    case Program.protocol_named(p, library, written) do
+      nil -> nil
+
+      required ->
+        case Ast.functions(required.items) do
+          [d] -> {Program.reference(required.name), d.name}
+          _ -> nil
+        end
+    end
+  end
+
+  pub fn asked(code: ProgramCode, lists: ItemLists) :: [String] do
+    let entries = ItemLists.reached(lists, code.named, code.library.name)
+    let keys = List.flat_map(entries, fn e -> Provider.asked(e.sources) end)
+
+    List.map(ProviderGraph.needed(lists.graph, keys), fn one -> one.key end)
+  end
+
+  # The replacements that affect runs and not only start-up, sorted.
+  pub fn run_swaps(code: ProgramCode, graph: ProviderGraph) :: [Swap] do
+    let run = List.filter(code.swaps, fn swap ->
+      List.any?(ProviderGraph.named(graph, [swap.old]), fn one -> one.lasts == :run end)
+    end)
+
+    List.sort(run, fn a, b -> String.before?(a.old, b.old) end)
+  end
+
+  # Opens the program values around the call of `opened`, nested in order.
+  pub fn implementation(code: ProgramCode, lists: ItemLists) :: Ast.Item do
+    let at = code.at
+    let {required, function} = code.contract
+    let kept = ItemLists.needed(lists, code.named, code.library.name)
+    let entries = ItemLists.given_by(lists, at, code.named, code.library.name)
+    let note = AnnotationUse.value(code.note, at)
+    let opened = {:remote, at, Program.reference(code.library.name), "opened", [note, entries]}
+    let body = WrittenCode.block(at, ProviderCode.all_asked(kept, at, opened))
+    let decl = %Decl{at: at, name: function, params: [], ret: nil, types: [{0, "self"}], body: body}
+
+    {:impl, at, required, {:t_named, at, code.module.short, []}, [], [decl], [], []}
+  end
+
+  pub fn repeated(code: ProgramCode, p: Program, parts: [ModuleEntries]) :: [Problem] do
+    GroupTree.repeated(GroupTree.of(p, code.library.name, parts), code.module.name, code.named)
+  end
+end

@@ -1,0 +1,774 @@
+mod IdnaOptions do
+  pub struct
+    transitional: Bool,
+    check_hyphens: Bool,
+    check_bidi: Bool,
+    check_joiners: Bool,
+    use_std3: Bool,
+    verify_dns_length: Bool
+end
+
+mod Idna do
+  pub fn options() :: IdnaOptions do
+    %IdnaOptions{
+      transitional: false,
+      check_hyphens: true,
+      check_bidi: true,
+      check_joiners: true,
+      use_std3: true,
+      verify_dns_length: true
+    }
+  end
+
+  pub fn to_ascii(name: String) :: String?, do: ascii_with(name, options())
+
+  pub fn ascii_with(name: String, o: IdnaOptions) :: String? do
+    let {text, failed} = ascii_checked(name, o)
+
+    if (failed), do: nil, else: text
+  end
+
+  pub fn ascii_checked(name: String, o: IdnaOptions) :: {String, Bool} do
+    let {labels, failed} = processed(decoded(name), o)
+    let encoded = List.map(labels, fn l -> ascii_label(l) end)
+    let texts = List.map(encoded, fn e -> first_of(e) end)
+    let bad_code = List.any?(encoded, fn e -> second_of(e) end)
+    let joined = String.join(texts, ".")
+    let length_bad = o.verify_dns_length and not dns_lengths_ok?(texts)
+
+    {joined, failed or bad_code or length_bad}
+  end
+
+  pub fn to_unicode(name: String) :: {String, Bool} do
+    let o = %IdnaOptions{options() | verify_dns_length: false}
+    let {labels, failed} = processed(decoded(name), o)
+
+    {String.join(List.map(labels, fn l -> encoded(l) end), "."), failed}
+  end
+
+  pub fn needed?(name: String) :: Bool do
+    non_ascii?(name, 0) or String.starts_with?(String.lower(name), "xn--") or
+      String.contains?(String.lower(name), ".xn--")
+  end
+
+  fn non_ascii?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> false
+      String.byte_at(text, i) >= 128 -> true
+      true -> non_ascii?(text, i + 1)
+    end
+  end
+
+  fn first_of(pair: {String, Bool}) :: String do
+    let {t, _} = pair
+
+    t
+  end
+
+  fn second_of(pair: {String, Bool}) :: Bool do
+    let {_, b} = pair
+
+    b
+  end
+
+  fn dns_lengths_ok?(labels: [String]) :: Bool do
+    let total = List.reduce(labels, -1, fn l, acc -> acc + 1 + String.byte_size(l) end)
+
+    total >= 1 and total <= 253 and
+      List.all?(labels, fn l -> String.byte_size(l) >= 1 and String.byte_size(l) <= 63 end)
+  end
+
+  fn ascii_label(label: [Int]) :: {String, Bool} do
+    if (List.all?(label, fn c -> c < 128 end)) do
+      {encoded(label), false}
+    else
+      case punycode_encode(label) do
+        nil -> {encoded(label), true}
+        text -> {"xn--" <> text, false}
+      end
+    end
+  end
+
+  fn processed(codes: [Int]?, o: IdnaOptions) :: {[[Int]], Bool} do
+    case codes do
+      nil -> {[[]], true}
+
+      cs ->
+        let {mapped, map_error} = mapping(cs, o.transitional, [], false)
+        let normal = nfc(mapped)
+        let raw_labels = split_dots(normal, [], [])
+        let converted = List.map(raw_labels, fn l -> converted_label(l, o) end)
+        let labels = List.map(converted, fn c -> label_of(c) end)
+        let bidi_domain = o.check_bidi and List.any?(labels, fn l -> rtl_label?(l) end)
+        let errors = List.any?(converted, fn c -> error_of(c) end) or
+          (bidi_domain and List.any?(labels, fn l -> l != [] and not bidi_ok?(l) end))
+
+        {labels, map_error or errors or inner_empty?(labels)}
+    end
+  end
+
+  fn inner_empty?(labels: [[Int]]) :: Bool do
+    case labels do
+      [] -> true
+      [only] -> only == []
+      [l, _] -> l == []
+      [l | rest] -> l == [] or inner_empty?(rest)
+    end
+  end
+
+  fn label_of(c: {[Int], Bool}) :: [Int] do
+    let {l, _} = c
+
+    l
+  end
+
+  fn error_of(c: {[Int], Bool}) :: Bool do
+    let {_, e} = c
+
+    e
+  end
+
+  fn mapping(codes: [Int], transitional: Bool, sink acc: [Int], failed: Bool) :: {[Int], Bool} do
+    case codes do
+      [] -> {List.reverse(acc), failed}
+
+      [c | rest] ->
+        let at = range_find(IdnaTables.idna(), 20, c)
+        let status = if (at < 0), do: 4, else: field(IdnaTables.idna(), at * 20 + 12, 1)
+
+        cond do
+          status == 0 -> mapping(rest, transitional, [c | acc], failed)
+
+          status == 1 -> mapping(rest, transitional, acc, failed)
+
+          status == 2 and transitional ->
+            mapping(rest, transitional, prepended(deviations_mapped(targets(at), []), acc), failed)
+
+          status == 2 or (status == 3 and transitional) ->
+            mapping(rest, transitional, prepended(targets(at), acc), failed)
+
+          status == 3 -> mapping(rest, transitional, [c | acc], failed)
+
+          true -> mapping(rest, transitional, [c | acc], true)
+        end
+    end
+  end
+
+  fn deviations_mapped(codes: [Int], sink acc: [Int]) :: [Int] do
+    case codes do
+      [] -> List.reverse(acc)
+
+      [c | rest] ->
+        let at = range_find(IdnaTables.idna(), 20, c)
+        let status = if (at < 0), do: 4, else: field(IdnaTables.idna(), at * 20 + 12, 1)
+
+        if (status == 3) do
+          deviations_mapped(rest, prepended(targets(at), acc))
+        else
+          deviations_mapped(rest, [c | acc])
+        end
+    end
+  end
+
+  fn targets(at: Int) :: [Int] do
+    let t = IdnaTables.idna()
+    let offset = field(t, at * 20 + 13, 5)
+    let count = field(t, at * 20 + 18, 2)
+
+    codes_at(IdnaTables.idna_map(), offset, count, [])
+  end
+
+  fn codes_at(map: String, offset: Int, count: Int, sink acc: [Int]) :: [Int] do
+    if (count <= 0) do
+      List.reverse(acc)
+    else
+      codes_at(map, offset + 1, count - 1, [field(map, offset * 6, 6) | acc])
+    end
+  end
+
+  fn prepended(items: [Int], sink acc: [Int]) :: [Int] do
+    case items do
+      [] -> acc
+      [x | rest] -> prepended(rest, [x | acc])
+    end
+  end
+
+  fn split_dots(codes: [Int], sink current: [Int], sink acc: [[Int]]) :: [[Int]] do
+    case codes do
+      [] -> List.reverse([List.reverse(current) | acc])
+
+      [c | rest] ->
+        if (c == 46) do
+          split_dots(rest, [], [List.reverse(current) | acc])
+        else
+          split_dots(rest, [c | current], acc)
+        end
+    end
+  end
+
+  fn converted_label(label: [Int], o: IdnaOptions) :: {[Int], Bool} do
+    if (starts_xn?(label)) do
+      if (not List.all?(label, fn c -> c < 128 end)) do
+        {label, true}
+      else
+        case punycode_decode(List.drop(label, 4)) do
+          nil -> {label, true}
+
+          decoded ->
+            let plain = List.all?(decoded, fn c -> c < 128 end)
+
+            {decoded, decoded == [] or plain or not valid_label?(decoded, %IdnaOptions{o | transitional: false}, true)}
+        end
+      end
+    else
+      {label, not valid_label?(label, o, false)}
+    end
+  end
+
+  fn starts_xn?(label: [Int]) :: Bool do
+    case label do
+      [120, 110, 45, 45 | _] -> true
+      _ -> false
+    end
+  end
+
+  fn valid_label?(label: [Int], o: IdnaOptions, from_punycode: Bool) :: Bool do
+    cond do
+      label == [] -> true
+      from_punycode and nfc(label) != label -> false
+      o.check_hyphens and hyphens_bad?(label) -> false
+      not o.check_hyphens and starts_xn?(label) -> false
+      List.any?(label, fn c -> c == 46 end) -> false
+      mark?(list_head(label)) -> false
+      not List.all?(label, fn c -> code_valid?(c, o) end) -> false
+      o.check_joiners and not joiners_ok?(label, []) -> false
+      true -> true
+    end
+  end
+
+  fn list_head(items: [Int]) :: Int do
+    case items do
+      [x | _] -> x
+      [] -> 0
+    end
+  end
+
+  fn hyphens_bad?(label: [Int]) :: Bool do
+    let third_fourth = case label do
+      [_, _, 45, 45 | _] -> true
+      _ -> false
+    end
+
+    third_fourth or list_head(label) == 45 or list_head(List.reverse(label)) == 45
+  end
+
+  fn code_valid?(c: Int, o: IdnaOptions) :: Bool do
+    let at = range_find(IdnaTables.idna(), 20, c)
+    let status = if (at < 0), do: 4, else: field(IdnaTables.idna(), at * 20 + 12, 1)
+    let allowed = status == 0 or (status == 3 and not o.transitional)
+    let std3 = not o.use_std3 or c >= 128 or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45
+
+    allowed and std3
+  end
+
+  fn joiners_ok?(rest: [Int], sink before: [Int]) :: Bool do
+    case rest do
+      [] -> true
+
+      [c | following] ->
+        let ok = cond do
+          c == 8205 -> virama?(list_head(before))
+          c == 8204 -> virama?(list_head(before)) or (left_joining?(before) and right_joining?(following))
+          true -> true
+        end
+
+        ok and joiners_ok?(following, [c | before])
+    end
+  end
+
+  fn virama?(c: Int) :: Bool, do: c != 0 and combining_class(c) == 9
+
+  fn left_joining?(before: [Int]) :: Bool do
+    case before do
+      [] -> false
+
+      [c | rest] ->
+        let t = joining_type(c)
+
+        if (t == 4), do: left_joining?(rest), else: t == 2 or t == 1
+    end
+  end
+
+  fn right_joining?(following: [Int]) :: Bool do
+    case following do
+      [] -> false
+
+      [c | rest] ->
+        let t = joining_type(c)
+
+        if (t == 4), do: right_joining?(rest), else: t == 3 or t == 1
+    end
+  end
+
+  fn rtl_label?(label: [Int]) :: Bool do
+    List.any?(label, fn c -> bidi_class(c) == 1 or bidi_class(c) == 2 or bidi_class(c) == 3 end)
+  end
+
+  fn bidi_ok?(label: [Int]) :: Bool do
+    let classes = List.map(label, fn c -> bidi_class(c) end)
+    let first = list_head(classes)
+    let tail = List.reverse(List.drop_while(List.reverse(classes), fn k -> k == 10 end))
+    let last = list_head(List.reverse(tail))
+
+    cond do
+      first == 1 or first == 2 ->
+        List.all?(classes, fn k ->
+          k == 1 or k == 2 or k == 3 or k == 4 or k == 5 or k == 6 or k == 7 or k == 8 or k == 9 or k == 10
+        end) and (last == 1 or last == 2 or last == 4 or last == 3) and not (List.any?(classes, fn k -> k == 4 end) and List.any?(classes, fn k -> k == 3 end))
+
+      first == 0 ->
+        List.all?(classes, fn k ->
+          k == 0 or k == 4 or k == 5 or k == 6 or k == 7 or k == 8 or k == 9 or k == 10
+        end) and (last == 0 or last == 4)
+
+      true -> false
+    end
+  end
+
+  fn hex(c: Int) :: Int do
+    cond do
+      c >= 48 and c <= 57 -> c - 48
+      c >= 97 and c <= 102 -> c - 87
+      true -> c - 55
+    end
+  end
+
+  fn field(t: String, at: Int, width: Int) :: Int, do: field_from(t, at, width, 0)
+
+  fn field_from(t: String, at: Int, left: Int, acc: Int) :: Int do
+    if (left <= 0), do: acc, else: field_from(t, at + 1, left - 1, acc * 16 + hex(String.byte_at(t, at)))
+  end
+
+  fn range_find(t: String, width: Int, c: Int) :: Int, do: searched(t, width, c, 0, String.byte_size(t) / width - 1)
+
+  fn searched(t: String, width: Int, c: Int, lo: Int, hi: Int) :: Int do
+    if (lo > hi) do
+      -1
+    else
+      let mid = (lo + hi) / 2
+      let start = field(t, mid * width, 6)
+
+      cond do
+        c < start -> searched(t, width, c, lo, mid - 1)
+        c > field(t, mid * width + 6, 6) -> searched(t, width, c, mid + 1, hi)
+        true -> mid
+      end
+    end
+  end
+
+  fn combining_class(c: Int) :: Int do
+    let at = range_find(IdnaTables.ccc(), 14, c)
+
+    if (at < 0), do: 0, else: field(IdnaTables.ccc(), at * 14 + 12, 2)
+  end
+
+  fn bidi_class(c: Int) :: Int do
+    let at = range_find(IdnaTables.bidi(), 13, c)
+
+    if (at < 0), do: 0, else: field(IdnaTables.bidi(), at * 13 + 12, 1)
+  end
+
+  fn joining_type(c: Int) :: Int do
+    let at = range_find(IdnaTables.joining(), 13, c)
+
+    if (at < 0), do: 0, else: field(IdnaTables.joining(), at * 13 + 12, 1)
+  end
+
+  fn mark?(c: Int) :: Bool, do: range_find(IdnaTables.marks(), 12, c) >= 0
+
+  pub fn nfc(codes: [Int]) :: [Int], do: composed(ordered(decomposed(codes, [])))
+
+  fn decomposed(codes: [Int], sink acc: [Int]) :: [Int] do
+    case codes do
+      [] -> List.reverse(acc)
+      [c | rest] -> decomposed(rest, prepended(full_decomposition(c), acc))
+    end
+  end
+
+  fn full_decomposition(c: Int) :: [Int] do
+    if (c >= 44032 and c < 44032 + 11172) do
+      let s = c - 44032
+      let l = 4352 + s / 588
+      let v = 4449 + (s - (s / 588) * 588) / 28
+      let t = 4519 + s - (s / 28) * 28
+
+      if (t == 4519), do: [l, v], else: [l, v, t]
+    else
+      let d = IdnaTables.decomp()
+      let at = exact_find(d, 12, c, 0, String.byte_size(d) / 12 - 1)
+
+      if (at < 0) do
+        [c]
+      else
+        let parts = codes_at(IdnaTables.decomp_map(), field(d, at * 12 + 6, 5), field(d, at * 12 + 11, 1), [])
+
+        List.reduce(parts, [], fn p, acc -> acc ++ full_decomposition(p) end)
+      end
+    end
+  end
+
+  fn exact_find(t: String, width: Int, c: Int, lo: Int, hi: Int) :: Int do
+    if (lo > hi) do
+      -1
+    else
+      let mid = (lo + hi) / 2
+      let key = field(t, mid * width, 6)
+
+      cond do
+        c < key -> exact_find(t, width, c, lo, mid - 1)
+        c > key -> exact_find(t, width, c, mid + 1, hi)
+        true -> mid
+      end
+    end
+  end
+
+  fn ordered(codes: [Int]) :: [Int] do
+    let classed = List.map(codes, fn c -> {combining_class(c), c} end)
+
+    List.map(runs_sorted(classed, [], []), fn p -> second_code(p) end)
+  end
+
+  fn runs_sorted(items: [{Int, Int}], sink run: [{Int, Int}], sink acc: [{Int, Int}]) :: [{Int, Int}] do
+    case items do
+      [] -> List.reverse(acc) ++ stable_by_class(List.reverse(run))
+
+      [p | rest] ->
+        if (class_of(p) == 0) do
+          runs_sorted(rest, [], prepended_pairs(stable_by_class(List.reverse(run)) ++ [p], acc))
+        else
+          runs_sorted(rest, [p | run], acc)
+        end
+    end
+  end
+
+  fn prepended_pairs(items: [{Int, Int}], sink acc: [{Int, Int}]) :: [{Int, Int}] do
+    case items do
+      [] -> acc
+      [x | rest] -> prepended_pairs(rest, [x | acc])
+    end
+  end
+
+  fn stable_by_class(run: [{Int, Int}]) :: [{Int, Int}] do
+    let indexed = zip_index(run, 0, [])
+
+    List.map(List.sort(indexed, fn a, b -> idx_less?(a, b) end), fn t -> pair_of(t) end)
+  end
+
+  fn zip_index(items: [{Int, Int}], i: Int, sink acc: [{Int, Int, Int}]) :: [{Int, Int, Int}] do
+    case items do
+      [] -> List.reverse(acc)
+
+      [p | rest] ->
+        let {k, c} = p
+
+        zip_index(rest, i + 1, [{k, i, c} | acc])
+    end
+  end
+
+  fn idx_less?(a: {Int, Int, Int}, b: {Int, Int, Int}) :: Bool do
+    let {ka, ia, _} = a
+    let {kb, ib, _} = b
+
+    ka < kb or (ka == kb and ia < ib)
+  end
+
+  fn pair_of(t: {Int, Int, Int}) :: {Int, Int} do
+    let {k, _, c} = t
+
+    {k, c}
+  end
+
+  fn class_of(p: {Int, Int}) :: Int do
+    let {k, _} = p
+
+    k
+  end
+
+  fn second_code(p: {Int, Int}) :: Int do
+    let {_, c} = p
+
+    c
+  end
+
+  fn composed(codes: [Int]) :: [Int] do
+    case codes do
+      [] -> []
+      [first | rest] -> composing(rest, first, combining_class(first) == 0, -1, [], [])
+    end
+  end
+
+  fn composing(
+    rest: [Int],
+    starter: Int,
+    has_starter: Bool,
+    last_class: Int,
+    sink held: [Int],
+    sink done: [Int]
+  ) :: [Int] do
+    case rest do
+      [] -> List.reverse(prepended(List.reverse(held), [starter | done]))
+
+      [c | more] ->
+        let k = combining_class(c)
+        let blocked = last_class != -1 and (last_class == 0 or last_class >= k)
+        let joined = if (has_starter and not blocked), do: composite(starter, c), else: -1
+
+        cond do
+          joined >= 0 -> composing(more, joined, true, last_class, held, done)
+          k == 0 -> composing(more, c, true, -1, [], prepended(List.reverse(held), [starter | done]))
+          true -> composing(more, starter, has_starter, k, [c | held], done)
+        end
+    end
+  end
+
+  fn composite(a: Int, b: Int) :: Int do
+    cond do
+      a >= 4352 and a < 4352 + 19 and b >= 4449 and b < 4449 + 21 -> 44032 + ((a - 4352) * 21 + (b - 4449)) * 28
+
+      a >= 44032 and a < 44032 + 11172 and (a - 44032) - ((a - 44032) / 28) * 28 == 0 and b > 4519 and b < 4519 + 28 ->
+        a + (b - 4519)
+
+      true ->
+        let t = IdnaTables.compose()
+
+        pair_find(t, a, b, 0, String.byte_size(t) / 18 - 1)
+    end
+  end
+
+  fn pair_find(t: String, a: Int, b: Int, lo: Int, hi: Int) :: Int do
+    if (lo > hi) do
+      -1
+    else
+      let mid = (lo + hi) / 2
+      let fa = field(t, mid * 18, 6)
+      let fb = field(t, mid * 18 + 6, 6)
+
+      cond do
+        a < fa or (a == fa and b < fb) -> pair_find(t, a, b, lo, mid - 1)
+        a > fa or (a == fa and b > fb) -> pair_find(t, a, b, mid + 1, hi)
+        true -> field(t, mid * 18 + 12, 6)
+      end
+    end
+  end
+
+  fn adapt(delta0: Int, points: Int, first: Bool) :: Int do
+    let delta = if (first), do: delta0 / 700, else: delta0 / 2
+    let grown = delta + delta / points
+
+    adapting(grown, 0)
+  end
+
+  fn adapting(delta: Int, k: Int) :: Int do
+    if (delta > ((36 - 1) * 26) / 2) do
+      adapting(delta / (36 - 1), k + 36)
+    else
+      k + ((36 - 1 + 1) * delta) / (delta + 38)
+    end
+  end
+
+  fn digit_value(c: Int) :: Int do
+    cond do
+      c >= 48 and c <= 57 -> c - 22
+      c >= 65 and c <= 90 -> c - 65
+      c >= 97 and c <= 122 -> c - 97
+      true -> -1
+    end
+  end
+
+  fn digit_char(d: Int) :: Int, do: if (d < 26), do: d + 97, else: d + 22
+
+  pub fn punycode_decode(input: [Int]) :: [Int]? do
+    let last_dash = last_index(input, 45, 0, -1)
+    let basic = if (last_dash > 0), do: List.take(input, last_dash), else: []
+    let rest = if (last_dash > 0) do
+      List.drop(input, last_dash + 1)
+    else
+      if (last_dash == 0), do: List.drop(input, 1), else: input
+    end
+
+    if (List.any?(basic, fn c -> c >= 128 end)) do
+      nil
+    else
+      decoding(rest, basic, 128, 0, 72, List.length(basic))
+    end
+  end
+
+  fn last_index(items: [Int], wanted: Int, i: Int, found: Int) :: Int do
+    case items do
+      [] -> found
+      [x | rest] -> last_index(rest, wanted, i + 1, if (x == wanted), do: i, else: found)
+    end
+  end
+
+  fn decoding(rest: [Int], output: [Int], n: Int, i: Int, bias: Int, count: Int) :: [Int]? do
+    case rest do
+      [] -> output
+
+      _ ->
+        case integer_read(rest, i, 1, 36, bias) do
+          nil -> nil
+
+          {next_i, left} ->
+            let points = count + 1
+            let new_bias = adapt(next_i - i, points, i == 0)
+            let new_n = n + next_i / points
+            let at = next_i - (next_i / points) * points
+
+            if (new_n > 1114111 or (new_n >= 55296 and new_n <= 57343)) do
+              nil
+            else
+              decoding(left, List.take(output, at) ++ [new_n] ++ List.drop(output, at), new_n, at + 1, new_bias, points)
+            end
+        end
+    end
+  end
+
+  fn integer_read(rest: [Int], i: Int, w: Int, k: Int, bias: Int) :: {Int, [Int]}? do
+    case rest do
+      [] -> nil
+
+      [c | more] ->
+        let d = digit_value(c)
+
+        if (d < 0 or d > (2147483647 - i) / w) do
+          nil
+        else
+          let next_i = i + d * w
+          let t = if (k <= bias), do: 1, else: if (k >= bias + 26), do: 26, else: k - bias
+
+          if (d < t), do: {next_i, more}, else: integer_read(more, next_i, w * (36 - t), k + 36, bias)
+        end
+    end
+  end
+
+  pub fn punycode_encode(input: [Int]) :: String? do
+    let basic = List.filter(input, fn c -> c < 128 end)
+    let b = List.length(basic)
+    let start = if (b > 0), do: basic ++ [45], else: []
+    let out = encoding(input, 128, 0, 72, b, b, List.reverse(start))
+
+    case out do
+      nil -> nil
+      codes -> encoded(List.reverse(codes))
+    end
+  end
+
+  fn encoding(input: [Int], n: Int, delta: Int, bias: Int, h: Int, b: Int, sink acc: [Int]) :: [Int]? do
+    if (h >= List.length(input)) do
+      acc
+    else
+      let m = List.reduce(input, 1114112, fn c, best -> if (c >= n and c < best), do: c, else: best end)
+      let grown = delta + (m - n) * (h + 1)
+
+      if (grown > 2147483647) do
+        nil
+      else
+        let {d2, bias2, h2, acc2} = List.reduce(input, {grown, bias, h, acc}, fn c, state ->
+          encoded_step(c, m, b, state)
+        end)
+
+        encoding(input, m + 1, d2 + 1, bias2, h2, b, acc2)
+      end
+    end
+  end
+
+  fn encoded_step(c: Int, m: Int, b: Int, state: {Int, Int, Int, [Int]}) :: {Int, Int, Int, [Int]} do
+    let {delta, bias, h, acc} = state
+
+    cond do
+      c < m -> {delta + 1, bias, h, acc}
+
+      c == m ->
+        let written = digits_out(delta, 36, bias, acc)
+
+        {0, adapt(delta, h + 1, h == b), h + 1, written}
+
+      true -> {delta, bias, h, acc}
+    end
+  end
+
+  fn digits_out(q: Int, k: Int, bias: Int, sink acc: [Int]) :: [Int] do
+    let t = if (k <= bias), do: 1, else: if (k >= bias + 26), do: 26, else: k - bias
+
+    if (q < t) do
+      [digit_char(q) | acc]
+    else
+      let d = t + (q - t) - ((q - t) / (36 - t)) * (36 - t)
+
+      digits_out((q - t) / (36 - t), k + 36, bias, [digit_char(d) | acc])
+    end
+  end
+
+  pub fn decoded(text: String) :: [Int]? do
+    utf8_read(text, 0, String.byte_size(text), [])
+  end
+
+  fn utf8_read(t: String, i: Int, n: Int, sink acc: [Int]) :: [Int]? do
+    if (i >= n) do
+      List.reverse(acc)
+    else
+      let b = String.byte_at(t, i)
+
+      cond do
+        b < 128 -> utf8_read(t, i + 1, n, [b | acc])
+        b >= 194 and b < 224 and i + 1 < n -> continued(t, i, n, acc, b - 192, 1)
+        b >= 224 and b < 240 and i + 2 < n -> continued(t, i, n, acc, b - 224, 2)
+        b >= 240 and b < 245 and i + 3 < n -> continued(t, i, n, acc, b - 240, 3)
+        true -> nil
+      end
+    end
+  end
+
+  fn continued(t: String, i: Int, n: Int, sink acc: [Int], lead: Int, extra: Int) :: [Int]? do
+    case trail(t, i + 1, extra, lead) do
+      nil -> nil
+
+      c ->
+        let minimum = if (extra == 1), do: 128, else: if (extra == 2), do: 2048, else: 65536
+
+        if (c < minimum or c > 1114111 or (c >= 55296 and c <= 57343)) do
+          nil
+        else
+          utf8_read(t, i + 1 + extra, n, [c | acc])
+        end
+    end
+  end
+
+  fn trail(t: String, i: Int, left: Int, acc: Int) :: Int? do
+    if (left == 0) do
+      acc
+    else
+      let b = String.byte_at(t, i)
+
+      if (b < 128 or b >= 192), do: nil, else: trail(t, i + 1, left - 1, acc * 64 + (b - 128))
+    end
+  end
+
+  pub fn encoded(codes: [Int]) :: String, do: String.concat(List.map(codes, fn c -> utf8_of(c) end))
+
+  fn utf8_of(c: Int) :: String do
+    cond do
+      c < 128 -> String.from_byte(c)
+
+      c < 2048 -> String.from_byte(192 + c / 64) <> String.from_byte(128 + (c &&& 63))
+
+      c < 65536 ->
+        String.from_byte(224 + c / 4096) <> String.from_byte(128 + ((c / 64) &&& 63)) <>
+          String.from_byte(128 + (c &&& 63))
+
+      true ->
+        String.from_byte(240 + c / 262144) <> String.from_byte(128 + ((c / 4096) &&& 63)) <>
+          String.from_byte(128 + ((c / 64) &&& 63)) <> String.from_byte(128 + (c &&& 63))
+    end
+  end
+end

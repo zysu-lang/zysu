@@ -1,0 +1,6 @@
+# macOS has no limit of mappings.
+mod MapLimit do
+  pub fn any?() :: Bool, do: false
+
+  pub fn mappings() :: Int, do: 4611686018427387904
+end

@@ -1,0 +1,29 @@
+from std.internal.crypto import { CipherCrypto }
+from std.internal.runtime import { Descriptor, Descriptors }
+
+# A 32-byte key. To use a password, derive the key with `Scrypt.key`. It is never printed or encoded, and is zeroed when
+# its last copy is freed.
+mod CipherKey do
+  pub type Failure = :unsupported | :size
+
+  pub struct held: Descriptor
+
+  # A random key. `:unsupported` without a C library, as BoringSSL is missing.
+  pub fn generate() :: {:ok, CipherKey} | {:error, :unsupported} do
+    if (CipherCrypto.available?()), do: {:ok, kept(CipherCrypto.long_key(nil))}, else: {:error, :unsupported}
+  end
+
+  pub fn from_bytes(octets: Binary) :: {:ok, CipherKey} | {:error, Failure} do
+    cond do
+      not CipherCrypto.available?() -> {:error, :unsupported}
+      octets.size != CipherCrypto.key_size() -> {:error, :size}
+      true -> {:ok, kept(CipherCrypto.long_key(octets))}
+    end
+  end
+
+  pub fn reveal(key: CipherKey) :: Binary, do: CipherCrypto.octets_of(Descriptors.value(key.held))
+
+  fn kept(key: Int) :: CipherKey do
+    %CipherKey{held: Descriptors.holding(key, fn made -> CipherCrypto.long_key_released(made) end)}
+  end
+end

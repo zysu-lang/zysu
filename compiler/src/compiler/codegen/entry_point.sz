@@ -1,0 +1,44 @@
+from compiler.program import { Fun }
+
+mod EntryPoint do
+  pub fn text(context: Context, entry: Fun, copy_sites: Int) :: String do
+    let kind = Context.kind(context, entry.ret)
+    let counting = Context.library(context, "Memory", "counting")
+    let counted = "  call i32 @\"#{counting}\"(ptr @zy.copy.names, i64 #{copy_sites})\n"
+
+    "define internal #{ReturnPlace.returned(context, entry)} @zy.main.task(ptr %env, ptr %args) {\nentry:\n" <>
+      task(context, entry, kind) <> "}\n\n" <>
+      "define i32 @main(i32 %argc, ptr %argv) personality ptr @zy_boundary_personality {\nentry:\n" <>
+      "  %count = sext i32 %argc to i64\n" <> "  call i32 @\"#{Context.library(context, "Memory", "start")}\"()\n" <>
+      (if (context.settings.counting), do: counted, else: "") <>
+      "  %task = insertvalue %zy.fn undef, ptr @zy.main.task, 0\n" <>
+      "  %closure = insertvalue %zy.fn %task, ptr null, 1\n" <>
+      "  %code = call i32 @\"#{boot(context)}\"(%zy.fn %closure, i64 %count, ptr %argv)\n" <>
+      "  call i32 @\"#{Context.library(context, "Runtime", "finished")}\"()\n  ret i32 %code\n}\n"
+  end
+
+  pub fn worker_finish(context: Context) :: String do
+    let symbol = Context.library(context, "Memory", "finish_worker")
+
+    if (Map.has?(context.functions, symbol)) do
+      "define i32 @zy_heap_finish() {\n  %r = call i32 @\"#{symbol}\"()\n  ret i32 %r\n}\n"
+    else
+      "define weak i32 @zy_heap_finish() {\n  ret i32 0\n}\n"
+    end
+  end
+
+  fn boot(context: Context) :: String, do: Context.library(context, "Processes", "run_main")
+
+  fn task(context: Context, entry: Fun, kind: String) :: String do
+    cond do
+      ReturnPlace.by_address?(context, entry) ->
+        "  %out = alloca #{kind}\n  call void @\"#{entry.symbol}\"(ptr %out, ptr %args)\n  ret void\n"
+
+      kind == "{}" ->
+        "  call void @\"#{entry.symbol}\"(ptr %args)\n  ret void\n"
+
+      true ->
+        "  %r = call #{kind} @\"#{entry.symbol}\"(ptr %args)\n  ret #{kind} %r\n"
+    end
+  end
+end

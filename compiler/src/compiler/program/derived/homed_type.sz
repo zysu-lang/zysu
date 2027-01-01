@@ -1,0 +1,46 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.program import { Mod, Program }
+
+mod HomedType do
+  # Generated code is outside the module, so its types need qualified names.
+  pub fn of(p: Program, m: Mod, t: Ast.Type) :: Ast.Type do
+    case scope(p, m) do
+      nil -> t
+      home -> homed(p, home, t)
+    end
+  end
+
+  pub fn within(p: Program, m: Mod, t: Ast.Type) :: Ast.Type, do: homed(p, m, t)
+
+  pub fn fields(p: Program, m: Mod, decls: [Ast.FieldDecl]) :: [Ast.FieldDecl] do
+    List.map(decls, fn decl ->
+      let {name, t} = decl
+
+      {name, of(p, m, t)}
+    end)
+  end
+
+  fn scope(p: Program, m: Mod) :: Mod? do
+    case m.scope do
+      "" -> nil
+      name -> if (name == m.name), do: m, else: Program.get(p, name)
+    end
+  end
+
+  fn homed(p: Program, home: Mod, t: Ast.Type) :: Ast.Type do
+    let inside = Ast.map_type(t, fn inner -> homed(p, home, inner) end)
+
+    case inside do
+      {:t_named, at, name, args} ->
+        if (local?(p, home, name)), do: {:t_named, at, home.short <> "." <> name, args}, else: inside
+
+      _ -> inside
+    end
+  end
+
+  fn local?(p: Program, home: Mod, name: String) :: Bool do
+    Text.last_dot(name) == nil and
+      (Mod.type_arity(home, name) != nil or Program.get(p, home.name <> "." <> name) != nil)
+  end
+end

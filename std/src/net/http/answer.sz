@@ -1,0 +1,29 @@
+from std.text import { Json }
+from std.codec import { Encode }
+
+# How a value becomes an HTTP answer. It is here so that a library can implement it without a web framework.
+protocol Answer do
+  # What every value of the type has in common, for documentation.
+  fn kind(type self) :: Kind
+
+  # nil when the value cannot be encoded, such as infinity in JSON.
+  fn given(value: self) :: Given?
+end
+
+# A type that should not go as JSON implements this protocol and not Encode.
+impl Answer, for: t when t: Encode do
+  fn kind(type self), do: %Kind{content: "application/json"}
+
+  fn given(value) do
+    case Json.encode_binary(value) do
+      {:ok, octets} -> %Given{body: {:octets, octets}}
+      {:error, _} -> nil
+    end
+  end
+end
+
+impl Answer, for: :ok do
+  fn kind(type self), do: %Kind{status: 204}
+
+  fn given(value), do: %Given{body: :none}
+end

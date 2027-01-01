@@ -1,0 +1,480 @@
+from compiler.types import { Type }
+from compiler.ownership import { Ids }
+from compiler.llvm import {
+  ArmSlots,
+  FieldKinds,
+  Frame,
+  HeldValue,
+  ModulePart,
+  NamedSlot,
+  Numbers,
+  Pad,
+  SpareBlock,
+  Value,
+  Variable,
+  WrittenLine
+}
+
+mod Code do
+  # Private names include the number of the part, so they are unique in the module.
+  pub struct
+    frame: Frame,
+    numbers: Numbers,
+    made: ModulePart,
+    part: Int,
+    names: Int = 0,
+    threads: Bool,
+    written: WrittenLine
+
+  pub fn new(numbers: Numbers, part: Int, threads: Bool) :: Code do
+    %Code{
+      frame: Frame.new(),
+      numbers: copy numbers,
+      made: ModulePart.new(),
+      part: part,
+      threads: threads,
+      written: %WrittenLine{}
+    }
+  end
+
+  # Sets the source position of the next code. Answers the previous one, to restore it.
+  pub fn moved_to(inout code: Code, at: Int) :: Int do
+    let before = code.written.at
+
+    if (at != 0) do
+      code.written.at = at
+    end
+    before
+  end
+
+  pub fn line_said(inout code: Code) :: :ok do
+    if (code.written.source != nil and not code.frame.ended) do
+      let line = WrittenLine.of(code.written)
+
+      if (line != code.frame.line) do
+        code.frame.body = written(code.frame.body, WrittenLine.comment(line))
+        code.frame.line = line
+      end
+    end
+    :ok
+  end
+
+  pub fn private_name(inout code: Code) :: String do
+    code.names = code.names + 1
+    "#{code.part}.#{code.names}"
+  end
+
+  pub fn define(inout code: Code, text: String) :: :ok do
+    code.made.texts = [text | code.made.texts]
+    :ok
+  end
+
+  # Starts another function. The caller restores the returned frame when it ends.
+  pub fn entered(inout code: Code, frame: Frame) :: Frame do
+    let outer = code.frame
+
+    code.frame = frame
+    outer
+  end
+
+  pub fn line(inout code: Code, text: String) :: :ok do
+    if (not code.frame.ended) do
+      code.frame.body = written(code.frame.body, text)
+    end
+    :ok
+  end
+
+  pub fn temp(inout code: Code) :: String do
+    let name = "%t#{code.frame.temps}"
+
+    code.frame.temps = code.frame.temps + 1
+    name
+  end
+
+  pub fn set(inout code: Code, instruction: String) :: String do
+    let name = temp(&code)
+
+    set(&code, name, instruction)
+    name
+  end
+
+  pub fn set(inout code: Code, name: String, instruction: String) :: :ok do
+    if (String.starts_with?(instruction, "call ")) do
+      line_said(&code)
+    end
+    if (not code.frame.ended) do
+      code.frame.body = assigned(code.frame.body, name, instruction)
+    end
+    :ok
+  end
+
+  pub fn value(inout code: Code, kind: String, instruction: String) :: Value do
+    %Value{kind: kind, ref: set(&code, instruction)}
+  end
+
+  pub fn load(inout code: Code, kind: String, place: String) :: String do
+    carry(&code, kind)
+    set(&code, "load #{kind}, ptr #{place}")
+  end
+
+  fn carry(inout code: Code, kind: String) :: :ok do
+    if (String.starts_with?(kind, "{")) do
+      code.frame.carried = code.frame.carried + AllocaSize.of_kind(kind)
+    end
+    :ok
+  end
+
+  pub fn loaded(inout code: Code, kind: String, place: String) :: Value do
+    %Value{kind: kind, ref: load(&code, kind, place)}
+  end
+
+  pub fn store(inout code: Code, value: Value, place: String) :: :ok do
+    if (not code.frame.ended) do
+      code.frame.body = stored(code.frame.body, value, place)
+    end
+    :ok
+  end
+
+  pub fn extract(inout code: Code, value: Value, index: Int) :: String do
+    set(&code, "extractvalue #{Value.show(value)}, #{index}")
+  end
+
+  pub fn part(inout code: Code, value: Value, index: Int) :: Value do
+    %Value{kind: FieldKinds.at(value.kind, index), ref: extract(&code, value, index)}
+  end
+
+  pub fn insert(inout code: Code, whole: Value, part: Value, index: Int) :: Value do
+    value(&code, whole.kind, "insertvalue #{Value.show(whole)}, #{Value.show(part)}, #{index}")
+  end
+
+  pub fn built(inout code: Code, kind: String, parts: [Value]) :: Value do
+    var whole = %Value{kind: kind, ref: "undef"}
+
+    for (pair in List.with_index(parts)) do
+      let {part, index} = pair
+
+      whole = insert(&code, whole, part, index)
+    end
+    whole
+  end
+
+  pub fn field(inout code: Code, layout: String, at: String, index: Int) :: String do
+    set(&code, "getelementptr #{layout}, ptr #{at}, i32 0, i32 #{index}")
+  end
+
+  pub fn item(inout code: Code, kind: String, data: String, index: String) :: String do
+    set(&code, "getelementptr #{kind}, ptr #{data}, i64 #{index}")
+  end
+
+  pub fn size_of(inout code: Code, kind: String) :: String do
+    let past = set(&code, "getelementptr #{kind}, ptr null, i32 1")
+
+    set(&code, "ptrtoint ptr #{past} to i64")
+  end
+
+  pub fn invoke(inout code: Code, text: String) :: :ok do
+    line_said(&code)
+    if (Pad.quiet?(code.frame.pad)) do
+      line(&code, text)
+    else
+      let pad = code.frame.pad.label
+      let next = label(&code)
+
+      let called = String.replace(String.replace(text, "notail ", ""), "call ", "invoke ")
+
+      finish(&code, "#{called} to label %#{next} unwind label %#{pad}")
+      code.frame.pad = Pad.reached(code.frame.pad)
+      start(&code, next)
+    end
+  end
+
+  pub fn invoke(inout code: Code, kind: String, text: String) :: Value do
+    let name = temp(&code)
+
+    carry(&code, kind)
+    invoke(&code, "#{name} = #{text}")
+    %Value{kind: kind, ref: name}
+  end
+
+  pub fn label(inout code: Code) :: String do
+    let name = "l#{code.frame.labels}"
+
+    code.frame.labels = code.frame.labels + 1
+    name
+  end
+
+  pub fn start(inout code: Code, label: String) :: :ok do
+    code.frame.body = String.appended(String.appended(code.frame.body, label), ":\n")
+    code.frame.ended = false
+    :ok
+  end
+
+  pub fn divided(inout code: Code) :: :ok do
+    if (not code.frame.ended) do
+      let next = label(&code)
+
+      jump(&code, next)
+      start(&code, next)
+    end
+    :ok
+  end
+
+  pub fn jump(inout code: Code, label: String) :: :ok, do: finish(&code, "br label %" <> label)
+
+  pub fn branch(inout code: Code, flag: String, yes: String, no: String) :: :ok do
+    finish(&code, "br i1 #{flag}, label %#{yes}, label %#{no}")
+  end
+
+  pub fn finish(inout code: Code, text: String) :: :ok do
+    let returning = String.starts_with?(text, "ret")
+
+    cond do
+      code.frame.ended ->
+        :ok
+
+      returning and code.frame.fused ->
+        SpareBlock.marked_return(&code, "", text)
+
+      true ->
+        if (returning) do
+          SpareBlock.all_released(&code)
+        end
+        line(&code, text)
+        code.frame.ended = true
+        :ok
+    end
+  end
+
+  pub fn slot(inout code: Code, kind: String) :: String do
+    let name = "%s#{code.frame.temps}"
+
+    allotted(&code, name, kind)
+    name
+  end
+
+  # One slot by name and kind for the whole function, reused one value at a time.
+  pub fn shared_slot(inout code: Code, name: String, kind: String) :: String do
+    let found = List.find(code.frame.shared, fn slot -> slot.name == name and slot.kind == kind end)
+
+    case found do
+      nil ->
+        let place = slot(&code, kind)
+
+        code.frame.shared = [%NamedSlot{name: name, kind: kind, place: place} | code.frame.shared]
+        place
+
+      known ->
+        copy known.place
+    end
+  end
+
+  # A slot whose address goes to a call, shared between arms.
+  pub fn arm_slot(inout code: Code, name: String, kind: String) :: String do
+    let used = case ArmSlots.found(code.frame.arms, kind) do
+      nil -> %NamedSlot{name: name, kind: kind, place: slot(&code, kind), bytes: AllocaSize.of_kind(kind)}
+      free -> free
+    end
+
+    code.frame.arms = ArmSlots.taken(code.frame.arms, used)
+    used.place
+  end
+
+  pub fn temporary(inout code: Code, kind: String) :: String do
+    if (ArmSlots.large?(kind)), do: arm_slot(&code, "temporary", kind), else: slot(&code, kind)
+  end
+
+  pub fn allotted(inout code: Code, name: String, kind: String) :: :ok do
+    code.frame.temps = code.frame.temps + 1
+    code.frame.entry = assigned(code.frame.entry, name, "alloca " <> kind)
+    :ok
+  end
+
+  # A variable that already has its value on entry, as in a fused group.
+  pub fn arrive(inout code: Code, id: Int, variable: Variable) :: :ok do
+    if (Pad.covers?(code.frame.pad, id)) do
+      if (not Variable.null_when_empty?(variable)) do
+        entry_slot(&code, Variable.flag(variable), "i1")
+        store(&code, Value.flag(true), Variable.flag(variable))
+      end
+      code.frame.pad = Pad.alive(code.frame.pad, id)
+    end
+    :ok
+  end
+
+  fn entry_slot(inout code: Code, name: String, kind: String) :: :ok do
+    code.frame.entry = assigned(code.frame.entry, name, "alloca " <> kind)
+    cleared(&code, zero(kind), name)
+  end
+
+  pub fn entry_set(inout code: Code, name: String, instruction: String) :: :ok do
+    code.frame.entry = assigned(code.frame.entry, name, instruction)
+    :ok
+  end
+
+  pub fn cleared(inout code: Code, empty: Value, place: String) :: :ok do
+    code.frame.entry = stored(code.frame.entry, empty, place)
+    :ok
+  end
+
+  # The landing pad tests the flag of an aggregate first. Values without a flag must start as null.
+  fn cleared_first?(kind: String) :: Bool do
+    not String.starts_with?(kind, "{") or Variable.null_when_empty?(kind)
+  end
+
+  pub fn bind(inout code: Code, id: Int, kind: String) :: Variable do
+    case lookup(code, id) do
+      nil ->
+        let variable = %Variable{kind: kind, place: slot(&code, kind)}
+
+        remember(&code, id, variable)
+        if (cleared_first?(kind)) do
+          cleared(&code, zero(kind), variable.place)
+        end
+        if (not Variable.null_when_empty?(kind) and Pad.covers?(code.frame.pad, id)) do
+          entry_slot(&code, Variable.flag(variable), "i1")
+        end
+        variable
+
+      found ->
+        copy found
+    end
+  end
+
+  pub fn fill(inout code: Code, variable: Variable, value: Value) :: :ok do
+    store(&code, value, variable.place)
+    if (not Variable.null_when_empty?(variable)) do
+      store(&code, Value.flag(true), Variable.flag(variable))
+    end
+    :ok
+  end
+
+  pub fn empty(inout code: Code, variable: Variable) :: :ok do
+    if (Variable.null_when_empty?(variable)) do
+      store(&code, zero(variable.kind), variable.place)
+    else
+      store(&code, Value.flag(false), Variable.flag(variable))
+    end
+  end
+
+  pub fn remember(inout code: Code, id: Int, variable: Variable) :: :ok do
+    while (Array.length(code.frame.vars) <= id) do
+      code.frame.vars = Array.push(code.frame.vars, nil)
+    end
+    code.frame.vars = Array.set(code.frame.vars, id, variable)
+    :ok
+  end
+
+  pub fn forget(inout code: Code, id: Int) :: :ok do
+    code.frame.vars = Array.set(code.frame.vars, id, nil)
+    :ok
+  end
+
+  pub fn lookup(code: Code, id: Int) :: Variable? do
+    if (id >= 0 and id < Array.length(code.frame.vars)), do: Array.at(code.frame.vars, id), else: nil
+  end
+
+  pub fn bound_as(inout code: Code, id: Int, t: Type.T) :: :ok do
+    code.frame.bound = [{id, t} | code.frame.bound]
+    :ok
+  end
+
+  pub fn bound_type(code: Code, id: Int) :: Type.T?, do: bound_in(code.frame.bound, id)
+
+  pub fn bound_type(code: Code, id: Int, usual: Type.T) :: Type.T do
+    case bound_type(code, id) do
+      nil -> usual
+      found -> found
+    end
+  end
+
+  fn bound_in(bound: [{Int, Type.T}], id: Int) :: Type.T? do
+    case bound do
+      [] -> nil
+      [{key, t} | _] when key == id -> t
+      [_ | rest] -> bound_in(rest, id)
+    end
+  end
+
+  pub fn hold(inout code: Code, value: Value, t: Type.T) :: HeldValue do
+    let held = held_slot(&code, value.kind, t)
+
+    fill(&code, held.slot, value)
+    code.frame.pad = Pad.alive(code.frame.pad, held.marker)
+    held
+  end
+
+  pub fn release(inout code: Code, held: HeldValue) :: :ok do
+    empty(&code, held.slot)
+    code.frame.pad = Pad.dead(code.frame.pad, held.marker)
+    :ok
+  end
+
+  fn held_slot(inout code: Code, kind: String, t: Type.T) :: HeldValue do
+    let live = code.frame.pad.live
+    let free = List.find(code.frame.pad.held, fn held ->
+      held.slot.kind == kind and held.holds == t and not Ids.has?(live, held.marker)
+    end)
+
+    case free do
+      nil ->
+        let held = HeldValue.numbered(code.frame.temps, kind, t)
+
+        code.frame.temps = code.frame.temps + 1
+        code.frame.pad.held = [held | code.frame.pad.held]
+        if (cleared_first?(kind)) do
+          entry_slot(&code, held.slot.place, kind)
+        else
+          entry_set(&code, held.slot.place, "alloca " <> kind)
+        end
+        if (not Variable.null_when_empty?(kind)) do
+          entry_slot(&code, Variable.flag(held.slot), "i1")
+        end
+        held
+
+      found ->
+        copy found
+    end
+  end
+
+  pub fn zero(kind: String) :: Value, do: %Value{kind: kind, ref: "zeroinitializer"}
+
+  pub fn declare(inout code: Code, name: String, text: String) :: :ok do
+    if (not Map.has?(code.made.declared, name)) do
+      code.made.declared = Map.put(code.made.declared, name, text)
+    end
+    :ok
+  end
+
+  # LLVM touches each page of a large frame. Only small frames are inlined: an inlined frame is allocated before the
+  # stack test of the caller.
+  pub fn probed() :: String do
+    " \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"4096\"" <> " \"inline-max-stacksize\"=\"4096\""
+  end
+
+  fn written(sink body: String, text: String) :: String do
+    body
+    |> String.appended("  ")
+    |> String.appended(text)
+    |> String.appended("\n")
+  end
+
+  fn assigned(sink body: String, name: String, instruction: String) :: String do
+    body
+    |> String.appended("  ")
+    |> String.appended(name)
+    |> String.appended(" = ")
+    |> String.appended(instruction)
+    |> String.appended("\n")
+  end
+
+  fn stored(sink body: String, value: Value, place: String) :: String do
+    body
+    |> String.appended("  store ")
+    |> String.appended(value.kind)
+    |> String.appended(" ")
+    |> String.appended(value.ref)
+    |> String.appended(", ptr ")
+    |> String.appended(place)
+    |> String.appended("\n")
+  end
+end

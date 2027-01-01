@@ -1,0 +1,47 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+
+# `test "name" do ... end`: a function without parameters that returns :ok.
+mod TestItem do
+  pub fn parse(at: Int, tokens: Tokens, notes: [Ast.Note]) :: Parsed(Ast.Item) do
+    with {:ok, name, rest} <- name(tokens), {:ok, body, rest} <- Statement.do_block(rest) do
+      let whole: Ast.Expr = {:block, at, [body, {:atom, at, "ok"}]}
+      let d = %Decl{
+        at: at,
+        name: function(name),
+        params: [],
+        ret: {:t_atom, at, "ok"},
+        body: whole,
+        test: name,
+        notes: notes
+      }
+
+      {:ok, {:function, d}, rest}
+    end
+  end
+
+  # The function name comes from the test name, so that a stack trace shows the test.
+  fn function(name: String) :: String do
+    "zy_test_" <>
+      String.concat(List.map(List.range(0, String.byte_size(name)), fn i -> letter(String.byte_at(name, i)) end))
+  end
+
+  fn letter(byte: Int) :: String do
+    cond do
+      Int.between?(byte, 48, 57) or Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122) -> String.from_byte(byte)
+      byte == 32 -> "_"
+      true -> "_#{byte}"
+    end
+  end
+
+  fn name(tokens: Tokens) :: Parsed(String) do
+    case tokens do
+      [{:str_start, at}, {:str_text, _, text}, {:str_end, _} | rest] ->
+        if (String.trim(text) == ""), do: {:error, at, Msg.of(:test_name_empty, [])}, else: {:ok, text, rest}
+
+      [{:str_start, at}, {:str_end, _} | _] -> {:error, at, Msg.of(:test_name_empty, [])}
+
+      _ -> {:error, Tokens.here(tokens), Msg.of(:test_name_fixed, [])}
+    end
+  end
+end

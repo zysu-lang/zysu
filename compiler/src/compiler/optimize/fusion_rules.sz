@@ -1,0 +1,112 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Types }
+
+mod FusionRules do
+  type Call = {Fusion.Kind?, [Typed.E]}
+
+  pub fn joined(fusion: Fusion, e: Typed.E) :: Typed.E do
+    case e do
+      {_, t, {:call, symbol, [{_, _, {:call, inner, args}} | others]}} ->
+        let outer = {Fusion.kind_of(fusion, symbol), others}
+
+        case rule(fusion, t, outer, {Fusion.kind_of(fusion, inner), args}) do
+          nil -> e
+          made -> joined(fusion, made)
+        end
+
+      _ ->
+        e
+    end
+  end
+
+  pub fn handed_over(fusion: Fusion, e: Typed.E) :: Typed.E do
+    case e do
+      {_, t, {:call, symbol, [{at, first, {:call, inner, args}} | others]}} ->
+        let given = [{at, first, {:call, inner, args}} | others]
+
+        case owned(Fusion.kind_of(fusion, symbol)) do
+          nil -> e
+          kind -> if (Fusion.knows?(fusion, kind)), do: listed(fusion, t, kind, given), else: e
+        end
+
+      _ ->
+        e
+    end
+  end
+
+  fn owned(kind: Fusion.Kind?) :: Fusion.Kind? do
+    case kind do
+      :map -> :map_owned
+      :filter -> :filter_owned
+      :sort -> :sort_owned
+      _ -> nil
+    end
+  end
+
+  fn rule(fusion: Fusion, t: Type.T, outer: Call, inner: Call) :: Typed.E? do
+    let {_, args} = inner
+
+    if (not same_item?(fusion, args)) do
+      nil
+    else
+      case {outer, inner} do
+        {{:fold, [start, g]}, {:map, [items, f]}} when FusedLambda.pure?(start) ->
+          with_lambdas(fusion, [f, g], fn found ->
+            folded(fusion, t, items, start, FusedLambda.fold_after_map(found))
+          end)
+
+        {{:fold, [start, g]}, {:filter, [items, keep]}} when FusedLambda.pure?(start) ->
+          with_lambdas(fusion, [keep, g], fn found ->
+            folded(fusion, t, items, start, FusedLambda.fold_after_filter(found))
+          end)
+
+        {{:fold, [start, g]}, {:map_filter, [items, f, keep]}} when FusedLambda.pure?(start) ->
+          with_lambdas(fusion, [f, keep, g], fn found ->
+            folded(fusion, t, items, start, FusedLambda.fold_after_both(found))
+          end)
+
+        {{:map, [g]}, {:map, [items, f]}} ->
+          with_lambdas(fusion, [f, g], fn found ->
+            listed(fusion, t, :map, [items, FusedLambda.map_after_map(found)])
+          end)
+
+        {{:filter, [keep]}, {:filter, [items, first]}} ->
+          with_lambdas(fusion, [first, keep], fn found ->
+            listed(fusion, t, :filter, [items, FusedLambda.filter_after_filter(found)])
+          end)
+
+        {{:filter, [keep]}, {:map, [items, f]}} when Fusion.knows?(fusion, :map_filter) ->
+          with_lambdas(fusion, [f, keep], fn _ -> listed(fusion, t, :map_filter, [items, f, keep]) end)
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  fn same_item?(fusion: Fusion, args: [Typed.E]) :: Bool do
+    let types = List.map(List.take(args, 2), fn arg -> Types.resolve(fusion.p, Typed.type_of(arg)) end)
+
+    case types do
+      [{:list, item}, {:fn, [param | _], _}] -> Types.resolve(fusion.p, item) == Types.resolve(fusion.p, param)
+      _ -> false
+    end
+  end
+
+  fn with_lambdas(fusion: Fusion, given: [Typed.E], build: ([FusedLambda]) -> Typed.E) :: Typed.E? do
+    let found = List.flat_map(given, fn e -> FusedLambda.of(fusion.p, e) end)
+
+    if (List.length(found) == List.length(given)), do: build(found), else: nil
+  end
+
+  fn folded(fusion: Fusion, t: Type.T, items: Typed.E, start: Typed.E, step: Typed.E) :: Typed.E do
+    listed(fusion, t, :fold, [items, start, step])
+  end
+
+  fn listed(fusion: Fusion, t: Type.T, kind: Fusion.Kind, args: [Typed.E]) :: Typed.E do
+    let {made, _} = Fusion.library(fusion, t, kind, args)
+
+    made
+  end
+end

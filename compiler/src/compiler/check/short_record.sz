@@ -1,0 +1,83 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Named, Types }
+
+# `%{name: "Ana"}` takes its type from the context; `%{old | age: 31}` from the value.
+mod ShortRecord do
+  pub fn record(context: Context, scope: Scope, at: Int, written: RecordValue.Written) :: Scope.Value do
+    let {base, _} = written
+
+    case base do
+      nil -> named(context, scope, at, written, Context.wanted(context))
+
+      old ->
+        with {:ok, value, _} <- Expression.value(context, scope, old) do
+          named(context, scope, at, written, Narrowing.plain(context.program, Typed.type_of(value)))
+        end
+    end
+  end
+
+  fn named(context: Context, scope: Scope, at: Int, written: RecordValue.Written, wanted: Type.T?) :: Scope.Value do
+    case wanted do
+      nil -> {:error, at, Msg.of(:short_record_unknown, [])}
+
+      {:record, name, _} ->
+        case RecordFields.of(context.program, name) do
+          nil -> {:error, at, Msg.of(:not_a_record, [name])}
+          found -> RecordValue.of_owner(context, scope, at, found, written)
+        end
+
+      {:var, _} -> {:error, at, Msg.of(:short_record_unknown, [])}
+
+      :never -> {:error, at, Msg.of(:short_record_unknown, [])}
+
+      other -> {:error, at, Msg.of(:short_record_elsewhere, [Type.show(other)])}
+    end
+  end
+
+  pub fn asks?(e: Ast.Expr) :: Bool do
+    case e do
+      {:record, _, "_", nil, _} -> true
+      {:map, _, pairs} -> pairs == [] or List.any?(Ast.in_pairs(pairs), &asks?/1)
+      {:tuple, _, items} -> List.any?(items, &asks?/1)
+      {:list, _, items, _} -> List.any?(items, &asks?/1)
+      {:if, _, _, yes, no} -> asks?(yes) or any_asks?(no)
+      {:block, _, items} -> any_asks?(List.last(items))
+      _ -> false
+    end
+  end
+
+  fn any_asks?(e: Ast.Expr?) :: Bool do
+    case e do
+      nil -> false
+      found -> asks?(found)
+    end
+  end
+
+  pub fn fits?(context: Context, t: Type.T, names: [String]) :: Bool do
+    case Narrowing.plain(context.program, t) do
+      {:record, name, _} ->
+        case RecordFields.of(context.program, name) do
+          nil -> false
+
+          {owner, declared} ->
+            let known = Named.names(declared)
+            let defaults = Named.names(Declaration.defaults(owner))
+
+            List.all?(names, fn field -> List.member?(known, field) end) and
+              List.all?(known, fn field -> List.member?(names, field) or List.member?(defaults, field) end)
+        end
+
+      _ -> false
+    end
+  end
+
+  pub fn choices(context: Context, params: [Type.T]) :: [String] do
+    List.uniq(List.flat_map(params, fn t ->
+      let plain = Types.without_nil(context.program, t)
+
+      if (Types.head(context.program, plain) == :record), do: [Type.show(plain)], else: []
+    end))
+  end
+end

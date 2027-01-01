@@ -1,0 +1,393 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+mod Statements do
+  pub type Out = {Typed.E, Scope, Ids.T, Ids.T, Ids.T}
+
+  type Waiting = {Typed.E, Ids.T, Ids.T}
+
+  pub fn block(context: Context, scope: Scope, given: [Typed.E], use: Use, first_defs: Ids.T) :: Walk.Out do
+    let {items, start} = Temporaries.named(context, scope, given, [])
+    let frees = List.map(items, fn item -> FreeNames.of(item) end)
+    let following = FreeNames.after_statements(items, frees)
+    let everything = case {frees, following} do
+      {[names | _], [after_first | _]} -> Ids.union(names, after_first)
+      _ -> Ids.none()
+    end
+    let after_start = Ids.union(FreeNames.with_owners(start, everything), use.later)
+    let starting = LastUse.dying(context, start, first_defs, Ids.none(), after_start)
+    let waiting = List.zip_with(items, List.zip(frees, following), fn item, around ->
+      let {names, needed} = around
+
+      {item, names, needed}
+    end)
+    let {t, made, next, gone} = each(context, start, waiting, use, {[], Ids.none()})
+
+    {Tree.block(t, LastUse.drop_nodes(next, starting) ++ made), next, Ids.union(gone, starting), Ids.none()}
+  end
+
+  pub fn alone(context: Context, scope: Scope, item: Typed.E, use: Use) :: Walk.Out do
+    let {made, next, gone, temps, defs} = statement(context, scope, item, use)
+
+    {made, next, gone, Ids.union(temps, defs)}
+  end
+
+  fn each(
+    context: Context,
+    scope: Scope,
+    items: [Waiting],
+    use: Use,
+    done: {[Typed.E], Ids.T}
+  ) :: {Type.T, [Typed.E], Scope, Ids.T} do
+    let {before, gone_before} = done
+
+    case items do
+      [{given, names, needed} | rest] ->
+        let item = parted(context, scope, given, rest)
+        let last = rest == []
+        let diverges = Types.head(context.program, Typed.type_of(item)) == :never
+        let after_item = if (diverges), do: Ids.none(), else: Ids.union(FreeNames.with_owners(scope, needed), use.later)
+        let inside = %Scope{scope | strict: after_item, lambdas: scope.lambdas and Operands.has_lambda?(item)}
+        let out = if (last) do
+          statement(context, inside, item, %Use{use | later: after_item})
+        else
+          discarded(context, inside, item, after_item)
+        end
+        let {made, walked, gone, temps, defs} = out
+        let next = %Scope{walked | lambdas: scope.lambdas}
+        let gone_now = Ids.union(gone, gone_before)
+        let used = Ids.union(FreeNames.with_owners(next, names), Ids.union(defs, temps))
+
+        # After a call that never returns, drops are only for the landing pad. Loop turns and jumps do not return
+        # either, but they have already moved or released everything.
+        let dead = if (diverges and not calls?(item)) do
+          Ids.none()
+        else
+          LastUse.dying(context, next, used, gone_now, Ids.union(FreeNames.with_owners(next, needed), use.later))
+        end
+        let drops = LastUse.drop_nodes(next, dead)
+        let all_gone = Ids.union(gone_now, dead)
+
+        if (last) do
+          finished(next, before, made, drops, all_gone)
+        else
+          let more = {List.reverse_onto(drops, [made | before]), all_gone}
+
+          each(context, next, rest, use, more)
+        end
+
+      [] ->
+        {:unit, List.reverse(before), scope, gone_before}
+    end
+  end
+
+  fn calls?(item: Typed.E) :: Bool do
+    let {_, _, x} = item
+
+    case x do
+      {:call, _, _} -> true
+      {:call_io, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  # `let r = part(c)` borrows from `c`. If later code moves `c` and every path also takes `r`, copy `r` now: otherwise
+  # the whole of `c` would be copied too.
+  fn parted(context: Context, scope: Scope, item: Typed.E, rest: [Waiting]) :: Typed.E do
+    case item do
+      {at, t, {:let, id, init}} when rest != [] and lent_part?(context, scope, id, init) ->
+        let following = Tree.block(:unit, List.map(rest, fn waiting ->
+          let {next, _, _} = waiting
+
+          next
+        end))
+        let owners = Ids.common(Borrow.owners(context, scope, init), scope.owned)
+        let taken = Demands.of(context, %Scope{scope | every: true}, following, :take)
+
+        if (Ids.has?(taken, id) and given_away?(context, scope, following, owners)) do
+          {at, t, {:let, id, Typed.new(Typed.type_of(init), {:copy, init})}}
+        else
+          item
+        end
+
+      _ ->
+        item
+    end
+  end
+
+  # The same at the start of a branch, for parts named earlier that other branches may only read.
+  pub fn branch_parted(context: Context, scope: Scope, body: Typed.E) :: {[Typed.E], Scope} do
+    let free = FreeNames.of(body)
+    var made = body
+    var next = scope
+    var copies: [Typed.E] = []
+
+    for (known in scope.aliases) do
+      let {id, owners} = known
+      let lent = Ids.has?(free, id) and not Ids.has?(scope.owned, id)
+      let held = Ids.common(owners, scope.owned)
+
+      if (lent and not Ids.empty?(held) and part_of?(scope, id) and apart?(context, scope, body, {id, held})) do
+        let t = Scope.known_type(scope, id)
+        let {fresh, more} = Scope.holder(next, t)
+
+        next = more
+        made = Tree.renamed(made, {id, fresh})
+        copies = [Tree.bound(fresh, Typed.new(t, {:copy, Tree.name(t, id)})) | copies]
+      end
+    end
+    {copies ++ [made], next}
+  end
+
+  # Not an alias of the whole value, nor of something that may change.
+  fn part_of?(scope: Scope, id: Int) :: Bool, do: Scope.whole_owner(scope, id) == nil and Scope.steady?(scope, id)
+
+  fn apart?(context: Context, scope: Scope, body: Typed.E, part: {Int, Ids.T}) :: Bool do
+    let {id, held} = part
+
+    Ids.has?(Demands.of(context, %Scope{scope | every: true}, body, :take), id) and
+      given_away?(context, scope, body, held)
+  end
+
+  fn given_away?(context: Context, scope: Scope, following: Typed.E, owners: Ids.T) :: Bool do
+    not Ids.empty?(Ids.common(Demands.of(context, %Scope{scope | every: false}, following, :take), owners))
+  end
+
+  fn lent_part?(context: Context, scope: Scope, id: Int, init: Typed.E) :: Bool do
+    not Trivial.by_value?(context.program, Typed.type_of(init)) and Borrow.whole_name(init) == nil and
+      lent?(context, scope, id, init) and not Ids.empty?(Ids.common(Borrow.owners(context, scope, init), scope.owned))
+  end
+
+  fn finished(
+    scope: Scope,
+    before: [Typed.E],
+    made: Typed.E,
+    drops: [Typed.E],
+    gone: Ids.T
+  ) :: {Type.T, [Typed.E], Scope, Ids.T} do
+    let t = Typed.type_of(made)
+
+    cond do
+      statement_only?(made) ->
+        {:unit, List.reverse(before) ++ [made] ++ drops ++ [Tree.unit()], scope, gone}
+
+      drops == [] ->
+        {t, List.reverse([made | before]), scope, gone}
+
+      true ->
+        let {holder, next} = Scope.owned_holder(scope, t)
+        let items = List.reverse(before) ++ [Tree.bound(holder, made)] ++ drops ++ [Tree.name(t, holder)]
+
+        {t, items, next, Ids.added(gone, holder)}
+    end
+  end
+
+  fn statement_only?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:drop, _, _} -> true
+      {:block, items} -> items != [] and statement_only?(Tree.last(items))
+      _ -> binds?(x)
+    end
+  end
+
+  fn binds?(x: Typed.X) :: Bool do
+    case x do
+      {:let, _, _} -> true
+      {:assign, _, _} -> true
+      {:match, _, _} -> true
+      {:release_rest, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn statement(context: Context, scope: Scope, item: Typed.E, use: Use) :: Out do
+    let {_, t, x} = item
+
+    case x do
+      {:let, id, init} -> let_statement(context, scope, t, {id, init}, use.later)
+      {:assign, id, init} -> assign_statement(context, scope, t, {id, init}, use.later)
+      {:match, pat, value} -> match_statement(context, scope, t, {pat, value}, use.later)
+      {:release_rest, id, _, _} -> {item, scope, Ids.one(id), Ids.none(), Ids.none()}
+      _ -> with_defs(Walk.walk(context, scope, item, use), Ids.none())
+    end
+  end
+
+  fn discarded(context: Context, scope: Scope, item: Typed.E, later: Ids.T) :: Out do
+    let {_, t, x} = item
+    let never = Types.head(context.program, t) == :never
+
+    if (not never and not binds?(x) and Borrow.makes_value?(context, scope, item)) do
+      let {made, walked, gone, temps} = Walk.walk(context, scope, item, Use.take(later))
+      let {holder, next} = Scope.owned_holder(walked, t)
+
+      {Tree.bound(holder, made), next, gone, Ids.added(temps, holder), Ids.none()}
+    else
+      statement(context, scope, item, Use.keep(later))
+    end
+  end
+
+  fn with_defs(out: Walk.Out, defs: Ids.T) :: Out do
+    let {made, scope, gone, temps} = out
+
+    {made, scope, gone, temps, defs}
+  end
+
+  fn let_statement(context: Context, scope: Scope, t: Type.T, given: {Int, Typed.E}, later: Ids.T) :: Out do
+    let {id, init} = given
+    let typed = Scope.typing(scope, id, Typed.type_of(init))
+    let one = Ids.one(id)
+    let {made, next, gone, temps, defs} = cond do
+      Trivial.by_value?(context.program, Typed.type_of(init)) ->
+        with_defs(Walk.walk(context, typed, init, Use.keep(later)), Ids.none())
+
+      Lambdas.lent_lambda?(scope, id, init) ->
+        let {made, walked, gone, temps} = Lambdas.lambda_of(context, typed, init, later, true)
+        let owners = Lambdas.captured_owners(walked, init)
+        let held = Scope.aliasing(Scope.owning(walked, one), one, owners)
+        let borrows = Lambdas.borrows?(context, walked, init)
+
+        {made, if (borrows), do: Scope.borrower(held, id), else: held, gone, temps, one}
+
+      LentParts.lendable?(context, scope, id, init) ->
+        let {made, walked, gone, temps} = LentParts.lent_items(context, typed, init, later)
+        let owners = Borrow.owners_of_all(context, walked, Tree.parts(init))
+
+        {made, Scope.aliasing(walked, one, owners), gone, temps, Ids.none()}
+
+      lent?(context, scope, id, init) ->
+        lent_let(context, typed, id, init, later)
+
+      true ->
+        let {made, walked, gone, temps} = Walk.walk(context, typed, init, Use.take(later))
+
+        {made, Scope.owning(walked, one), gone, temps, one}
+    end
+
+    {Typed.new(t, {:let, id, made}), next, gone, temps, defs}
+  end
+
+  fn lent?(context: Context, scope: Scope, id: Int, init: Typed.E) :: Bool do
+    Borrow.steady?(context, scope, init) and not Ids.has?(scope.mutable, id) and
+      not Borrow.adopted?(context, scope, init)
+  end
+
+  fn lent_let(context: Context, scope: Scope, id: Int, init: Typed.E, later: Ids.T) :: Out do
+    let {made, walked, gone, temps} = Walk.walk(context, scope, init, Use.keep(later))
+    let owners = Borrow.lenders(context, walked, init)
+    let next = case Borrow.whole_name(init) do
+      nil -> walked
+
+      whole ->
+        let owned = Ids.has?(walked.owned, whole)
+
+        if (owned), do: %Scope{walked | wholes: [{id, whole} | walked.wholes]}, else: walked
+    end
+    let rootless = Ids.empty?(owners) and Borrow.root(context, init) == nil and not Borrow.loaded?(init)
+    let known = if (rootless), do: Scope.owning(next, Ids.one(id)), else: Scope.aliasing(next, Ids.one(id), owners)
+
+    {made, known, gone, temps, if (Ids.has?(known.owned, id)), do: Ids.one(id), else: Ids.none()}
+  end
+
+  fn assign_statement(context: Context, scope: Scope, t: Type.T, given: {Int, Typed.E}, later: Ids.T) :: Out do
+    let {id, init} = given
+    let after_assign = Ids.removed(later, id)
+    let trivial = Trivial.by_value?(context.program, Typed.type_of(init)) or Scope.by_value?(context, scope, id)
+
+    cond do
+      RecordUpdate.self_update?(context, scope, id, init) ->
+        let out = RecordUpdate.in_place(context, opened(scope, id), init, after_assign)
+        let {made, walked, gone, temps} = closed(scope, id, out)
+
+        {Typed.new(t, {:assign, id, made}), walked, Ids.removed(gone, id), temps, Ids.none()}
+
+      trivial ->
+        let {made, next, gone, temps} = Walk.walk(context, scope, init, Use.take(after_assign))
+
+        {Typed.new(t, {:assign, id, made}), next, gone, temps, Ids.none()}
+
+      true ->
+        let inside = %Scope{opened(scope, id) | strict: Ids.removed(scope.strict, id)}
+        let {made, walked, gone, temps} = closed(scope, id, Walk.walk(context, inside, init, Use.take(after_assign)))
+        let out = {made, %Scope{walked | strict: scope.strict}, gone, temps}
+
+        replaced(context, t, id, Typed.type_of(init), out)
+    end
+  end
+
+  # While an `inout` parameter is being replaced, its old value belongs to this function.
+  fn opened(scope: Scope, id: Int) :: Scope do
+    let given = Ids.has?(scope.inouts, id)
+
+    if (given), do: Scope.owning(%Scope{scope | inouts: Ids.removed(scope.inouts, id)}, Ids.one(id)), else: scope
+  end
+
+  fn closed(scope: Scope, id: Int, out: Walk.Out) :: Walk.Out do
+    let {made, walked, gone, temps} = out
+    let owned = if (Ids.has?(scope.inouts, id)), do: Ids.removed(walked.owned, id), else: walked.owned
+
+    {made, %Scope{walked | inouts: scope.inouts, owned: owned}, gone, temps}
+  end
+
+  fn replaced(context: Context, t: Type.T, id: Int, vt: Type.T, out: Walk.Out) :: Out do
+    let {made, scope, gone, temps} = out
+    let taken = Ids.has?(gone, id)
+
+    # A value taken out of an `inout` is still at the caller's place, so its holders are released before the new one is
+    # written there.
+    let held = if (taken and Ids.has?(scope.inouts, id)) do
+      LastUse.dying(context, scope, temps, gone, Ids.none())
+    else
+      Ids.none()
+    end
+
+    if (taken and Ids.empty?(held)) do
+      {Typed.new(t, {:assign, id, made}), scope, Ids.removed(gone, id), temps, Ids.none()}
+    else
+      let {holder, next} = Scope.owned_holder(scope, vt)
+      let assigned = Typed.new(t, {:assign, id, Tree.name(vt, holder)})
+      let drops = if (taken), do: LastUse.drop_nodes(next, held), else: [LastUse.drop_node(next, id)]
+      let ended = Ids.added(Ids.union(Ids.removed(gone, id), held), holder)
+
+      {Tree.block(t, [Tree.bound(holder, made)] ++ drops ++ [assigned]), next, ended, temps, Ids.none()}
+    end
+  end
+
+  fn match_statement(context: Context, scope: Scope, t: Type.T, given: {Typed.Pat, Typed.E}, later: Ids.T) :: Out do
+    let {pat, value} = given
+    let vt = Typed.type_of(value)
+    let bound = FreeNames.bound(pat)
+    let trivial = Trivial.by_value?(context.program, vt)
+
+    if (trivial or Borrow.steady?(context, scope, value)) do
+      let {made, walked, gone, temps} = Walk.walk(context, scope, value, Use.keep(later))
+      let matched = Typed.new(t, {:match, pat, made})
+
+      cond do
+        trivial ->
+          {matched, Scope.owning(walked, bound), gone, temps, Ids.none()}
+
+        LastUse.moving?(scope, value, later) ->
+          let whole = Borrow.whole_id(value)
+          let items = [matched, Typed.new(:unit, {:release_rest, whole, vt, pat})]
+
+          {Tree.block(t, items), Scope.owning(walked, bound), Ids.added(gone, whole), temps, bound}
+
+        true ->
+          let owners = Borrow.lenders(context, walked, value)
+
+          {matched, Scope.aliasing(walked, bound, owners), gone, temps, Ids.none()}
+      end
+    else
+      let {made, walked, gone, temps} = Walk.walk(context, scope, value, Use.take(later))
+      let {holder, held} = Scope.holder(walked, vt)
+      let matched = Typed.new(t, {:match, pat, Tree.name(vt, holder)})
+      let items = [Tree.bound(holder, made), matched, Typed.new(:unit, {:release_rest, holder, vt, pat})]
+
+      {Tree.block(t, items), Scope.owning(held, bound), Ids.added(gone, holder), temps, bound}
+    end
+  end
+end

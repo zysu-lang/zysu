@@ -1,0 +1,55 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Fun, Mod, ParameterNames, Program }
+
+mod Signature do
+  pub fn positional(f: Fun) :: String do
+    case f.decl do
+      nil -> Type.shown(Fun.positional(f), ", ")
+      d -> String.join(named(d.params, Fun.positional(f)), ", ")
+    end
+  end
+
+  pub fn whole(f: Fun) :: String do
+    case f.decl do
+      nil -> positional(f)
+      d -> String.join(named(Decl.written(d), f.params), ", ")
+    end
+  end
+
+  pub fn changes?(f: Fun) :: Bool do
+    case f.decl do
+      nil -> false
+
+      d ->
+        List.any?(d.params, fn param ->
+          let {:param, _, _, mode, _} = param
+
+          mode == :inout
+        end)
+    end
+  end
+
+  pub fn explained(p: Program, f: Fun) :: String do
+    case {f.decl, Program.get(p, f.module)} do
+      {d, m} when d != nil and m != nil ->
+        ParameterNames.explained(List.map(d.params, fn param -> commented(p, m, d, param) end))
+
+      _ -> ""
+    end
+  end
+
+  fn commented(p: Program, m: Mod, d: Decl, param: Ast.Param) :: ParameterNames.Explained do
+    let {:param, at, name, _, _} = param
+
+    {name, Comment.of_parameter(p, m, d, name, at)}
+  end
+
+  fn named(params: [Ast.Param], types: [Type.T]) :: [String] do
+    case {params, types} do
+      {[{:param, _, name, :type, _} | rest], _} -> ["type #{name}" | named(rest, types)]
+      {[{:param, _, name, _, _} | rest], [t | others]} -> ["#{name}: #{Type.show(t)}" | named(rest, others)]
+      _ -> []
+    end
+  end
+end

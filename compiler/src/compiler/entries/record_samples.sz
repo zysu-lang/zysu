@@ -1,0 +1,132 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program, Types }
+from compiler.check import { AnnotationSite, AnnotationUse, AnnotationWord, SelfOption }
+
+# `sample:` and `samples:` become a function in the record's module, where their names resolve.
+mod RecordSamples do
+  pub struct
+    record: Mod,
+    at: Int,
+    function: String,
+    values: [{Ast.Expr, Ast.Expr}]
+
+  # Nil for other types and records without samples. Samples of `T` also serve `T?`.
+  pub fn of(p: Program, annotations: [Mod], library: String, t: Type.T) :: RecordSamples? do
+    case Types.canonical(p, t) do
+      {:opt, inner} -> of(p, annotations, library, inner)
+
+      {:record, name, []} ->
+        case Program.get(p, name) do
+          nil -> nil
+          m -> of_record(p, annotations, library, m)
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn of_record(p: Program, annotations: [Mod], library: String, m: Mod) :: RecordSamples? do
+    let notes = List.flat_map(AnnotationSite.all(m), fn site ->
+      if (site.place == "struct"), do: site.written, else: []
+    end)
+    let found = List.flat_map(notes, fn note ->
+      let {:note, at, _, _, options} = note
+
+      case AnnotationUse.named(p, annotations, m, "struct", note) do
+        annotation when annotation != nil and annotation.scope == library ->
+          List.map(List.flat_map(options, fn option -> in_option(annotation, option) end), fn one -> {at, one} end)
+
+        _ -> []
+      end
+    end)
+
+    case found do
+      [] -> nil
+
+      [{at, _} | _] ->
+        let {_, values} = List.unzip(found)
+
+        %RecordSamples{record: m, at: at, function: function_name(m, library), values: values}
+    end
+  end
+
+  fn function_name(m: Mod, library: String) :: String, do: "#{own_name(m.short)}@#{own_name(library)}@samples"
+
+  pub fn own_name(name: String) :: String, do: String.replace(name, ".", "_")
+
+  fn in_option(annotation: Mod, option: Ast.Option) :: [{Ast.Expr, Ast.Expr}] do
+    let {at, written, value} = option
+    let name = if (written == ""), do: AnnotationWord.first(annotation), else: written
+
+    if (value == nil or name == nil) do
+      []
+    else
+      cond do
+        name == AnnotationWord.sample(annotation) -> with_name(WrittenCode.text(at, ""), value)
+        name == AnnotationWord.samples(annotation) -> List.flat_map(items(value), &named/1)
+        true -> []
+      end
+    end
+  end
+
+  fn items(value: Ast.Expr) :: [Ast.Expr] do
+    case value do
+      {:list, _, found, nil} -> found
+      _ -> []
+    end
+  end
+
+  fn named(item: Ast.Expr) :: [{Ast.Expr, Ast.Expr}] do
+    case item do
+      {:tuple, _, [name, value]} -> with_name(name, value)
+      _ -> with_name(WrittenCode.text(Ast.at(item), ""), item)
+    end
+  end
+
+  fn with_name(name: Ast.Expr, value: Ast.Expr) :: [{Ast.Expr, Ast.Expr}] do
+    if (SelfOption.record?(value) and text?(name)), do: [{name, value}], else: []
+  end
+
+  fn text?(name: Ast.Expr) :: Bool do
+    case name do
+      {:string, _, _} -> SelfOption.constant?(name)
+      {:text, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn written?(p: Program, record: Mod, annotation: Mod) :: Bool do
+    let home = Program.get(p, home(record))
+    let sampled = AnnotationWord.sample(annotation) != nil or AnnotationWord.samples(annotation) != nil
+
+    sampled and home != nil and List.any?(home.funs, fn f -> f.name == function_name(record, annotation.scope) end)
+  end
+
+  # A record outside any `mod` gets a module of its own for its samples.
+  pub fn apart?(record: Mod) :: Bool, do: record.scope == ""
+
+  pub fn home(record: Mod) :: String, do: if (apart?(record)), do: record.name <> "@Samples", else: record.scope
+
+  pub fn called(samples: RecordSamples, at: Int) :: Ast.Expr do
+    {:remote, at, Program.reference(home(samples.record)), samples.function, []}
+  end
+
+  pub fn decl(samples: RecordSamples) :: Decl do
+    let at = samples.at
+    let record: Type.T = {:record, samples.record.name, []}
+    let pairs: [Ast.Expr] = List.map(samples.values, fn one ->
+      let {name, value} = one
+
+      {:tuple, Ast.at(value), [name, value]}
+    end)
+
+    %Decl{
+      at: at,
+      name: samples.function,
+      params: [],
+      ret: KnownType.written(at, {:list, {:tuple, [:string, record]}}),
+      body: WrittenCode.block(at, {:list, at, pairs, nil})
+    }
+  end
+end

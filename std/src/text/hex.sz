@@ -1,0 +1,66 @@
+from std.internal.runtime import { Memory }
+
+mod Hex do
+  # The offset of the first bad letter, or the size of a text with an odd number of letters. A bad letter is told first.
+  pub type Error = {:bad_letter, Int} | {:odd_size, Int}
+
+  # In lower case.
+  pub fn encode(bytes: Binary) :: String do
+    let size = bytes.size * 2
+    let alphabet = "0123456789abcdef".bytes
+    let made = Memory.allocate(size + 1)
+
+    for (at in 0..(bytes.size - 1)) do
+      let byte = UInt8.to_int(bytes.bytes[at])
+
+      made[at * 2] = alphabet[byte >>> 4]
+      made[at * 2 + 1] = alphabet[byte &&& 15]
+    end
+    made[size] = 0
+    %String{bytes: made, size: size, capacity: size + 1}
+  end
+
+  # Takes lower and upper case.
+  pub fn decode(text: String) :: Result(Binary, Error) do
+    let made = Binary.new(text.size / 2)
+    let read = taken(text, made.bytes)
+
+    cond do
+      read < text.size -> {:error, {:bad_letter, read}}
+      (text.size &&& 1) != 0 -> {:error, {:odd_size, text.size}}
+      true -> {:ok, made}
+    end
+  end
+
+  fn taken(text: String, made: Pointer(UInt8)) :: Int do
+    let whole = text.size - (text.size &&& 1)
+    var at = 0
+    var high = 0
+    var low = 0
+
+    while (at < whole and high >= 0 and low >= 0) do
+      high = value(UInt8.to_int(text.bytes[at]))
+      low = value(UInt8.to_int(text.bytes[at + 1]))
+      if (high >= 0 and low >= 0) do
+        made[at / 2] = UInt8.wrap((high <<< 4) ||| low)
+        at = at + 2
+      end
+    end
+
+    cond do
+      high < 0 -> at
+      low < 0 -> at + 1
+      at < text.size and value(UInt8.to_int(text.bytes[at])) >= 0 -> at + 1
+      true -> at
+    end
+  end
+
+  fn value(letter: Int) :: Int do
+    cond do
+      letter >= 48 and letter <= 57 -> letter - 48
+      letter >= 97 and letter <= 102 -> letter - 87
+      letter >= 65 and letter <= 70 -> letter - 55
+      true -> -1
+    end
+  end
+end

@@ -1,0 +1,44 @@
+from compiler.parts import { Hash }
+from compiler.types import { Type }
+from compiler.llvm import { Code, Frame, Helper }
+
+mod HelperFunction do
+  pub fn name(inout code: Code, action: Helper.Action, place: Place) :: String do
+    let key = key(action, place)
+
+    case Map.get(code.made.helpers, key) do
+      nil ->
+        let name = Map.get_or(code.numbers.helpers, key, "zy.#{action}.#{Hash.short(key)}")
+        let helper = %Helper{name: name, key: key, action: action, kind: place.kind, holds: place.holds}
+
+        code.made.helpers = Map.put(code.made.helpers, key, helper)
+        name
+
+      known ->
+        copy known.name
+    end
+  end
+
+  pub fn text(context: Context, inout code: Code, helper: Helper) :: String do
+    let parameters = if (helper.action == :copy), do: "ptr %p, ptr %q", else: "ptr %p"
+    let place = %Place{at: "%p", holds: helper.holds, kind: helper.kind}
+
+    code.frame = Frame.new()
+    case helper.action do
+      :drop -> Drop.contents(context, &code, place)
+      :share -> Share.contents(context, &code, place)
+      :copy -> Copy.contents(context, &code, place, "%q")
+    end
+    Code.finish(&code, "ret void")
+    let header = "; #{helper.key}\ndefine internal void @\"#{helper.name}\"(#{parameters}) {\nentry:\n"
+
+    "#{header}#{Frame.text(code.frame)}}\n\n"
+  end
+
+  # The closure block holds its own helpers, so one key is enough for all function types.
+  fn key(action: Helper.Action, place: Place) :: String do
+    let t = if (place.kind == "%zy.fn"), do: "", else: Type.key(place.holds)
+
+    "#{action} #{place.kind} #{t}"
+  end
+end

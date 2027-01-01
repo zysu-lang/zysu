@@ -1,0 +1,134 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Value }
+
+mod Placement do
+  pub fn value(context: Context, inout code: Code, e: Typed.E, destination: Destination) :: Value do
+    let {at, _, _} = e
+    let around = Code.moved_to(&code, at)
+    let answer = made(context, &code, e, destination)
+
+    Code.moved_to(&code, around)
+    answer
+  end
+
+  fn made(context: Context, inout code: Code, e: Typed.E, destination: Destination) :: Value do
+    case e do
+      {_, t, _} when t != destination.holds -> Expression.value(context, &code, e)
+
+      {_, _, {:block, items}} -> Statements.value(context, &code, items, destination)
+
+      {_, _, {:if, _, _, _}} -> Conditional.value(context, &code, e, destination)
+
+      {_, _, {:cond, _}} -> Conditional.value(context, &code, e, destination)
+
+      {_, _, {:case, _, _}} -> Conditional.value(context, &code, e, destination)
+
+      {_, t, {:tuple, _, items}} -> Composite.tuple_at(context, &code, items, t, destination)
+
+      {_, t, {:record, _, _, _, slots}} -> Composite.record_at(context, &code, slots, t, destination)
+
+      {_, t, {:copy, inner}} when destination.contract == nil -> copied(context, &code, inner, t, destination)
+
+      {_, t, {:update, {_, _, {:copy, _}}, _, _}} when destination.contract == nil ->
+        Composite.updated_at(context, &code, e, t, destination)
+
+      {_, _, {:cast, inner}} when destination.contract == nil -> wrapped(context, &code, e, inner, destination)
+
+      {_, t, {:call, symbol, args}} -> called(context, &code, Call.to(symbol, t), args, destination)
+
+      _ -> written(context, &code, e, destination)
+    end
+  end
+
+  pub fn moved(context: Context, inout code: Code, destination: Destination, value: Value, t: Type.T) :: :ok do
+    if (not Value.unit?(value) and value.ref != destination.at) do
+      let fitted = Conversion.converted(context, &code, value, t, destination.holds)
+
+      Address.put(context, &code, fitted, Destination.place(context, destination))
+    end
+    :ok
+  end
+
+  # Builds the value directly inside the union or optional, after the tag.
+  fn wrapped(context: Context, inout code: Code, e: Typed.E, inner: Typed.E, destination: Destination) :: Value do
+    let source = Typed.type_of(inner)
+
+    case Wrapping.tag(context, source, destination.holds) do
+      nil ->
+        case Wrapping.inward(context, inner, destination.holds) do
+          nil -> written(context, &code, e, destination)
+          wide -> made(context, &code, wide, destination)
+        end
+
+      tag ->
+        let whole = Destination.place(context, destination)
+
+        Code.store(&code, tag, Code.field(&code, whole.kind, whole.at, 0))
+        if (Wrapping.tag_only?(context, source)) do
+          Expression.value(context, &code, inner)
+          :ok
+        else
+          let room = %Destination{at: Code.field(&code, whole.kind, whole.at, 1), holds: source, contract: nil}
+          let content = Expression.value(context, &code, inner, room)
+
+          moved(context, &code, room, content, source)
+        end
+        Value.pointer(destination.at)
+    end
+  end
+
+  pub fn whole_call(context: Context, inout code: Code, callee: Call, args: [Typed.E]) :: Value do
+    let values = Calls.arguments(context, &code, callee.symbol, args)
+    let home = ThreadedCall.home(context, callee.symbol, values)
+
+    Calls.emitted(context, &code, %Call{Call.threaded(callee.symbol, callee.returns) | slot: home}, values)
+  end
+
+  fn copied(context: Context, inout code: Code, inner: Typed.E, t: Type.T, destination: Destination) :: Value do
+    let value = Expression.value(context, &code, inner)
+
+    if (Typed.type_of(inner) == t and Value.pointer?(value)) do
+      Copy.counted_at(context, &code, value, t, destination.at)
+    else
+      Copy.counted(context, &code, value, Typed.type_of(inner))
+    end
+  end
+
+  fn written(context: Context, inout code: Code, e: Typed.E, destination: Destination) :: Value do
+    let value = Expression.value(context, &code, e)
+
+    if (Destination.whole?(destination)), do: Value.pointer(destination.at), else: value
+  end
+
+  fn called(context: Context, inout code: Code, callee: Call, args: [Typed.E], destination: Destination) :: Value do
+    let threaded = case destination.contract do
+      nil -> false
+      wanted -> ThreadedCall.passes?(context, callee.symbol, args, callee.returns, wanted.field)
+    end
+
+    cond do
+      threaded and Destination.whole?(destination) ->
+        whole_call(context, &code, callee, args)
+        Value.pointer(destination.at)
+
+      not returned_there?(context, callee) ->
+        Expression.value(context, &code, Typed.new(callee.returns, {:call, callee.symbol, args}))
+
+      threaded ->
+        let direct = Call.threaded(callee.symbol, callee.returns)
+
+        Calls.called(context, &code, %Call{direct | slot: destination.at}, args)
+
+      true ->
+        Calls.called(context, &code, %Call{callee | slot: destination.at}, args)
+    end
+  end
+
+  fn returned_there?(context: Context, callee: Call) :: Bool do
+    case Map.get(context.functions, callee.symbol) do
+      nil -> false
+      f -> f.ret == callee.returns and ReturnPlace.by_address?(context, f)
+    end
+  end
+end

@@ -1,0 +1,93 @@
+from compiler.work import { Parallel }
+from compiler.check import { Body, CalledNames }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+mod Reach do
+  pub type Table = %{String => Reach}
+
+  # `calls` are direct; `names` also has functions used as values. No repetitions.
+  pub struct
+    calls: [String],
+    names: [String]
+
+  pub fn table(bodies: [Body]) :: Table do
+    Map.from_pairs(Parallel.map(bodies, 256, fn b ->
+      let calls = called(b)
+
+      {b.fun.symbol, %Reach{calls: once(calls), names: once(CalledNames.of(b.code, calls))}}
+    end))
+  end
+
+  fn once(symbols: [String]) :: [String], do: once(symbols, Map.new(), [])
+
+  fn once(symbols: [String], sink seen: %{String => Bool}, sink found: [String]) :: [String] do
+    case symbols do
+      [] -> List.reverse(found)
+      [symbol | rest] when Map.has?(seen, symbol) -> once(rest, seen, found)
+      [symbol | rest] -> once(rest, Map.put(seen, symbol, true), [symbol | found])
+    end
+  end
+
+  pub fn libraries(linked: %{String => String}, found: Table, start: Fun) :: [String] do
+    if (Map.empty?(linked)) do
+      []
+    else
+      let seen = Map.keys(reached(found, [start.symbol], Map.new(), fn body -> body.calls end))
+      let used = List.map(List.filter(seen, fn symbol -> Map.has?(linked, symbol) end), fn symbol ->
+        Map.get_or(linked, symbol, "")
+      end)
+
+      List.filter(List.uniq(used), fn library -> not sanitizer?(library) end)
+    end
+  end
+
+  pub fn sanitizer?(library: String) :: Bool, do: library == "tsan" or library == "asan"
+
+  pub fn kept(p: Program, bodies: [Body], found: Table, start: Fun) :: [Body] do
+    let outside = List.map(List.filter(bodies, fn b -> root?(p, b) end), fn b -> b.fun.symbol end)
+    let roots = [start.symbol | StandardLibrary.implicit_symbols(p)] ++ outside
+    let seen = reached(found, roots, Map.new(), fn body -> body.names end)
+
+    List.filter(bodies, fn b -> Map.has?(seen, b.fun.symbol) end)
+  end
+
+  fn called(b: Body) :: [String] do
+    List.map(b.calls, fn callee ->
+      let {_, symbol} = callee
+
+      symbol
+    end)
+  end
+
+  fn root?(p: Program, b: Body) :: Bool do
+    let generated = List.any?(["zy_f_", "zy_d_", "zy."], fn prefix -> String.starts_with?(b.fun.symbol, prefix) end)
+
+    case Program.get(p, b.fun.module) do
+      nil -> not generated
+      m -> not generated or not StandardLibrary.in_std?(m.package)
+    end
+  end
+
+  fn reached(
+    found: Table,
+    pending: [String],
+    sink seen: %{String => Bool},
+    callees: (Reach) -> [String]
+  ) :: %{String => Bool} do
+    case pending do
+      [] ->
+        seen
+
+      [symbol | rest] when Map.has?(seen, symbol) ->
+        reached(found, rest, seen, callees)
+
+      [symbol | rest] ->
+        let more = case Map.get(found, symbol) do
+          nil -> rest
+          body -> callees(body) ++ rest
+        end
+
+        reached(found, more, Map.put(seen, symbol, true), callees)
+    end
+  end
+end

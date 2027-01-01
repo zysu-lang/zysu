@@ -1,0 +1,161 @@
+from std.io import { File }
+from compiler.text import { Text }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.project import { Attempt, Cursor, GitName }
+
+mod GitFiles do
+  pub type Entry = {String, String}
+  pub type Object = {:blob, String, String} | :missing
+
+  pub fn library(name: String, repository: String, commit: String, scratch: String) :: Compile.Result([LibraryFile]) do
+    with {:ok, entries} <- entries(name, repository, commit, scratch),
+         {:ok, list} <- list(List.map(entries, &id_of/1), scratch),
+         {:ok, objects} <- Git.told(repository, objects(repository, list, List.length(entries), scratch)) do
+      Attempt.map(List.zip(entries, objects), fn both -> file(repository, both) end)
+    end
+  end
+
+  pub fn texts(repository: String, commit: String, paths: [String], scratch: String) :: Compile.Result([String?]) do
+    with {:ok, list} <- list(List.map(paths, fn path -> "#{commit}:#{path}" end), scratch),
+         {:ok, objects} <- objects(repository, list, List.length(paths), scratch) do
+      {:ok, List.map(objects, &text_of/1)}
+    end
+  end
+
+  fn file(repository: String, both: {Entry, Object}) :: Compile.Result(LibraryFile) do
+    let {{path, id}, object} = both
+
+    case object do
+      {:blob, found, text} when found == id -> {:ok, %LibraryFile{path: path, text: text}}
+      _ -> {:error, Msg.text(:git_failed, [repository, path])}
+    end
+  end
+
+  fn text_of(object: Object) :: String? do
+    case object do
+      {:blob, _, text} -> text
+      :missing -> nil
+    end
+  end
+
+  fn list(names: [String], scratch: String) :: Compile.Result(String) do
+    let path = scratch <> "/objects"
+
+    case File.write(path, String.concat(List.map(names, fn name -> name <> "\n" end))) do
+      {:ok, _} -> {:ok, path}
+      {:error, _} -> {:error, Msg.text(:cannot_write_file, [path])}
+    end
+  end
+
+  fn objects(repository: String, list: String, count: Int, scratch: String) :: Compile.Result([Object]) do
+    with {:ok, said} <- Git.asked_in(repository, "cat-file --batch < #{Shell.quoted(list)}", scratch) do
+      {:ok, objects_in(said, 0, count, [])}
+    end
+  end
+
+  fn objects_in(said: String, at: Int, left: Int, sink found: [Object]) :: [Object] do
+    if (left == 0) do
+      List.reverse(found)
+    else
+      let {object, next} = object_at(said, at)
+
+      objects_in(said, next, left - 1, [object | found])
+    end
+  end
+
+  # git answers "ID blob SIZE\n", the content and "\n".
+  fn object_at(said: String, at: Int) :: {Object, Int} do
+    let start = Cursor.line_stop(said, at)
+
+    case String.split(String.trim_end(Cursor.between(said, at, start)), " ") do
+      [id, kind, size] ->
+        case String.to_int(size) do
+          nil -> {:missing, start}
+          count when start + count >= String.byte_size(said) -> {:missing, start}
+          count -> {object(id, kind, String.slice(said, start, count)), start + count + 1}
+        end
+
+      _ -> {:missing, start}
+    end
+  end
+
+  fn object(id: String, kind: String, text: String) :: Object do
+    if (kind == "blob"), do: {:blob, id, text}, else: :missing
+  end
+
+  fn entries(name: String, repository: String, commit: String, scratch: String) :: Compile.Result([Entry]) do
+    let asked = Git.asked_in(repository, "ls-tree -r -z --full-tree #{commit}", scratch)
+
+    with {:ok, said} <- Git.told(repository, asked), {:ok, entries} <- entries_in(name, said) do
+      let kept = List.filter(entries, fn entry -> not LibraryFile.ignored?(path_of(entry)) end)
+
+      distinct(name, List.sort(kept, fn a, b -> String.before?(path_of(a), path_of(b)) end))
+    end
+  end
+
+  fn entries_in(name: String, said: String) :: Compile.Result([Entry]) do
+    Attempt.flat_map(String.split(said, String.from_byte(0)), fn line -> entry(name, line) end)
+  end
+
+  fn entry(name: String, line: String) :: Compile.Result([Entry]) do
+    case String.split_once(line, "\t") do
+      nil -> {:ok, []}
+
+      {head, path} ->
+        case String.split(head, " ") do
+          _ when not safe?(path) -> {:error, Msg.text(:dependency_path_bad, [name, path])}
+          [_, "commit", _] -> {:ok, []}
+          ["120000", _, _] -> {:error, Msg.text(:dependency_link, [name, path])}
+          [_, "blob", id] when GitName.commit?(id) -> {:ok, [{path, id}]}
+          _ -> {:error, Msg.text(:dependency_path_bad, [name, path])}
+        end
+    end
+  end
+
+  fn safe?(path: String) :: Bool do
+    let parts = String.split(path, "/")
+    let plain = Text.only?(path, 0, fn byte -> byte >= 32 and byte != 127 end)
+
+    plain and not List.any?(parts, fn part -> List.member?(["", ".", "..", ".git"], String.lower(part)) end)
+  end
+
+  fn distinct(name: String, entries: [Entry]) :: Compile.Result([Entry]) do
+    let paths = List.flat_map(entries, fn entry ->
+      let path = path_of(entry)
+
+      [path | List.reverse(LibraryFile.folders(path))]
+    end)
+
+    case same_ignoring_case(paths, Map.new()) do
+      nil -> {:ok, entries}
+      {path, other} -> {:error, Msg.text(:dependency_path_case, [name, path, other])}
+    end
+  end
+
+  fn same_ignoring_case(paths: [String], sink seen: %{String => String}) :: {String, String}? do
+    case paths do
+      [] ->
+        nil
+
+      [path | rest] ->
+        let lower = String.lower(path)
+        let known = Map.get_or(seen, lower, path)
+
+        if (known == path), do: same_ignoring_case(rest, Map.put(seen, lower, path)), else: {path, known}
+    end
+  end
+
+  fn path_of(entry: Entry) :: String do
+    let {path, _} = entry
+
+    path
+  end
+
+  fn id_of(entry: Entry) :: String do
+    let {_, id} = entry
+
+    id
+  end
+end

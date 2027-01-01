@@ -1,0 +1,76 @@
+from compiler.program import { Mod }
+from compiler.syntax import { Ast, DerivePlace }
+from compiler.program.collect import { Collect, ModuleRegistry }
+
+mod Target do
+  pub struct
+    file: String,
+    package: String,
+    module: String,
+    name: String,
+    items: [Ast.Item],
+    derives: [Ast.Item],
+    # The type belongs to a module that is not itself a type, so its outside name includes the module.
+    within: Bool = false,
+    # The type right above the `derive`, when it is not the module's own.
+    beside: String? = nil
+
+  pub fn all(files: Collect.Files) :: [Target] do
+    List.flat_map(files, fn file ->
+      let {path, package, items} = file
+
+      List.flat_map(items, fn item ->
+        case item do
+          {:module, _, name, inner, _} -> in_module(path, package, name, inner)
+          _ -> of_struct(path, package, "", item)
+        end
+      end)
+    end)
+  end
+
+  fn in_module(path: String, package: String, name: String, inner: [Ast.Item]) :: [Target] do
+    let {items, _} = ModuleRegistry.own_struct(name, inner)
+    let places = DerivePlace.all(name, items)
+    let own = %Target{
+      file: path,
+      package: package,
+      module: Mod.full(package, name),
+      name: name,
+      items: items,
+      derives: []
+    }
+    let types = List.map(List.uniq(List.map(places, fn place -> place.type_name end)), fn type_name ->
+      let mine = List.filter(places, fn place -> place.type_name == type_name end)
+      let beside = List.any?(mine, fn place -> place.beside end)
+
+      %Target{
+        own | name: type_name,
+        derives: List.map(mine, fn place -> place.item end),
+        within: type_name != name and not beside,
+        beside: if (beside), do: type_name, else: nil
+      }
+    end)
+
+    types ++ List.flat_map(items, fn item -> of_struct(path, package, name <> ".", item) end)
+  end
+
+  fn of_struct(path: String, package: String, prefix: String, item: Ast.Item) :: [Target] do
+    case item do
+      {:named_struct, at, private, name, _, fields, defaults, notes, derives} when derives != [] ->
+        let items = [{:struct, at, private, fields, defaults, notes}]
+
+        [
+          %Target{
+            file: path,
+            package: package,
+            module: Mod.full(package, prefix <> name),
+            name: name,
+            items: items,
+            derives: derives
+          }
+        ]
+
+      _ -> []
+    end
+  end
+end

@@ -1,0 +1,314 @@
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Assignable, Fun, Program, StandardLibrary }
+
+# A process has one mailbox, so all its code must agree on one message type, declared with `receives`. Otherwise
+# messages would be read with the wrong layout.
+mod Inbox do
+  pub type Ask = {Int, String, Type.T}
+
+  pub fn starter?(program: Program, f: Fun) :: Bool do
+    let starts = [
+      {"Task", "async"},
+      {"Scheduler", "run"},
+      {"Processes", "launch_task"},
+      {"Processes", "launch_linked"},
+      {"Processes", "launch_monitored"}
+    ]
+
+    List.any?(starts, fn one ->
+      let {module, name} = one
+
+      f.name == name and f.module == StandardLibrary.std_full(program, module)
+    end)
+  end
+
+  pub fn bound(context: Context, f: Fun, env: Unify.Env) :: Unify.Env do
+    case {f.inbox, context.function.inbox} do
+      {asked, own} when asked != nil and own != nil ->
+        case Unify.run(context.program, asked, own, env) do
+          nil -> env
+          found -> found
+        end
+
+      _ -> env
+    end
+  end
+
+  pub fn shared(context: Context, at: Int, f: Fun, env: Unify.Env) :: Scope.Passed do
+    case asked_by(f, env) do
+      nil -> :ok
+
+      t ->
+        if (context.gathers or same?(context, t, context.function.inbox)) do
+          :ok
+        else
+          {:error, at, refusal(context, f, t)}
+        end
+    end
+  end
+
+  fn asked_by(f: Fun, env: Unify.Env) :: Type.T? do
+    case f.inbox do
+      nil -> nil
+      t -> Unify.subst(t, env)
+    end
+  end
+
+  fn same?(context: Context, t: Type.T, own: Type.T?) :: Bool do
+    case own do
+      nil -> false
+      mine -> Assignable.assignable?(context.program, {:pid, t}, {:pid, mine})
+    end
+  end
+
+  fn refusal(context: Context, f: Fun, t: Type.T) :: Msg.T do
+    let name = CallGraph.shown(context.program, f)
+    let here = CallGraph.shown(context.program, context.function)
+    let way = way(context.program, f, 0)
+
+    case context.function.inbox do
+      nil when context.lambda -> Msg.of(:receives_in_lambda, [name, Type.show(t)])
+      nil -> Msg.of(:receives_missing, [name, Type.show(t), here, way])
+      own -> Msg.of(:receives_other, [name, Type.show(t), here, Type.show(own), way])
+    end
+  end
+
+  fn way(p: Program, f: Fun, depth: Int) :: String do
+    case next_reader(p, f) do
+      nil -> ""
+      next when depth < 5 -> Msg.text(:receives_way, [CallGraph.shown(p, next)]) <> way(p, next, depth + 1)
+      _ -> ""
+    end
+  end
+
+  fn next_reader(p: Program, f: Fun) :: Fun? do
+    let body = case f.decl do
+      nil -> nil
+      d -> d.body
+    end
+
+    case {body, Program.get(p, f.module)} do
+      {code, m} when code != nil and m != nil ->
+        let {reads, called} = WrittenCalls.of(code)
+        let found = List.flat_map(called, fn one ->
+          let {module, name} = one
+          let owner = if (module == ""), do: m, else: Program.find(p, m, module)
+
+          case owner do
+            nil -> []
+            home -> List.filter(home.funs, fn g -> g.name == name and g.inbox != nil and g.symbol != f.symbol end)
+          end
+        end)
+
+        if (reads), do: nil, else: List.first(found)
+
+      _ -> nil
+    end
+  end
+
+  pub fn asked(context: Context, scope: Scope, at: Int, f: Fun, env: Unify.Env) :: Scope do
+    case asked_by(f, env) do
+      nil -> scope
+      _ when not context.gathers -> scope
+      t -> %Scope{scope | asks: [{at, CallGraph.shown(context.program, f), t} | scope.asks]}
+    end
+  end
+
+  # The message type of a process body, from the functions it calls. `wanted`, the declared Pid type, completes what
+  # they leave open.
+  pub fn of_body(context: Context, asks: [Ask], wanted: Type.T?) :: {:ok, Type.T?} | {:error, Int, Msg.T} do
+    let calls = List.reverse(asks)
+    let whole = List.find(calls, fn ask ->
+      let {_, _, t} = ask
+
+      not Assignable.unsaid?(t)
+    end)
+
+    case {calls, whole, message(context, wanted)} do
+      {[], _, _} -> {:ok, nil}
+      {_, _, t} when t != nil -> {:ok, t}
+      {_, {at, name, t}, _} -> agreed(context, calls, {at, name, t})
+      {[{at, name, t} | _], _, _} -> {:error, at, Msg.of(:receives_unsaid, [name, Type.show(t)])}
+    end
+  end
+
+  fn message(context: Context, address: Type.T?) :: Type.T? do
+    case address do
+      nil ->
+        nil
+
+      t ->
+        case Context.resolve(context, t) do
+          {:pid, :nothing} -> nil
+          {:pid, :never} -> nil
+          {:pid, found} -> found
+          _ -> nil
+        end
+    end
+  end
+
+  fn agreed(context: Context, calls: [Ask], first: Ask) :: {:ok, Type.T?} | {:error, Int, Msg.T} do
+    let {_, name, t} = first
+    let other = List.find(calls, fn ask ->
+      let {_, _, asked} = ask
+
+      not Assignable.unsaid?(asked) and not same?(context, asked, t)
+    end)
+
+    case other do
+      nil -> {:ok, t}
+      {at, who, asked} -> {:error, at, Msg.of(:receives_two, [who, Type.show(asked), name, Type.show(t)])}
+    end
+  end
+
+  # Checks that Pid arguments keep their message type, even if a variable took a wider one.
+  pub fn addressed(context: Context, at: Int, values: [Typed.E], types: [Type.T]) :: Scope.Passed do
+    case {values, types} do
+      {[value | rest], [t | more]} when not context.gathers and not Context.in_std?(context) ->
+        case refused(context, value, t) do
+          nil -> addressed(context, at, rest, more)
+          why -> {:error, at, why}
+        end
+
+      _ -> :ok
+    end
+  end
+
+  pub fn refused(context: Context, value: Typed.E, wanted: Type.T) :: Msg.T? do
+    let given = Typed.type_of(value)
+    let fits = Assignable.assignable?(context.program, given, wanted)
+
+    if (not fits and unsaid_mailbox?(context, given, wanted)) do
+      Msg.of(:unsaid_address, [Type.show(given), Type.show(wanted)])
+    else
+      refused(context, value, wanted, fits)
+    end
+  end
+
+  fn unsaid_mailbox?(context: Context, given: Type.T, wanted: Type.T) :: Bool do
+    let module = StandardLibrary.std_full(context.program, "Mailbox")
+
+    case {given, wanted} do
+      {{:named, a, _, [t]}, {:named, b, _, _}} -> a == module and b == module and Assignable.unsaid?(t)
+      _ -> false
+    end
+  end
+
+  fn refused(context: Context, value: Typed.E, wanted: Type.T, fits: Bool) :: Msg.T? do
+    let given = Typed.type_of(value)
+
+    case {Context.resolve(context, given), Context.resolve(context, wanted)} do
+      _ when fits -> nil
+      {{:pid, :never}, {:pid, t}} when own?(value) -> own_address(context, t)
+      {{:pid, had}, {:pid, t}} -> address(context, had, t)
+      _ -> nil
+    end
+  end
+
+  pub fn address(context: Context, had: Type.T, wanted: Type.T) :: Msg.T? do
+    let shown = [Type.show({:pid, wanted}), Type.show(wanted), CallGraph.shown(context.program, context.function)]
+
+    cond do
+      Assignable.unsaid?(wanted) -> nil
+      had == :nothing -> Msg.of(:any_pid_closed, List.take(shown, 1))
+      had == :never and context.lambda -> Msg.of(:silent_in_lambda, shown)
+      had == :never -> Msg.of(:silent_address, shown)
+      Assignable.unsaid?(had) -> Msg.of(:unsaid_address, [Type.show({:pid, had}), Type.show({:pid, wanted})])
+      true -> nil
+    end
+  end
+
+  fn own_address(context: Context, wanted: Type.T) :: Msg.T? do
+    let shown = [Type.show({:pid, wanted}), Type.show(wanted), CallGraph.shown(context.program, context.function)]
+
+    cond do
+      Assignable.unsaid?(wanted) -> nil
+      context.lambda -> Msg.of(:self_in_lambda, List.take(shown, 1))
+      true -> Msg.of(:self_without_receives, shown)
+    end
+  end
+
+  fn own?(value: Typed.E) :: Bool do
+    case value do
+      {_, _, {:cast, inner}} -> own?(inner)
+      {_, _, {:call, symbol, []}} -> String.contains?(symbol, "Processes.self_handle")
+      _ -> false
+    end
+  end
+
+  # Functions of `Processes` with pointers are internal and untyped, so programs may not call them.
+  pub fn raw(context: Context, f: Fun) :: Msg.T? do
+    let pointer = List.any?([f.ret | f.params], fn t -> pointer?(t) end)
+    let own = f.module == StandardLibrary.std_full(context.program, "Processes")
+
+    if (own and pointer and not Context.in_std?(context)) do
+      let instead = case f.name do
+        "self_handle" -> "self()"
+        "mailbox" -> "let box: Mailbox(Message) = Mailbox.open()"
+        "called" -> "call"
+        "tried" -> "try_call"
+        _ -> "Pid(Message)"
+      end
+
+      Msg.of(:raw_process, [CallGraph.shown(context.program, f), instead])
+    else
+      nil
+    end
+  end
+
+  fn pointer?(t: Type.T) :: Bool do
+    case t do
+      {:pointer, _} -> true
+      _ -> List.any?(TypeParts.of(t), fn part -> pointer?(part) end)
+    end
+  end
+
+  pub fn forged(context: Context, e: Typed.E, at: Int) :: {Int, Type.T}? do
+    let {own, t, x} = e
+    let place = if (own == 0), do: at, else: own
+    let here = case x do
+      {:cast, inner} ->
+        let had = Context.resolve(context, inner)
+
+        if (address?(context, t) and pointer?(had) and not address?(context, had)), do: {place, t}, else: nil
+
+      _ -> nil
+    end
+    let code = case x do
+      {:lambda, _, _, body} -> [body]
+      _ -> Tree.children(x)
+    end
+
+    if (here != nil), do: here, else: first_forged(context, code, place)
+  end
+
+  fn first_forged(context: Context, items: [Typed.E], at: Int) :: {Int, Type.T}? do
+    case items do
+      [] -> nil
+
+      [item | rest] ->
+        case forged(context, item, at) do
+          nil -> first_forged(context, rest, at)
+          found -> found
+        end
+    end
+  end
+
+  fn address?(context: Context, t: Type.T) :: Bool do
+    case Context.resolve(context, t) do
+      {:pid, _} -> true
+      {:reply, _} -> true
+      {:opt, item} -> plain_address?(Context.resolve(context, item))
+      _ -> false
+    end
+  end
+
+  fn plain_address?(t: Type.T) :: Bool do
+    case t do
+      {:pid, _} -> true
+      {:reply, _} -> true
+      _ -> false
+    end
+  end
+end

@@ -1,0 +1,122 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Lookup, Named }
+
+mod ConstantArgument do
+  # A function with such a parameter cannot be used as a value: its type would accept anything.
+  pub fn taken?(f: Fun) :: Bool do
+    case f.decl do
+      nil -> false
+      decl -> List.any?(decl.params, &const?/1)
+    end
+  end
+
+  fn const?(param: Ast.Param) :: Bool do
+    let {:param, _, _, mode, _} = param
+
+    mode == :const
+  end
+
+  pub fn given(context: Context, scope: Scope, f: Fun, args: [Ast.Expr]) :: Scope.Passed do
+    case f.decl do
+      nil -> :ok
+      decl -> each(context, scope, f.name, List.zip(decl.params, args))
+    end
+  end
+
+  fn each(context: Context, scope: Scope, function: String, left: [{Ast.Param, Ast.Expr}]) :: Scope.Passed do
+    case left do
+      [] -> :ok
+
+      [{param, arg} | rest] ->
+        let {:param, _, name, _, _} = param
+        let found = if (const?(param)), do: fault(context, scope, arg), else: nil
+
+        case found do
+          nil -> each(context, scope, function, rest)
+          {at, why} -> {:error, at, Msg.of(why, [name, function])}
+        end
+    end
+  end
+
+  fn fault(context: Context, scope: Scope, e: Ast.Expr) :: {Int, Msg.Key}? do
+    case e do
+      {:text, _, _} -> nil
+
+      {:int, _, _, _} -> nil
+
+      {:float, _, _} -> nil
+
+      {:atom, _, _} -> nil
+
+      {:bool, _, _} -> nil
+
+      {:nothing, _} -> nil
+
+      {:unary, _, :neg, value} -> fault(context, scope, value)
+
+      {:tuple, _, items} -> first(context, scope, items)
+
+      {:list, _, items, nil} -> first(context, scope, items)
+
+      {:map, _, pairs} -> first(context, scope, Ast.in_pairs(pairs))
+
+      {:record, _, _, nil, fields} -> first(context, scope, Named.values(fields))
+
+      {:string, _, parts} ->
+        case first(context, scope, parts) do
+          nil -> nil
+          {at, _} -> {at, :const_value_inside}
+        end
+
+      {:binary, _, :scat, left, right} -> first(context, scope, [left, right])
+
+      {:piped, _, inner} -> fault(context, scope, inner)
+
+      {:name, at, name} -> if (known?(context, scope, name)), do: nil, else: {at, :const_text}
+
+      {:field, at, target, name} ->
+        case ConstantRead.module_of(context, scope, target) do
+          nil -> {at, :const_text}
+          m -> if (Lookup.consts(m, name) != []), do: nil, else: {at, :const_text}
+        end
+
+      _ -> {Ast.at(e), :const_text}
+    end
+  end
+
+  fn first(context: Context, scope: Scope, parts: [Ast.Expr]) :: {Int, Msg.Key}? do
+    case parts do
+      [] -> nil
+
+      [part | rest] ->
+        case fault(context, scope, part) do
+          nil -> first(context, scope, rest)
+          found -> found
+        end
+    end
+  end
+
+  fn known?(context: Context, scope: Scope, name: String) :: Bool do
+    received?(context, scope, name) or (Scope.find(scope, name) == nil and ConstantRead.named(context, name) != nil)
+  end
+
+  fn received?(context: Context, scope: Scope, name: String) :: Bool do
+    let params = case context.function.decl do
+      nil -> []
+      decl -> decl.params
+    end
+
+    case Scope.find(scope, name) do
+      nil -> false
+
+      {_, id, _} ->
+        let given = case List.at(params, id) do
+          nil -> false
+          param -> const?(param)
+        end
+
+        given or Scope.constant?(scope, id)
+    end
+  end
+end

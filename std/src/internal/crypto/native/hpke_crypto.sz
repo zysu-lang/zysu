@@ -1,0 +1,22 @@
+from std.internal.runtime import { Runtime }
+
+# There is no BoringSSL without a C library. No key can be made, so nothing that takes one is called.
+mod HpkeCrypto do
+  pub fn available?() :: Bool, do: false
+
+  pub fn drawn() :: Int, do: Runtime.no_match()
+
+  pub fn private_of(_octets: Binary) :: Int, do: 0
+
+  pub fn derived(_secret: Binary) :: Int, do: Runtime.no_match()
+
+  pub fn released(_key: Int) :: :ok, do: :ok
+
+  pub fn public(_key: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn private(_key: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn sealed(_public: Binary, _data: Binary, _info: Binary, _ad: Binary) :: {Binary, Binary}, do: Runtime.no_match()
+
+  pub fn opened(_key: Int, _enc: Binary, _sealed: Binary, _info: Binary, _ad: Binary) :: Binary?, do: nil
+end

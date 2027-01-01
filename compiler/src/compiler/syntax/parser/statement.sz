@@ -1,0 +1,180 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Token }
+
+mod Statement do
+  pub fn do_block(tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, rest} <- Parsed.expect(tokens, :do, :expected_do) do
+      case Parsed.ended(block(rest), :end, :expected_end) do
+        {:error, at, message} -> unclosed(tokens, at, message)
+        done -> done
+      end
+    end
+  end
+
+  # At the end of the file, the error points to where the block starts.
+  fn unclosed(tokens: Tokens, at: Int, message: Msg.T) :: {:error, Int, Msg.T} do
+    let {last, second_if} = ending(tokens, nil)
+
+    if (at != last) do
+      {:error, at, message}
+    else
+      case second_if do
+        nil -> {:error, Tokens.here(tokens), Msg.of(:end_missing, [])}
+        place -> {:error, place, Msg.of(:no_else_if, [])}
+      end
+    end
+  end
+
+  fn ending(tokens: Tokens, second_if: Int?) :: {Int, Int?} do
+    case tokens do
+      [] -> {0, second_if}
+      [{:eof, at} | _] -> {at, second_if}
+      [{:kw, at, :else}, {:kw, _, :if} | rest] when second_if == nil -> ending(rest, at)
+      [_ | rest] -> ending(rest, second_if)
+    end
+  end
+
+  pub fn block(tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, items, rest} <- list(tokens) do
+      {:ok, {:block, Tokens.here(tokens), items}, rest}
+    end
+  end
+
+  pub fn list(tokens: Tokens) :: Parsed([Ast.Expr]), do: list(tokens, [])
+
+  fn list(tokens: Tokens, found: [Ast.Expr]) :: Parsed([Ast.Expr]) do
+    with :ok <- not_reserved(tokens) do
+      if (block_end?(tokens)), do: {:ok, List.reverse(found), tokens}, else: list_from(tokens, found)
+    end
+  end
+
+  fn list_from(tokens: Tokens, found: [Ast.Expr]) :: Parsed([Ast.Expr]) do
+    with {:ok, one, rest} <- parse(tokens), :ok <- ended(tokens, rest) do
+      case rest do
+        [{:nl, _} | more] -> list(more, [one | found])
+        _ -> {:ok, List.reverse([one | found]), rest}
+      end
+    end
+  end
+
+  pub fn parse(tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:kw, _, :let} | rest] -> declared(rest, :let)
+
+      [{:kw, _, :var} | rest] -> declared(rest, :var)
+
+      _ when ConstantItem.follows?(tokens) -> constant(Tokens.drop(tokens))
+
+      _ when ProcessWord.bare?(tokens) -> ProcessWord.operation(tokens)
+
+      _ ->
+        with {:ok, e, rest} <- Expression.parse(tokens) do
+          assigned(e, rest)
+        end
+    end
+  end
+
+  fn constant(tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, {at, name, t}, rest} <- ConstantItem.named(tokens), {:ok, value, rest} <- Expression.value(rest) do
+      {:ok, {:bind, at, :const, {:p_name, at, name}, ascribed({:p_name, at, name}, value, t)}, rest}
+    end
+  end
+
+  fn declared(tokens: Tokens, kind: Ast.Binding) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:kw_key, at, name} | _] -> Parsed.reserved(at, name)
+      [{:key, at, name} | rest] -> typed(at, name, rest, kind)
+      _ -> untyped(tokens, kind)
+    end
+  end
+
+  fn typed(at: Int, name: String, tokens: Tokens, kind: Ast.Binding) :: Parsed(Ast.Expr) do
+    with {:ok, t, rest} <- Parsed.ended(WrittenType.parse(tokens), :assign, :expected_assign_value),
+         {:ok, value, rest} <- Expression.value(rest) do
+      {:ok, {:bind, at, kind, {:p_name, at, name}, {:typed, at, value, t}}, rest}
+    end
+  end
+
+  fn untyped(tokens: Tokens, kind: Ast.Binding) :: Parsed(Ast.Expr) do
+    with {:ok, e, rest} <- Expression.parse(tokens),
+         {:ok, pattern} <- Pattern.of(e),
+         {:ok, t, rest} <- Parsed.optional(rest, :colon, &WrittenType.parse/1),
+         {:ok, rest} <- Parsed.expect(rest, :assign, :expected_assign_value),
+         :ok <- allowed(kind, pattern),
+         {:ok, value, rest} <- Expression.value(rest) do
+      {:ok, {:bind, Ast.pat_at(pattern), kind, pattern, ascribed(pattern, value, t)}, rest}
+    end
+  end
+
+  fn ascribed(pattern: Ast.Pat, value: Ast.Expr, t: Ast.Type?) :: Ast.Expr do
+    case t do
+      nil -> value
+      found -> {:typed, Ast.pat_at(pattern), value, found}
+    end
+  end
+
+  fn allowed(kind: Ast.Binding, pattern: Ast.Pat) :: Parsed.Done do
+    case {kind, pattern} do
+      {:var, {:p_name, _, _}} -> :ok
+      {:var, _} -> {:error, Ast.pat_at(pattern), Msg.of(:var_single_name, [])}
+      _ -> :ok
+    end
+  end
+
+  pub fn assigned(e: Ast.Expr, tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:sym, at, :assign} | rest] when place?(e) ->
+        with {:ok, value, rest} <- Expression.value(rest) do
+          {:ok, {:assign, at, e, value}, rest}
+        end
+
+      [{:sym, at, :assign} | rest] ->
+        with {:ok, pattern} <- Pattern.of(e), {:ok, value, rest} <- Expression.value(rest) do
+          {:ok, {:bind, at, :plain, pattern, value}, rest}
+        end
+
+      _ ->
+        {:ok, e, tokens}
+    end
+  end
+
+  fn place?(e: Ast.Expr) :: Bool do
+    case e do
+      {:field, _, _, _} -> true
+      {:index, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn not_reserved(tokens: Tokens) :: Parsed.Done do
+    case tokens do
+      [{:kw, at, word}, {:sym, _, :assign} | _] -> Parsed.reserved(at, Token.show(word))
+      _ -> :ok
+    end
+  end
+
+  fn ended(start: Tokens, tokens: Tokens) :: Parsed.Done do
+    with {:error, at, message} <- ended(tokens) do
+      case start do
+        [{:name, place, "return"} | _] -> {:error, place, Msg.of(:no_return, [])}
+        _ -> {:error, at, message}
+      end
+    end
+  end
+
+  pub fn ended(tokens: Tokens) :: Parsed.Done do
+    case tokens do
+      [{:nl, _} | _] -> :ok
+      [{:sym, at, :arrow} | _] -> {:error, at, Msg.of(:no_bare_arrow, [])}
+      _ -> if (block_end?(tokens)), do: :ok, else: Parsed.unexpected(tokens, :expected_line_end_call)
+    end
+  end
+
+  pub fn block_end?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:kw, _, word} | _] -> word == :end or word == :else or word == :after
+      [{:eof, _} | _] -> true
+      _ -> false
+    end
+  end
+end

@@ -1,0 +1,144 @@
+from compiler.work import { Parallel }
+
+# Splits the program into parts, one for each module, which are compiled and cached separately.
+mod Parts do
+  type Texts = %{String => String}
+  type Seen = %{String => Bool}
+
+  # `texts` are the shared functions and constants, with names that do not depend on the program.
+  struct
+    found: ModuleText,
+    names: SharedNames.Labels,
+    texts: Texts,
+    lines: Bool
+
+  pub type Places = [String]
+
+  pub fn split(ll: String) :: [Part] do
+    let {parts, _} = split(ll, false)
+
+    parts
+  end
+
+  # File positions are returned apart, so they do not change the parts. `in_pieces` splits large modules.
+  pub fn split(ll: String, lines: Bool, in_pieces: Bool = false) :: {[Part], Places} do
+    let read = ModuleText.read(ll, lines)
+    let found = if (in_pieces), do: ModuleText.owned_by(read, Pieces.cut(read.owned)), else: read
+    let names = SharedNames.canonical(found)
+    let parts = %Parts{found: found, names: names, texts: shared_texts(found, names), lines: lines}
+    let owned = List.group_by(found.owned, fn definition -> definition.owner end)
+    let owners = List.filter(found.owned, fn definition -> first?(owned, definition) end)
+
+    let made = Parallel.map(owners, 16, fn first ->
+      assembled(parts, first.owner, Map.get_or(owned, first.owner, []))
+    end)
+
+    {made, List.flat_map(found.owned, fn definition -> definition.places end)}
+  end
+
+  fn first?(owned: %{String => [Definition]}, definition: Definition) :: Bool do
+    case Map.get(owned, definition.owner) do
+      [first | _] -> first.symbol == definition.symbol
+      _ -> false
+    end
+  end
+
+  fn shared_texts(found: ModuleText, names: SharedNames.Labels) :: Texts do
+    let helpers = Parallel.map(Map.values(found.helpers), 256, fn shared -> shared_text(shared, "define ", names) end)
+    let globals = Parallel.map(Map.values(found.globals), 2048, fn shared -> shared_text(shared, " = ", names) end)
+
+    Map.from_pairs(globals ++ helpers)
+  end
+
+  fn shared_text(shared: SharedText, opening: String, names: SharedNames.Labels) :: {String, String} do
+    {shared.symbol, renamed(linked(shared.text, opening, "linkonce_odr hidden "), names)}
+  end
+
+  fn renamed(text: String, names: SharedNames.Labels) :: String do
+    Symbols.renamed(text, fn name -> Map.get(names, name) end)
+  end
+
+  fn assembled(parts: Parts, owner: String, mine: [Definition]) :: Part do
+    let found = parts.found
+    let named = List.flat_map(mine, fn definition -> Symbols.all(definition.text) end)
+    let used = Map.keys(reached(found, named, Map.new()))
+    let declared = List.filter(used, fn name -> Map.has?(found.declares, name) end)
+    let native = List.any?(mine, fn definition -> definition.native end)
+    let helpers = copies(parts.texts, List.filter(used, fn name -> Map.has?(found.helpers, name) end))
+    let own = List.map(mine, fn definition -> renamed(linked(definition.text, "define ", "hidden "), parts.names) end)
+    let functions = if (parts.lines), do: DebugLines.numbered(helpers ++ own), else: helpers ++ own
+    let body = List.flatten(
+      [
+        found.head,
+        if (parts.lines and not native), do: DebugLines.head(), else: [],
+        sorted(List.map(declared, fn name -> Map.get_or(found.declares, name, "") end)),
+        sorted(List.flat_map(used, fn name -> crossing(found, name, owner) end)),
+        copies(parts.texts, List.filter(used, fn name -> Map.has?(found.globals, name) end)),
+        functions
+      ]
+    )
+
+    %Part{key: owner, text: String.join(body, "\n") <> "\n", native: native}
+  end
+
+  fn reached(found: ModuleText, pending: [String], sink seen: Seen) :: Seen do
+    case pending do
+      [] ->
+        seen
+
+      [name | rest] when Map.has?(seen, name) ->
+        reached(found, rest, seen)
+
+      [name | rest] ->
+        let more = case ModuleText.copied(found, name) do
+          nil -> rest
+          shared -> shared.uses ++ rest
+        end
+
+        reached(found, more, Map.put(seen, name, true))
+    end
+  end
+
+  fn crossing(found: ModuleText, name: String, owner: String) :: [String] do
+    case Map.get(found.definitions, name) do
+      nil -> []
+      definition -> if (definition.owner == owner), do: [], else: [declaration(definition.header)]
+    end
+  end
+
+  fn declaration(header: String) :: String do
+    let shape = "declare hidden " <> String.replace(String.replace(header, "define ", ""), "internal ", "")
+
+    case String.last_index_of(shape, ")") do
+      nil -> shape
+      at -> String.slice(shape, 0, at + 1)
+    end
+  end
+
+  fn copies(texts: Texts, names: [String]) :: [String] do
+    distinct(sorted(List.map(names, fn name -> Map.get_or(texts, name, "") end)))
+  end
+
+  fn linked(text: String, opening: String, linkage: String) :: String do
+    case String.split_once(text, opening) do
+      nil ->
+        text
+
+      {front, back} ->
+        case String.strip_prefix(back, "internal ") do
+          nil -> text
+          rest -> "#{front}#{opening}#{linkage}#{rest}"
+        end
+    end
+  end
+
+  fn distinct(texts: [String]) :: [String] do
+    case texts do
+      [first, second | rest] when first == second -> distinct([second | rest])
+      [first | rest] -> [first | distinct(rest)]
+      [] -> []
+    end
+  end
+
+  fn sorted(texts: [String]) :: [String], do: List.sort(texts, fn a, b -> String.before?(a, b) end)
+end

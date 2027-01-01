@@ -1,0 +1,131 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Token }
+
+mod Primary do
+  pub fn parse(tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:int, at, digits} | rest] -> {:ok, {:int, at, false, digits}, rest}
+
+      [{:float, at, text} | rest] -> {:ok, {:float, at, text}, rest}
+
+      [{:atom, at, name} | rest] -> {:ok, {:atom, at, name}, rest}
+
+      [{:name, at, "exception"}, {:name, _, _} | _] -> exception(at, Tokens.drop(tokens))
+
+      [{:name, at, "exception"}, {:atom, _, _} | _] -> exception(at, Tokens.drop(tokens))
+
+      [{:name, at, name} | rest] ->
+        if (ProcessWord.loose?(tokens)) do
+          {:error, at, Msg.of(:bare_process_word, [name])}
+        else
+          {:ok, {:name, at, name}, rest}
+        end
+
+      [{:module, at, _} | _] -> Postfix.remote(at, tokens)
+
+      [{:str_start, at} | rest] -> string(at, rest, [])
+
+      [{:sym, at, symbol} | rest] -> opened(at, symbol, rest, tokens)
+
+      [{:kw, at, word} | rest] -> opened(at, word, rest, tokens)
+
+      _ -> Parsed.unexpected(tokens, :expected_expression)
+    end
+  end
+
+  fn exception(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, reason, rest} <- parse(tokens) do
+      if (Tokens.at?(rest, :comma)) do
+        with {:ok, detail, rest} <- parse(Tokens.drop(rest)) do
+          {:ok, ExceptionClause.head(at, reason, detail), rest}
+        end
+      else
+        {:ok, ExceptionClause.head(at, reason, {:name, at, "_"}), rest}
+      end
+    end
+  end
+
+  fn opened(at: Int, symbol: Token.Symbol, rest: Tokens, tokens: Tokens) :: Parsed(Ast.Expr) do
+    case symbol do
+      :amp -> Capture.reference(at, rest)
+      :percent -> RecordValue.parse(at, rest)
+      :lbrace -> tuple(at, rest)
+      :lbracket -> list(at, rest)
+      :lparen -> Parsed.ended(Expression.parse(rest), :rparen, :expected_rparen)
+      :map_open -> ShortLiteral.parse(at, rest)
+      :at -> {:error, at, Msg.of(:at_reserved, [])}
+      _ -> Parsed.unexpected(tokens, :expected_expression)
+    end
+  end
+
+  fn opened(at: Int, word: Token.Keyword, rest: Tokens, tokens: Tokens) :: Parsed(Ast.Expr) do
+    case word do
+      :kw_true -> {:ok, {:bool, at, true}, rest}
+
+      :kw_false -> {:ok, {:bool, at, false}, rest}
+
+      :kw_nil -> {:ok, {:nothing, at}, rest}
+
+      :fn -> Lambda.parse(at, rest)
+
+      :case -> Conditional.case_expression(at, rest)
+
+      :if -> Conditional.if_expression(at, rest)
+
+      :cond -> Conditional.cond_expression(at, rest)
+
+      :while -> Loop.while_loop(at, rest)
+
+      :for -> Loop.for_loop(rest)
+
+      :with -> WithExpression.parse(at, rest)
+
+      :receive -> Receive.parse(at, rest)
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_expression)
+    end
+  end
+
+  fn tuple(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, items, rest} <- Parsed.enclosed(tokens, :rbrace, :expected_rbrace, &Expression.parse/1) do
+      {:ok, {:tuple, at, items}, rest}
+    end
+  end
+
+  fn list(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    if (Tokens.at?(tokens, :rbracket)) do
+      {:ok, {:list, at, [], nil}, Tokens.drop(tokens)}
+    else
+      with {:ok, items, rest} <- Expression.list(tokens),
+           {:ok, tail, rest} <- Parsed.optional(rest, :bar, &Expression.parse/1),
+           {:ok, rest} <- Parsed.expect(rest, :rbracket, :expected_rbracket) do
+        {:ok, {:list, at, items, tail}, rest}
+      end
+    end
+  end
+
+  fn string(at: Int, tokens: Tokens, parts: [Ast.Expr]) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:str_end, _} | rest] -> {:ok, {:string, at, List.reverse(parts)}, rest}
+
+      [{:str_text, place, text} | rest] -> string(at, rest, [{:text, place, text} | parts])
+
+      [{:interp_start, _} | rest] ->
+        with {:ok, value, rest} <- interpolated(rest) do
+          string(at, rest, [value | parts])
+        end
+
+      _ -> Parsed.unexpected(tokens, :expected_interpolation)
+    end
+  end
+
+  fn interpolated(tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, value, rest} <- Expression.parse(tokens) do
+      case rest do
+        [{:interp_end, _} | more] -> {:ok, value, more}
+        _ -> Parsed.unexpected(rest, :expected_rbrace)
+      end
+    end
+  end
+end

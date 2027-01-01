@@ -1,0 +1,246 @@
+mod QuicParams do
+  pub struct
+    original_dcid: Binary?,
+    idle_ms: Int,
+    reset_token: Binary?,
+    max_udp: Int,
+    max_data: Int,
+    stream_bidi_local: Int,
+    stream_bidi_remote: Int,
+    stream_uni: Int,
+    streams_bidi: Int,
+    streams_uni: Int,
+    ack_exponent: Int,
+    max_ack_delay: Int,
+    no_migration: Bool,
+    preferred: Binary?,
+    id_limit: Int,
+    initial_scid: Binary?,
+    retry_scid: Binary?,
+    max_datagram: Int,
+    grease: Bool,
+    chosen_version: Int,
+    versions: [Int]
+
+  pub fn transport_parameter_error() :: Int, do: 8
+
+  pub fn defaults() :: QuicParams do
+    %QuicParams{
+      original_dcid: nil,
+      idle_ms: 0,
+      reset_token: nil,
+      max_udp: 65527,
+      max_data: 0,
+      stream_bidi_local: 0,
+      stream_bidi_remote: 0,
+      stream_uni: 0,
+      streams_bidi: 0,
+      streams_uni: 0,
+      ack_exponent: 3,
+      max_ack_delay: 25,
+      no_migration: false,
+      preferred: nil,
+      id_limit: 2,
+      initial_scid: nil,
+      retry_scid: nil,
+      max_datagram: -1,
+      grease: false,
+      chosen_version: 0,
+      versions: []
+    }
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn u32(data: Binary, i: Int) :: Int do
+    (byte(data, i) <<< 24) ||| (byte(data, i + 1) <<< 16) ||| (byte(data, i + 2) <<< 8) ||| byte(data, i + 3)
+  end
+
+  fn u32_text(n: Int) :: String do
+    String.concat(
+      [
+        String.from_byte((n >>> 24) &&& 255),
+        String.from_byte((n >>> 16) &&& 255),
+        String.from_byte((n >>> 8) &&& 255),
+        String.from_byte(n &&& 255)
+      ]
+    )
+  end
+
+  fn item(id: Int, value: String) :: String do
+    String.concat([QuicVarint.encoded(id), QuicVarint.encoded(String.byte_size(value)), value])
+  end
+
+  fn number(id: Int, value: Int, default: Int) :: String do
+    if (value == default), do: "", else: item(id, QuicVarint.encoded(value))
+  end
+
+  fn bytes_item(id: Int, value: Binary?) :: String do
+    case value do
+      nil -> ""
+      data -> item(id, text_of(data))
+    end
+  end
+
+  pub fn encoded(p: QuicParams) :: Binary do
+    let versions = if (p.chosen_version == 0) do
+      ""
+    else
+      item(17, String.concat([u32_text(p.chosen_version) | List.map(p.versions, fn v -> u32_text(v) end)]))
+    end
+
+    Binary.from_string(
+      String.concat(
+        [
+          bytes_item(0, p.original_dcid),
+          number(1, p.idle_ms, 0),
+          bytes_item(2, p.reset_token),
+          number(3, p.max_udp, 65527),
+          number(4, p.max_data, 0),
+          number(5, p.stream_bidi_local, 0),
+          number(6, p.stream_bidi_remote, 0),
+          number(7, p.stream_uni, 0),
+          number(8, p.streams_bidi, 0),
+          number(9, p.streams_uni, 0),
+          number(10, p.ack_exponent, 3),
+          number(11, p.max_ack_delay, 25),
+          (if (p.no_migration), do: item(12, ""), else: ""),
+          bytes_item(13, p.preferred),
+          number(14, p.id_limit, 2),
+          bytes_item(15, p.initial_scid),
+          bytes_item(16, p.retry_scid),
+          (if (p.max_datagram >= 0), do: item(32, QuicVarint.encoded(p.max_datagram)), else: ""),
+          (if (p.grease), do: item(10930, ""), else: ""),
+          versions
+        ]
+      )
+    )
+  end
+
+  pub fn decoded(data: Binary, from_server: Bool) :: QuicParams? do
+    read_from(data, 0, defaults(), [], from_server)
+  end
+
+  fn read_from(data: Binary, at: Int, p: QuicParams, seen: [Int], from_server: Bool) :: QuicParams? do
+    if (at >= Binary.size(data)) do
+      p
+    else
+      case QuicVarint.read(data, at) do
+        nil -> nil
+
+        {id, size_at} ->
+          case QuicVarint.read(data, size_at) do
+            nil -> nil
+
+            {size, value_at} ->
+              cond do
+                size > Binary.size(data) - value_at -> nil
+
+                List.member?(seen, id) -> nil
+
+                true ->
+                  case applied(p, id, Binary.slice(data, value_at, size), from_server) do
+                    nil -> nil
+                    next -> read_from(data, value_at + size, next, [id | seen], from_server)
+                  end
+              end
+          end
+      end
+    end
+  end
+
+  fn int_of(value: Binary) :: Int? do
+    case QuicVarint.read(value, 0) do
+      nil -> nil
+      {n, stop} -> if (stop == Binary.size(value)), do: n, else: nil
+    end
+  end
+
+  fn with_int(value: Binary, low: Int, high: Int, set: (Int) -> QuicParams) :: QuicParams? do
+    case int_of(value) do
+      nil -> nil
+      n -> if (n < low or n > high), do: nil, else: set(n)
+    end
+  end
+
+  fn applied(p: QuicParams, id: Int, value: Binary, from_server: Bool) :: QuicParams? do
+    let size = Binary.size(value)
+    let most = QuicVarint.max()
+    let server_only = id == 0 or id == 2 or id == 13 or id == 16
+
+    cond do
+      server_only and not from_server -> nil
+
+      id == 0 -> if (size > 20), do: nil, else: %QuicParams{p | original_dcid: value}
+
+      id == 1 -> with_int(value, 0, most, fn n -> %QuicParams{p | idle_ms: n} end)
+
+      id == 2 -> if (size != 16), do: nil, else: %QuicParams{p | reset_token: value}
+
+      id == 3 -> with_int(value, 1200, most, fn n -> %QuicParams{p | max_udp: n} end)
+
+      id == 4 -> with_int(value, 0, most, fn n -> %QuicParams{p | max_data: n} end)
+
+      id == 5 -> with_int(value, 0, most, fn n -> %QuicParams{p | stream_bidi_local: n} end)
+
+      id == 6 -> with_int(value, 0, most, fn n -> %QuicParams{p | stream_bidi_remote: n} end)
+
+      id == 7 -> with_int(value, 0, most, fn n -> %QuicParams{p | stream_uni: n} end)
+
+      id == 8 -> with_int(value, 0, 1152921504606846976, fn n -> %QuicParams{p | streams_bidi: n} end)
+
+      id == 9 -> with_int(value, 0, 1152921504606846976, fn n -> %QuicParams{p | streams_uni: n} end)
+
+      id == 10 -> with_int(value, 0, 20, fn n -> %QuicParams{p | ack_exponent: n} end)
+
+      id == 11 -> with_int(value, 0, 16383, fn n -> %QuicParams{p | max_ack_delay: n} end)
+
+      id == 12 -> if (size != 0), do: nil, else: %QuicParams{p | no_migration: true}
+
+      id == 13 ->
+        if (size < 41) do
+          nil
+        else
+          let id_size = byte(value, 24)
+
+          if (id_size < 1 or id_size > 20 or size != 41 + id_size), do: nil, else: %QuicParams{p | preferred: value}
+        end
+
+      id == 14 -> with_int(value, 2, most, fn n -> %QuicParams{p | id_limit: n} end)
+
+      id == 15 -> if (size > 20), do: nil, else: %QuicParams{p | initial_scid: value}
+
+      id == 16 -> if (size > 20), do: nil, else: %QuicParams{p | retry_scid: value}
+
+      id == 32 -> with_int(value, 0, most, fn n -> %QuicParams{p | max_datagram: n} end)
+
+      id == 10930 -> if (size != 0), do: nil, else: %QuicParams{p | grease: true}
+
+      id == 17 ->
+        if (size < 4 or (size &&& 3) != 0) do
+          nil
+        else
+          let all = List.map(List.range(0, size / 4), fn i -> u32(value, i * 4) end)
+
+          case all do
+            [chosen | others] ->
+              if (List.member?(all, 0)), do: nil, else: %QuicParams{p | chosen_version: chosen, versions: others}
+
+            [] -> nil
+          end
+        end
+
+      true -> p
+    end
+  end
+end

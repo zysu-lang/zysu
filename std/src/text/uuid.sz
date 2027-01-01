@@ -1,0 +1,101 @@
+from std.os import { Clock, Random }
+from std.internal.crypto import { Sha1 }
+from std.internal.codec import { FromText }
+from std.internal.runtime import { Runtime }
+from std.codec import { Decode, Encode, Encoder }
+
+# A UUID (RFC 9562), kept as lower case text: 0192f3c4-5b6a-7c8d-9e0f-a1b2c3d4e5f6.
+mod Uuid do
+  pub struct text: String
+
+  # Reads what PostgreSQL does: upper case, braces around it, no hyphens, or one after any group of four digits.
+  pub fn parse(text: String) :: Uuid? do
+    let braces = String.starts_with?(text, "{") and String.ends_with?(text, "}")
+    let plain = String.lower(if (braces), do: String.slice(text, 1, String.byte_size(text) - 2), else: text)
+
+    digits(plain, 0, 0, "")
+  end
+
+  fn digits(text: String, at: Int, count: Int, sink made: String) :: Uuid? do
+    let ended = at >= String.byte_size(text)
+    let byte = if (ended), do: 0, else: String.byte_at(text, at)
+    let fourth = count > 0 and count < 32 and Int.rem(count, 4) == 0
+    let hyphen = byte == 45 and fourth and String.byte_at(text, at - 1) != 45
+
+    cond do
+      count == 32 -> if (ended), do: %Uuid{text: made}, else: nil
+
+      hyphen -> digits(text, at + 1, count, made)
+
+      not hexadecimal?(byte) -> nil
+
+      true ->
+        digits(text, at + 1, count + 1, String.byte_appended(if (parted?(count)), do: made <> "-", else: made, byte))
+    end
+  end
+
+  fn parted?(count: Int) :: Bool, do: count == 8 or count == 12 or count == 16 or count == 20
+
+  fn hexadecimal?(byte: Int) :: Bool do
+    Int.between?(byte, 48, 57) or Int.between?(byte, 97, 102)
+  end
+
+  pub fn show(id: Uuid) :: String, do: id.text
+
+  pub fn compare(a: Uuid, b: Uuid) :: Int, do: String.compare(a.text, b.text)
+
+  pub fn before?(a: Uuid, b: Uuid) :: Bool, do: String.before?(a.text, b.text)
+
+  pub fn v4() :: Uuid, do: marked(entropy(16), 64)
+
+  # Starts with the time in milliseconds, so new ones go to the end of a database index. It shows when it was made.
+  pub fn v7() :: Uuid, do: marked(timed(entropy(16), Clock.now_ms(), 5), 112)
+
+  # The same space and name always give the same UUID, in any program. Not for a secret.
+  pub fn v5(space: Uuid, name: String) :: Uuid do
+    let named = Binary.concat(octets(space), Binary.from_string(name))
+
+    marked(Binary.slice(Sha1.digest(named), 0, 16), 80)
+  end
+
+  fn octets(id: Uuid) :: Binary do
+    case Hex.decode(String.replace(id.text, "-", "")) do
+      {:ok, made} -> made
+      {:error, _} -> Runtime.no_match()
+    end
+  end
+
+  fn timed(sink bytes: Binary, ms: Int, at: Int) :: Binary do
+    if (at < 0), do: bytes, else: timed(Binary.set(bytes, at, UInt8.wrap(ms &&& 255)), ms >>> 8, at - 1)
+  end
+
+  fn marked(sink bytes: Binary, version: Int) :: Uuid do
+    let seventh = UInt8.to_int(Binary.at(bytes, 6))
+    let ninth = UInt8.to_int(Binary.at(bytes, 8))
+    let versioned = Binary.set(bytes, 6, UInt8.wrap((seventh &&& 15) ||| version))
+
+    %Uuid{text: parted(Hex.encode(Binary.set(versioned, 8, UInt8.wrap((ninth &&& 63) ||| 128))))}
+  end
+
+  fn parted(plain: String) :: String do
+    let start = String.slice(plain, 0, 8) <> "-" <> String.slice(plain, 8, 4) <> "-" <> String.slice(plain, 12, 4)
+
+    start <> "-" <> String.slice(plain, 16, 4) <> "-" <> String.slice(plain, 20, 12)
+  end
+
+  # Ends the process rather than give a UUID that can be guessed.
+  fn entropy(count: Int) :: Binary do
+    case Random.bytes(count) do
+      nil -> Runtime.no_match()
+      bytes -> bytes
+    end
+  end
+end
+
+impl Encode, for: Uuid do
+  pub fn encode(value, inout e), do: Encoder.scalar(&e, :uuid, value.text, true)
+end
+
+impl Decode, for: Uuid do
+  pub fn decode(inout d), do: FromText.decoded(&d, "a UUID", fn text -> Uuid.parse(text) end, fn _ -> true end)
+end

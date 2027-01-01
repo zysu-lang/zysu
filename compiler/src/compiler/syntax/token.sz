@@ -1,0 +1,178 @@
+mod Token do
+  pub type Symbol =
+    | :lparen | :rparen | :lbracket | :rbracket | :lbrace | :rbrace | :comma | :dot | :bar | :assign | :arrow | :larrow
+    | :dcolon | :colon | :percent | :amp | :qmark | :eq | :ne | :lt | :le | :gt | :ge | :pipe | :concat | :scat | :plus
+    | :minus | :star | :power | :slash | :range | :range_open | :band | :bor | :bxor | :bnot | :shl | :shr | :plus_wrap
+    | :minus_wrap | :star_wrap | :fat_arrow | :map_open | :at
+
+  pub type Keyword =
+    | :after | :alias | :and | :case | :cond | :do | :else | :end | :extern | :kw_false | :fn | :if | :import | :kw_nil
+    | :not | :or | :receive | :receives | :sink | :kw_true | :type | :when | :with | :mod | :pub | :struct | :protocol
+    | :impl | :let | :var | :while | :for | :in | :inout | :from | :as
+
+  pub type T =
+    | {:name, Int, String}
+    | {:module, Int, String}
+    | {:key, Int, String}
+    | {:kw_key, Int, String}
+    | {:atom, Int, String}
+    | {:int, Int, String}
+    | {:float, Int, String}
+    | {:sym, Int, Symbol}
+    | {:kw, Int, Keyword}
+    | {:str_start, Int}
+    | {:str_text, Int, String}
+    | {:interp_start, Int}
+    | {:interp_end, Int}
+    | {:str_end, Int}
+    | {:nl, Int}
+    | {:semi, Int}
+    | {:eof, Int}
+    | {:asm, Int, String, String}
+    | {:asm_line, Int, String}
+
+  pub fn off(t: T) :: Int do
+    case t do
+      {_, at} -> at
+      {_, at, _} -> at
+      {_, at, _, _} -> at
+    end
+  end
+
+  pub fn show(t: T) :: String do
+    case t do
+      {:name, _, text} -> text
+      {:module, _, text} -> text
+      {:key, _, text} -> text <> ":"
+      {:kw_key, _, text} -> text <> ":"
+      {:atom, _, text} -> ":" <> text
+      {:int, _, text} -> text
+      {:float, _, text} -> text
+      {:sym, _, symbol} -> show(symbol)
+      {:kw, _, word} -> show(word)
+      {:str_start, _} -> "\""
+      {:str_text, _, text} -> "'" <> text <> "'"
+      {:interp_start, _} -> "\#{"
+      {:interp_end, _} -> "}"
+      {:str_end, _} -> "\""
+      {:nl, _} -> "nl"
+      {:semi, _} -> "nl"
+      {:eof, _} -> "eof"
+      {:asm, _, arch, dialect} -> "asm(@" <> arch <> "." <> dialect <> ")"
+      {:asm_line, _, text} -> text
+    end
+  end
+
+  pub fn show(symbol: Symbol) :: String, do: text_of(symbol, symbol_texts())
+
+  pub fn show(word: Keyword) :: String, do: text_of(word, keyword_texts())
+
+  pub fn symbols() :: %{String => Symbol}, do: by_text(symbol_texts(), Map.new())
+
+  pub fn keywords() :: %{String => Keyword}, do: by_text(keyword_texts(), Map.new())
+
+  fn symbol_texts() :: [{Symbol, String}] do
+    [
+      {:lparen, "("},
+      {:rparen, ")"},
+      {:lbracket, "["},
+      {:rbracket, "]"},
+      {:lbrace, "{"},
+      {:rbrace, "}"},
+      {:comma, ","},
+      {:dot, "."},
+      {:bar, "|"},
+      {:assign, "="},
+      {:arrow, "->"},
+      {:larrow, "<-"},
+      {:dcolon, "::"},
+      {:colon, ":"},
+      {:percent, "%"},
+      {:amp, "&"},
+      {:qmark, "?"},
+      {:eq, "=="},
+      {:ne, "!="},
+      {:lt, "<"},
+      {:le, "<="},
+      {:gt, ">"},
+      {:ge, ">="},
+      {:pipe, "|>"},
+      {:concat, "++"},
+      {:scat, "<>"},
+      {:plus, "+"},
+      {:minus, "-"},
+      {:star, "*"},
+      {:power, "**"},
+      {:slash, "/"},
+      {:range, ".."},
+      {:range_open, "..."},
+      {:band, "&&&"},
+      {:bor, "|||"},
+      {:bxor, "^^^"},
+      {:bnot, "~~~"},
+      {:shl, "<<<"},
+      {:shr, ">>>"},
+      {:plus_wrap, "+%"},
+      {:minus_wrap, "-%"},
+      {:star_wrap, "*%"},
+      {:fat_arrow, "=>"},
+      {:map_open, "%{"},
+      {:at, "@"}
+    ]
+  end
+
+  fn keyword_texts() :: [{Keyword, String}] do
+    [
+      {:after, "after"},
+      {:alias, "alias"},
+      {:and, "and"},
+      {:case, "case"},
+      {:cond, "cond"},
+      {:do, "do"},
+      {:else, "else"},
+      {:end, "end"},
+      {:extern, "extern"},
+      {:kw_false, "false"},
+      {:fn, "fn"},
+      {:if, "if"},
+      {:import, "import"},
+      {:kw_nil, "nil"},
+      {:not, "not"},
+      {:or, "or"},
+      {:receive, "receive"},
+      {:receives, "receives"},
+      {:sink, "sink"},
+      {:kw_true, "true"},
+      {:type, "type"},
+      {:when, "when"},
+      {:with, "with"},
+      {:mod, "mod"},
+      {:pub, "pub"},
+      {:struct, "struct"},
+      {:protocol, "protocol"},
+      {:impl, "impl"},
+      {:let, "let"},
+      {:var, "var"},
+      {:while, "while"},
+      {:for, "for"},
+      {:in, "in"},
+      {:inout, "inout"},
+      {:from, "from"},
+      {:as, "as"}
+    ]
+  end
+
+  fn text_of(wanted: t, texts: [{t, String}]) :: String do
+    case texts do
+      [] -> ""
+      [{found, text} | rest] -> if (found == wanted), do: text, else: text_of(wanted, rest)
+    end
+  end
+
+  fn by_text(texts: [{t, String}], sink found: %{String => t}) :: %{String => t} do
+    case texts do
+      [] -> found
+      [{one, text} | rest] -> by_text(rest, Map.put(found, text, one))
+    end
+  end
+end

@@ -1,0 +1,282 @@
+from std.internal.os import { CpuUnwind }
+
+# Reads functions and lines for a stack trace, in the format of tools/toolchain/lines.h. It runs while a process dies,
+# maybe without memory or stack: it never allocates or locks, and checks every number against the table size.
+
+mod LineTable do
+  # 0 not checked yet, 1 valid, 2 missing or damaged.
+  var verdict: Int = 0
+  var everything: Bool = false
+
+  fn header_bytes() :: Int, do: 56
+
+  # Frames written; frames after the start of the process; and where the last starting frames began in the text, or -1.
+  fn frames_slot() :: Int, do: 1210
+
+  fn own_slot() :: Int, do: 1211
+
+  fn start_slot() :: Int, do: 1212
+
+  fn node_slot() :: Int, do: 1213
+
+  fn line_slot() :: Int, do: 1214
+
+  pub fn everything_shown(wanted: Bool) :: :ok do
+    everything = wanted
+    :ok
+  end
+
+  pub fn everything?() :: Bool, do: everything
+
+  # false when the table knows nothing about these frames. `room` is how many bytes are mapped from the table on.
+  pub fn written(w: Pointer(Int), room: Int) :: Bool do
+    let table: Int = CpuUnwind.lines()
+
+    cold()
+    if (good?(table, room)) do
+      var index = 0
+
+      w[frames_slot()] = 0
+      w[own_slot()] = 0
+      w[start_slot()] = -1
+      while (index < w[137]) do
+        place(w, table, w[FrameWalk.frames_at() + index] - 1)
+        if (w[node_slot()] > 0) do
+          frames(w, table)
+        else
+          if (everything), do: FrameWalk.frame(w, index), else: true
+        end
+        index = index + 1
+      end
+      without_start(w)
+      everything or w[frames_slot()] > 0
+    else
+      false
+    end
+  end
+
+  fn good?(table: Int, room: Int) :: Bool do
+    let known = atomic_load(static_word_address(verdict))
+
+    cold()
+    if (known == 0) do
+      let good = whole?(table, room)
+
+      atomic_exchange(static_word_address(verdict), if (good), do: 1, else: 2)
+      good
+    else
+      known == 1
+    end
+  end
+
+  # Checks the size against `room` first, so that the checksum never reads past it.
+  fn whole?(table: Int, room: Int) :: Bool do
+    cold()
+    if (table == 0 or room < header_bytes() or FrameWalk.u64(table) != 7308895159816780154) do
+      false
+    else
+      let size = FrameWalk.u32(table + 12)
+      let sized = size >= header_bytes() and size <= room and (size &&& 7) == 0
+
+      sized and FrameWalk.u32(table + 8) == 1 and check(table, size) == FrameWalk.u64(table + 16)
+    end
+  end
+
+  # Every step is reversible, so changing any single word changes the checksum.
+  fn check(table: Int, size: Int) :: Int do
+    let words: Pointer(Int) = address_pointer(table)
+    var found = 1469598103934665603
+    var index = 0
+
+    cold()
+    while (index < size / 8) do
+      let word = if (index == 2), do: 0, else: words[index]
+
+      found = (found ^^^ word) *% 1099511628211
+      found = found ^^^ ((found >>> 29) &&& 34359738367)
+      index = index + 1
+    end
+    found
+  end
+
+  fn size(table: Int) :: Int, do: FrameWalk.u32(table + 12)
+
+  fn byte(table: Int, at: Int) :: Int do
+    cold()
+    if (at < 0 or at >= size(table)), do: 0, else: FrameWalk.byte(table + at)
+  end
+
+  fn number(table: Int, at: Int) :: Int do
+    cold()
+    if (at < 0 or at > size(table) - 4), do: 0, else: FrameWalk.u32(table + at)
+  end
+
+  fn place(w: Pointer(Int), table: Int, pc: Int) :: :ok do
+    let slot = slot(table, pc - table)
+
+    cold()
+    w[node_slot()] = 0
+    w[line_slot()] = 0
+    if (slot >= 0) do
+      let at = header_bytes() + slot * 8
+
+      w[120] = number(table, 44) + number(table, at + 4)
+      entries(w, table, pc - table - signed(number(table, at)))
+    end
+    :ok
+  end
+
+  fn signed(value: Int) :: Int, do: if (value >= 2147483648), do: value - 4294967296, else: value
+
+  fn slot(table: Int, distance: Int) :: Int do
+    cold()
+    var low = 0
+    var high = Int.min(number(table, 24), (size(table) - header_bytes()) / 8)
+
+    while (low < high) do
+      let middle = (low + high) / 2
+
+      if (signed(number(table, header_bytes() + middle * 8)) <= distance) do
+        low = middle + 1
+      else
+        high = middle
+      end
+    end
+    low - 1
+  end
+
+  fn entries(w: Pointer(Int), table: Int, wanted: Int) :: :ok do
+    let bytes = group(w, table)
+    var left = if (wanted < bytes), do: group(w, table), else: 0
+    var at = 0
+    var node = 0
+    var line = 0
+
+    cold()
+    while (left > 0 and w[120] < size(table)) do
+      at = at +% group(w, table)
+      if (at > wanted) do
+        left = 0
+      else
+        node = node +% difference(w, table)
+        line = line +% difference(w, table)
+        w[node_slot()] = node
+        w[line_slot()] = line
+        left = left - 1
+      end
+    end
+    :ok
+  end
+
+  fn difference(w: Pointer(Int), table: Int) :: Int do
+    let value = group(w, table)
+
+    cold()
+    if ((value &&& 1) == 0), do: value / 2, else: 0 - value / 2 - 1
+  end
+
+  # A 32-bit varint. Advances the position of the walk.
+  fn group(w: Pointer(Int), table: Int) :: Int do
+    cold()
+    var value = 0
+    var shift = 0
+
+    while (shift < 35) do
+      let byte = byte(table, w[120])
+
+      w[120] = w[120] + 1
+      value = value ||| ((byte &&& 127) <<< shift)
+      shift = if (byte < 128), do: 35, else: shift + 7
+    end
+    value
+  end
+
+  fn most_embedded() :: Int, do: 100
+
+  # The function and those it was inlined into. Parents always come first in the table, so this ends.
+  fn frames(w: Pointer(Int), table: Int) :: Bool do
+    var node = w[node_slot()]
+    var line = w[line_slot()]
+    var left = most_embedded()
+
+    cold()
+    while (left > 0 and node > 0 and node < number(table, 32)) do
+      let at = number(table, 28) + node * 8
+      let low = number(table, at)
+      let high = number(table, at + 4)
+      let around = low &&& 16777215
+
+      function(w, table, high >>> 8, line)
+      line = (low >>> 24) ||| ((high &&& 255) <<< 8)
+      node = if (around < node), do: around, else: 0
+      left = left - 1
+    end
+    true
+  end
+
+  fn function(w: Pointer(Int), table: Int, index: Int, line: Int) :: :ok do
+    cold()
+    if (index < number(table, 40)) do
+      let at = number(table, 36) + index * 12
+      let texts = number(table, 48)
+      let file = texts + number(table, at + 4)
+
+      started(w, starts_process?(table, file))
+      FrameWalk.text_out(w, "    at ")
+      text(w, table, texts + number(table, at))
+      FrameWalk.text_out(w, " (")
+      text(w, table, file)
+      FrameWalk.text_out(w, ":")
+      FrameWalk.number_out(w, number(table, at + 8) + Int.max(line, 1) - 1)
+      FrameWalk.text_out(w, ")\n")
+    end
+    :ok
+  end
+
+  fn started(w: Pointer(Int), start: Bool) :: :ok do
+    cold()
+    w[frames_slot()] = w[frames_slot()] + 1
+    if (start) do
+      if (w[start_slot()] < 0) do
+        w[start_slot()] = w[138]
+      end
+    else
+      w[start_slot()] = -1
+      w[own_slot()] = w[own_slot()] + 1
+    end
+    :ok
+  end
+
+  fn starts_process?(table: Int, file: Int) :: Bool do
+    let folder = "std/os/"
+    let bytes = folder.bytes
+    var index = 0
+
+    cold()
+    while (index < folder.size) do
+      let expected: Int = bytes[index]
+
+      index = if (byte(table, file + index) == expected), do: index + 1, else: folder.size + 1
+    end
+    index == folder.size
+  end
+
+  fn without_start(w: Pointer(Int)) :: :ok do
+    cold()
+    if (not everything and w[start_slot()] >= 0 and w[own_slot()] > 0) do
+      w[138] = w[start_slot()]
+    end
+    :ok
+  end
+
+  fn text(w: Pointer(Int), table: Int, start: Int) :: :ok do
+    cold()
+    var at = start
+
+    while (byte(table, at) != 0 and at < start + 512) do
+      FrameWalk.byte_out(w, byte(table, at))
+      at = at + 1
+    end
+    :ok
+  end
+end

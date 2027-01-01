@@ -1,0 +1,9 @@
+mod FnInfo do
+  pub struct
+    name: String,
+    module: String,
+    answer: String,
+    params: [ParamInfo],
+    # The `#` lines right above it. Only filled when the program starts.
+    doc: String = ""
+end

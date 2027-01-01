@@ -1,0 +1,19 @@
+mod Int8 do
+  pub fn from_int(number: Int) :: Int8? do
+    let small: Int8? = number
+
+    small
+  end
+
+  pub fn wrap(number: Int) :: Int8 do
+    let cut: Int8 = number
+
+    cut
+  end
+
+  pub fn to_int(number: Int8) :: Int do
+    let wide: Int = number
+
+    wide
+  end
+end

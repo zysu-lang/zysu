@@ -1,0 +1,431 @@
+mod Float do
+  pub compile fn from_int(number: Int) :: Float do
+    let made: Float = number
+
+    made
+  end
+
+  pub compile fn to_int(number: Float) :: Int? do
+    if (number >= -9223372036854775808.0 and number < 9223372036854775808.0) do
+      let whole: Int = number
+
+      whole
+    else
+      nil
+    end
+  end
+
+  pub compile fn floor(number: Float) :: Float, do: number.floor
+
+  pub compile fn ceil(number: Float) :: Float, do: number.ceil
+
+  pub compile fn round(number: Float) :: Float, do: number.round
+
+  pub compile fn sqrt(number: Float) :: Float, do: number.sqrt
+
+  pub compile fn abs(number: Float) :: Float, do: number.abs
+
+  pub fn nan?(number: Float) :: Bool, do: number != number
+
+  pub fn bits(number: Float) :: UInt64, do: number.bits
+
+  pub fn from_bits(bits: UInt64) :: Float, do: bits.float
+
+  pub compile fn pi() :: Float, do: 3.141592653589793
+
+  pub compile fn e() :: Float, do: 2.718281828459045
+
+  pub fn pow(base: Float, exponent: Float) :: Float, do: base ** exponent
+
+  pub fn root(number: Float, degree: Int) :: Float do
+    let n: Float = degree
+
+    cond do
+      degree == 2 -> number.sqrt
+      number < 0.0 and (degree &&& 1) == 1 -> -((0.0 - number) ** (1.0 / n))
+      true -> number ** (1.0 / n)
+    end
+  end
+
+  pub fn cbrt(number: Float) :: Float, do: root(number, 3)
+
+  pub fn hypot(x: Float, y: Float) :: Float, do: (x * x + y * y).sqrt
+
+  pub fn exp(number: Float) :: Float, do: number.exp
+
+  pub fn log(number: Float) :: Float, do: number.log
+
+  pub fn log2(number: Float) :: Float, do: number.log2
+
+  pub fn log10(number: Float) :: Float, do: number.log10
+
+  pub fn sin(number: Float) :: Float, do: number.sin
+
+  pub fn cos(number: Float) :: Float, do: number.cos
+
+  pub fn tan(number: Float) :: Float, do: number.tan
+
+  pub fn asin(number: Float) :: Float, do: number.asin
+
+  pub fn acos(number: Float) :: Float, do: number.acos
+
+  pub fn atan(number: Float) :: Float, do: number.atan
+
+  pub fn atan2(y: Float, x: Float) :: Float do
+    cond do
+      x > 0.0 -> (y / x).atan
+      x < 0.0 and y >= 0.0 -> (y / x).atan + pi()
+      x < 0.0 -> (y / x).atan - pi()
+      y > 0.0 -> pi() / 2.0
+      y < 0.0 -> 0.0 - pi() / 2.0
+      true -> 0.0
+    end
+  end
+
+  pub compile fn min(first: Float, second: Float) :: Float, do: if (first < second), do: first, else: second
+
+  pub compile fn max(first: Float, second: Float) :: Float, do: if (first > second), do: first, else: second
+
+  pub compile fn clamp(number: Float, low: Float, high: Float) :: Float, do: max(low, min(number, high))
+
+  pub compile fn trunc(number: Float) :: Float, do: if (number < 0.0), do: number.ceil, else: number.floor
+
+  pub compile fn sign(number: Float) :: Float do
+    cond do
+      number > 0.0 -> 1.0
+      number < 0.0 -> -1.0
+      true -> number
+    end
+  end
+
+  pub fn finite?(number: Float) :: Bool, do: number == number and number != 1.0 / 0.0 and number != -1.0 / 0.0
+
+  pub fn format(number: Float, decimals: Int) :: String do
+    cond do
+      not finite?(number) -> show(number)
+      decimals <= 0 -> fixed_whole(number)
+      true -> fixed(number, decimals)
+    end
+  end
+
+  fn fixed_whole(number: Float) :: String do
+    let whole: Int = number.round
+
+    "#{whole}"
+  end
+
+  fn fixed(number: Float, decimals: Int) :: String do
+    let scale: Float = Int.pow(10, decimals)
+    let scaled: Int = (number.abs * scale).round
+    let step: Int = Int.pow(10, decimals)
+    let whole = scaled / step
+    let part = scaled - whole * step
+    let mark = if (number < 0.0 and scaled != 0), do: "-", else: ""
+
+    mark <> "#{whole}." <> String.pad_start("#{part}", decimals, "0")
+  end
+
+  pub compile fn show(number: Float) :: String do
+    let word = number.bits
+    let sign: Int = word >>> 63
+    let biased: Int = (word >>> 52) &&& 2047
+    let fraction: Int = word &&& 4503599627370495
+    let mark = if (sign == 1), do: "-", else: ""
+
+    cond do
+      biased == 2047 and fraction != 0 -> "nan"
+      biased == 2047 -> mark <> "inf"
+      biased == 0 and fraction == 0 -> mark <> "0.0"
+      biased == 0 -> mark <> shortest(fraction, -1074, fraction == 0)
+      true -> mark <> shortest(fraction + 4503599627370496, biased - 1075, fraction == 0 and biased > 1)
+    end
+  end
+
+  pub fn parse(text: String) :: Float? do
+    if (text.size == 0) do
+      nil
+    else
+      let bytes = text.bytes
+      let first: Int = bytes[0]
+      let negative = first == 45
+      let start = if (first == 45 or first == 43), do: 1, else: 0
+
+      case mantissa(text, start, [], 0, 0, false, false, false) do
+        nil ->
+          nil
+
+        {digits, places, at} ->
+          case exponent(text, at) do
+            nil ->
+              nil
+
+            power ->
+              let value = decimal(digits, power - places)
+
+              if (negative), do: -value, else: value
+          end
+      end
+    end
+  end
+
+  fn mantissa(
+    text: String,
+    i: Int,
+    digits: [Int],
+    places: Int,
+    count: Int,
+    sticky: Bool,
+    seen: Bool,
+    point: Bool
+  ) :: {[Int], Int, Int}? do
+    let bytes = text.bytes
+
+    if (i >= text.size) do
+      ended(digits, places, sticky, seen, i)
+    else
+      let byte: Int = bytes[i]
+
+      cond do
+        byte >= 48 and byte <= 57 and count >= kept_digits() ->
+          mantissa(
+            text,
+            i + 1,
+            digits,
+            if (point), do: places, else: places - 1,
+            count,
+            sticky or byte != 48,
+            true,
+            point
+          )
+
+        byte >= 48 and byte <= 57 ->
+          let more = Natural.plus(Natural.times(digits, 10), Natural.of(byte - 48))
+
+          mantissa(
+            text,
+            i + 1,
+            more,
+            if (point), do: places + 1, else: places,
+            if (more == []), do: 0, else: count + 1,
+            sticky,
+            true,
+            point
+          )
+
+        byte == 46 and not point -> mantissa(text, i + 1, digits, places, count, sticky, seen, true)
+
+        (byte == 101 or byte == 69) and seen -> ended(digits, places, sticky, seen, i)
+
+        true -> nil
+      end
+    end
+  end
+
+  fn ended(digits: [Int], places: Int, sticky: Bool, seen: Bool, at: Int) :: {[Int], Int, Int}? do
+    cond do
+      not seen -> nil
+      sticky -> {Natural.plus(Natural.times(digits, 10), Natural.of(1)), places + 1, at}
+      true -> {digits, places, at}
+    end
+  end
+
+  fn kept_digits() :: Int, do: 800
+
+  fn exponent(text: String, i: Int) :: Int? do
+    if (i >= text.size) do
+      0
+    else
+      let next = byte_or_zero(text, i + 1)
+      let start = if (next == 45 or next == 43), do: i + 2, else: i + 1
+
+      case whole_number(text, start, 0, false) do
+        nil -> nil
+        found -> if (next == 45), do: 0 - found, else: found
+      end
+    end
+  end
+
+  fn byte_or_zero(text: String, i: Int) :: Int do
+    if (i >= text.size) do
+      0
+    else
+      let bytes = text.bytes
+      let byte: Int = bytes[i]
+
+      byte
+    end
+  end
+
+  fn whole_number(text: String, i: Int, total: Int, seen: Bool) :: Int? do
+    let bytes = text.bytes
+
+    if (i >= text.size) do
+      if (seen), do: total, else: nil
+    else
+      let byte: Int = bytes[i]
+
+      cond do
+        byte < 48 or byte > 57 -> nil
+        total > 100000 -> whole_number(text, i + 1, total, true)
+        true -> whole_number(text, i + 1, total * 10 + byte - 48, true)
+      end
+    end
+  end
+
+  fn decimal(digits: [Int], power: Int) :: Float do
+    let size = Natural.bit_length(digits)
+
+    cond do
+      digits == [] -> 0.0
+      size + power * 3 > 1100 -> 1.0 / 0.0
+      size + power * 3 < -1200 -> 0.0
+      power >= 0 -> binary(Natural.times_power(digits, 10, power), Natural.of(1))
+      true -> binary(digits, Natural.power(10, 0 - power))
+    end
+  end
+
+  fn binary(number: [Int], divisor: [Int]) :: Float do
+    let guess = Natural.bit_length(number) - Natural.bit_length(divisor) - 53
+    let low = if (guess < -1074), do: -1074, else: guess
+
+    rounded(number, divisor, low)
+  end
+
+  fn rounded(number: [Int], divisor: [Int], power: Int) :: Float do
+    let top = if (power >= 0), do: number, else: Natural.shifted(number, 0 - power)
+    let bottom = if (power >= 0), do: Natural.shifted(divisor, power), else: divisor
+    let {quotient, rest} = Natural.divided(top, bottom, 55, 0)
+
+    cond do
+      quotient >= 9007199254740992 ->
+        rounded(number, divisor, power + 1)
+
+      quotient < 4503599627370496 and power > -1074 ->
+        rounded(number, divisor, power - 1)
+
+      true ->
+        let twice = Natural.compare(Natural.times(rest, 2), bottom)
+        let up = twice > 0 or (twice == 0 and (quotient &&& 1) == 1)
+        let fixed = if (up), do: quotient + 1, else: quotient
+
+        if (fixed == 9007199254740992), do: assembled(4503599627370496, power + 1), else: assembled(fixed, power)
+    end
+  end
+
+  fn assembled(quotient: Int, power: Int) :: Float do
+    cond do
+      power + 52 > 1023 ->
+        1.0 / 0.0
+
+      quotient < 4503599627370496 ->
+        let word: UInt64 = quotient
+
+        word.float
+
+      true ->
+        let raw = ((power + 1075) <<< 52) ||| (quotient - 4503599627370496)
+        let word: UInt64 = raw
+
+        word.float
+    end
+  end
+
+  fn shortest(fraction: Int, power: Int, uneven: Bool) :: String do
+    let even = (fraction &&& 1) == 0
+    let f = Natural.of(fraction)
+    let {r, s, high, low} = cond do
+      power >= 0 and not uneven ->
+        {
+          Natural.shifted(f, power + 1),
+          Natural.of(2),
+          Natural.shifted(Natural.of(1), power),
+          Natural.shifted(Natural.of(1), power)
+        }
+
+      power >= 0 ->
+        {
+          Natural.shifted(f, power + 2),
+          Natural.of(4),
+          Natural.shifted(Natural.of(1), power + 1),
+          Natural.shifted(Natural.of(1), power)
+        }
+
+      not uneven -> {Natural.shifted(f, 1), Natural.shifted(Natural.of(1), 1 - power), Natural.of(1), Natural.of(1)}
+
+      true -> {Natural.shifted(f, 2), Natural.shifted(Natural.of(1), 2 - power), Natural.of(2), Natural.of(1)}
+    end
+    let estimate: Float = power + Natural.bit_length(f) - 1
+    let k: Int = (estimate * 0.30102999566398114 - 0.0000000001).ceil
+    let {r1, s1, high1, low1} = if (k >= 0) do
+      {r, Natural.times_power(s, 10, k), high, low}
+    else
+      {Natural.times_power(r, 10, 0 - k), s, Natural.times_power(high, 10, 0 - k), Natural.times_power(low, 10, 0 - k)}
+    end
+    let reach = Natural.compare(Natural.plus(r1, high1), s1)
+    let {digits, place} = if (reach > 0 or (even and reach == 0)) do
+      {generated(r1, s1, high1, low1, even, []), k + 1}
+    else
+      {generated(Natural.times(r1, 10), s1, Natural.times(high1, 10), Natural.times(low1, 10), even, []), k}
+    end
+
+    written(digits, place)
+  end
+
+  fn generated(r: [Int], s: [Int], high: [Int], low: [Int], even: Bool, acc: [Int]) :: [Int] do
+    let {d, rest} = Natural.small_quotient(r, s, 0)
+    let below = Natural.compare(rest, low)
+    let above = Natural.compare(Natural.plus(rest, high), s)
+    let low_stop = below < 0 or (even and below == 0)
+    let high_stop = above > 0 or (even and above == 0)
+
+    cond do
+      not low_stop and not high_stop ->
+        generated(Natural.times(rest, 10), s, Natural.times(high, 10), Natural.times(low, 10), even, [d | acc])
+
+      not low_stop -> List.reverse([d + 1 | acc])
+
+      not high_stop -> List.reverse([d | acc])
+
+      Natural.compare(Natural.times(rest, 2), s) < 0 -> List.reverse([d | acc])
+
+      true -> List.reverse([d + 1 | acc])
+    end
+  end
+
+  fn written(digits: [Int], place: Int) :: String do
+    let count = List.length(digits)
+    let power = place - 1
+
+    if (power >= -4 and power < 21) do
+      let decimals = if (count - 1 - power < 1), do: 1, else: count - 1 - power
+      let whole = if (place <= 0), do: "0", else: run(digits, 0, place, [])
+
+      whole <> "." <> run(digits, place, place + decimals, [])
+    else
+      case digits do
+        [] -> "0.0"
+        [first] -> "#{first}.0e#{power}"
+        [first | rest] -> "#{first}." <> run(rest, 0, count - 1, []) <> "e#{power}"
+      end
+    end
+  end
+
+  fn run(digits: [Int], first: Int, upto: Int, acc: [String]) :: String do
+    if (first >= upto) do
+      String.concat(List.reverse(acc))
+    else
+      run(digits, first + 1, upto, [String.from_byte(48 + digit_at(digits, first)) | acc])
+    end
+  end
+
+  fn digit_at(digits: [Int], i: Int) :: Int do
+    if (i < 0) do
+      0
+    else
+      case digits do
+        [] -> 0
+        [first | rest] -> if (i == 0), do: first, else: digit_at(rest, i - 1)
+      end
+    end
+  end
+end

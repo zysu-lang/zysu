@@ -1,0 +1,105 @@
+from std.text.TomlCursor import { Read }
+
+mod TomlText do
+  pub fn key(inout c: TomlCursor) :: Read(String) do
+    cond do
+      TomlCursor.next?(c, "\"") -> quoted(&c)
+      TomlCursor.next?(c, "'") -> literal(&c)
+      TomlCursor.bare?(c) -> {:ok, TomlCursor.run(&c, fn byte -> TomlCursor.bare?(byte) end)}
+      true -> {:error, c.line, :key_expected}
+    end
+  end
+
+  pub fn quoted(inout c: TomlCursor) :: Read(String) do
+    TomlCursor.moved(&c, 1)
+    pieces(&c, "")
+  end
+
+  pub fn literal(inout c: TomlCursor) :: Read(String) do
+    TomlCursor.moved(&c, 1)
+    let found = TomlCursor.run(&c, fn byte -> byte != apostrophe() and byte != TomlCursor.newline() end)
+
+    if (TomlCursor.taken?(&c, "'")), do: {:ok, found}, else: {:error, c.line, :string_open}
+  end
+
+  fn pieces(inout c: TomlCursor, sink acc: String) :: Read(String) do
+    let plain = String.appended(acc, TomlCursor.run(&c, fn byte -> plain?(byte) end))
+
+    cond do
+      TomlCursor.taken?(&c, "\"") ->
+        {:ok, plain}
+
+      TomlCursor.taken?(&c, "\\") ->
+        with {:ok, found} <- escape(&c) do
+          pieces(&c, String.appended(plain, found))
+        end
+
+      true ->
+        {:error, c.line, :string_open}
+    end
+  end
+
+  fn escape(inout c: TomlCursor) :: Read(String) do
+    cond do
+      TomlCursor.taken?(&c, "n") -> {:ok, "\n"}
+      TomlCursor.taken?(&c, "t") -> {:ok, "\t"}
+      TomlCursor.taken?(&c, "r") -> {:ok, "\r"}
+      TomlCursor.taken?(&c, "\"") -> {:ok, "\""}
+      TomlCursor.taken?(&c, "\\") -> {:ok, "\\"}
+      TomlCursor.taken?(&c, "b") -> {:ok, String.from_byte(backspace())}
+      TomlCursor.taken?(&c, "f") -> {:ok, String.from_byte(form_feed())}
+      TomlCursor.taken?(&c, "u") -> scalar(&c, 4, four(c, 0))
+      TomlCursor.taken?(&c, "U") -> scalar(&c, 8, eight(c))
+      true -> {:error, c.line, :escape_unknown}
+    end
+  end
+
+  fn scalar(inout c: TomlCursor, width: Int, codepoint: Int?) :: Read(String) do
+    case codepoint do
+      nil ->
+        {:error, c.line, :escape_digits}
+
+      found ->
+        TomlCursor.moved(&c, width)
+        let valid = found <= last_codepoint() and not surrogate?(found)
+
+        if (valid), do: {:ok, JsonScan.codepoint(found)}, else: {:error, c.line, :escape_scalar}
+    end
+  end
+
+  fn four(c: TomlCursor, ahead: Int) :: Int? do
+    let found = JsonScan.four(c.text.bytes, c.at + ahead, String.byte_size(c.text))
+
+    if (found < 0), do: nil, else: found
+  end
+
+  fn eight(c: TomlCursor) :: Int? do
+    case four(c, 0) do
+      nil -> nil
+      high -> joined(high, four(c, 4))
+    end
+  end
+
+  fn joined(high: Int, low: Int?) :: Int? do
+    case low do
+      nil -> nil
+      found -> (high <<< 16) ||| found
+    end
+  end
+
+  fn plain?(byte: Int) :: Bool, do: byte != quote() and byte != backslash() and byte != TomlCursor.newline()
+
+  fn surrogate?(codepoint: Int) :: Bool, do: codepoint >= 55296 and codepoint <= 57343
+
+  fn last_codepoint() :: Int, do: 1114111
+
+  fn backspace() :: Int, do: 8
+
+  fn form_feed() :: Int, do: 12
+
+  fn quote() :: Int, do: 34
+
+  fn apostrophe() :: Int, do: 39
+
+  fn backslash() :: Int, do: 92
+end

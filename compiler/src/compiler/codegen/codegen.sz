@@ -1,0 +1,115 @@
+from compiler.check import { Body }
+from compiler.llvm import { Numbers }
+from compiler.work import { Parallel }
+from compiler.optimize import { Ranges, Special }
+from compiler.program import { Fun, Program, StandardLibrary }
+from compiler.ownership import { Context as Borrowing, Ownership, Report, Views }
+
+mod Codegen do
+  pub fn ownership(sink given: Program, bodies: [Body], settings: Settings) :: String do
+    let {p, _} = KnownTypes.learned(given, bodies, settings.address_limit)
+    let special = Special.program(p, bodies)
+    let {owned, known} = Ownership.program(p, signatures(special), special, "")
+
+    String.concat(List.map(owned, fn b -> Report.described(known.modes, known.lends, b) end))
+  end
+
+  pub fn program(
+    sources: [{String, String}],
+    sink given: Program,
+    unit: Unit
+  ) :: {:ok, String} | {:error, [Views.Problem]} do
+    let {p, types} = KnownTypes.learned(given, unit.bodies, unit.settings.address_limit)
+    let ranged = Ranges.program(p, Special.program(p, unit.bodies), unit.entry)
+    let functions = signatures(ranged)
+    let {owned, borrowing} = Ownership.program(p, functions, ranged, unit.entry.symbol)
+
+    let {found, {context, atoms}} = Parallel.beside(fn -> Views.faults(borrowing, sources, ranged) end, fn ->
+      let files = FunctionPlace.sources(sources, unit.settings.lines)
+
+      {configured(borrowing, BlockGraph.of(p, types), files, owned, unit), AtomNames.of(p, types, owned)}
+    end)
+
+    if (found == []), do: module(context, atoms, owned, unit), else: {:error, found}
+  end
+
+  fn signatures(bodies: [Body]) :: %{String => Fun} do
+    List.reduce(bodies, Map.new(), fn b, table -> Map.put(table, b.fun.symbol, %Fun{b.fun | decl: nil}) end)
+  end
+
+  fn configured(
+    known: Borrowing,
+    blocks: BlockGraph,
+    sources: FunctionPlace.Sources,
+    bodies: [Body],
+    unit: Unit
+  ) :: Context do
+    let p = known.program
+    let plain = %Context{
+      program: p,
+      functions: known.functions,
+      modes: known.modes,
+      lends: known.lends,
+      settings: unit.settings,
+      spawning: Spawning.possible?(p, bodies, unit.entry),
+      text_equal: StandardLibrary.std_symbol(p, "Runtime", "text_eq"),
+      thread_modules: Globals.of_threads(p),
+      checked: Map.new(),
+      tails: TailGroups.none(),
+      contracts: Map.new(),
+      sources: sources,
+      blocks: blocks
+    }
+    let tails = TailGroups.of(plain, bodies)
+    let grouped = %Context{plain | checked: StackCheck.needed(bodies, tails), tails: tails}
+
+    %Context{grouped | contracts: ThreadedResult.contracts(grouped, bodies)}
+  end
+
+  fn module(
+    context: Context,
+    atoms: [String],
+    bodies: [Body],
+    unit: Unit
+  ) :: {:ok, String} | {:error, [Views.Problem]} do
+    let known = Numbers.with_atoms(Numbers.new(), unit.atoms ++ atoms)
+    let functions = ModuleFunctions.all(context, known, bodies)
+
+    if (Numbers.fit?(functions.numbers)) do
+      {:ok, text(context, functions, unit)}
+    else
+      {:error, [{unit.entry.module, {-1, :program_too_many_blocks, ["#{Numbers.most_blocks()}"]}}]}
+    end
+  end
+
+  fn text(context: Context, functions: ModuleFunctions, unit: Unit) :: String do
+    let p = context.program
+    let %ModuleFunctions{numbers: numbers, made: made} = functions
+    let naked = Assembly.all(p)
+    let sites = if (unit.settings.counting), do: NameTables.copy_sites(List.reverse(made.copy_sites)), else: ""
+    let outside = Map.pairs(Map.filter(made.declared, fn name, _ ->
+      not Map.has?(context.functions, name) and not List.any?(naked, fn block -> block.symbol == name end)
+    end))
+
+    String.concat(
+      List.flatten(
+        [
+          ["%zy.text = type { ptr, i64, i64 }\n%zy.array = type { ptr, i64, i64 }\n%zy.fn = type { ptr, ptr }\n\n"],
+          [EntryPoint.worker_finish(context), Globals.text(p)],
+          List.reverse(made.texts),
+          List.map(naked, fn block -> block.text end),
+          [EntryPoint.text(context, unit.entry, List.length(made.copy_sites)), "\n"],
+          List.reverse(made.globals),
+          Map.values(made.boxes),
+          ["\n"],
+          List.map(outside, fn pair -> declaration(Pair.second(pair), Map.has?(unit.weak, Pair.first(pair))) end),
+          [NameTables.atoms(List.reverse(numbers.names)), sites]
+        ]
+      )
+    )
+  end
+
+  fn declaration(text: String, weak: Bool) :: String do
+    if (weak), do: String.replace(text, "declare ", "declare extern_weak ") <> "\n", else: text <> "\n"
+  end
+end

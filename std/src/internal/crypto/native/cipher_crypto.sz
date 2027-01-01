@@ -1,0 +1,34 @@
+from std.internal.runtime import { Runtime }
+
+# There is no BoringSSL without a C library. No key can be made, so nothing else here is called.
+mod CipherCrypto do
+  pub fn available?() :: Bool, do: false
+
+  pub fn key_size() :: Int, do: 32
+
+  pub fn tag_size() :: Int, do: 16
+
+  pub fn long_key(_octets: Binary?) :: Int, do: Runtime.no_match()
+
+  pub fn plain_key(_octets: Binary?) :: Int, do: Runtime.no_match()
+
+  pub fn bare_key(_octets: Binary?) :: Int, do: Runtime.no_match()
+
+  pub fn long_key_released(_key: Int) :: :ok, do: :ok
+
+  pub fn plain_key_released(_key: Int) :: :ok, do: :ok
+
+  pub fn bare_key_released(_key: Int) :: :ok, do: :ok
+
+  pub fn octets_of(_key: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn long_sealed(_key: Int, _head: Binary, _data: Binary, _context: Binary?) :: Binary, do: Runtime.no_match()
+
+  pub fn long_opened(_key: Int, _sealed: Binary, _skip: Int, _context: Binary?) :: Binary?, do: nil
+
+  pub fn plain_sealed(_key: Int, _data: Binary, _context: Binary?) :: {Binary, Binary}, do: Runtime.no_match()
+
+  pub fn plain_opened(_key: Int, _nonce: Binary, _sealed: Binary, _context: Binary?) :: Binary?, do: nil
+
+  pub fn context_released(_context: Int) :: :ok, do: :ok
+end

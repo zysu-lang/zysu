@@ -1,0 +1,58 @@
+from compiler.messages import { Msg }
+from std.collections import { Slice }
+from compiler.syntax.show import { Show }
+from compiler.syntax.lexer import { Lexer }
+from compiler.syntax.parser import { Parser }
+from compiler.syntax import { Ast, Lines, Token }
+
+mod SameProgram do
+  pub type Parsed = {Lines, Slice(Token.T), [Ast.Item]}
+  pub type Read = {:ok, Parsed} | {:faults, [Msg.Fault]}
+
+  # Compares the trees, the tokens and the comments. Only the order of imports may differ.
+  pub fn same?(first: String, second: String) :: Bool do
+    case {Written.of(first), Written.of(second), read(first), read(second)} do
+      {{:ok, a}, {:ok, b}, {:ok, {_, x, _}}, {:ok, {_, y, _}}} -> a == b and tree(first, x) == tree(second, y)
+      _ -> false
+    end
+  end
+
+  pub fn read(source: String) :: Read do
+    case Lexer.run(source) do
+      {:error, at, message} -> {:faults, Msg.faults(at, message)}
+
+      {:ok, tokens} ->
+        let lines = Lines.new(source)
+
+        case Parser.run(lines, tokens) do
+          {items, []} -> {:ok, {lines, tokens, items}}
+          {_, faults} -> {:faults, faults}
+        end
+    end
+  end
+
+  # Strings are compared as tokens: inside the tree text they could be mistaken for structure.
+  fn tree(source: String, tokens: Slice(Token.T)) :: {[String], ShownTree.Tree} do
+    let {items, _} = Parser.run(Lines.new(source), Slice.of(Slice.map(tokens, &without_text/1)))
+    let {imports, others} = List.partition(items, &import?/1)
+    let shown = List.map(imports, fn item -> Show.file([item]) end)
+
+    {List.sort(shown, &String.before?/2), ShownTree.of(Show.file(others))}
+  end
+
+  fn without_text(token: Token.T) :: Token.T do
+    case token do
+      {:str_text, at, _} -> {:str_text, at, "text"}
+      {:asm_line, at, _} -> {:asm_line, at, "line"}
+      _ -> token
+    end
+  end
+
+  fn import?(item: Ast.Item) :: Bool do
+    case item do
+      {:load, _, _, _, _} -> true
+      {:pick, _, _, _, _} -> true
+      _ -> false
+    end
+  end
+end

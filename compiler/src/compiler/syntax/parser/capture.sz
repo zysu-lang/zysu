@@ -1,0 +1,36 @@
+from compiler.syntax import { Ast }
+
+mod Capture do
+  pub fn reference(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:name, _, _}, {:sym, _, :slash} | _] -> function(at, tokens)
+      [{:name, _, _}, {:sym, _, :dot} | _] -> function(at, tokens)
+      [{:name, _, name} | rest] -> {:ok, {:inout, at, name}, rest}
+      _ -> function(at, tokens)
+    end
+  end
+
+  fn function(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, module, rest} <- module(tokens),
+         {:ok, _, name, rest} <- Parsed.function_name(rest, :expected_function_name),
+         {:ok, rest} <- Parsed.expect(rest, :slash, :expected_slash_arity) do
+      case rest do
+        [{:int, _, count} | more] -> {:ok, {:capture, at, module, name, count}, more}
+        _ -> Parsed.unexpected(rest, :expected_arity)
+      end
+    end
+  end
+
+  fn module(tokens: Tokens) :: Parsed(String) do
+    case tokens do
+      [{:module, _, _} | _] -> Parsed.ended(ModulePath.parse(tokens), :dot, :expected_dot)
+
+      [{:name, _, _}, {:sym, _, :dot}, {:module, _, _} | _] ->
+        Parsed.ended(ModulePath.qualified(tokens), :dot, :expected_dot)
+
+      [{:name, _, unit}, {:sym, _, :dot} | rest] -> {:ok, unit, rest}
+
+      _ -> {:ok, "", tokens}
+    end
+  end
+end

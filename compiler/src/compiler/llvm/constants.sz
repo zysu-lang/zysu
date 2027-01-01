@@ -1,0 +1,70 @@
+from compiler.llvm import { Code, FieldKinds, Value }
+
+mod Constants do
+  pub fn atom(inout code: Code, name: String) :: Int do
+    case Map.get(code.numbers.atoms, name) do
+      nil ->
+        code.made.missing_atoms = [name | code.made.missing_atoms]
+        0
+
+      known ->
+        copy known
+    end
+  end
+
+  pub fn text(inout code: Code, data: String) :: Value do
+    let name = "@zy.s#{Code.private_name(&code)}"
+    let size = String.byte_size(data)
+    let layout = "{ i64, [#{size + 1} x i8] }"
+    let line = "#{name} = private unnamed_addr constant #{layout} { i64 0, #{quoted(data)} }, align 8\n"
+
+    code.made.globals = [line | code.made.globals]
+    let bytes = "ptr getelementptr inbounds (#{layout}, ptr #{name}, i32 0, i32 1)"
+
+    %Value{kind: "%zy.text", ref: "{ #{bytes}, i64 #{size}, i64 #{size + 1} }"}
+  end
+
+  pub fn data(inout code: Code, layout: String, content: String) :: String do
+    let name = "@zy.d#{Code.private_name(&code)}"
+
+    code.made.globals = ["#{name} = private unnamed_addr constant #{layout} #{content}, align 8\n" | code.made.globals]
+    name
+  end
+
+  pub fn static_box(inout code: Code, layout: String, tag: Int) :: String do
+    let name = "@\"zy.b.#{tag} #{layout}\""
+
+    if (not Map.has?(code.made.boxes, name)) do
+      let content = "#{layout} { i32 #{tag}, #{FieldKinds.at(layout, 1)} zeroinitializer }"
+      let line = "#{name} = internal global { i64, #{layout} } { i64 0, #{content} }\n"
+
+      code.made.boxes = Map.put(code.made.boxes, name, line)
+    end
+    name
+  end
+
+  pub fn quoted(data: String) :: String, do: "[#{String.byte_size(data) + 1} x i8] c\"#{escaped(data)}\\00\""
+
+  pub fn escaped(data: String) :: String, do: escaped_onto("", data, 0)
+
+  fn escaped_onto(sink done: String, data: String, at: Int) :: String do
+    if (at >= String.byte_size(data)) do
+      done
+    else
+      let byte = String.byte_at(data, at)
+      let more = if (plain?(byte)), do: String.byte_appended(done, byte), else: hex_onto(done, byte)
+
+      escaped_onto(more, data, at + 1)
+    end
+  end
+
+  fn hex_onto(sink done: String, byte: Int) :: String do
+    let started = String.appended(done, "\\")
+
+    String.byte_appended(String.byte_appended(started, digit(byte >>> 4)), digit(byte &&& 15))
+  end
+
+  fn plain?(byte: Int) :: Bool, do: byte >= 32 and byte <= 126 and byte != 34 and byte != 92
+
+  fn digit(n: Int) :: Int, do: if (n < 10), do: 48 + n, else: 55 + n
+end

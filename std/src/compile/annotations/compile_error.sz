@@ -1,0 +1,8 @@
+mod CompileError do
+  pub struct
+    message: String,
+    at: SourceAt,
+    note: String? = nil
+
+  pub fn at(where: SourceAt, message: String) :: CompileError, do: %CompileError{message: message, at: where}
+end

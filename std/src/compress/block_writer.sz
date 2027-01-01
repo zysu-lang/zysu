@@ -1,0 +1,323 @@
+from std.internal.runtime import { Intrinsics, Memory }
+
+# Writes a block (RFC 1951, 3.2.3) in the smallest of its three forms: dynamic codes, fixed codes, or stored.
+mod BlockWriter do
+  pub struct
+    tokens: Pointer(UInt32),
+    count: Int,
+    source: Pointer(UInt8),
+    size: Int,
+    last: Bool
+
+  pub struct Room do
+    counts: BlockCounts
+    length_counts: Pointer(UInt32)
+    codes: Pointer(UInt32)
+    distance_codes: Pointer(UInt32)
+    length_codes: Pointer(UInt32)
+    free: Pointer(UInt32)
+    told: Pointer(UInt32)
+    lengths: Pointer(UInt8)
+  end
+
+  pub fn room_size() :: Int, do: 7680
+
+  pub fn room(words: Pointer(UInt32)) :: Room do
+    let lengths: Pointer(UInt8) = words + 1818
+
+    %Room{
+      counts: %BlockCounts{bytes: words, distances: words + 286},
+      length_counts: words + 316,
+      codes: words + 335,
+      distance_codes: words + 621,
+      length_codes: words + 651,
+      free: words + 670,
+      told: words + 1498,
+      lengths: lengths
+    }
+  end
+
+  pub fn most(size: Int) :: Int, do: size + (size / 65535 + 1) * 5 + 16
+
+  pub fn written(b: BlockWriter, r: Room, output: BitOutput) :: BitOutput do
+    let counts = r.counts
+    let plain = (b.size + (b.size / 65535 + 1) * 5) * 8
+
+    # Only the fixed codes have symbols 286 and 287, and no data uses them.
+    r.lengths[286] = 0
+    r.lengths[287] = 0
+    CodeLengths.made(counts.bytes, 286, 15, r.lengths, r.free)
+    CodeLengths.made(counts.distances, 30, 15, r.lengths + 288, r.free)
+    let bytes = Int.max(257, used(r.lengths, 286))
+    let distances = used(r.lengths + 288, 30)
+    let told = told(r, bytes, distances)
+
+    CodeLengths.made(r.length_counts, 19, 7, r.lengths + 320, r.free)
+    let orders = orders_used(r.lengths + 320)
+    let more = extra_bits(counts)
+    let own = 17 + orders * 3 + told_bits(r, told) + coded_bits(counts, r.lengths) + more
+    let fixed = 3 + fixed_bits(counts) + more
+
+    cond do
+      plain <= own and plain <= fixed ->
+        stored(b, output, 0)
+
+      fixed <= own ->
+        fixed_lengths(r.lengths)
+        coded(b, r, BitOutput.put(output, ending(b, 1), 3))
+
+      true ->
+        let head = (bytes - 257) ||| ((distances - 1) <<< 5) ||| ((orders - 4) <<< 10)
+        let started = BitOutput.put(BitOutput.put(output, ending(b, 2), 3), head, 14)
+
+        coded(b, r, tables(r, started, orders, told))
+    end
+  end
+
+  fn ending(b: BlockWriter, kind: Int) :: Int, do: kind * 2 + if (b.last), do: 1, else: 0
+
+  fn used(lengths: Pointer(UInt8), count: Int) :: Int do
+    var left = count
+
+    while (left > 1 and lengths[left - 1] == 0) do
+      left = left - 1
+    end
+    left
+  end
+
+  # Run-length encodes the code lengths (RFC 1951, 3.2.7), each symbol with its extra bits above it. Returns how many.
+  fn told(r: Room, bytes: Int, distances: Int) :: Int do
+    let all = bytes + distances
+    var at = 0
+    var count = 0
+
+    BlockCounts.emptied(r.length_counts, 19)
+    while (at < all) do
+      let length = length_at(r, bytes, at)
+      var stop = at + 1
+
+      while (stop < all and length_at(r, bytes, stop) == length) do
+        stop = stop + 1
+      end
+      while (at < stop) do
+        let left = stop - at
+        let {symbol, extra, taken} = cond do
+          length == 0 and left >= 11 -> {18, Int.min(left, 138) - 11, Int.min(left, 138)}
+
+          length == 0 and left >= 3 -> {17, left - 3, left}
+
+          length != 0 and left >= 3 and at > 0 and length_at(r, bytes, at - 1) == length ->
+            {16, Int.min(left, 6) - 3, Int.min(left, 6)}
+
+          true -> {length, 0, 1}
+        end
+
+        r.told[count] = UInt32.wrap((extra <<< 8) ||| symbol)
+        BlockCounts.one(r.length_counts, symbol)
+        count = count + 1
+        at = at + taken
+      end
+    end
+    count
+  end
+
+  fn length_at(r: Room, bytes: Int, at: Int) :: Int do
+    let found: Int = r.lengths[if (at < bytes), do: at, else: 288 + at - bytes]
+
+    found
+  end
+
+  # Trailing zeros, in the order of the RFC, are not sent. At least 4 lengths are.
+  fn orders_used(lengths: Pointer(UInt8)) :: Int do
+    var left = 19
+
+    while (left > 4 and lengths[CodeTable.order(left - 1)] == 0) do
+      left = left - 1
+    end
+    left
+  end
+
+  fn told_extra(symbol: Int) :: Int do
+    case symbol do
+      16 -> 2
+      17 -> 3
+      18 -> 7
+      _ -> 0
+    end
+  end
+
+  fn told_bits(r: Room, count: Int) :: Int do
+    var at = 0
+    var bits = 0
+
+    while (at < count) do
+      let symbol = r.told[at] &&& 255
+
+      bits = bits + UInt8.to_int(r.lengths[320 + UInt32.to_int(symbol)]) + told_extra(UInt32.to_int(symbol))
+      at = at + 1
+    end
+    bits
+  end
+
+  fn extra_bits(counts: BlockCounts) :: Int do
+    var symbol = 265
+    var bits = 0
+
+    while (symbol < 285) do
+      bits = bits + UInt32.to_int(counts.bytes[symbol]) * ((symbol - 261) >>> 2)
+      symbol = symbol + 1
+    end
+    symbol = 4
+    while (symbol < 30) do
+      bits = bits + UInt32.to_int(counts.distances[symbol]) * ((symbol >>> 1) - 1)
+      symbol = symbol + 1
+    end
+    bits
+  end
+
+  fn coded_bits(counts: BlockCounts, lengths: Pointer(UInt8)) :: Int do
+    var symbol = 0
+    var bits = 0
+
+    while (symbol < 286) do
+      bits = bits + UInt32.to_int(counts.bytes[symbol]) * UInt8.to_int(lengths[symbol])
+      symbol = symbol + 1
+    end
+    symbol = 0
+    while (symbol < 30) do
+      bits = bits + UInt32.to_int(counts.distances[symbol]) * UInt8.to_int(lengths[288 + symbol])
+      symbol = symbol + 1
+    end
+    bits
+  end
+
+  fn fixed_bits(counts: BlockCounts) :: Int do
+    var symbol = 0
+    var bits = 0
+
+    while (symbol < 286) do
+      bits = bits + UInt32.to_int(counts.bytes[symbol]) * fixed_length(symbol)
+      symbol = symbol + 1
+    end
+    symbol = 0
+    while (symbol < 30) do
+      bits = bits + UInt32.to_int(counts.distances[symbol]) * 5
+      symbol = symbol + 1
+    end
+    bits
+  end
+
+  # RFC 1951, 3.2.6.
+  fn fixed_length(symbol: Int) :: Int do
+    cond do
+      symbol < 144 -> 8
+      symbol < 256 -> 9
+      symbol < 280 -> 7
+      true -> 8
+    end
+  end
+
+  fn fixed_lengths(lengths: Pointer(UInt8)) :: :ok do
+    var symbol = 0
+
+    while (symbol < 288) do
+      lengths[symbol] = UInt8.wrap(fixed_length(symbol))
+      symbol = symbol + 1
+    end
+    Intrinsics.fill(lengths + 288, 5, 30)
+    :ok
+  end
+
+  fn tables(r: Room, output: BitOutput, orders: Int, told: Int) :: BitOutput do
+    var out = output
+    var at = 0
+
+    while (at < orders) do
+      out = BitOutput.put(out, UInt8.to_int(r.lengths[320 + CodeTable.order(at)]), 3)
+      at = at + 1
+    end
+    CodeLengths.codes(r.lengths + 320, 19, r.length_codes, r.free)
+    at = 0
+    while (at < told) do
+      let one: Int = r.told[at]
+      let code: Int = r.length_codes[one &&& 255]
+      let length = code >>> 16
+
+      out = BitOutput.put(out, (code &&& 65535) ||| ((one >>> 8) <<< length), length + told_extra(one &&& 255))
+      at = at + 1
+    end
+    out
+  end
+
+  fn coded(b: BlockWriter, r: Room, output: BitOutput) :: BitOutput do
+    let tokens = b.tokens
+    let count = b.count
+    let codes = r.codes
+    let distances = r.distance_codes
+    let bytes = output.bytes
+
+    CodeLengths.codes(r.lengths, 288, r.codes, r.free)
+    CodeLengths.codes(r.lengths + 288, 30, r.distance_codes, r.free)
+    var place = output.at
+    var bits = output.bits
+    var held = output.held
+    var at = 0
+
+    # A token is at most 48 bits and fewer than 8 are pending, so they fit in 63.
+    while (at < count) do
+      let token: Int = tokens[at]
+
+      if (token < 256) do
+        let code: Int = codes[token]
+
+        bits = bits ||| ((code &&& 65535) <<< held)
+        held = held + (code >>> 16)
+      else
+        let length = ((token >>> 15) &&& 255) + 3
+        let distance = (token &&& 32767) + 1
+        let code: Int = codes[BlockCounts.length_symbol(length)]
+        let more = BlockCounts.length_bits(length)
+
+        bits = bits ||| ((code &&& 65535) <<< held)
+        held = held + (code >>> 16)
+        bits = bits ||| (((length - 3) &&& ((1 <<< more) - 1)) <<< held)
+        held = held + more
+        let back: Int = distances[BlockCounts.distance_symbol(distance)]
+        let extra = BlockCounts.distance_bits(distance)
+
+        bits = bits ||| ((back &&& 65535) <<< held)
+        held = held + (back >>> 16)
+        bits = bits ||| (((distance - 1) &&& ((1 <<< extra) - 1)) <<< held)
+        held = held + extra
+      end
+      Bytes.put_word64(bytes + place, bits)
+      place = place + (held >>> 3)
+      bits = bits >>> (held &&& 56)
+      held = held &&& 7
+      at = at + 1
+    end
+    let ends: Int = codes[256]
+
+    BitOutput.put(%BitOutput{bytes: bytes, at: place, bits: bits, held: held}, ends &&& 65535, ends >>> 16)
+  end
+
+  # A stored block holds at most 65535 bytes.
+  fn stored(b: BlockWriter, output: BitOutput, from_at: Int) :: BitOutput do
+    let count = Int.min(b.size - from_at, 65535)
+    let ends = from_at + count == b.size
+    let head = if (ends and b.last), do: 1, else: 0
+    let started = stored_head(output, head, count)
+
+    Memory.copy_bytes(started.bytes + started.at, b.source + from_at, count)
+    let out = %BitOutput{started | at: started.at + count}
+
+    if (ends), do: out, else: stored(b, out, from_at + count)
+  end
+
+  # An empty stored block ends a flush.
+  pub fn stored_head(output: BitOutput, head: Int, count: Int) :: BitOutput do
+    let aligned = BitOutput.aligned(BitOutput.put(output, head, 3))
+
+    BitOutput.put(BitOutput.put(aligned, count, 16), 65535 - count, 16)
+  end
+end

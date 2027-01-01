@@ -1,0 +1,239 @@
+mod Ast do
+  pub type Op =
+    | :or | :and | :eq | :ne | :lt | :le | :gt | :ge | :pipe | :concat | :scat | :add | :sub | :mul | :div | :pow
+    | :range | :range_open | :neg | :not | :band | :bor | :bxor | :bnot | :shl | :shr | :wadd | :wsub | :wmul
+
+  pub type Word = :send | :reply | :spawn | :spawn_link | :spawn_monitor | :call | :try_call
+
+  pub type Type =
+    | {:t_named, Int, String, [Type]}
+    | {:t_var, Int, String}
+    | {:t_atom, Int, String}
+    | {:t_tuple, Int, [Type]}
+    | {:t_fn, Int, [TypeParam], Type}
+    | {:t_union, Int, [Type]}
+    | {:t_opt, Int, Type}
+
+  pub type TypeParam = {Bool, Type}
+  pub type Mode = :borrow | :sink | :inout | :shared | :const | :type
+  pub type Param = {:param, Int, String, Mode, Type?}
+  pub type Field = {String, Expr}
+  pub type Pair = {Expr, Expr}
+  pub type Clause = {:clause, Int, Pat, Expr?, [Expr]}
+  pub type Test = {:test, Expr, [Expr]}
+  pub type Step = {:match, Pat, Expr?, Expr} | {:let, Pat, Expr}
+  pub type Binding = :plain | :let | :var | :const
+  pub type Pick = {Int, String, String}
+  pub type After = {:timeout, Expr, [Expr]}
+  pub type AsmLine = {Int, String}
+  pub type Asm = {:asm, Int, String, String, [AsmLine]}
+
+  # A record, or its pattern, has the name "_" when it is written without one, and "" when it holds named arguments.
+  pub type Expr =
+    | {:int, Int, Bool, String}
+    | {:float, Int, String}
+    | {:atom, Int, String}
+    | {:bool, Int, Bool}
+    | {:nothing, Int}
+    | {:name, Int, String}
+    | {:string, Int, [Expr]}
+    | {:text, Int, String}
+    | {:tuple, Int, [Expr]}
+    | {:list, Int, [Expr], Expr?}
+    | {:record, Int, String, Expr?, [Field]}
+    | {:map, Int, [Pair]}
+    | {:unary, Int, Op, Expr}
+    | {:binary, Int, Op, Expr, Expr}
+    | {:call, Int, Expr, [Expr]}
+    | {:remote, Int, String, String, [Expr]}
+    | {:field, Int, Expr, String}
+    | {:copy, Int, Expr}
+    | {:capture, Int, String, String, String}
+    | {:inout, Int, String}
+    | {:index, Int, Expr, Expr}
+    | {:assign, Int, Expr, Expr}
+    | {:typed, Int, Expr, Type}
+    | {:lambda, Int, [Param], Expr}
+    | {:case, Int, Expr, [Clause]}
+    | {:if, Int, Expr, Expr, Expr?}
+    | {:cond, Int, [Test]}
+    | {:with, Int, [Step], Expr, [Clause]?}
+    | {:receive, Int, [Clause], After?}
+    | {:bind, Int, Binding, Pat, Expr}
+    | {:while, Int, Expr, Expr}
+    | {:for, Int, String, Expr, Expr}
+    | {:block, Int, [Expr]}
+    | {:type_arg, Int, Type}
+    | {:piped, Int, Expr}
+    | {:derived, Int, Site, [Expr]}
+
+  pub type Pat =
+    | {:p_name, Int, String}
+    | {:p_int, Int, Bool, String}
+    | {:p_atom, Int, String}
+    | {:p_bool, Int, Bool}
+    | {:p_nothing, Int}
+    | {:p_text, Int, String}
+    | {:p_prefix, Int, String, Pat}
+    | {:p_tuple, Int, [Pat]}
+    | {:p_list, Int, [Pat], Pat?}
+    | {:p_record, Int, String, [PatField]}
+
+  pub type PatField = {String, Pat}
+  pub type FieldDecl = {String, Type}
+  pub type Constraint = {String, String}
+  pub type Option = {Int, String, Expr?}
+  pub type Note = {:note, Int, String?, String, [Option]}
+  pub type Member = {Int, [Note]}
+  pub type Notes = {[Note], [Member], [String]}
+  pub type Place = {Int, String}
+  pub type Fill = {Int, String, Type}
+  pub type Site = {:site, String, String, String, String, String, String, Int}
+
+  pub type Item =
+    | {:type, Int, Bool, String, [String], Type, Notes}
+    | {:struct, Int, Bool, [FieldDecl], [Field], Notes}
+    | {:named_struct, Int, Bool, String, [String], [FieldDecl], [Field], Notes, [Item]}
+    | {:annotation, Int, Bool, String, [String], String?, [Place], [Option], [FieldDecl], [Field]}
+    | {:function, Decl}
+    | {:extern, Int, String, String, [Decl]}
+    | {:asm_function, Decl, Asm}
+    | {:unsupported, Decl, String}
+    | {:protocol, Int, String, [Decl], [Place]}
+    | {:impl, Int, String, Type, [Constraint], [Decl], [Fill], [Item]}
+    | {:module, Int, String, [Item], [Note]}
+    | {:global, Int, String, Type, Expr, Bool}
+    | {:const, ConstDecl}
+    | {:load, Int, String, String?, String?}
+    | {:pick, Int, String, String?, [Pick]}
+    | {:derive, Int, [Place]}
+
+  pub fn none() :: Notes, do: {[], [], []}
+
+  pub fn member_notes(members: [Member], index: Int) :: [Note] do
+    case members do
+      [] -> []
+      [{i, found} | rest] -> if (i == index), do: found, else: member_notes(rest, index)
+    end
+  end
+
+  pub fn in_pairs(pairs: [Pair]) :: [Expr] do
+    List.flat_map(pairs, fn pair ->
+      let {key, value} = pair
+
+      [key, value]
+    end)
+  end
+
+  pub fn start(e: Expr) :: Int do
+    case e do
+      {:binary, _, _, left, _} -> start(left)
+      {:call, _, target, _} -> start(target)
+      {:field, _, target, _} -> start(target)
+      {:index, _, target, _} -> start(target)
+      {:assign, _, target, _} -> start(target)
+      _ -> at(e)
+    end
+  end
+
+  pub fn at(e: Expr) :: Int do
+    case e do
+      {_, off} -> off
+      {_, off, _} -> off
+      {_, off, _, _} -> off
+      {_, off, _, _, _} -> off
+    end
+  end
+
+  # The name given to a destructured item of a `for`. No program can write it.
+  pub fn item_name() :: String, do: "item@for"
+
+  pub fn pat_at(p: Pat) :: Int do
+    case p do
+      {_, off} -> off
+      {_, off, _} -> off
+      {_, off, _, _} -> off
+    end
+  end
+
+  pub fn type_at(t: Type) :: Int do
+    case t do
+      {_, off, _} -> off
+      {_, off, _, _} -> off
+    end
+  end
+
+  pub fn map_type(t: Type, change: (Type) -> Type) :: Type do
+    case t do
+      {:t_named, at, name, args} -> {:t_named, at, name, List.map(args, change)}
+
+      {:t_tuple, at, items} -> {:t_tuple, at, List.map(items, change)}
+
+      {:t_fn, at, params, ret} ->
+        let {takes, types} = List.unzip(params)
+
+        {:t_fn, at, List.zip(takes, List.map(types, change)), change(ret)}
+
+      {:t_union, at, alts} -> {:t_union, at, List.map(alts, change)}
+
+      {:t_opt, at, inner} -> {:t_opt, at, change(inner)}
+
+      _ -> t
+    end
+  end
+
+  pub fn atoms_in_place(t: Type) :: [Type]? do
+    case t do
+      {:t_opt, _, inner} -> atoms_in_place(inner)
+      {:t_atom, _, _} -> [t]
+      {:t_union, _, items} -> if (List.all?(items, fn x -> atom_type?(x) end)), do: items, else: nil
+      _ -> nil
+    end
+  end
+
+  pub fn functions(items: [Item]) :: [Decl] do
+    case items do
+      [] -> []
+      [{:function, d} | rest] -> [d | functions(rest)]
+      [_ | rest] -> functions(rest)
+    end
+  end
+
+  pub fn consts(items: [Item]) :: [ConstDecl] do
+    List.flat_map(items, fn item ->
+      case item do
+        {:const, c} -> [c]
+        _ -> []
+      end
+    end)
+  end
+
+  pub fn type_named(items: [Item], name: String) :: Item? do
+    case items do
+      [{:type, _, _, found, _, _, _} | _] when found == name -> List.first(items)
+      [_ | rest] -> type_named(rest, name)
+      [] -> nil
+    end
+  end
+
+  pub fn struct?(item: Item) :: Bool do
+    case item do
+      {:struct, _, _, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn atom_type?(t: Type) :: Bool do
+    case t do
+      {:t_atom, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn optional_type?(t: Type) :: Bool do
+    case t do
+      {:t_opt, _, _} -> true
+      _ -> false
+    end
+  end
+end

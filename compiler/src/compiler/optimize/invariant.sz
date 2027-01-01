@@ -1,0 +1,137 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+from compiler.check import { Body, Tree, Typed }
+
+mod Invariant do
+  pub type Marks = %{String => [Bool]}
+
+  pub fn parameters(p: Program, bodies: [Body]) :: Marks, do: settled(bodies, starting(p, bodies, Map.new()))
+
+  pub fn marks_of(flags: Marks, symbol: String) :: [Bool] do
+    case Map.get(flags, symbol) do
+      nil -> []
+      marks -> marks
+    end
+  end
+
+  fn starting(p: Program, bodies: [Body], sink acc: Marks) :: Marks do
+    case bodies do
+      [] ->
+        acc
+
+      [b | rest] ->
+        let marks = function_marks(p, b)
+
+        starting(p, rest, if (List.member?(marks, true)), do: Map.put(acc, b.fun.symbol, marks), else: acc)
+    end
+  end
+
+  fn function_marks(p: Program, b: Body) :: [Bool] do
+    case b.fun.decl do
+      nil ->
+        []
+
+      d ->
+        let fixed = b.fun.generic or b.fun.foreign or d.link != nil or List.length(d.params) != List.length(b.params)
+
+        if (fixed), do: [], else: List.zip_with(b.fun.params, d.params, fn t, param -> function?(p, t, param) end)
+    end
+  end
+
+  fn function?(p: Program, t: Type.T, param: Ast.Param) :: Bool do
+    let {:param, _, _, mode, _} = param
+
+    case Types.resolve(p, t) do
+      {:fn, _, _} -> mode != :inout
+      _ -> false
+    end
+  end
+
+  fn settled(bodies: [Body], sink flags: Marks) :: Marks do
+    let {next, changed} = narrowed(bodies, flags, false)
+
+    if (changed), do: settled(bodies, next), else: next
+  end
+
+  fn narrowed(bodies: [Body], sink flags: Marks, changed: Bool) :: {Marks, Bool} do
+    case bodies do
+      [] ->
+        {flags, changed}
+
+      [b | rest] ->
+        let symbol = b.fun.symbol
+        let {kept, same} = kept_marks(flags, b)
+
+        cond do
+          same -> narrowed(rest, flags, changed)
+          List.member?(kept, true) -> narrowed(rest, Map.put(flags, symbol, kept), true)
+          true -> narrowed(rest, Map.delete(flags, symbol), true)
+        end
+    end
+  end
+
+  fn kept_marks(flags: Marks, b: Body) :: {[Bool], Bool} do
+    let marks = marks_of(flags, b.fun.symbol)
+    let kept = List.map_with_index(List.zip(marks, b.params), fn pair, i ->
+      let {marked, id} = pair
+
+      marked and kept?(flags, b.code, id, i)
+    end)
+
+    {kept, kept == marks}
+  end
+
+  fn kept?(flags: Marks, e: Typed.E, id: Int, slot: Int) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:var, found} -> found != id
+
+      {:assign, found, value} -> found != id and kept?(flags, value, id, slot)
+
+      {:apply, target, args} ->
+        (named?(target, id) or kept?(flags, target, id, slot)) and
+          List.all?(args, fn arg -> kept?(flags, arg, id, slot) end)
+
+      {:call, symbol, args} -> passed?(flags, marks_of(flags, symbol), args, id, slot)
+
+      {:again, args} -> passed_again?(flags, args, id, slot, 0)
+
+      {:lambda, _, captured, code} -> not List.member?(captured, id) and kept?(flags, code, id, slot)
+
+      _ -> List.all?(Tree.children(x), fn child -> kept?(flags, child, id, slot) end)
+    end
+  end
+
+  fn passed?(flags: Marks, marks: [Bool], args: [Typed.E], id: Int, slot: Int) :: Bool do
+    case args do
+      [] ->
+        true
+
+      [arg | rest] ->
+        let fine = if (named?(arg, id)), do: List.at(marks, 0) == true, else: kept?(flags, arg, id, slot)
+
+        fine and passed?(flags, List.drop(marks, 1), rest, id, slot)
+    end
+  end
+
+  fn passed_again?(flags: Marks, args: [Typed.E], id: Int, slot: Int, i: Int) :: Bool do
+    case args do
+      [] ->
+        true
+
+      [arg | rest] ->
+        let fine = if (i == slot), do: named?(arg, id), else: kept?(flags, arg, id, slot)
+
+        fine and passed_again?(flags, rest, id, slot, i + 1)
+    end
+  end
+
+  fn named?(e: Typed.E, id: Int) :: Bool do
+    case e do
+      {_, _, {:var, found}} -> found == id
+      _ -> false
+    end
+  end
+end

@@ -1,0 +1,103 @@
+# Names as labels, in DNSSEC order (RFC 4034, 6.1). A label may have an escaped dot, so never compare names as text.
+mod DnssecNames do
+  pub fn labels(name: String) :: [String] do
+    let n = String.lower(DnsMessage.canonical(name))
+
+    if (n == "."), do: [], else: split(n, 0, 0, [])
+  end
+
+  # The label count of a signature. A leading * is not counted (RFC 4034, 3.1.3).
+  pub fn signed_count(name: String) :: Int do
+    case labels(name) do
+      ["*" | rest] -> List.length(rest)
+      all -> List.length(all)
+    end
+  end
+
+  pub fn ending(name: String, count: Int) :: String do
+    let all = labels(name)
+
+    joined(List.drop(all, List.length(all) - count))
+  end
+
+  pub fn joined(labels: [String]) :: String, do: if (labels == []), do: ".", else: String.join(labels, ".")
+
+  pub fn upwards(name: String) :: [String], do: above_with(labels(name), [])
+
+  pub fn parent(name: String) :: String do
+    case labels(name) do
+      [] -> "."
+      [_ | rest] -> joined(rest)
+    end
+  end
+
+  pub fn within?(name: String, zone: String) :: Bool do
+    starts?(List.reverse(labels(name)), List.reverse(labels(zone)))
+  end
+
+  pub fn below?(name: String, other: String) :: Bool do
+    within?(name, other) and not DnsMessage.same_name?(name, other)
+  end
+
+  pub fn common(a: String, b: String) :: String do
+    joined(shared(List.reverse(labels(a)), List.reverse(labels(b)), []))
+  end
+
+  pub fn wildcard(encloser: String) :: String, do: joined(["*" | labels(encloser)])
+
+  pub fn order(a: String, b: String) :: Int, do: labels_order(List.reverse(labels(a)), List.reverse(labels(b)))
+
+  fn split(n: String, start: Int, i: Int, sink acc: [String]) :: [String] do
+    let size = String.byte_size(n)
+
+    cond do
+      i >= size -> List.reverse([String.slice(n, start, size - start) | acc])
+      String.byte_at(n, i) == 92 -> split(n, start, i + 2, acc)
+      String.byte_at(n, i) == 46 -> split(n, i + 1, i + 1, [String.slice(n, start, i - start) | acc])
+      true -> split(n, start, i + 1, acc)
+    end
+  end
+
+  fn above_with(labels: [String], sink acc: [String]) :: [String] do
+    case labels do
+      [] -> List.reverse(["." | acc])
+      [_ | rest] -> above_with(rest, [joined(labels) | acc])
+    end
+  end
+
+  fn starts?(name: [String], zone: [String]) :: Bool do
+    case {name, zone} do
+      {_, []} -> true
+      {[], _} -> false
+      {[x | more], [y | rest]} -> x == y and starts?(more, rest)
+    end
+  end
+
+  fn shared(a: [String], b: [String], sink acc: [String]) :: [String] do
+    case {a, b} do
+      {[x | more], [y | rest]} -> if (x == y), do: shared(more, rest, [x | acc]), else: acc
+      _ -> acc
+    end
+  end
+
+  fn labels_order(a: [String], b: [String]) :: Int do
+    case {a, b} do
+      {[], []} -> 0
+
+      {[], _} -> -1
+
+      {_, []} -> 1
+
+      {[x | more], [y | rest]} ->
+        let found = DnssecOctets.order(octets(x), octets(y))
+
+        if (found != 0), do: found, else: labels_order(more, rest)
+    end
+  end
+
+  fn octets(label: String) :: Binary do
+    let wire = DnsMessage.name_wire(label, true)
+
+    if (Binary.size(wire) < 2), do: Binary.from_string(label), else: Binary.slice(wire, 1, Binary.size(wire) - 2)
+  end
+end

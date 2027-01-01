@@ -1,0 +1,16 @@
+mod Trust do
+  pub fn platform?() :: Bool, do: false
+
+  pub fn roots_paths() :: [String] do
+    [
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+      "/etc/ssl/ca-bundle.pem",
+      "/etc/pki/tls/cacert.pem",
+      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+      "/etc/ssl/cert.pem"
+    ]
+  end
+
+  pub fn evaluate(_chain: [Binary], _host: String) :: Int, do: -1
+end

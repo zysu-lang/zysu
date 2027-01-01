@@ -1,0 +1,30 @@
+mod ImportOrder do
+  # Sorts each group of imports by length. An import keeps all its lines.
+  pub fn arranged(lines: [Line]) :: [Line] do
+    let {before, rest} = List.split_at(lines, List.length(List.take_while(lines, fn line -> not import?(line) end)))
+    let {imports, others} = taken(rest, [])
+
+    before ++ List.flatten(List.sort(imports, &before?/2)) ++ others
+  end
+
+  fn import?(line: Line) :: Bool, do: line.indent == 0 and (Line.starts?(line, :from) or Line.starts?(line, :import))
+
+  fn taken(lines: [Line], sink found: [[Line]]) :: {[[Line]], [Line]} do
+    case lines do
+      [first | rest] when import?(first) ->
+        let more = List.take_while(rest, fn line -> line.indent > 0 or Line.starts?(line, :rbrace) end)
+
+        taken(List.drop(rest, List.length(more)), [[first | more] | found])
+
+      _ -> {List.reverse(found), lines}
+    end
+  end
+
+  fn before?(first: [Line], second: [Line]) :: Bool do
+    let {a, b} = {shown(first), shown(second)}
+
+    if (String.length(a) == String.length(b)), do: String.before?(a, b), else: String.length(a) < String.length(b)
+  end
+
+  fn shown(lines: [Line]) :: String, do: String.concat(List.map(lines, &Line.text/1))
+end

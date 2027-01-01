@@ -1,0 +1,199 @@
+from compiler.types import { Type }
+from compiler.layout import { Shape }
+from compiler.program import { Types }
+from compiler.check import { Body, Tree, Typed }
+
+mod ThreadedResult do
+  pub type Contracts = %{String => Contract}
+  type Waiting = {Body, [String]}
+
+  pub struct
+    returns: Type.T,
+    homes: [ParameterHomes.Home],
+    contract: Contract
+
+  pub fn symbol(base: String) :: String, do: base <> ".t"
+
+  pub fn base(context: Context, symbol: String) :: String? do
+    if (Map.has?(context.functions, symbol)), do: nil, else: String.strip_suffix(symbol, ".t")
+  end
+
+  pub fn contracts(context: Context, bodies: [Body]) :: Contracts do
+    let candidates = List.filter(bodies, fn b -> candidate?(context, b) end)
+    let waiting = List.map(candidates, fn b -> {b, callees(b.code, [])} end)
+
+    settled(context, waiting, waiting)
+  end
+
+  fn settled(context: Context, waiting: [Waiting], ready: [Waiting]) :: Contracts do
+    var contracts = context.contracts
+    var fresh: [String] = []
+
+    for (pair in ready) do
+      let {b, _} = pair
+
+      case contract(context, b) do
+        nil ->
+          :ok
+
+        found ->
+          contracts = Map.put(contracts, b.fun.symbol, found)
+          fresh = [b.fun.symbol | fresh]
+          :ok
+      end
+    end
+    if (fresh == []) do
+      contracts
+    else
+      let left = List.filter(waiting, fn pair -> not List.member?(fresh, symbol_of(pair)) end)
+      let next = List.filter(left, fn pair -> calls_any?(pair, fresh) end)
+
+      settled(%Context{context | contracts: contracts}, left, next)
+    end
+  end
+
+  fn symbol_of(waiting: Waiting) :: String do
+    let {b, _} = waiting
+
+    b.fun.symbol
+  end
+
+  fn calls_any?(waiting: Waiting, symbols: [String]) :: Bool do
+    let {_, callees} = waiting
+
+    List.any?(callees, fn callee -> List.member?(symbols, callee) end)
+  end
+
+  fn callees(e: Typed.E, sink acc: [String]) :: [String] do
+    let {_, _, x} = e
+    let here = case x do
+      {:call, symbol, _} -> [symbol | acc]
+      _ -> acc
+    end
+
+    Tree.fold_children(x, here, fn child, found -> callees(child, found) end)
+  end
+
+  fn candidate?(context: Context, b: Body) :: Bool do
+    String.starts_with?(b.fun.symbol, "zy_f_") and Shape.by_address?(context.program, b.fun.ret) and
+      not TailGroups.cyclic?(context.tails, b.fun.symbol) and not Map.has?(context.thread_modules, b.fun.module) and
+      Typed.type_of(b.code) == b.fun.ret and possible(context, b) != []
+  end
+
+  fn contract(context: Context, b: Body) :: Contract? do
+    let homes = ParameterHomes.of(context, b)
+
+    List.find(possible(context, b), fn contract ->
+      let mine = List.filter(homes, fn home ->
+        let {_, index} = home
+
+        index == contract.parameter
+      end)
+
+      kept?(context, b.code, %ThreadedResult{returns: b.fun.ret, homes: mine, contract: contract})
+    end)
+  end
+
+  fn possible(context: Context, b: Body) :: [Contract] do
+    let fields = List.with_index(fields(context, b.fun.ret))
+
+    List.flat_map(ParameterHomes.seeds(context, b), fn seed ->
+      let {_, parameter} = seed
+      let param = Shape.nth(b.fun.params, parameter)
+      let whole = if (param == b.fun.ret), do: [%Contract{parameter: parameter, field: nil}], else: []
+
+      whole ++ List.flat_map(fields, fn field ->
+        let {t, index} = field
+
+        if (t == param), do: [%Contract{parameter: parameter, field: index}], else: []
+      end)
+    end)
+  end
+
+  fn fields(context: Context, t: Type.T) :: [Type.T] do
+    if (Types.head(context.program, t) == :range), do: [], else: Shape.items(context.program, t)
+  end
+
+  fn kept?(context: Context, e: Typed.E, result: ThreadedResult) :: Bool do
+    let {_, t, x} = e
+    let never = Types.head(context.program, t) == :never
+    let same = t == result.returns
+    let fits = same or never
+
+    case x do
+      {:block, items} -> fits and other_kept?(context, List.last(items), result)
+
+      {:if, _, yes, no} -> fits and kept?(context, yes, result) and other_kept?(context, no, result)
+
+      {:cond, tests} -> fits and List.all?(tests, fn test ->
+        let {_, body} = test
+
+        kept?(context, body, result)
+      end)
+
+      {:case, _, arms} -> fits and List.all?(arms, fn arm ->
+        let {_, _, body} = arm
+
+        kept?(context, body, result)
+      end)
+
+      {:tuple, _, slots} -> same and field_kept?(context, slots, result)
+
+      {:record, _, _, _, slots} -> same and field_kept?(context, slots, result)
+
+      {:again, args} -> held?(List.at(args, result.contract.parameter), result.homes)
+
+      {:call, symbol, args} ->
+        never or (same and passed?(context, {symbol, args, t}, result.contract.field, result.homes))
+
+      {:tail_call, _, _, _} -> false
+
+      {:with, _, _, _, _} -> false
+
+      _ -> never or (same and result.contract.field == nil and home?(e, result.homes))
+    end
+  end
+
+  fn other_kept?(context: Context, e: Typed.E?, result: ThreadedResult) :: Bool do
+    case e do
+      nil -> false
+      found -> kept?(context, found, result)
+    end
+  end
+
+  fn field_kept?(context: Context, slots: [Typed.Placed], result: ThreadedResult) :: Bool do
+    let slot = List.find(slots, fn slot ->
+      Fields.index_of(context, result.returns, Tree.slot_place(slot)) == result.contract.field
+    end)
+
+    case slot do
+      nil -> false
+      {_, {_, t, {:call, symbol, args}}} -> passed?(context, {symbol, args, t}, nil, result.homes)
+      {_, value} -> home?(value, result.homes)
+    end
+  end
+
+  fn passed?(context: Context, site: {String, [Typed.E], Type.T}, field: Int?, homes: [ParameterHomes.Home]) :: Bool do
+    let {symbol, args, t} = site
+
+    case ThreadedCall.contract(context, symbol, args, t) do
+      nil -> false
+      found -> found.field == field and home?(List.at(args, found.parameter), homes)
+    end
+  end
+
+  fn held?(e: Typed.E?, homes: [ParameterHomes.Home]) :: Bool do
+    case e do
+      {_, _, {:var, id}} -> ParameterHomes.parameter(homes, id) != nil
+      _ -> home?(e, homes)
+    end
+  end
+
+  fn home?(e: Typed.E?, homes: [ParameterHomes.Home]) :: Bool do
+    case e do
+      {_, _, {:take_var, id}} -> ParameterHomes.parameter(homes, id) != nil
+      {_, t, {:update, {_, bt, {:take_var, id}}, _, _}} -> t == bt and ParameterHomes.parameter(homes, id) != nil
+      _ -> false
+    end
+  end
+end

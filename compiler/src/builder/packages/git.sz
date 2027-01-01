@@ -1,0 +1,136 @@
+from std.io import { File }
+from std.os import { Process }
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from builder.project import { GitName }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from builder.system import { Blake3, Shell }
+
+mod Git do
+  pub fn origin(address: String) :: String do
+    let open = without_end(address, "/")
+    let bare = without_end(open, ".git")
+
+    if (String.ends_with?(bare, "/")), do: open, else: bare
+  end
+
+  fn without_end(text: String, tail: String) :: String do
+    case String.strip_suffix(text, tail) do
+      nil -> text
+      front -> front
+    end
+  end
+
+  pub fn same?(address: String, other: String) :: Bool, do: origin(address) == origin(other)
+
+  # Ignores the user's git variables and hooks, and never asks for a password.
+  pub fn alone(before: String, arguments: String) :: String do
+    let unset = [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      "GIT_COMMON_DIR",
+      "GIT_NAMESPACE",
+      "GIT_TEMPLATE_DIR",
+      "GIT_TRACE"
+    ]
+    let set = [
+      "LC_ALL=C",
+      "GIT_TERMINAL_PROMPT=0",
+      "GIT_ASKPASS=false",
+      "SSH_ASKPASS=false",
+      "GCM_INTERACTIVE=never",
+      "GIT_ALLOW_PROTOCOL=https:ssh:file",
+      "GIT_NO_LAZY_FETCH=1"
+    ]
+    let ssh = "\"${GIT_SSH_COMMAND:-$(git config --get core.sshCommand || echo ssh)} -oBatchMode=yes\""
+    let with_ssh = "[ -n \"${GIT_SSH:-}\" ] || { GIT_SSH_COMMAND=#{ssh}; export GIT_SSH_COMMAND; }"
+    let environment = "unset #{String.join(unset, " ")}; export #{String.join(set, " ")}; #{with_ssh}"
+
+    "#{environment}; #{before}#{configured(arguments)}"
+  end
+
+  pub fn configured(arguments: String) :: String do
+    let settings = [
+      "core.hooksPath=/dev/null",
+      "core.fsmonitor=false",
+      "gc.auto=0",
+      "maintenance.auto=false",
+      "fetch.recurseSubmodules=false",
+      "credential.interactive=false"
+    ]
+
+    "git #{String.concat(List.map(settings, fn setting -> "-c #{setting} " end))}#{arguments}"
+  end
+
+  pub fn asked(arguments: String, scratch: String) :: Compile.Result(String), do: asked_with("", arguments, scratch)
+
+  pub fn asked_with(before: String, arguments: String, scratch: String) :: Compile.Result(String) do
+    let errors = scratch <> "/git.err"
+    let {code, said} = Process.capture("{ #{alone(before, arguments)}; } 2> #{Shell.quoted(errors)}")
+
+    if (code == 0), do: {:ok, said}, else: {:error, errors_in(errors)}
+  end
+
+  pub fn asked_in(repository: String, arguments: String, scratch: String) :: Compile.Result(String) do
+    asked("-C #{Shell.quoted(repository)} #{arguments}", scratch)
+  end
+
+  pub fn errors_in(path: String) :: String, do: Screen.safe(String.trim(Shell.read(path)))
+
+  pub fn here?() :: Bool, do: Process.run("command -v git >/dev/null 2>&1") == 0
+
+  pub fn tags(address: String, scratch: String) :: Compile.Result([Tag]) do
+    let kept = "#{scratch}/tags-#{Blake3.hex(origin(address))}"
+
+    case File.read(kept) do
+      {:ok, said} -> {:ok, tags_in(said)}
+
+      {:error, _} when not here?() -> {:error, Msg.text(:git_missing, [address])}
+
+      {:error, _} ->
+        let asked = asked("ls-remote --tags -- #{Shell.quoted(address)} 'refs/tags/v*'", scratch)
+
+        with {:ok, said} <- told(address, asked) do
+          let _ = File.write(kept, said)
+
+          {:ok, tags_in(said)}
+        end
+    end
+  end
+
+  pub fn told(place: String, answer: Compile.Result(t)) :: Compile.Result(t) do
+    with {:error, why} <- answer do
+      {:error, Msg.text(:git_failed, [place, why])}
+    end
+  end
+
+  # An annotated tag is listed twice: its own hash, then its commit with ^{}.
+  fn tags_in(said: String) :: [Tag] do
+    let commits = List.fold(String.split(said, "\n"), Map.new(), fn line, found ->
+      case String.split_once(line, "\t") do
+        {id, name} when GitName.commit?(id) -> Map.put(found, without_end(name, "^{}"), id)
+        _ -> found
+      end
+    end)
+
+    List.flat_map(Map.pairs(commits), &version_tag/1)
+  end
+
+  fn version_tag(entry: {String, String}) :: [Tag] do
+    let {name, commit} = entry
+
+    case Version.full(Text.or_empty(String.strip_prefix(name, "refs/tags/v"))) do
+      nil -> []
+      version -> [%Tag{version: version, commit: commit}]
+    end
+  end
+
+  pub fn file(repository: String, commit: String, path: String, scratch: String) :: Compile.Result(String) do
+    asked_in(repository, "cat-file blob #{Shell.quoted("#{commit}:#{path}")}", scratch)
+  end
+end

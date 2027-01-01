@@ -1,0 +1,13 @@
+from compiler.types import { Type }
+from compiler.llvm import { HeldValue, Variable }
+
+mod HeldValue do
+  pub struct
+    slot: Variable,
+    holds: Type.T,
+    marker: Int
+
+  pub fn numbered(number: Int, kind: String, t: Type.T) :: HeldValue do
+    %HeldValue{slot: %Variable{kind: kind, place: "%h#{number}"}, holds: t, marker: -1000 - number}
+  end
+end

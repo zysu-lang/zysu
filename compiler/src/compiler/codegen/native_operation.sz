@@ -1,0 +1,154 @@
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Value }
+
+mod NativeOperation do
+  pub struct
+    result: String,
+    args: [Typed.E],
+    values: [Value]
+
+  pub fn hole?(operation: Typed.Native) :: Bool do
+    operation == :hole_root or operation == :hole_cons or operation == :hole_fill or operation == :hole_take
+  end
+
+  # Operations that touch no memory. Functions with the others are treated as raw and get no landing pad, which would
+  # leak what they own when a failure passes through.
+  pub fn quiet?(operation: Typed.Native) :: Bool, do: hole?(operation) or operation == :cold or operation == :hot
+
+  pub fn value(context: Context, inout code: Code, operation: Typed.Native, args: [Typed.E]) :: Value do
+    let values = Operands.values(context, &code, args)
+
+    if (hole?(operation)) do
+      Handover.cleared(context, &code, args)
+    end
+    let native = %NativeOperation{result: Code.temp(&code), args: args, values: values}
+
+    case word(operation, native) do
+      nil ->
+        if (hole?(operation)) do
+          hole(context, &code, operation, native)
+        else
+          other(context, &code, operation, native)
+        end
+
+      text ->
+        Code.set(&code, native.result, text)
+        Value.int(native.result)
+    end
+  end
+
+  fn word(operation: Typed.Native, native: NativeOperation) :: String? do
+    case operation do
+      :atomic_load -> "load atomic i64, ptr #{ref(native, 0)} seq_cst, align 8"
+      :atomic_load_acquire -> "load atomic i64, ptr #{ref(native, 0)} acquire, align 8"
+      :atomic_load_relaxed -> "load atomic i64, ptr #{ref(native, 0)} monotonic, align 8"
+      :atomic_and -> "atomicrmw and #{Value.show(native.values)} seq_cst, align 8"
+      :atomic_or -> "atomicrmw or #{Value.show(native.values)} seq_cst, align 8"
+      :atomic_exchange -> "atomicrmw xchg #{Value.show(native.values)} seq_cst, align 8"
+      :syscall0 -> syscall(native, "")
+      :syscall_unmap -> syscall(native, ",{rdi},{rsi}")
+      :syscall3 -> syscall(native, ",{rdi},{rsi},{rdx}")
+      :syscall_protect -> syscall(native, ",{rdi},{rsi},{rdx}")
+      :futex -> syscall(native, ",{rdi},{rsi},{rdx},{r10}")
+      :syscall6 -> syscall(native, ",{rdi},{rsi},{rdx},{r10},{r8},{r9}")
+      _ -> nil
+    end
+  end
+
+  fn other(context: Context, inout code: Code, operation: Typed.Native, native: NativeOperation) :: Value do
+    case operation do
+      :threads_possible -> Value.flag(context.spawning)
+
+      :sanitizing_threads -> Value.flag(context.settings.sanitizer == "thread")
+
+      :sanitizing_address -> Value.flag(context.settings.sanitizer == "address")
+
+      :trap -> trap(&code)
+
+      :atomic_store_release -> stored(&code, native, "release, align 8")
+
+      :atomic_store_relaxed -> stored(&code, native, "monotonic, align 8")
+
+      :atomic_store_release_u32 -> stored(&code, native, "release, align 4")
+
+      :atomic_load_u32 -> named(&code, native, "i32", "load atomic i32, ptr #{ref(native, 0)} seq_cst, align 4")
+
+      :address_pointer -> named(&code, native, "ptr", "inttoptr i64 #{ref(native, 0)} to ptr")
+
+      :atomic_compare_exchange -> exchanged(&code, native)
+
+      :syscall_map ->
+        let address = Code.temp(&code)
+
+        Code.set(&code, native.result, syscall(native, ",{rdi},{rsi},{rdx},{r10},{r8},{r9}"))
+        Code.set(&code, address, "inttoptr i64 #{native.result} to ptr")
+        Value.pointer(address)
+
+      _ -> Literals.ok(&code)
+    end
+  end
+
+  fn hole(context: Context, inout code: Code, operation: Typed.Native, native: NativeOperation) :: Value do
+    case {operation, native.args} do
+      {:hole_root, [first]} ->
+        Value.pointer(Code.hold(&code, Value.pointer("null"), Typed.type_of(first)).slot.place)
+
+      {:hole_root, _} ->
+        let slot = Code.slot(&code, "ptr")
+
+        Code.store(&code, Value.pointer("null"), slot)
+        Value.pointer(slot)
+
+      {:hole_cons, [_, item | _]} ->
+        Lists.appended(context, &code, ref(native, 0), List.drop(native.values, 1), Typed.type_of(item))
+
+      {:hole_fill, _} ->
+        Code.store(&code, at(native, 1), ref(native, 0))
+        Value.unit()
+
+      _ ->
+        let taken = named(&code, native, "ptr", "load ptr, ptr #{ref(native, 0)}")
+
+        Code.store(&code, Value.pointer("null"), ref(native, 0))
+        taken
+    end
+  end
+
+  fn trap(inout code: Code) :: Value do
+    Code.declare(&code, "llvm.trap", "declare void @llvm.trap()")
+    Code.line(&code, "call void @llvm.trap()")
+    Code.finish(&code, "unreachable")
+    Value.unit()
+  end
+
+  fn stored(inout code: Code, native: NativeOperation, order: String) :: Value do
+    Code.line(&code, "store atomic #{Value.show(at(native, 1))}, ptr #{ref(native, 0)} #{order}")
+    Literals.ok(&code)
+  end
+
+  fn exchanged(inout code: Code, native: NativeOperation) :: Value do
+    let pair = Code.set(&code, "cmpxchg #{Value.show(native.values)} seq_cst seq_cst, align 8")
+
+    named(&code, native, "i64", "extractvalue { i64, i1 } #{pair}, 0")
+  end
+
+  fn named(inout code: Code, native: NativeOperation, kind: String, text: String) :: Value do
+    Code.set(&code, native.result, text)
+    %Value{kind: kind, ref: native.result}
+  end
+
+  fn syscall(native: NativeOperation, registers: String) :: String do
+    let constraints = "={rax},0#{registers},~{rcx},~{r11},~{cc},~{memory}"
+
+    "call i64 asm sideeffect \"syscall\", \"#{constraints}\"(#{Value.show(native.values)})"
+  end
+
+  fn at(native: NativeOperation, index: Int) :: Value do
+    case List.at(native.values, index) do
+      nil -> Value.int("%zy.native_argument_missing")
+      found -> found
+    end
+  end
+
+  fn ref(native: NativeOperation, index: Int) :: String, do: at(native, index).ref
+end

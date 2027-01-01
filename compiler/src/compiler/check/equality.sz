@@ -1,0 +1,80 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Overlap, StandardLibrary, Types }
+
+mod Equality do
+  pub fn equality(context: Context, scope: Scope, at: Int, op: Ast.Op, sides: {Typed.E, Typed.E}) :: Scope.Value do
+    let {a, b} = sides
+    let program = context.program
+    let x = Typed.type_of(a)
+    let y = Typed.type_of(b)
+    let left = Context.resolve(context, x)
+    let right = Context.resolve(context, y)
+    let nothing = Types.head(program, x) == :nothing or Types.head(program, y) == :nothing
+
+    cond do
+      x == :unit or y == :unit or not Overlap.overlaps?(program, x, y) -> refused(at, x, y)
+
+      function?(left) or function?(right) -> {:error, at, Msg.of(:cannot_compare_functions, [])}
+
+      left == :float and right == :float -> {:ok, Typed.new(:bool, {:float_cmp, op, a, b}), scope}
+
+      nothing or (word?(context, x) and word?(context, y)) ->
+        {:ok, Typed.new(:bool, {:same, op == :ne, a, b}), scope}
+
+      left == right and (left == :string or left == :binary) ->
+        let symbol = StandardLibrary.std_symbol(program, "Runtime", "text_eq")
+
+        {:ok, answered(op, Typed.new(:bool, {:call, symbol, [a, b]})), scope}
+
+      not Assignable.assignable?(program, x, y) and not Assignable.assignable?(program, y, x) -> refused(at, x, y)
+
+      true ->
+        let t = if (Assignable.assignable?(program, x, y)), do: y, else: x
+
+        case FunctionPart.of(program, t) do
+          nil -> compared(context, scope, op, sides, t)
+          part -> {:error, at, holds_function(context, t, part)}
+        end
+    end
+  end
+
+  fn holds_function(context: Context, t: Type.T, part: String) :: Msg.T do
+    case Context.resolve(context, t) do
+      {:list, _} -> Msg.of(:cannot_compare_list, [Type.show(t), part])
+      _ -> Msg.of(:cannot_compare_inside, [Type.show(t), part])
+    end
+  end
+
+  fn refused(at: Int, x: Type.T, y: Type.T) :: {:error, Int, Msg.T} do
+    {:error, at, Msg.of(:cannot_compare, [Type.show(x), Type.show(y)])}
+  end
+
+  fn answered(op: Ast.Op, same: Typed.E) :: Typed.E, do: if (op == :ne), do: Typed.new(:bool, {:not, same}), else: same
+
+  fn compared(context: Context, scope: Scope, op: Ast.Op, sides: {Typed.E, Typed.E}, t: Type.T) :: Scope.Value do
+    let {a, b} = sides
+    let need = Need.equality(context.program, t)
+    let x = Conversion.coerce(context, a, t)
+    let y = Conversion.coerce(context, b, t)
+    let args = DerivedEquality.arguments(need, x, y, DerivedEquality.levels())
+    let {same, next} = Scope.derived(scope, need, :bool, args)
+
+    {:ok, answered(op, same), next}
+  end
+
+  fn word?(context: Context, t: Type.T) :: Bool do
+    case Context.resolve(context, t) do
+      {:opt, _} -> false
+      _ -> Types.word?(context.program, t)
+    end
+  end
+
+  fn function?(t: Type.T) :: Bool do
+    case t do
+      {:fn, _, _} -> true
+      _ -> false
+    end
+  end
+end

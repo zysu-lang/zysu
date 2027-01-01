@@ -1,0 +1,27 @@
+from compiler.check import { Body, Typed }
+
+mod Scene do
+  pub type Known = {String, [Typed.E]}
+
+  pub struct
+    known: [{Int, Known}],
+    dropped: Int?,
+    extra: [Typed.E],
+    owner: Body
+
+  pub fn plain(owner: Body) :: Scene, do: %Scene{known: [], dropped: nil, extra: [], owner: owner}
+
+  pub fn function_of(scene: Scene, e: Typed.E) :: Known? do
+    case e do
+      {_, _, {:var, id}} -> found(scene.known, id)
+      _ -> nil
+    end
+  end
+
+  fn found(known: [{Int, Known}], id: Int) :: Known? do
+    case known do
+      [] -> nil
+      [{key, function} | rest] -> if (key == id), do: function, else: found(rest, id)
+    end
+  end
+end

@@ -1,0 +1,297 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.types import { Numbers, Type }
+from compiler.program import { Layout, Mod, Named, Overlap, Types }
+
+mod Pattern do
+  pub type Made = Scope.Out(Typed.Pat)
+
+  pub fn pattern(context: Context, scope: Scope, pattern: Ast.Pat, subject: Type.T) :: Made do
+    case pattern do
+      {:p_name, _, "_"} -> {:ok, {:any}, scope}
+
+      {:p_name, at, name} ->
+        with {:ok, id, next} <- NewName.added(context, scope, {at, name}, subject) do
+          {
+            :ok,
+            {:bind, id, subject},
+            Scope.hint(NewName.shown(next, {at, name}, subject), {:binding, at, String.byte_size(name), subject})
+          }
+        end
+
+      {:p_int, at, negative, digits} -> number(context, scope, at, subject, {negative, digits})
+
+      {:p_atom, at, name} -> constant(context, scope, at, subject, Typed.new({:atom, name}, {:atom, name}))
+
+      {:p_bool, at, flag} -> constant(context, scope, at, subject, Typed.new(:bool, {:bool, flag}))
+
+      {:p_nothing, at} -> constant(context, scope, at, subject, Typed.new(:nothing, {:nothing}))
+
+      {:p_text, at, text} -> constant(context, scope, at, subject, Typed.text(text))
+
+      {:p_prefix, at, text, rest} -> text_start(context, scope, at, {text, rest}, subject)
+
+      {:p_tuple, at, [{:p_atom, _, "zy_broke"}, reason, _, _]} ->
+        broken(context, at, reason, tuple(context, scope, at, pattern, subject))
+
+      {:p_tuple, at, _} -> tuple(context, scope, at, pattern, subject)
+
+      {:p_list, at, items, _} when List.length(items) > most_items() ->
+        {:error, at, Msg.of(:list_pattern_too_long, ["#{most_items()}"])}
+
+      {:p_list, at, items, rest} ->
+        case listed(context, subject) do
+          nil -> never(at, subject)
+          {item, whole} -> list(context, scope, {items, item}, {rest, whole})
+        end
+
+      {:p_record, at, name, fields} -> record(context, scope, at, {name, fields}, subject)
+    end
+  end
+
+  fn pattern_items(pattern: Ast.Pat) :: [Ast.Pat] do
+    case pattern do
+      {:p_tuple, _, items} -> items
+      _ -> []
+    end
+  end
+
+  fn broken(context: Context, at: Int, reason: Ast.Pat, made: Made) :: Made do
+    case {made, reason} do
+      {{:ok, _, _}, _} -> made
+
+      {_, {:p_atom, _, name}} when not raised?(context, name) ->
+        {:error, at, Msg.of(:exception_not_raised, [name])}
+
+      _ -> {:error, at, Msg.of(:exception_taken, [])}
+    end
+  end
+
+  fn raised?(context: Context, name: String) :: Bool do
+    case Types.resolve(context.program, {:named, "std.os.Raised", "Reason", []}) do
+      {:union, atoms} -> List.member?(atoms, {:atom, name})
+      _ -> false
+    end
+  end
+
+  # The code to match a shared list repeats all later names for each item, so long patterns are refused.
+  fn most_items() :: Int, do: 250
+
+  fn plain(t: Type.T) :: Type.T do
+    case t do
+      {:tuple, [{:atom, "zy_done"}, value]} -> value
+      {:named, "std.os.Isolated", "Ended", [value]} -> value
+      _ -> t
+    end
+  end
+
+  fn never(at: Int, subject: Type.T) :: {:error, Int, Msg.T} do
+    if (plain(subject) == :never) do
+      {:error, at, Msg.of(:value_type_unknown, [])}
+    else
+      {:error, at, Msg.of(:pattern_never_matches, [Type.show(plain(subject))])}
+    end
+  end
+
+  fn number(context: Context, scope: Scope, at: Int, subject: Type.T, written: {Bool, String}) :: Made do
+    case numbers(context, subject) do
+      [] -> number_of(context, scope, at, subject, {:int, written})
+      [one] -> number_of(context, scope, at, subject, {one, written})
+      _ -> {:error, at, Msg.of(:pattern_types_differ, [])}
+    end
+  end
+
+  fn numbers(context: Context, subject: Type.T) :: [Type.T] do
+    let {_, leaves} = Narrowing.opened(context.program, Narrowing.plain(context.program, subject))
+    let types = case leaves do
+      nil -> []
+      found -> List.map(found, fn leaf -> Types.resolve(context.program, leaf) end)
+    end
+
+    List.uniq(List.filter(types, fn t -> t == :int or Types.sized?(context.program, t) end))
+  end
+
+  fn number_of(context: Context, scope: Scope, at: Int, subject: Type.T, typed: {Type.T, {Bool, String}}) :: Made do
+    let {t, {negative, digits}} = typed
+    let {bits, signed} = case t do
+      {:sized, bits, signed} -> {bits, signed}
+      _ -> {64, true}
+    end
+
+    if (Numbers.fits?(negative, digits, bits, signed)) do
+      constant(context, scope, at, subject, Typed.new(t, {:int, negative, digits}))
+    else
+      {:error, at, Msg.of(:number_out_of_range, [Type.show(t)])}
+    end
+  end
+
+  fn constant(context: Context, scope: Scope, at: Int, subject: Type.T, value: Typed.E) :: Made do
+    let t = Typed.type_of(value)
+
+    cond do
+      not Overlap.overlaps?(context.program, t, subject) -> never(at, subject)
+      t == :string -> {:ok, {:text_is, value}, scope}
+      true -> {:ok, {:word, value}, scope}
+    end
+  end
+
+  fn text_start(context: Context, scope: Scope, at: Int, written: {String, Ast.Pat}, subject: Type.T) :: Made do
+    let {text, rest} = written
+
+    cond do
+      Narrowing.plain(context.program, subject) == :binary -> {:error, at, Msg.of(:text_pattern_binary, [])}
+
+      not Overlap.overlaps?(context.program, :string, subject) -> never(at, subject)
+
+      true ->
+        with {:ok, left, next} <- pattern(context, scope, rest, :string) do
+          {:ok, {:text_starts, text, left}, next}
+        end
+    end
+  end
+
+  fn listed(context: Context, subject: Type.T) :: {Type.T, Type.T}? do
+    case Types.slice_item(context.program, subject) do
+      nil ->
+        case Narrowing.plain(context.program, subject) do
+          {:list, item} -> {item, {:list, item}}
+          _ -> nil
+        end
+
+      item -> {item, subject}
+    end
+  end
+
+  fn list(context: Context, scope: Scope, items: {[Ast.Pat], Type.T}, rest: {Ast.Pat?, Type.T}) :: Made do
+    let {patterns, item} = items
+    let {tail, whole} = rest
+    let typed = List.map(patterns, fn pattern -> {pattern, item} end)
+
+    with {:ok, found, inside} <- each(context, scope, typed) do
+      case tail do
+        nil -> {:ok, {:list, found, nil}, inside}
+
+        others ->
+          with {:ok, last, next} <- pattern(context, inside, others, whole) do
+            {:ok, {:list, found, last}, next}
+          end
+      end
+    end
+  end
+
+  fn each(context: Context, scope: Scope, items: [{Ast.Pat, Type.T}]) :: Scope.Out([Typed.Pat]) do
+    case items do
+      [] -> {:ok, [], scope}
+
+      [{item, t} | rest] ->
+        with {:ok, found, next} <- pattern(context, scope, item, t), {:ok, others, last} <- each(context, next, rest) do
+          {:ok, [found | others], last}
+        end
+    end
+  end
+
+  # Shapes that the pattern does not match are never read: the tag tells them apart.
+  fn tuple(context: Context, scope: Scope, at: Int, pattern: Ast.Pat, subject: Type.T) :: Made do
+    let program = context.program
+    let items = pattern_items(pattern)
+
+    case TupleShapes.fitting(program, subject, PatternFit.written(program, context.module, pattern)) do
+      [] -> never(at, subject)
+
+      shapes ->
+        with {:ok, found, next} <- columns(context, scope, items, shapes, 0) do
+          case TupleShapes.agreed(program, shapes, found) do
+            nil -> {:error, at, Msg.of(:pattern_layouts_differ, [])}
+
+            places ->
+              let boxed = not TupleShapes.plain_tuple?(program, subject)
+
+              {:ok, {:tuple, boxed, List.length(items), List.zip(places, found)}, next}
+          end
+        end
+    end
+  end
+
+  fn columns(
+    context: Context,
+    scope: Scope,
+    items: [Ast.Pat],
+    shapes: [[Type.T]],
+    index: Int
+  ) :: Scope.Out([Typed.Pat]) do
+    case items do
+      [] -> {:ok, [], scope}
+
+      [item | rest] ->
+        let t = case item do
+          {:p_name, _, "_"} -> :never
+          _ -> TupleShapes.column(context.program, shapes, index)
+        end
+
+        case t do
+          nil -> {:error, Ast.pat_at(item), Msg.of(:pattern_types_differ, [])}
+
+          found ->
+            with {:ok, made, next} <- pattern(context, scope, item, found),
+                 {:ok, others, last} <- columns(context, next, rest, shapes, index + 1) do
+              {:ok, [made | others], last}
+            end
+        end
+    end
+  end
+
+  fn record(context: Context, scope: Scope, at: Int, written: {String, [Ast.PatField]}, subject: Type.T) :: Made do
+    let {name, fields} = written
+    let program = context.program
+    let instance = Narrowing.plain(program, subject)
+
+    let found = case {name, instance} do
+      {"_", {:record, own, _}} -> RecordFields.of(program, own)
+      _ -> RecordFields.of(program, context.module, name)
+    end
+
+    case found do
+      nil -> if (name == "_"), do: never(at, subject), else: {:error, at, Msg.of(:not_a_record, [name])}
+
+      {owner, declared} ->
+        with :ok <- RecordFields.accessible(context.module, owner, at) do
+          case instance do
+            {:record, held, args} when held == owner.name ->
+              let own = Types.instance_fields(owner, declared, args)
+
+              with {:ok, slots, next} <- slots(context, scope, owner.name, own, fields) do
+                let {places, _} = Layout.record(program, Named.values(own))
+                let boxed = Types.resolve(program, subject) != instance
+
+                {:ok, {:record, boxed, instance, RecordFields.slotted(places, slots)}, next}
+              end
+
+            _ -> never(at, subject)
+          end
+        end
+    end
+  end
+
+  fn slots(
+    context: Context,
+    scope: Scope,
+    owner: String,
+    declared: [Mod.Field],
+    fields: [Ast.PatField]
+  ) :: Scope.Out([Typed.PatSlot]) do
+    case fields do
+      [] -> {:ok, [], scope}
+
+      [{name, written} | rest] ->
+        case RecordFields.index(declared, name) do
+          nil -> {:error, Ast.pat_at(written), RecordFields.missing(owner, declared, name)}
+
+          {index, t} ->
+            with {:ok, found, next} <- pattern(context, scope, written, t),
+                 {:ok, others, last} <- slots(context, next, owner, declared, rest) do
+              {:ok, [{index, found} | others], last}
+            end
+        end
+    end
+  end
+end

@@ -1,0 +1,24 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Layout }
+from compiler.llvm import { Code, Value }
+
+mod Operand do
+  pub type Part = {Layout.Place, Operand}
+
+  pub struct
+    value: Value,
+    holds: Type.T
+
+  pub fn of(context: Context, inout code: Code, e: Typed.E) :: Operand do
+    %Operand{value: Expression.value(context, &code, e), holds: Typed.type_of(e)}
+  end
+
+  pub fn parts(slots: [Typed.Placed], values: [Value]) :: [Part] do
+    List.map(List.zip(slots, values), fn pair ->
+      let {{place, e}, value} = pair
+
+      {place, %Operand{value: value, holds: Typed.type_of(e)}}
+    end)
+  end
+end

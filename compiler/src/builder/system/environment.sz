@@ -1,0 +1,10 @@
+from std.os import { Process }
+
+mod Environment do
+  pub fn value(name: String) :: String? do
+    case Process.env(name) do
+      "" -> nil
+      found -> found
+    end
+  end
+end

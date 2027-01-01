@@ -1,0 +1,58 @@
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Try }
+from compiler.syntax import { Ast, Decl }
+
+mod RecordCodec do
+  # The fields read are tracked as bits of one Int.
+  fn most_fields() :: Int, do: 62
+
+  pub fn implementation(c: Codec, decls: [Ast.FieldDecl], defaults: [Ast.Field]) :: Try.T(Ast.Item) do
+    let target = Node.type_named(c, c.m.short, Node.variables(c, c.m.vars))
+    let held = List.map(c.m.vars, fn name -> {name, c.written} end)
+
+    cond do
+      List.length(decls) > most_fields() -> {:error, c.at, Msg.of(:derive_too_many, [c.m.short])}
+
+      c.encodes -> {:ok, {:impl, c.at, c.written, target, held, [encode(c, decls)], [], []}}
+
+      true ->
+        let functions = RecordDecoder.functions(c, decls, defaults)
+
+        {:ok, {:impl, c.at, c.written, target, held, functions, [], [RecordDecoder.slots(c, decls)]}}
+    end
+  end
+
+  fn encode(c: Codec, decls: [Ast.FieldDecl]) :: Decl do
+    let count = Node.int(c, List.length(decls))
+    let record = Node.name(c, "r")
+    let begun = [Node.changed(c, "e"), Node.text(c, Mod.short_of(c.m.short)), count, record]
+    let fields = List.map_with_index(decls, fn decl, index -> encoded_field(c, decl, index) end)
+
+    FunctionNode.encode(
+      c,
+      [Node.bound(c, "r", Node.note(c, "", {"struct", -1})), Node.helped(c, "begin_record", begun)] ++ fields ++
+        [Node.helped(c, "end_record", [Node.changed(c, "e"), record])]
+    )
+  end
+
+  fn encoded_field(c: Codec, decl: Ast.FieldDecl, index: Int) :: Ast.Expr do
+    let {name, t} = decl
+    let value = Node.field(c, Node.name(c, "value"), name)
+    let optional = Codec.optional?(c, name)
+    let absent = if (optional), do: Node.binary(c, :eq, value, Node.nothing(c)), else: Node.bool(c, false)
+    let asked = Node.helped(
+      c,
+      "field",
+      [
+        Node.changed(c, "e"),
+        Node.key(c, "", {"field", index}),
+        Node.int(c, index),
+        absent,
+        Node.name(c, "r"),
+        Node.note(c, "", {"field", index})
+      ]
+    )
+
+    {:if, c.at, asked, Node.block(c, [AtomCodec.encoded(c, "#f#{index}", value, t)]), nil}
+  end
+end

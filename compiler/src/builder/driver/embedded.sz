@@ -1,0 +1,198 @@
+from std.io import { File }
+from compiler.work import { Aside }
+from compiler.messages import { Msg }
+from builder.project import { Attempt }
+from compiler.pipeline import { Compile }
+from compiler.parts import { Part, Parts }
+from builder.system import { Cache, Shell, Target }
+from builder.toolchain import { Libraries, Linker, Mark, Profile, Sanitizer, Sdk, Toolchain, Unit }
+
+mod Embedded do
+  struct
+    plan: Plan,
+    tools: Toolchain,
+    sdk: Sdk
+
+  pub fn made(plan: Plan, ll: String) :: Shell.Done do
+    case plan.form do
+      :object ->
+        with {:ok, e} <- opened(plan) do
+          object(e, ll)
+        end
+
+      # LLVM is slow to load, so the parts are split meanwhile.
+      :program ->
+        let opening = Aside.started(fn -> opened(plan) end, stack: 67108864)
+        let {parts, places} = Parts.split(ll, Profile.lines?(plan.profile), in_pieces: Profile.in_pieces?(plan.profile))
+
+        with {:ok, e} <- Aside.finished(opening) do
+          program(e, {Mark.parts(plan.target) ++ parts, places}, ll)
+        end
+    end
+  end
+
+  fn opened(plan: Plan) :: Compile.Result(Embedded) do
+    with {:ok, sdk} <- Sdk.of(plan.target), {:ok, tools} <- Toolchain.opened(plan.home) do
+      {:ok, %Embedded{plan: plan, tools: tools, sdk: sdk}}
+    end
+  end
+
+  fn object(e: Embedded, ll: String) :: Shell.Done do
+    with :ok <- Shell.made_folder(e.plan.out) do
+      Shell.placed(e.plan.out, fn draft ->
+        compiled(e, ll, [%Unit{lto: :none, name: e.plan.name <> ".ll", ir: ll, output: draft}])
+      end)
+    end
+  end
+
+  fn program(e: Embedded, divided: {[Part], Parts.Places}, ll: String) :: Shell.Done do
+    let plan = e.plan
+    let {parts, places} = divided
+
+    with {:ok, runtime} <- Sanitizer.runtime(plan.sanitizer, plan.target, e.tools.folder),
+         {:ok, libraries} <- Libraries.flags(plan.target, plan.home, ll) do
+      let store = Plan.store(plan)
+      let objects = Object.all(parts, store, identity(e), fn native -> part_settings(e, native) end)
+      let weak = Libraries.weak_symbols(plan.target, ll)
+
+      Store.used(store, fn ->
+        with :ok <- Shell.made_folder(plan.out), :ok <- stored(e, store, objects, ll) do
+          linked(e, %Linker{linker(e, store, objects) | places: places, libraries: runtime ++ libraries, weak: weak})
+        end
+      end)
+    end
+  end
+
+  fn stored(e: Embedded, store: Cache, objects: [Object], ll: String) :: Shell.Done do
+    with :ok <- all_compiled(e, store, Object.missing(objects), ll) do
+      Store.touched(Object.paths(objects))
+    end
+  end
+
+  fn all_compiled(e: Embedded, store: Cache, missing: [Object], ll: String) :: Shell.Done do
+    if (missing == []) do
+      :ok
+    else
+      with :ok <- Shell.run("mkdir -p " <> Shell.quoted(Object.folders(missing))),
+           :ok <- compiled(e, ll, List.map(missing, fn object -> unit(e, store, object) end)) do
+        Attempt.each(missing, fn object -> kept(store, object) end)
+      end
+    end
+  end
+
+  fn unit(e: Embedded, store: Cache, object: Object) :: Unit do
+    let name = object.key <> ".ll"
+
+    %Unit{lto: lto(e, object.native), name: name, ir: Object.source(object), output: draft(store, object)}
+  end
+
+  fn draft(store: Cache, object: Object) :: String, do: "#{store.scratch}/#{object.key}.o"
+
+  fn kept(store: Cache, object: Object) :: Shell.Done do
+    let done = File.rename(draft(store, object), object.path) == {:ok, :ok}
+
+    if (done), do: :ok, else: {:error, Msg.text(:cannot_write_file, [object.path])}
+  end
+
+  fn compiled(e: Embedded, ll: String, units: [Unit]) :: Shell.Done do
+    let settings = settings(e, e.plan.profile) ++ [Sanitizer.name(e.plan.sanitizer), "#{Toolchain.jobs(e.plan.jobs)}"]
+
+    with {:error, said} <- Toolchain.compiled(e.tools, settings, units) do
+      let explained = Assembly.explained(ll, said, fn block -> refusal(e, block) end)
+      let sources = List.map(units, fn unit -> {unit.name, unit.ir} end)
+
+      {:error, if (explained == said), do: RefusedCode.told(said, sources, e.plan.cache), else: explained}
+    end
+  end
+
+  fn refusal(e: Embedded, block: String) :: String? do
+    let settings = settings(e, :debug) ++ [Sanitizer.name(e.plan.sanitizer), "1"]
+
+    case Toolchain.compiled(e.tools, settings, [%Unit{lto: :none, name: "asm.ll", ir: block}]) do
+      :ok -> nil
+      {:error, said} -> said
+    end
+  end
+
+  fn linker(e: Embedded, store: Cache, objects: [Object]) :: Linker do
+    let plan = e.plan
+    let native = List.filter(objects, fn object -> lto(e, object.native) == :none end)
+    let features = if (plan.target.cpu == :native), do: e.tools.features, else: ""
+
+    %Linker{
+      target: plan.target,
+      triple: Target.triple(plan.target) <> e.sdk.minimum,
+      sdk: e.sdk,
+      profile: plan.profile,
+      lto: plan.lto,
+      cpu: cpu(e),
+      features: features,
+      jobs: Toolchain.jobs(plan.jobs),
+      cache: Store.lto(store),
+      scratch: store.scratch,
+      out: plan.out,
+      objects: Object.paths(objects),
+      native: Object.paths(native)
+    }
+  end
+
+  fn linked(e: Embedded, linker: Linker) :: Shell.Done do
+    # The line table, the mark and the signature are written after the link, so they belong in the draft too.
+    Shell.placed(e.plan.out, fn draft ->
+      let done = with {:ok, changed} <- Linker.linked(%Linker{linker | out: draft}, e.tools) do
+        Mark.written(e.plan.target, draft, changed)
+      end
+
+      case done do
+        :ok -> LastBuild.kept(e.plan.inputs, e.plan.warnings, draft)
+        {:error, said} -> {:error, said <> Msg.text(:toolchain_link, [e.plan.out])}
+      end
+    end)
+  end
+
+  fn lto(e: Embedded, native: Bool) :: Profile.Lto, do: if (native), do: :none, else: e.plan.lto
+
+  fn identity(e: Embedded) :: String do
+    let plan = e.plan
+    let processor = if (plan.target.cpu == :native), do: "#{e.tools.cpu} #{e.tools.features}", else: cpu(e)
+    let sanitizer = if (plan.sanitizer == nil), do: "", else: "\nsanitize " <> Sanitizer.name(plan.sanitizer)
+
+    "zysu part 2\n#{Target.name(plan.target)}\nembedded #{e.tools.llvm}\n#{processor}#{sanitizer}"
+  end
+
+  fn part_settings(e: Embedded, native: Bool) :: String do
+    String.join([Unit.form(lto(e, native)) | settings(e, e.plan.profile)], " ")
+  end
+
+  fn settings(e: Embedded, profile: Profile.Kind) :: [String] do
+    let target = e.plan.target
+    let native = Target.native?(target)
+    let relocation = if (native), do: "static", else: "pic"
+    let sections = if (native or profile == :small), do: "1", else: "0"
+
+    [Target.triple(target) <> e.sdk.minimum, requested_cpu(target), level(profile), relocation, sections]
+  end
+
+  fn level(profile: Profile.Kind) :: String do
+    case profile do
+      :debug -> "0"
+      :release -> "2"
+      :max -> "3"
+      :small -> "z"
+    end
+  end
+
+  fn cpu(e: Embedded) :: String do
+    if (e.plan.target.cpu == :native), do: e.tools.cpu, else: requested_cpu(e.plan.target)
+  end
+
+  fn requested_cpu(target: Target) :: String do
+    case {target.cpu, target.system, target.arch} do
+      {{:model, name}, _, _} -> name
+      {:native, _, _} -> "native"
+      {:baseline, :macos, _} -> "apple-m1"
+      {:baseline, _, :aarch64} -> "generic"
+      {:baseline, _, :x86_64} -> "x86-64"
+    end
+  end
+end

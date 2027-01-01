@@ -1,0 +1,211 @@
+from std.internal.runtime import { Runtime }
+from std.codec import { Codec, Decode, DecodeError }
+from std.compile.annotations.TypeShape import { FieldShape }
+from std.internal.regex import { Pace, PatternReader, Request, Search, StepCode }
+from std.compile.annotations import { CompileError, FieldInfo, TypeName, TypeShape }
+
+# Searches take linear time in the text, so there are no back references and no look-around. `\w`, `\d`, `\s` and `\b`
+# are ASCII only. `\p{L}` is a letter of any alphabet.
+mod Regex do
+  pub struct
+    code: StepCode,
+    names: [{String, Int}],
+    memory: Int
+
+  # The pattern of a record: each field is the group with its name.
+  pub annotation Pattern, key: :regex, on: :struct, first: text do
+    text: String
+    steps: Int = 10000
+    memory: Int = 1048576
+  end
+
+  # `steps` limits the size of the pattern: `x{100}` is a hundred. A search may run every step for each byte, so use
+  # fewer for a pattern that a stranger wrote. `memory` is for tables that speed up long texts, freed after each search.
+  pub fn new(
+    pattern: String,
+    steps: Int = 10000,
+    bytes: Int = 65536,
+    memory: Int = 1048576
+  ) :: Result(Regex, RegexError) do
+    var pace = %Pace{}
+    var state = PatternReader.start(pattern, steps)
+    var refused = refusal(pattern, steps, bytes)
+
+    while (refused == nil and state.answer == nil) do
+      let done = state.work
+
+      state = PatternReader.step(state)
+      Pace.spent(&pace, state.work - done)
+    end
+    with {:ok, read} <- sized(refused, state.answer, steps) do
+      {:ok, %Regex{code: StepCode.of(read.tree, read.groups, &pace), names: read.names, memory: memory}}
+    end
+  end
+
+  # A bad pattern is a compile error in a const, and ends the process elsewhere: use `new` if it may be wrong.
+  pub compile fn of(pattern: String, steps: Int = 10000, bytes: Int = 65536, memory: Int = 1048576) :: Regex do
+    case read_pattern(pattern, steps, bytes) do
+      {:ok, read} ->
+        %Regex{code: StepCode.of(read.tree, read.groups), names: read.names, memory: memory}
+
+      {:error, why} ->
+        Runtime.bad_argument(RegexError.show(why))
+    end
+  end
+
+  # As `new`, but without `Pace`, which the compiler cannot run.
+  fn read_pattern(pattern: String, steps: Int, bytes: Int) :: Result(PatternReader.Pattern, RegexError) do
+    let refused = refusal(pattern, steps, bytes)
+
+    sized(refused, if (refused == nil), do: PatternReader.read(pattern, steps), else: nil, steps)
+  end
+
+  fn refusal(pattern: String, steps: Int, bytes: Int) :: RegexError? do
+    cond do
+      steps < 1 or steps > 1000000 or bytes < 0 -> %RegexError{reason: :bad_limit}
+      String.byte_size(pattern) > bytes -> %RegexError{reason: :too_long, at: bytes}
+      true -> nil
+    end
+  end
+
+  fn sized(refused: RegexError?, read: PatternReader.Read?, steps: Int) :: Result(PatternReader.Pattern, RegexError) do
+    case {refused, read} do
+      {nil, {:ok, pattern}} ->
+        if (pattern.tree.size > steps), do: {:error, %RegexError{reason: :too_many_steps}}, else: {:ok, pattern}
+
+      {nil, {:error, why}} -> {:error, why}
+
+      {nil, nil} -> {:error, %RegexError{reason: :bad_limit}}
+
+      {why, _} -> {:error, why}
+    end
+  end
+
+  pub fn whole?(regex: Regex, text: String) :: Bool, do: Search.whole?(regex.code, text, regex.memory)
+
+  pub fn inside?(regex: Regex, text: String) :: Bool, do: Search.inside?(regex.code, text, regex.memory)
+
+  # The leftmost match. Among those that start there, the pattern decides: `a|ab` takes a.
+  pub fn first(regex: Regex, text: String) :: Match? do
+    case Search.first(regex.code, text, regex.code.slots, regex.memory) do
+      nil -> nil
+      slots -> Match.of(text, slots, regex.names)
+    end
+  end
+
+  pub fn all(regex: Regex, text: String, most: Int = 9223372036854775807) :: [Match] do
+    var pace = %Pace{}
+    var found: [Match] = []
+
+    for (slots in places(regex, text, regex.code.slots, most)) do
+      Pace.spent(&pace, Array.length(slots))
+      found = [Match.of(text, slots, regex.names) | found]
+    end
+    List.reverse(found)
+  end
+
+  pub fn split(regex: Regex, text: String, most: Int = 9223372036854775807) :: [String] do
+    between(text, places(regex, text, 2, most), fn _ -> [] end)
+  end
+
+  # `change` is used as it is: no sign in it means a group. To use groups, give a function.
+  pub fn replace(regex: Regex, text: String, change: String, most: Int = 9223372036854775807) :: String do
+    String.concat(between(text, places(regex, text, 2, most), fn _ -> [change] end))
+  end
+
+  pub fn replace(regex: Regex, text: String, change: (Match) -> String, most: Int = 9223372036854775807) :: String do
+    let found = places(regex, text, regex.code.slots, most)
+
+    String.concat(between(text, found, fn slots -> [change(Match.of(text, slots, regex.names))] end))
+  end
+
+  fn places(regex: Regex, text: String, slots: Int, most: Int) :: [Array(Int)] do
+    Search.all(regex.code, text, %Request{slots: slots, most: most}, regex.memory)
+  end
+
+  fn between(text: String, places: [Array(Int)], put: (Array(Int)) -> [String]) :: [String] do
+    var pace = %Pace{}
+    var done: [String] = []
+    var at = 0
+
+    for (slots in places) do
+      let start = Array.at(slots, 0)
+
+      Pace.spent(&pace, 4)
+      done = put(slots) ++ [String.slice(text, at, start - at) | done]
+      at = Array.at(slots, 1)
+    end
+    List.reverse([String.slice(text, at, String.byte_size(text) - at) | done])
+  end
+
+  pub fn literal(text: String) :: String do
+    List.reduce(["\\", ".", "+", "*", "?", "(", ")", "|", "[", "]", "{", "}", "^", "$", "#", "-"], text, fn sign, all ->
+      String.replace(all, sign, "\\" <> sign)
+    end)
+  end
+
+  # nil without a match, and an error when a group does not fit its field. For many texts use `reader`.
+  pub fn read(type t, text: String) :: Result(t?, DecodeError) when t: Decode, do: RegexReader.read(reader(t), text)
+
+  pub fn reader(type t) :: RegexReader(t) when t: Decode, do: RegexReader.new(t)
+
+  pub compile fn check(
+    shape: TypeShape(Codec.NoNote, Pattern, Codec.NoNote, Codec.NoNote, Codec.NoNote)
+  ) :: [CompileError] do
+    case shape do
+      {:union, _, _, _, _} ->
+        []
+
+      {:struct, info, _, pattern, fields} ->
+        case read_pattern(pattern.text, pattern.steps, 65536) do
+          {:error, why} -> [CompileError.at(info.at, "#{RegexError.show(why)} of \"#{pattern.text}\"")]
+          {:ok, read} -> field_errors(fields, read)
+        end
+    end
+  end
+
+  compile fn field_errors(fields: [FieldShape(Codec.NoNote)], pattern: PatternReader.Pattern) :: [CompileError] do
+    List.flat_map(fields, fn shape ->
+      let {:field, field, _} = shape
+
+      field_error(field, List.find(pattern.names, fn pair -> named?(pair, field.name) end), pattern)
+    end)
+  end
+
+  compile fn named?(pair: {String, Int}, name: String) :: Bool do
+    let {other, _} = pair
+
+    other == name
+  end
+
+  compile fn field_error(field: FieldInfo, group: {String, Int}?, pattern: PatternReader.Pattern) :: [CompileError] do
+    case {group, field.holds} do
+      {nil, _} -> [CompileError.at(field.at, "the pattern has no group (?<#{field.name}>)")]
+
+      {{_, index}, _} when PatternReader.optional?(pattern, index) and not field.optional and not field.has_default ->
+        [
+          CompileError.at(
+            field.at,
+            "the group #{field.name} may be missing in a match, and #{field.type_text} cannot be nil"
+          )
+        ]
+
+      {_, holds} ->
+        if (several?(holds)) do
+          [CompileError.at(field.at, "a group gives one value; #{field.name} is #{field.type_text}")]
+        else
+          []
+        end
+    end
+  end
+
+  compile fn several?(holds: TypeName) :: Bool do
+    case holds do
+      {:optional, inside} -> several?(inside)
+      {:list, _} -> true
+      {:map, _} -> true
+      {:tuple, _} -> true
+      _ -> false
+    end
+  end
+end

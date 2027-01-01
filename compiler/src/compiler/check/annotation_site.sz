@@ -1,0 +1,113 @@
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program }
+from compiler.syntax.show import { TypeText }
+
+mod AnnotationSite do
+  pub struct
+    owner: String,
+    place: String,
+    member: String = "",
+    index: Int = -1,
+    written: [Ast.Note] = []
+
+  pub fn all(m: Mod) :: [AnnotationSite] do
+    noted(%AnnotationSite{owner: m.name, place: "mod", written: m.notes}) ++
+      List.flat_map(m.items, fn item -> in_item(m, item) end)
+  end
+
+  fn noted(site: AnnotationSite) :: [AnnotationSite], do: if (site.written == []), do: [], else: [site]
+
+  fn in_item(m: Mod, item: Ast.Item) :: [AnnotationSite] do
+    case item do
+      {:struct, _, _, _, _, {own, members, _}} ->
+        noted(%AnnotationSite{owner: m.name, place: "struct", written: own}) ++
+          List.map(members, fn member -> in_member(m, "field", "", member) end)
+
+      {:type, _, _, name, _, _, {own, members, _}} ->
+        noted(%AnnotationSite{owner: m.name, place: "type", member: name, written: own}) ++
+          List.map(members, fn member -> in_member(m, "variant", name, member) end)
+
+      {:function, d} -> in_function(m, d)
+
+      _ -> []
+    end
+  end
+
+  # The index is the source position, since functions may share a name.
+  fn in_function(m: Mod, d: Decl) :: [AnnotationSite] do
+    let own = %AnnotationSite{owner: m.name, place: "fn", member: d.name, index: d.at, written: d.notes}
+
+    noted(own) ++ List.flat_map(d.params, fn param ->
+      let {:param, at, name, _, _} = param
+      let member = d.name <> ": " <> name
+
+      noted(%AnnotationSite{owner: m.name, place: "param", member: member, index: at, written: Decl.notes_of(d, name)})
+    end)
+  end
+
+  fn in_member(m: Mod, place: String, type_name: String, member: Ast.Member) :: AnnotationSite do
+    let {index, written} = member
+    let name = if (place == "field"), do: field_name(m, index), else: type_name
+
+    %AnnotationSite{owner: m.name, place: place, member: name, index: index, written: written}
+  end
+
+  fn field_name(m: Mod, index: Int) :: String do
+    case List.at(Declaration.struct_fields(m), index) do
+      nil -> ""
+      {name, _} -> name
+    end
+  end
+
+  pub fn written(m: Mod, site: AnnotationSite) :: [Ast.Note] do
+    let typed = site.place == "type" or site.place == "variant"
+    let same = List.find(all(m), fn other ->
+      other.place == site.place and other.index == site.index and (not typed or other.member == site.member)
+    end)
+
+    case same do
+      nil -> []
+      found -> found.written
+    end
+  end
+
+  pub fn position(program: Program, site: AnnotationSite, at: Int) :: Int do
+    case Program.get(program, site.owner) do
+      nil -> at
+
+      owner ->
+        case {site.place, List.at(Declaration.struct_fields(owner), site.index)} do
+          {"field", {_, t}} -> Ast.type_at(t)
+          _ -> at
+        end
+    end
+  end
+
+  pub fn text(m: Mod, site: AnnotationSite) :: String do
+    case site.place do
+      "field" -> m.short <> "." <> site.member
+
+      "fn" -> m.short <> "." <> site.member
+
+      "param" -> m.short <> "." <> site.member
+
+      "type" -> site.member
+
+      "variant" ->
+        case List.at(Declaration.alternatives(m, site.member), site.index) do
+          nil -> site.member <> "."
+          alternative -> site.member <> "." <> tag(alternative)
+        end
+
+      _ -> m.short
+    end
+  end
+
+  pub fn tag(alternative: Ast.Type) :: String do
+    case alternative do
+      {:t_atom, _, name} -> name
+      {:t_tuple, _, [{:t_atom, _, name} | _]} -> name
+      other -> TypeText.short(other)
+    end
+  end
+end

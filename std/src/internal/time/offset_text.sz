@@ -1,0 +1,41 @@
+from std.internal.numbers import { Digits }
+
+mod OffsetText do
+  pub fn start(text: String, at: Int) :: Int do
+    let size = String.byte_size(text)
+    let zulu = Digits.mark?(text, at, 90) or Digits.mark?(text, at, 122)
+
+    if (at >= size or zulu or Digits.mark?(text, at, 43) or Digits.mark?(text, at, 45)) do
+      Int.min(at, size)
+    else
+      start(text, at + 1)
+    end
+  end
+
+  # Seconds of Z, +05, +0530, +05:30 or +05:30:15. nil from 16 hours on, as in PostgreSQL.
+  pub fn read(text: String) :: Int? do
+    let size = String.byte_size(text)
+    let colon = Digits.mark?(text, 3, 58)
+    let hours = Digits.number(text, 1, 2)
+    let minutes = if (size == 3), do: 0, else: Digits.number(text, if (colon), do: 4, else: 3, 2)
+    let seconds = if (size == 9), do: Digits.number(text, 7, 2), else: 0
+    let shaped = size == 3 or (size == 5 and not colon) or (size == 6 and colon) or
+      (size == 9 and Digits.mark?(text, 6, 58))
+    let fits = Int.between?(hours, 0, 15) and Int.between?(minutes, 0, 59) and Int.between?(seconds, 0, 59)
+
+    cond do
+      text == "Z" or text == "z" -> 0
+      not shaped or not fits -> nil
+      true -> ((hours * 60 + minutes) * 60 + seconds) * (if (Digits.mark?(text, 0, 45)), do: -1, else: 1)
+    end
+  end
+
+  # Shows seconds only when not zero: some old offsets have them, as -03:06:28.
+  pub fn show(seconds: Int) :: String do
+    let ahead = Int.abs(seconds)
+    let sign = if (seconds < 0), do: "-", else: "+"
+    let clock = "#{sign}#{Digits.padded(ahead / 3600, 2)}:#{Digits.padded(Int.rem(ahead / 60, 60), 2)}"
+
+    if (Int.rem(ahead, 60) == 0), do: clock, else: "#{clock}:#{Digits.padded(Int.rem(ahead, 60), 2)}"
+  end
+end

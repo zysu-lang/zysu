@@ -1,0 +1,117 @@
+from std.internal.runtime import { Memory, Runtime }
+
+mod OsProcess do
+  extern "C" do
+    fn shell(command: Pointer(UInt8)) :: Int32 as "system"
+    fn variable(name: Pointer(UInt8)) :: Pointer(UInt8) as "getenv"
+    fn pipe_open(command: Pointer(UInt8), mode: Pointer(UInt8)) :: Pointer(UInt8) as "popen"
+    fn pipe_number(stream: Pointer(UInt8)) :: Int32 as "fileno"
+    fn pipe_read(file: Int32, bytes: Pointer(UInt8), count: Int) :: Int as "read"
+    fn pipe_close(stream: Pointer(UInt8)) :: Int32 as "pclose"
+    fn working_dir(bytes: Pointer(UInt8), size: Int) :: Pointer(UInt8) as "getcwd"
+    fn variable_set(name: Pointer(UInt8), value: Pointer(UInt8), overwrite: Int32) :: Int32 as "setenv"
+    fn process_id() :: Int32 as "getpid"
+    fn quit(code: Int) :: Int as "exit"
+    fn host_info(buffer: Pointer(UInt8)) :: Int32 as "uname"
+  end
+
+  pub fn host() :: {String, String} do
+    let bytes = Memory.allocate(2048)
+    let _ = host_info(bytes)
+    let system_name = Runtime.from_c(bytes)
+    let machine = Runtime.from_c(bytes + System.machine_offset())
+
+    Memory.release(bytes, 2048)
+    {system_name, machine}
+  end
+
+  pub fn cwd() :: String? do
+    let bytes = Memory.allocate(4096)
+    let found = working_dir(bytes, 4096)
+    let at: Int = found
+
+    if (at == 0) do
+      Memory.release(bytes, 4096)
+      nil
+    else
+      %String{bytes: bytes, size: Memory.c_length(bytes), capacity: 4096}
+    end
+  end
+
+  pub fn env(name: String) :: String? do
+    let found = c_text_of(name, fn raw -> variable(raw) end)
+    let at: Int = found
+
+    if (at == 0), do: nil, else: Runtime.from_c(found)
+  end
+
+  pub fn set_env(name: String, value: String) :: Int do
+    let result: Int = c_text_of(name, fn raw_name ->
+      c_text_of(value, fn raw_value -> variable_set(raw_name, raw_value, 1) end)
+    end)
+
+    if (result == 0), do: 0, else: System.error_number()
+  end
+
+  pub fn exit(code: Int) :: :ok do
+    quit(code)
+    :ok
+  end
+
+  pub fn pid() :: Int do
+    let found: Int = process_id()
+
+    found
+  end
+
+  pub fn run(command: String) :: Int do
+    let status: Int = c_text_of(command, fn raw -> shell(raw) end)
+
+    exit_code(status)
+  end
+
+  pub fn capture(command: String) :: {Int, String} do
+    let stream = c_text_of(command, fn raw -> pipe_open(raw, "r".bytes) end)
+    let at: Int = stream
+
+    if (at == 0) do
+      {127, ""}
+    else
+      let text = drained(pipe_number(stream), Memory.allocate(4096), 0, 4096)
+      let status: Int = pipe_close(stream)
+
+      {exit_code(status), text}
+    end
+  end
+
+  # Reads the descriptor directly, because a C stream reads 4 KiB at a time.
+  fn drained(pipe: Int32, buffer: Pointer(UInt8), count: Int, capacity: Int) :: String do
+    if (count == capacity) do
+      drained(pipe, Memory.resized(buffer, count, capacity * 2), count, capacity * 2)
+    else
+      let got = pipe_read(pipe, buffer + count, capacity - count)
+
+      cond do
+        got > 0 -> drained(pipe, buffer, count + got, capacity)
+        got < 0 and System.error_number() == 4 -> drained(pipe, buffer, count, capacity)
+        true -> %String{bytes: buffer, size: count, capacity: capacity}
+      end
+    end
+  end
+
+  fn exit_code(status: Int) :: Int do
+    cond do
+      status == -1 -> 127
+      (status &&& 127) != 0 -> 127
+      true -> (status >>> 8) &&& 255
+    end
+  end
+
+  fn c_text_of(text: String, act: (Pointer(UInt8)) -> t) :: t do
+    let raw = Runtime.c_text(text)
+    let found = act(raw)
+
+    Runtime.c_done(raw, text)
+    found
+  end
+end

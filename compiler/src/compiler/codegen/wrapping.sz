@@ -1,0 +1,102 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Types }
+from compiler.layout import { Alternatives }
+from compiler.llvm import { FieldKinds, Value }
+
+mod Wrapping do
+  # Nil when the value cannot be built in place, because its layout changes or it is boxed.
+  pub fn tag(context: Context, source: Type.T, whole: Type.T) :: Value? do
+    let kind = Context.kind(context, whole)
+
+    cond do
+      kind == "ptr" ->
+        nil
+
+      Alternatives.enum?(context.program, whole) ->
+        let index = List.index_of(Alternatives.of(context.program, whole), source)
+
+        case index do
+          found when found != nil and (tag_only?(context, source) or inside?(context, source)) ->
+            %Value{kind: "i32", ref: "#{found}"}
+
+          _ -> nil
+        end
+
+      OptionalConversion.optional?(context, whole) ->
+        let same = OptionalConversion.inner(context, whole) == source
+        let fits = same and inside?(context, source) and FieldKinds.at(kind, 1) == Context.open(context, source)
+
+        if (Types.head(context.program, source) == :nothing or fits), do: Value.flag(fits), else: nil
+
+      true ->
+        nil
+    end
+  end
+
+  # Moves a widening into the arms of a branch or block. Nil for other expressions.
+  pub fn inward(context: Context, inner: Typed.E, whole: Type.T) :: Typed.E? do
+    let {at, source, x} = inner
+
+    if (open?(context, source) and open?(context, whole)) do
+      case x do
+        {:cast, given} when tag(context, Typed.type_of(given), whole) != nil -> {at, whole, x}
+
+        {:block, items} ->
+          case List.last(items) do
+            nil -> nil
+            last -> {at, whole, {:block, List.take(items, List.length(items) - 1) ++ [wider(last, whole)]}}
+          end
+
+        {:if, test, yes, no} when no != nil -> {at, whole, {:if, test, wider(yes, whole), wider(no, whole)}}
+
+        {:cond, tests} ->
+          let wide = List.map(tests, fn pair ->
+            let {test, body} = pair
+
+            {test, wider(body, whole)}
+          end)
+
+          {at, whole, {:cond, wide}}
+
+        {:case, subject, arms} ->
+          let wide = List.map(arms, fn arm ->
+            let {pat, guard, body} = arm
+
+            {pat, guard, wider(body, whole)}
+          end)
+
+          {at, whole, {:case, subject, wide}}
+
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  fn wider(e: Typed.E, whole: Type.T) :: Typed.E do
+    let {at, t, _} = e
+
+    if (t == whole or t == :never), do: e, else: {at, whole, {:cast, e}}
+  end
+
+  fn open?(context: Context, t: Type.T) :: Bool do
+    let kind = Context.kind(context, t)
+
+    String.starts_with?(kind, "{ i32, [") or
+      (String.starts_with?(kind, "{ i1, ") and OptionalConversion.optional?(context, t))
+  end
+
+  # Atoms and nil are only a tag; the payload is never read.
+  pub fn tag_only?(context: Context, source: Type.T) :: Bool do
+    List.member?([:atom, :nothing], Types.head(context.program, source))
+  end
+
+  fn inside?(context: Context, t: Type.T) :: Bool do
+    let head = Types.head(context.program, t)
+    let kind = Context.held(context, t)
+
+    List.member?([:tuple, :record, :union], head) and kind != "ptr" and Context.inner(context, t) == kind
+  end
+end

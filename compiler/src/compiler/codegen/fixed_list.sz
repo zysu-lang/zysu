@@ -1,0 +1,281 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { Tree, Typed }
+from compiler.llvm import { Code, Constants, Value }
+from compiler.layout import { Alternatives, LayoutChange, Shape, Size }
+
+# A list of constants as static data. Its cells have count 0, so nobody frees or changes them.
+mod FixedList do
+  # A value in memory as an LLVM constant. Its kind has the layout of the type, but may name union parts instead of
+  # words.
+  pub type Image = {Type.T, Value}
+
+  pub fn of(context: Context, inout code: Code, items: [Typed.E], t: Type.T) :: Value? do
+    let item = Lists.item(context, t)
+
+    if (items == [] or not List.all?(items, fn e -> fixed?(e) end)) do
+      nil
+    else
+      let held = Context.held(context, item)
+      let boxed = held == "ptr" and Context.open(context, item) != "ptr"
+
+      cells(context, &code, List.reverse(items), {item, boxed}, "null")
+    end
+  end
+
+  # Checked first for the whole list, so that no data is written in vain.
+  fn fixed?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:int, _, _} -> true
+      {:float, _} -> true
+      {:float_neg, {_, _, {:float, _}}} -> true
+      {:bool, _} -> true
+      {:atom, _} -> true
+      {:nothing} -> true
+      {:text, _} -> true
+      {:cast, inner} -> fixed?(inner)
+      {:block, [only]} -> fixed?(only)
+      {:list, items, nil} -> List.all?(items, fn item -> fixed?(item) end)
+      {:map_data, _} -> true
+      {:tuple, _, items} -> List.all?(Tree.values(items), fn item -> fixed?(item) end)
+      {:record, _, _, _, slots} -> List.all?(Tree.values(slots), fn item -> fixed?(item) end)
+      _ -> false
+    end
+  end
+
+  # Builds from the last cell, since each one points to the next.
+  fn cells(context: Context, inout code: Code, items: [Typed.E], item: {Type.T, Bool}, next: String) :: Value? do
+    case items do
+      [] ->
+        Value.pointer(next)
+
+      [e | before] ->
+        let {t, boxed} = item
+
+        case image(context, &code, e, t) do
+          nil ->
+            nil
+
+          found ->
+            let head = if (boxed), do: block(&code, found), else: found
+            let node = %Value{kind: "{ #{head.kind}, ptr }", ref: "{ #{Value.show(head)}, ptr #{next} }"}
+
+            cells(context, &code, before, item, block(&code, node).ref)
+        end
+    end
+  end
+
+  # A static block: count 0, then the content.
+  pub fn block(inout code: Code, content: Value) :: Value do
+    let layout = "{ i64, #{content.kind} }"
+    let name = Constants.data(&code, layout, "{ i64 0, #{Value.show(content)} }")
+
+    Value.pointer("getelementptr inbounds (#{layout}, ptr #{name}, i32 0, i32 1)")
+  end
+
+  pub fn image(context: Context, inout code: Code, e: Typed.E, wanted: Type.T) :: Value? do
+    case written(context, &code, e) do
+      nil -> nil
+      {t, found} -> changed(context, &code, found, t, wanted)
+    end
+  end
+
+  fn written(context: Context, inout code: Code, e: Typed.E) :: Image? do
+    let {_, t, x} = e
+
+    case x do
+      {:cast, inner} ->
+        case image(context, &code, inner, t) do
+          nil -> nil
+          found -> {t, found}
+        end
+
+      {:block, [only]} ->
+        written(context, &code, only)
+
+      {:atom, name} ->
+        {{:atom, name}, %Value{kind: "i32", ref: "#{Constants.atom(&code, name)}"}}
+
+      {:nothing} ->
+        {:nothing, Value.pointer("null")}
+
+      {:text, data} ->
+        {t, Constants.text(&code, data)}
+
+      {:float_neg, {_, _, {:float, digits}}} ->
+        {t, Literals.float("-" <> digits)}
+
+      # A record without fields, as an annotation without options.
+      {:record, _, _, _, []} when Context.open(context, t) == "{}" ->
+        {t, Code.zero("{}")}
+
+      {:list, [], nil} ->
+        {t, Value.pointer("null")}
+
+      {:list, items, nil} ->
+        case of(context, &code, items, t) do
+          nil -> nil
+          found -> {t, found}
+        end
+
+      {:map_data, pairs} ->
+        {t, FixedMap.of(context, &code, pairs, t)}
+
+      {:tuple, _, items} ->
+        parted(context, &code, items, t)
+
+      {:record, _, _, _, slots} ->
+        parted(context, &code, slots, t)
+
+      _ ->
+        plain(context, &code, e)
+    end
+  end
+
+  fn plain(context: Context, inout code: Code, e: Typed.E) :: Image? do
+    let {_, t, _} = e
+    let number = case Types.resolve(context.program, t) do
+      :int -> true
+      :float -> true
+      :bool -> true
+      {:sized, _, _} -> true
+      _ -> false
+    end
+
+    if (number), do: {t, Expression.value(context, &code, e)}, else: nil
+  end
+
+  fn parted(context: Context, inout code: Code, slots: [Typed.Placed], t: Type.T) :: Image? do
+    let types = Context.items(context, t)
+    var parts: [Value] = []
+
+    for (pair in List.with_index(types)) do
+      let {part, index} = pair
+      let slot = List.find(slots, fn slot -> Fields.index_of(context, t, Tree.slot_place(slot)) == index end)
+      let made = case slot do
+        nil -> nil
+
+        {_, e} ->
+          case image(context, &code, e, part) do
+            nil -> nil
+            found -> inside(context, &code, found, part)
+          end
+      end
+
+      case made do
+        nil -> :ok
+
+        found ->
+          parts = [found | parts]
+          :ok
+      end
+    end
+    if (types == [] or List.length(parts) != List.length(types) or List.length(slots) != List.length(types)) do
+      nil
+    else
+      {t, together(List.reverse(parts))}
+    end
+  end
+
+  fn together(parts: [Value]) :: Value do
+    let kinds = List.map(parts, fn part -> part.kind end)
+
+    %Value{kind: "{ #{String.join(kinds, ", ")} }", ref: "{ #{Value.show(parts)} }"}
+  end
+
+  # Recursive types are boxed when inside another value.
+  pub fn inside(context: Context, inout code: Code, found: Value, t: Type.T) :: Value do
+    let boxed = Context.inner(context, t) == "ptr" and Context.open(context, t) != "ptr"
+
+    if (boxed), do: block(&code, found), else: found
+  end
+
+  fn changed(context: Context, inout code: Code, found: Value, t: Type.T, wanted: Type.T) :: Value? do
+    let p = context.program
+
+    cond do
+      t == wanted or Types.canonical(p, t) == Types.canonical(p, wanted) or same_parts?(context, t, wanted) ->
+        found
+
+      Types.head(p, wanted) == :opt ->
+        optional(context, &code, found, t, wanted)
+
+      Types.head(p, t) == :list and Types.head(p, wanted) == :list ->
+        if (found.ref == "null"), do: found, else: nil
+
+      Types.head(p, wanted) == :union and Types.head(p, t) != :union and Types.head(p, t) != :nothing ->
+        alternative(context, &code, found, t, wanted)
+
+      true ->
+        nil
+    end
+  end
+
+  fn same_parts?(context: Context, t: Type.T, wanted: Type.T) :: Bool do
+    let p = context.program
+
+    Types.head(p, t) == :tuple and Types.head(p, wanted) == :tuple and
+      Context.open(context, t) == Context.open(context, wanted) and not LayoutChange.deep?(p, t, wanted)
+  end
+
+  fn optional(context: Context, inout code: Code, found: Value, t: Type.T, wanted: Type.T) :: Value? do
+    let kind = Context.open(context, wanted)
+    let held = OptionalConversion.inner(context, wanted)
+
+    cond do
+      Types.head(context.program, t) == :nothing and kind == "ptr" ->
+        Value.pointer("null")
+
+      Types.head(context.program, t) == :nothing ->
+        Code.zero(kind)
+
+      Types.head(context.program, t) == :opt ->
+        nil
+
+      true ->
+        case changed(context, &code, found, t, held) do
+          nil ->
+            nil
+
+          content ->
+            let part = inside(context, &code, content, held)
+
+            if (kind == "ptr"), do: part, else: together([Value.flag(true), part])
+        end
+    end
+  end
+
+  # The payload of a union starts at byte 8, and has the size of the largest alternative.
+  fn alternative(context: Context, inout code: Code, found: Value, t: Type.T, wanted: Type.T) :: Value? do
+    let p = context.program
+    let index = LayoutChange.alternative(p, wanted, t)
+    let alternatives = Alternatives.of(p, wanted)
+    let alt = Shape.nth(alternatives, index)
+    let tag = %Value{kind: "i32", ref: "#{index}"}
+
+    cond do
+      Alternatives.atoms?(p, wanted) ->
+        found
+
+      Alternatives.atoms?(p, alt) ->
+        together([tag, %Value{kind: "[#{Size.words(p, alternatives)} x i64]", ref: "zeroinitializer"}])
+
+      true ->
+        case changed(context, &code, found, t, alt) do
+          nil ->
+            nil
+
+          content ->
+            let part = inside(context, &code, content, alt)
+            let {size, _} = if (part.kind == "ptr"), do: {8, 8}, else: Size.size(p, alt)
+            let left = 8 * Size.words(p, alternatives) - size
+            let start = %Value{kind: "[0 x i64]", ref: "zeroinitializer"}
+            let gap = %Value{kind: "[4 x i8]", ref: "zeroinitializer"}
+
+            together([start, tag, gap, part, %Value{kind: "[#{left} x i8]", ref: "zeroinitializer"}])
+        end
+    end
+  end
+end

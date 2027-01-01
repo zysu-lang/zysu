@@ -1,0 +1,24 @@
+# Counts steps without making them: `((a{100}){100}){100}` has a million. Must agree with `StepWriter`. Saturates.
+mod StepCount do
+  fn most() :: Int, do: 1073741824
+
+  pub fn of(tree: RegexTree, limit: Int) :: Int, do: Int.min(tree.size, limit + 1)
+
+  pub fn limited(count: Int) :: Int, do: Int.min(count, most())
+
+  pub fn together(items: [RegexTree]) :: Int do
+    List.reduce(items, 0, fn item, sum -> limited(sum + item.size) end)
+  end
+
+  # A loop adds one step, and another to skip it if its body can be empty. Each optional copy adds one.
+  pub fn repeated(item: RegexTree, least: Int, top: Int) :: Int do
+    let count = cond do
+      top >= 0 -> least * item.size + (top - least) * (item.size + 1)
+      least > 0 -> least * item.size + 1
+      item.nullable -> item.size + 2
+      true -> item.size + 1
+    end
+
+    limited(count)
+  end
+end

@@ -1,0 +1,46 @@
+from std.io import { File }
+from builder.system import { Target }
+from compiler.messages import { Msg }
+from compiler.syntax import { Lines }
+from builder.project import { Attempt }
+from compiler.pipeline import { Compile }
+
+mod Libraries do
+  pub fn flags(target: Target, home: String, ll: String) :: Compile.Result([String]) do
+    Attempt.flat_map(noted(ll, "; zysu.library "), fn name -> library(target, home, name) end)
+  end
+
+  fn library(target: Target, home: String, name: String) :: Compile.Result([String]) do
+    let archive = "#{home}/lib/#{Target.name(target)}/libzysu_#{name}.a"
+
+    cond do
+      name == "security" -> {:ok, ["-framework", "Security", "-framework", "CoreFoundation"]}
+      not File.exists?(archive) -> {:error, Msg.text(:library_archive_missing, [name, archive])}
+      target.system == :macos -> {:ok, [archive, "-lc++"]}
+      true -> {:ok, [archive]}
+    end
+  end
+
+  pub fn weak_symbols(target: Target, ll: String) :: [String] do
+    if (target.system == :macos), do: List.map(noted(ll, "; zysu.weak "), fn symbol -> "_" <> symbol end), else: []
+  end
+
+  fn noted(ll: String, prefix: String) :: [String] do
+    List.flat_map(notes(ll, 0, []), fn note ->
+      case String.strip_prefix(note, prefix) do
+        nil -> []
+        name -> [name]
+      end
+    end)
+  end
+
+  fn notes(ll: String, at: Int, sink found: [String]) :: [String] do
+    let stop = Lines.line_end(ll, at)
+
+    if (String.matches_at?(ll, at, "; zysu.")) do
+      notes(ll, stop + 1, [String.slice(ll, at, stop - at) | found])
+    else
+      List.reverse(found)
+    end
+  end
+end

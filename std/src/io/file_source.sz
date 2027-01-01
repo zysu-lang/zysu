@@ -1,0 +1,16 @@
+mod FileSource do
+  pub struct file: File.File
+end
+
+impl ByteSource, for: FileSource do
+  fn read_into(inout s, inout buffer, at, room) do
+    if (at < 0 or room < 1 or at + room > buffer.size) do
+      {:error, {:failed, "no room to read into"}}
+    else
+      case File.read_into(s.file, buffer.bytes + at, room) do
+        {:ok, n} -> {:ok, n}
+        {:error, e} -> {:error, {:failed, IoError.show(e)}}
+      end
+    end
+  end
+end

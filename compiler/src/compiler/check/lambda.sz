@@ -1,0 +1,132 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Fun, Try }
+
+mod Lambda do
+  pub type Shape = {[Type.T], Type.T?}
+
+  pub fn lambda(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    written: {[Ast.Param], Ast.Expr},
+    shape: Shape?
+  ) :: Scope.Value do
+    let {params, code} = written
+    let {wanted, wanted_return} = fitting_shape(shape, List.length(params))
+
+    with {:ok, types} <- param_types(context, params, wanted),
+         {:ok, ids, added} <- NewName.added(context, %Scope{scope | used: [], floor: scope.next}, params, types) do
+      let inside = List.fold(ids, added, fn id, acc -> Scope.placed(acc, id, at) end)
+
+      with {:ok, inbox} <- inbox(context, inside, code, wanted_return),
+           {:ok, value, done} <- Expression.check(of_process(context, inbox), inside, code, wanted_return),
+           {:ok, returned} <- return_type(context, at, Typed.type_of(value), wanted_return) do
+        let captured = List.uniq(List.filter(done.used, fn id -> id < scope.next end))
+        let left = Scope.leave(done, scope)
+        let outside = %Scope{
+          left | used: scope.used ++ captured,
+          gone: done.gone,
+          lost: scope.lost,
+          asks: scope.asks,
+          started: inbox
+        }
+        let closure = {:lambda, ids, captured, Conversion.coerce(context, value, returned)}
+
+        {:ok, Typed.new({:fn, types, returned}, closure), outside}
+      end
+    end
+  end
+
+  # A lambda may run in any process, so it cannot receive. For the body of a process, the message type is collected
+  # first and the body is then checked with it.
+  fn inbox(context: Context, inside: Scope, code: Ast.Expr, want: Type.T?) :: Try.T(Type.T?) do
+    if (not context.starts) do
+      {:ok, nil}
+    else
+      let open = %Context{of_process(context, nil) | gathers: true}
+
+      case Expression.check(open, %Scope{inside | asks: []}, code, want) do
+        {:ok, _, done} -> Inbox.of_body(context, done.asks, context.address)
+        _ -> {:ok, nil}
+      end
+    end
+  end
+
+  fn of_process(context: Context, inbox: Type.T?) :: Context do
+    %Context{
+      context | function: %Fun{context.function | inbox: inbox},
+      lambda: not context.starts,
+      starts: false,
+      apart: context.apart_next,
+      apart_next: false,
+      gathers: false,
+      address: nil
+    }
+  end
+
+  fn fitting_shape(shape: Shape?, count: Int) :: Shape do
+    case shape do
+      nil -> {[], nil}
+      {params, returned} -> if (List.length(params) == count), do: {params, returned}, else: {[], nil}
+    end
+  end
+
+  fn param_types(context: Context, params: [Ast.Param], wanted: [Type.T]) :: Try.T([Type.T]) do
+    case params do
+      [] -> {:ok, []}
+
+      [param | rest] ->
+        with {:ok, t} <- param_type(context, param, List.first(wanted)),
+             {:ok, types} <- param_types(context, rest, List.drop(wanted, 1)) do
+          {:ok, [t | types]}
+        end
+    end
+  end
+
+  fn param_type(context: Context, param: Ast.Param, wanted: Type.T?) :: Try.T(Type.T) do
+    let {:param, at, name, _, annotation} = param
+
+    case annotation do
+      nil ->
+        case wanted do
+          nil -> {:error, at, Msg.of(:lambda_parameter_type, [name, name])}
+          t -> {:ok, t}
+        end
+
+      written -> TypeArguments.written(context, written)
+    end
+  end
+
+  fn return_type(context: Context, at: Int, returned: Type.T, wanted: Type.T?) :: Try.T(Type.T) do
+    case wanted do
+      nil -> if (returned == :unit), do: {:error, at, Msg.of(:lambda_without_value, [])}, else: {:ok, returned}
+
+      t ->
+        if (returned != :unit and Assignable.assignable?(context.program, returned, t)) do
+          {:ok, t}
+        else
+          {:error, at, Msg.of(:lambda_return_mismatch, [Type.show(returned), Type.show(t)])}
+        end
+    end
+  end
+
+  pub fn shape(t: Type.T?) :: Shape? do
+    case t do
+      {:fn, params, returned} -> {params, returned}
+      _ -> nil
+    end
+  end
+
+  pub fn shape(param: Type.T, env: Unify.Env) :: Shape? do
+    case param do
+      {:fn, params, declared} ->
+        let returned = Unify.subst(declared, env)
+
+        {List.map(params, fn t -> Unify.subst(t, env) end), if (Unify.empty?(returned)), do: nil, else: returned}
+
+      _ -> nil
+    end
+  end
+end

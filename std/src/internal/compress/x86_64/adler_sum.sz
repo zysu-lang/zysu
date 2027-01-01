@@ -1,0 +1,50 @@
+# The two sums of Adler-32, 16 bytes at a time, with SSE2.
+mod AdlerSum do
+  # Low 32 bits: the sum of the bytes. High bits: the sum of each byte times its distance to the end. `count` is a
+  # multiple of 16, from 16 to 5552; more would overflow.
+  pub asm(@x86_64.att) fn both(bytes: Pointer(UInt8), count: Int) :: Int do
+    pxor %xmm0, %xmm0
+    pxor %xmm1, %xmm1
+    pxor %xmm2, %xmm2
+    pxor %xmm3, %xmm3
+    movabsq $0x000d000e000f0010, %rax
+    movq %rax, %xmm7
+    movabsq $0x0009000a000b000c, %rax
+    movq %rax, %xmm5
+    punpcklqdq %xmm5, %xmm7
+    movabsq $0x0005000600070008, %rax
+    movq %rax, %xmm8
+    movabsq $0x0001000200030004, %rax
+    movq %rax, %xmm5
+    punpcklqdq %xmm5, %xmm8
+    1:
+    movdqu (%rdi), %xmm4
+    paddd %xmm1, %xmm3
+    movdqa %xmm4, %xmm5
+    movdqa %xmm4, %xmm6
+    psadbw %xmm0, %xmm5
+    punpcklbw %xmm0, %xmm4
+    punpckhbw %xmm0, %xmm6
+    pmaddwd %xmm7, %xmm4
+    pmaddwd %xmm8, %xmm6
+    paddd %xmm5, %xmm1
+    paddd %xmm4, %xmm2
+    paddd %xmm6, %xmm2
+    addq $16, %rdi
+    subq $16, %rsi
+    jnz 1b
+    pslld $4, %xmm3
+    paddd %xmm3, %xmm2
+    pshufd $0x4e, %xmm2, %xmm4
+    paddd %xmm4, %xmm2
+    pshufd $0xb1, %xmm2, %xmm4
+    paddd %xmm4, %xmm2
+    pshufd $0x4e, %xmm1, %xmm4
+    paddd %xmm4, %xmm1
+    movd %xmm1, %eax
+    movd %xmm2, %ecx
+    shlq $32, %rcx
+    orq %rcx, %rax
+    ret
+  end
+end

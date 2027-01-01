@@ -1,0 +1,116 @@
+mod FilePlatform do
+  extern "C" do
+    fn stream_open(path: Pointer(UInt8), mode: Pointer(UInt8)) :: Pointer(UInt8) as "fopen"
+    fn stream_close(stream: Pointer(UInt8)) :: Int32 as "fclose"
+    fn stream_descriptor(stream: Pointer(UInt8)) :: Int32 as "fileno"
+    fn file_read(fd: Int32, buffer: Pointer(UInt8), count: Int) :: Int as "read"
+    fn file_write(fd: Int32, buffer: Pointer(UInt8), count: Int) :: Int as "write"
+    fn file_seek(fd: Int32, offset: Int, basis: Int32) :: Int as "lseek"
+    fn file_sync(fd: Int32) :: Int32 as "fsync"
+  end
+
+  pub fn open(path: Pointer(UInt8), mode: Int, handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Pointer(UInt8)) = handle
+    let flag = case mode do
+      0 -> "rb"
+      1 -> "r+b"
+      2 -> "wb"
+      _ -> "ab"
+    end
+    let stream = stream_open(path, flag.bytes)
+    let address: Int = stream
+
+    if (address == 0) do
+      let error = -System.error_number()
+
+      if (error == -4), do: open(path, mode, handle), else: error
+    else
+      let fd = stream_descriptor(stream)
+
+      if (fd < 0) do
+        let error = -System.error_number()
+
+        stream_close(stream)
+        error
+      else
+        state[0] = stream
+        let descriptor: Pointer(Int32) = state + 1
+
+        descriptor[0] = fd
+        if (mode == 3) do
+          file_seek(fd, 0, 0)
+        end
+        0
+      end
+    end
+  end
+
+  fn descriptor(state: Pointer(Pointer(UInt8))) :: Int32 do
+    let words: Pointer(Int32) = state + 1
+
+    words[0]
+  end
+
+  pub fn adopt(file: Int, handle: Pointer(UInt8)) :: :ok do
+    let state: Pointer(Pointer(UInt8)) = handle
+    let words: Pointer(Int32) = state + 1
+
+    state[0] = nil
+    words[0] = Int32.wrap(file)
+    :ok
+  end
+
+  pub fn number(handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Pointer(UInt8)) = handle
+    let file: Int = descriptor(state)
+
+    file
+  end
+
+  pub fn read(handle: Pointer(UInt8), buffer: Pointer(UInt8), count: Int) :: Int do
+    let state: Pointer(Pointer(UInt8)) = handle
+
+    normalized(file_read(descriptor(state), buffer, count))
+  end
+
+  pub fn write(handle: Pointer(UInt8), buffer: Pointer(UInt8), count: Int) :: Int do
+    let state: Pointer(Pointer(UInt8)) = handle
+
+    normalized(file_write(descriptor(state), buffer, count))
+  end
+
+  pub fn seek(handle: Pointer(UInt8), offset: Int, basis: Int) :: Int do
+    let state: Pointer(Pointer(UInt8)) = handle
+    let origin: Int32 = basis
+
+    normalized(file_seek(descriptor(state), offset, origin))
+  end
+
+  pub fn sync(handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Pointer(UInt8)) = handle
+    let flushed: Int = file_sync(descriptor(state))
+
+    normalized(flushed)
+  end
+
+  pub fn close(handle: Pointer(UInt8)) :: Int do
+    let state: Pointer(Pointer(UInt8)) = handle
+    let stream: Int = state[0]
+
+    if (stream == 0) do
+      OsFolders.close(number(handle))
+    else
+      let closed: Int = stream_close(state[0])
+
+      normalized(closed)
+    end
+  end
+
+  pub fn lock(word: Pointer(Int)) :: :ok, do: FileLock.lock_word(word)
+
+  pub fn unlock(word: Pointer(Int)) :: :ok, do: FileLock.unlock_word(word)
+
+  fn normalized(status: Int) :: Int do
+    if (status == -1), do: -System.error_number(), else: status
+  end
+end

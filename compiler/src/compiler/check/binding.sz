@@ -1,0 +1,156 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Types }
+
+mod Binding do
+  pub type Target = {Ast.Binding, Ast.Pat}
+
+  pub fn variable(scope: Scope, pattern: Ast.Pat) :: Scope.Local? do
+    let found = case pattern do
+      {:p_name, _, name} -> Scope.find(scope, name)
+      _ -> nil
+    end
+
+    case found do
+      nil -> nil
+      {name, id, t} -> if (Scope.variable?(scope, id)), do: {name, id, t}, else: nil
+    end
+  end
+
+  pub fn bind(context: Context, scope: Scope, at: Int, target: Target, right: Ast.Expr) :: Scope.Value do
+    let {kind, pattern} = target
+
+    case variable(scope, pattern) do
+      nil ->
+        case {kind, pattern, global?(context, pattern)} do
+          {:plain, {:p_name, where, name}, true} -> NamedValue.global_store(context, scope, where, name, right)
+          _ -> unbound(context, scope, target, right)
+        end
+
+      {name, id, t} ->
+        cond do
+          Scope.vague?(scope, id) -> Msg.silent(at)
+          kind == :let or kind == :const -> {:error, at, Msg.of(:let_over_variable, [name, name])}
+          kind == :var -> {:error, at, Msg.of(:variable_duplicate, [name])}
+          id < scope.floor -> {:error, at, Msg.of(:lambda_assigns_outer, [name])}
+          true -> assigned(context, Scope.placed(scope, id, at), id, t, right)
+        end
+    end
+  end
+
+  fn global?(context: Context, pattern: Ast.Pat) :: Bool do
+    case pattern do
+      {:p_name, _, name} -> GlobalVariable.exists?(context, name)
+      _ -> false
+    end
+  end
+
+  fn assigned(context: Context, scope: Scope, id: Int, t: Type.T, right: Ast.Expr) :: Scope.Value do
+    with {:ok, value, checked} <- Expression.check(context, scope, right, t) do
+      let found = Typed.type_of(value)
+      let wider = Assignable.assignable?(context.program, t, found)
+      let known = Types.nil_in?(context.program, t) and not Types.nil_in?(context.program, found)
+      let written = Scope.write(checked, id)
+      let next = if (known), do: Presence.knowing(written, [{id, []}]), else: written
+
+      if (wider and not Assignable.assignable?(context.program, found, t)) do
+        {:ok, Typed.new(found, {:let, id, value}), Scope.revive(Scope.retype(next, id, found), id)}
+      else
+        with :ok <- Conversion.wants(context, Ast.at(right), value, t, :where_variable) do
+          {:ok, Typed.new(t, {:let, id, Conversion.coerce(context, value, t)}), Scope.revive(next, id)}
+        end
+      end
+    end
+  end
+
+  # `k = 2` for an immutable name looks like an assignment, so it is an error and not a new name.
+  fn unbound(context: Context, scope: Scope, target: Target, right: Ast.Expr) :: Scope.Value do
+    case target do
+      {:plain, {:p_name, at, name}} when Scope.find(scope, name) == nil and ConstantRead.named(context, name) != nil ->
+        {:error, at, Msg.of(:let_changed, [name])}
+
+      {:plain, {:p_name, at, name}} when name != "_" and Scope.find(scope, name) != nil ->
+        {:error, at, Msg.of(:let_changed, [name])}
+
+      {:const, {:p_name, at, name}} -> LocalConstant.bound(context, scope, {at, name}, right)
+
+      _ -> made(context, scope, target, right)
+    end
+  end
+
+  fn made(context: Context, scope: Scope, target: Target, right: Ast.Expr) :: Scope.Value do
+    let {kind, pattern} = target
+    let known = kind == :var and Presence.of_function?(scope, right) and Presence.known?(scope, right)
+    let given = if (known), do: Presence.doubting(scope, right), else: scope
+
+    with {:ok, value, next} <- Expression.check(context, given, right, nil),
+         {:ok, made, done} <- fresh(
+           context,
+           Scope.sourced(Presence.restored(next, scope), scope),
+           target,
+           right,
+           value
+         ) do
+      case {kind, pattern} do
+        {_, {:p_name, _, "_"}} -> {:ok, made, done}
+        {:var, {:p_name, at, name}} when known -> {:ok, made, Presence.knowing_name(done, {:name, at, name})}
+        {:plain, _} -> {:ok, made, Scope.note(done, Ast.pat_at(pattern), Msg.text(:missing_let, []))}
+        _ -> {:ok, made, done}
+      end
+    end
+  end
+
+  fn fresh(context: Context, scope: Scope, target: Target, right: Ast.Expr, value: Typed.E) :: Scope.Value do
+    let {kind, pattern} = target
+    let t = Typed.type_of(value)
+    let typed = ascribed?(right)
+
+    case pattern do
+      {:p_name, _, "_"} -> {:ok, value, scope}
+
+      {:p_name, at, name} ->
+        cond do
+          not typed and ReplyType.reply_typed?(context, t) -> {:error, at, Msg.of(:reply_copied, [])}
+
+          t == :unit -> {:error, Ast.at(right), Msg.of(:nothing_to_bind, [])}
+
+          true ->
+            with {:ok, id, added} <- NewName.added(context, scope, {at, name}, t) do
+              let placed = Scope.placed(added, id, at)
+              let hint = {:binding, at, String.byte_size(name), t}
+              let hinted = if (typed), do: placed, else: Scope.hint(placed, hint)
+              let last = if (kind == :var), do: Scope.variable(hinted, id), else: hinted
+
+              {:ok, Typed.new(t, {:let, id, value}), last}
+            end
+        end
+
+      _ ->
+        with {:ok, made, next} <- Pattern.pattern(context, scope, pattern, t) do
+          case Coverage.missing(context.program, t, [pattern]) do
+            nil -> {:ok, Typed.new(t, {:match, made, value}), next}
+
+            example ->
+              let refusal = if (item?(right)), do: :item_not_covered, else: :pattern_not_covered
+
+              {:error, Ast.at(right), Msg.of(refusal, [Type.show(t), example])}
+          end
+        end
+    end
+  end
+
+  fn item?(e: Ast.Expr) :: Bool do
+    case e do
+      {:name, _, name} -> name == Ast.item_name()
+      _ -> false
+    end
+  end
+
+  fn ascribed?(e: Ast.Expr) :: Bool do
+    case e do
+      {:typed, _, _, _} -> true
+      _ -> false
+    end
+  end
+end

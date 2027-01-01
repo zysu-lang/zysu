@@ -1,0 +1,69 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Layout, Program, Types }
+
+mod Operation do
+  # The Int is the number of bits; each Bool means signed.
+  pub type Pair = :concat | :lists | {:whole, Int, Bool} | {:compare, Bool} | :float | :same | :differ
+  pub type Single = :neg | :bit_not | :not | :convert | {:narrow, Bool} | {:float_fn, String}
+  pub type T =
+    | {:pair, Pair, Ast.Op}
+    | {:single, Single, Type.T}
+    | {:field, Layout.Place}
+    | {:call, String, [Int]}
+    | {:again}
+    | {:tuple, [Layout.Place]}
+    | {:record, String, [Layout.Place]}
+    | {:update, [Layout.Place]}
+    | {:apply}
+    | {:map}
+
+  pub fn of(program: Program, t: Type.T, x: Typed.X) :: T? do
+    case x do
+      {:neg, _} -> {:single, :neg, t}
+      {:float_neg, _} -> {:single, :neg, t}
+      {:bit_not, _, _, _} -> {:single, :bit_not, Types.resolve(program, t)}
+      {:float_fn, name, _} -> {:single, {:float_fn, name}, t}
+      {:not, _} -> {:single, :not, t}
+      {:convert, _} -> {:single, :convert, Types.resolve(program, t)}
+      {:narrow, inner} -> {:single, {:narrow, signed?(program, inner)}, Narrowing.plain(program, t)}
+      {:field, _, place} -> {:field, place}
+      {:item, _, place} -> {:field, place}
+      {:call, symbol, _} -> {:call, symbol, []}
+      {:call_io, symbol, _, outs} -> {:call, symbol, outs}
+      {:again, _} -> {:again}
+      {:apply, _, _} -> {:apply}
+      {:map_data, _} -> {:map}
+      {:tuple, _, placed} -> {:tuple, places(placed)}
+      {:record, name, _, _, placed} -> {:record, name, places(placed)}
+      {:update, _, _, placed} -> {:update, places(placed)}
+      _ -> pair(x)
+    end
+  end
+
+  fn pair(x: Typed.X) :: T? do
+    case x do
+      {:concat, _, _} -> {:pair, :concat, :add}
+      {:list_concat, _, _} -> {:pair, :lists, :add}
+      {:int_op, op, _, _} -> {:pair, {:whole, 64, true}, op}
+      {:sized_op, op, bits, signed, _, _} -> {:pair, {:whole, bits, signed}, op}
+      {:bit_op, op, bits, signed, _, _} -> {:pair, {:whole, bits, signed}, op}
+      {:float_op, op, _, _} -> {:pair, :float, op}
+      {:float_pow, _, _} -> {:pair, :float, :pow}
+      {:float_cmp, op, _, _} -> {:pair, :float, op}
+      {:int_cmp, op, _, _} -> {:pair, {:compare, true}, op}
+      {:sized_cmp, op, _, signed, _, _} -> {:pair, {:compare, signed}, op}
+      {:same, negated, _, _} -> {:pair, if (negated), do: :differ, else: :same, :eq}
+      _ -> nil
+    end
+  end
+
+  fn signed?(program: Program, value: Typed.E) :: Bool do
+    case Types.resolve(program, Typed.type_of(value)) do
+      {:sized, _, signed} -> signed
+      _ -> true
+    end
+  end
+
+  fn places(placed: [Typed.Placed]) :: [Layout.Place], do: List.map(placed, fn slot -> Tree.slot_place(slot) end)
+end

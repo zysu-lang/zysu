@@ -1,0 +1,43 @@
+# Reads past the end give zero.
+mod DnssecOctets do
+  pub fn at(data: Binary, i: Int) :: Int do
+    if (i < 0 or i >= Binary.size(data)), do: 0, else: UInt8.to_int(Binary.at(data, i))
+  end
+
+  pub fn u16(data: Binary, i: Int) :: Int, do: at(data, i) * 256 + at(data, i + 1)
+
+  pub fn u32(data: Binary, i: Int) :: Int, do: u16(data, i) * 65536 + u16(data, i + 2)
+
+  pub fn two(n: Int) :: String, do: String.from_byte((n >>> 8) &&& 255) <> String.from_byte(n &&& 255)
+
+  pub fn four(n: Int) :: String, do: two((n >>> 16) &&& 65535) <> two(n &&& 65535)
+
+  pub fn rest(data: Binary, start: Int) :: Binary do
+    if (start >= Binary.size(data)), do: Binary.new(0), else: Binary.slice(data, start, Binary.size(data) - start)
+  end
+
+  pub fn order(a: Binary, b: Binary) :: Int, do: order_from(a, b, 0)
+
+  # RFC 4648, 7, in lowercase and without padding, as in NSEC3 owner names.
+  pub fn base32hex(data: Binary) :: String do
+    let bits = Binary.size(data) * 8
+
+    String.concat(List.map(List.range(0, (bits + 4) / 5), fn i ->
+      let bit = i * 5
+      let pair = u16(data, bit / 8)
+
+      String.slice("0123456789abcdefghijklmnopqrstuv", (pair >>> (11 - (bit &&& 7))) &&& 31, 1)
+    end))
+  end
+
+  fn order_from(a: Binary, b: Binary, i: Int) :: Int do
+    let ended = {i >= Binary.size(a), i >= Binary.size(b)}
+
+    case ended do
+      {true, true} -> 0
+      {true, false} -> -1
+      {false, true} -> 1
+      {false, false} -> if (at(a, i) != at(b, i)), do: at(a, i) - at(b, i), else: order_from(a, b, i + 1)
+    end
+  end
+end

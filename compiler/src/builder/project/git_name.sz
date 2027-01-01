@@ -1,0 +1,40 @@
+from compiler.text import { Text }
+
+mod GitName do
+  pub fn address?(text: String) :: Bool do
+    let plain = Text.only?(text, 0, fn byte -> byte > 32 and byte < 127 end)
+
+    plain and (with_scheme?(text) or (not String.contains?(text, "://") and at_host?(text)))
+  end
+
+  fn with_scheme?(text: String) :: Bool do
+    List.any?(["https://", "ssh://", "file://"], fn scheme ->
+      named?(Text.or_empty(String.strip_prefix(text, scheme)))
+    end)
+  end
+
+  fn at_host?(text: String) :: Bool do
+    case String.split_once(text, ":") do
+      nil -> false
+      {place, folder} -> folder != "" and not String.contains?(place, "/") and user_and_host?(place)
+    end
+  end
+
+  fn user_and_host?(place: String) :: Bool do
+    case String.split_once(place, "@") do
+      nil -> false
+      {user, host} -> named?(user) and named?(host)
+    end
+  end
+
+  # A name that starts with - would be an option for git or ssh.
+  fn named?(text: String) :: Bool, do: text != "" and not String.starts_with?(text, "-")
+
+  pub fn commit?(text: String) :: Bool, do: List.member?([40, 64], String.byte_size(text)) and hexadecimal?(text)
+
+  pub fn hash?(text: String) :: Bool, do: String.byte_size(text) == 64 and hexadecimal?(text)
+
+  fn hexadecimal?(text: String) :: Bool do
+    Text.only?(text, 0, fn byte -> (byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102) end)
+  end
+end

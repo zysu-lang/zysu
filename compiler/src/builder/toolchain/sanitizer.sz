@@ -1,0 +1,122 @@
+from std.io import { File }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.system import { Environment, Target }
+
+mod Sanitizer do
+  pub type Kind = :thread | :address
+
+  pub fn chosen(target: Target) :: Compile.Result(Kind?) do
+    case Environment.value("ZYSU_SANITIZE") do
+      nil -> {:ok, nil}
+      "thread" -> with_libc(target, :thread)
+      "address" -> with_libc(target, :address)
+      other -> {:error, Msg.text(:sanitizer_unknown, [other])}
+    end
+  end
+
+  fn with_libc(target: Target, kind: Kind) :: Compile.Result(Kind?) do
+    if (Target.native?(target)) do
+      {:error, Msg.text(:sanitizer_needs_libc, [name(kind), Target.name(target)])}
+    else
+      {:ok, kind}
+    end
+  end
+
+  pub fn name(kind: Kind?) :: String do
+    case kind do
+      nil -> ""
+      :thread -> "thread"
+      :address -> "address"
+    end
+  end
+
+  pub fn clang_flags(kind: Kind?) :: String do
+    case kind do
+      nil -> ""
+      :thread -> " -fsanitize=thread -mllvm -tsan-handle-cxx-exceptions=0"
+      :address -> " -fsanitize=address"
+    end
+  end
+
+  pub fn marked(ll: String, kind: Kind?) :: String do
+    if (kind == nil) do
+      ll
+    else
+      let attribute = " sanitize_" <> name(kind)
+
+      let rows = List.map(String.split(ll, "\n"), fn line -> marked_line(line, attribute) end)
+
+      String.join(if (kind == :address), do: apart(rows, false, []), else: rows, "\n")
+    end
+  end
+
+  # LLVM 23 defect: AddressSanitizer moves the stores of arguments to the start of the entry block, before the code that
+  # zeroes the same slots (`findStoresToUninstrumentedArgAllocas`). It only looks at the first block, so the arguments
+  # go to a second one.
+  fn apart(rows: [String], first: Bool, sink done: [String]) :: [String] do
+    case rows do
+      [] -> List.reverse(done)
+
+      [row | rest] ->
+        let puts = first and String.starts_with?(row, "  store ") and
+          not String.contains?(row, " zeroinitializer, ptr ")
+
+        cond do
+          puts -> apart(rest, false, [row, "zy.given:", "  br label %zy.given" | done])
+          row == "entry:" -> apart(rest, true, [row | done])
+          String.ends_with?(row, ":") or String.starts_with?(row, "  br ") -> apart(rest, false, [row | done])
+          true -> apart(rest, first, [row | done])
+        end
+    end
+  end
+
+  fn marked_line(line: String, attribute: String) :: String do
+    if (not defines?(line)) do
+      line
+    else
+      case String.split(line, " personality ") do
+        [head, tail] -> head <> attribute <> " personality " <> tail
+        _ -> String.slice(line, 0, String.byte_size(line) - 2) <> attribute <> " {"
+      end
+    end
+  end
+
+  fn defines?(line: String) :: Bool do
+    String.starts_with?(line, "define ") and String.ends_with?(line, " {") and not String.contains?(line, " naked ")
+  end
+
+  pub fn runtime(kind: Kind?, target: Target, folder: String) :: Compile.Result([String]) do
+    let {files, flags} = needed(kind, target, folder)
+
+    case List.find(files, fn file -> not File.exists?(file) end) do
+      nil -> {:ok, flags}
+      missing -> {:error, Msg.text(:sanitizer_runtime_missing, [name(kind), missing])}
+    end
+  end
+
+  fn needed(kind: Kind?, target: Target, folder: String) :: {[String], [String]} do
+    case {kind, target.system} do
+      {nil, _} -> {[], []}
+      {:thread, :macos} -> dynamic("#{folder}/libclang_rt.tsan_osx_dynamic.dylib", folder)
+      {:address, :macos} -> dynamic("#{folder}/libclang_rt.asan_osx_dynamic.dylib", folder)
+      {:thread, _} -> whole(archive(target, folder, "tsan"), [])
+      {:address, _} -> whole(archive(target, folder, "asan"), [archive(target, folder, "asan_static")])
+    end
+  end
+
+  fn dynamic(library: String, folder: String) :: {[String], [String]}, do: {[library], [library, "-rpath", folder]}
+
+  fn archive(target: Target, folder: String, part: String) :: String do
+    "#{folder}/libclang_rt.#{part}-#{Target.arch_name(target)}.a"
+  end
+
+  fn whole(main: String, before: [String]) :: {[String], [String]} do
+    let archives = before ++ [main]
+    let exported = main <> ".syms"
+    let system = ["--no-as-needed", "-lpthread", "-lrt", "-lm", "-ldl", "-lresolv"]
+    let linked = ["--whole-archive"] ++ archives ++ ["--no-whole-archive", "--dynamic-list=" <> exported]
+
+    {[exported | archives], linked ++ system}
+  end
+end

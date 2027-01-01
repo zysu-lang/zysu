@@ -1,0 +1,130 @@
+from std.internal.runtime import { Memory, Runtime }
+
+# Opens an untrusted path, and never anything outside the folder.
+mod FolderWalk do
+  fn most_links() :: Int, do: 40
+
+  fn link_room() :: Int, do: 4096
+
+  pub fn open(folder: Pointer(UInt8), path: String) :: Int do
+    let root = OsFolders.folder(folder)
+
+    if (root < 0) do
+      root
+    else
+      let found = beneath(root, path, 8)
+
+      # openat2 is missing, is blocked by a container, or the folder keeps changing.
+      if (found == -38 or found == -1 or found == -11) do
+        stepped(root, path)
+      else
+        ended(root, [], found)
+      end
+    end
+  end
+
+  # Resolves step by step, without the system following links. Closes `root`.
+  pub fn stepped(root: Int, path: String) :: Int do
+    if (String.starts_with?(path, "/")) do
+      ended(root, [], OsFolders.outside())
+    else
+      walked(root, [], steps(path), 0)
+    end
+  end
+
+  fn beneath(root: Int, path: String, left: Int) :: Int do
+    let found = named(path, fn raw -> OsFolders.beneath(root, raw) end)
+
+    if (found == -11 and left > 0), do: beneath(root, path, left - 1), else: found
+  end
+
+  # `outer` are the open folders from the parent of `here` up to the root, so that `..` returns to one already visited.
+  fn walked(here: Int, outer: [Int], left: [String], links: Int) :: Int do
+    case left do
+      [] ->
+        ended(here, outer, named(".", fn raw -> OsFolders.file_in(here, raw) end))
+
+      ["." | rest] ->
+        walked(here, outer, rest, links)
+
+      [".." | rest] ->
+        case outer do
+          [] ->
+            ended(here, outer, OsFolders.outside())
+
+          [around | others] ->
+            OsFolders.close(here)
+            walked(around, others, rest, links)
+        end
+
+      [name] ->
+        let found = named(name, fn raw -> OsFolders.file_in(here, raw) end)
+
+        if (link?(found)), do: followed(here, outer, left, links, found), else: ended(here, outer, found)
+
+      [name | rest] ->
+        let found = named(name, fn raw -> OsFolders.folder_in(here, raw) end)
+
+        cond do
+          found >= 0 -> walked(found, [here | outer], rest, links)
+          link?(found) -> followed(here, outer, left, links, found)
+          true -> ended(here, outer, found)
+        end
+    end
+  end
+
+  # The error for a link that is not followed. -20 (ENOTDIR) can also mean that it is not a folder.
+  fn link?(found: Int) :: Bool, do: found == OsFolders.too_many_links() or found == -20
+
+  fn followed(here: Int, outer: [Int], left: [String], links: Int, found: Int) :: Int do
+    case left do
+      [] ->
+        ended(here, outer, found)
+
+      [name | rest] ->
+        let {size, target} = link_target(here, name)
+
+        cond do
+          size == -22 -> ended(here, outer, found)
+          size < 0 -> ended(here, outer, size)
+          size == link_room() or links == most_links() -> ended(here, outer, OsFolders.too_many_links())
+          String.starts_with?(target, "/") -> ended(here, outer, OsFolders.outside())
+          true -> walked(here, outer, steps(target) ++ rest, links + 1)
+        end
+    end
+  end
+
+  fn link_target(here: Int, name: String) :: {Int, String} do
+    let text = Memory.allocate(link_room() + 1)
+    let size = named(name, fn raw -> OsFolders.link_text(here, raw, text, link_room()) end)
+
+    text[if (size < 0), do: 0, else: size] = 0
+    let target = Runtime.from_c(text)
+
+    Memory.release(text, link_room() + 1)
+    {size, target}
+  end
+
+  # A final / becomes ".", which only a folder has.
+  fn steps(path: String) :: [String] do
+    let names = List.filter(String.split(path, "/"), fn name -> name != "" end)
+
+    if (String.ends_with?(path, "/")), do: names ++ ["."], else: names
+  end
+
+  fn ended(here: Int, outer: [Int], found: Int) :: Int do
+    OsFolders.close(here)
+    case outer do
+      [] -> found
+      [around | others] -> ended(around, others, found)
+    end
+  end
+
+  fn named(name: String, act: (Pointer(UInt8)) -> Int) :: Int do
+    let raw = Runtime.c_text(name)
+    let found = act(raw)
+
+    Runtime.c_done(raw, name)
+    found
+  end
+end

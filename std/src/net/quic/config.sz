@@ -1,0 +1,16 @@
+mod QuicConfig do
+  pub struct
+    idle_ms: Int,
+    handshake_ms: Int,
+    max_data: Int,
+    stream_window: Int,
+    streams_bidi: Int,
+    streams_uni: Int,
+    cubic: Bool,
+    datagram: Int,
+    version: Int,
+    retry: Bool,
+    half_open: Int,
+    token: Binary,
+    per_address: Int
+end

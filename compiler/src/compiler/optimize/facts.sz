@@ -1,0 +1,139 @@
+from compiler.syntax import { Ast }
+from compiler.check import { Typed }
+
+mod Facts do
+  pub type T = [{Int, Interval.T}]
+
+  pub fn interval(e: Typed.E, facts: T) :: Interval.T do
+    let {_, _, x} = e
+
+    case x do
+      {:int, negative, digits} ->
+        case String.to_int(digits) do
+          nil -> Interval.whole()
+          n -> if (negative), do: {0 - n, 0 - n}, else: {n, n}
+        end
+
+      {:var, id} ->
+        known(facts, id)
+
+      {:int_op, op, a, b} ->
+        case Interval.operated(op, interval(a, facts), interval(b, facts)) do
+          nil -> Interval.whole()
+          found -> found
+        end
+
+      {:sized_op, op, bits, signed, a, b} ->
+        let limits = Interval.of_bits(bits, signed)
+
+        case Interval.operated(op, interval(a, facts), interval(b, facts)) do
+          nil -> limits
+          found -> if (Interval.inside?(found, limits)), do: found, else: limits
+        end
+
+      _ ->
+        Interval.whole()
+    end
+  end
+
+  pub fn learned(test: Typed.E, truth: Bool, facts: T) :: T do
+    let {_, _, x} = test
+
+    case x do
+      {:not, inner} -> learned(inner, not truth, facts)
+
+      {:both, a, b} -> if (truth), do: learned(b, true, learned(a, true, facts)), else: facts
+
+      {:either, a, b} -> if (truth), do: facts, else: learned(b, false, learned(a, false, facts))
+
+      {:int_cmp, op, a, b} -> compared(if (truth), do: op, else: negated(op), a, b, facts)
+
+      # Interval ends are Int, and half of UInt64 is above them: x > 5 proves nothing here.
+      {:sized_cmp, _, 64, false, _, _} -> facts
+
+      {:sized_cmp, op, _, _, a, b} -> compared(if (truth), do: op, else: negated(op), a, b, facts)
+
+      {:same, negated_test, a, b} ->
+        if (truth != negated_test), do: compared(:eq, a, b, facts), else: compared(:ne, a, b, facts)
+
+      _ -> facts
+    end
+  end
+
+  fn known(facts: T, id: Int) :: Interval.T do
+    case facts do
+      [] -> Interval.whole()
+      [{found, bound} | rest] -> if (found == id), do: Interval.narrowed(bound, known(rest, id)), else: known(rest, id)
+    end
+  end
+
+  fn negated(op: Ast.Op) :: Ast.Op do
+    case op do
+      :lt -> :ge
+      :le -> :gt
+      :gt -> :le
+      :ge -> :lt
+      :eq -> :ne
+      _ -> :eq
+    end
+  end
+
+  fn flipped(op: Ast.Op) :: Ast.Op do
+    case op do
+      :lt -> :gt
+      :le -> :ge
+      :gt -> :lt
+      :ge -> :le
+      _ -> op
+    end
+  end
+
+  fn compared(op: Ast.Op, a: Typed.E, b: Typed.E, facts: T) :: T do
+    case variable(a) do
+      nil ->
+        case variable(b) do
+          nil -> facts
+          id -> limited(id, flipped(op), interval(a, facts), facts)
+        end
+
+      id ->
+        limited(id, op, interval(b, facts), facts)
+    end
+  end
+
+  fn variable(e: Typed.E) :: Int? do
+    let {_, _, x} = e
+
+    case x do
+      {:var, id} -> id
+      _ -> nil
+    end
+  end
+
+  fn limited(id: Int, op: Ast.Op, other: Interval.T, facts: T) :: T do
+    let {lo, hi} = other
+
+    case op do
+      :lt -> upper(id, Interval.subtracted(hi, 1), facts)
+      :le -> upper(id, hi, facts)
+      :gt -> lower(id, Interval.added(lo, 1), facts)
+      :ge -> lower(id, lo, facts)
+      :eq -> [{id, other} | facts]
+      _ -> facts
+    end
+  end
+
+  fn upper(id: Int, hi: Int?, facts: T) :: T do
+    case hi do
+      nil -> facts
+      n -> [{id, {Interval.lowest(), n}} | facts]
+    end
+  end
+
+  fn lower(id: Int, lo: Int?, facts: T) :: T do
+    case lo do
+      nil -> facts
+      n -> [{id, {n, Interval.highest()}} | facts]
+    end
+  end
+end

@@ -1,0 +1,39 @@
+from std.io import { File }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.project import { Project }
+from compiler.pipeline import { Compile }
+
+mod Manifest do
+  pub struct
+    text: String,
+    project: Project
+
+  fn file() :: String, do: "zysu.toml"
+
+  pub fn read() :: Compile.Result(Manifest) do
+    case File.read(file()) do
+      {:ok, text} -> parsed(text)
+      {:error, _} -> {:error, Msg.text(:cannot_read_file, [file()])}
+    end
+  end
+
+  pub fn parsed(text: String) :: Compile.Result(Manifest) do
+    with {:ok, project} <- Project.parsed(file(), text, Project.folder_name()) do
+      {:ok, %Manifest{text: text, project: project}}
+    end
+  end
+
+  pub fn saved(before: String, next: String) :: Compile.Result(:ok) do
+    cond do
+      before == next -> {:ok, :ok}
+
+      File.read(file()) != {:ok, before} -> {:error, Msg.text(:project_changed, [])}
+
+      true ->
+        with :ok <- Shell.replaced(file(), next) do
+          {:ok, :ok}
+        end
+    end
+  end
+end

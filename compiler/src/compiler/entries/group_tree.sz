@@ -1,0 +1,83 @@
+from compiler.messages import { Msg }
+from compiler.program import { Program }
+from compiler.program.collect import { Problem }
+
+# Groups that name modules, which may be groups too. In a library, a module may appear once in a program.
+mod GroupTree do
+  pub struct
+    program: Program,
+    children: Circle.Links
+
+  type Way = [String]
+
+  type Places = {%{String => Way}, [Problem]}
+
+  pub fn of(p: Program, library: String, parts: [ModuleEntries]) :: GroupTree do
+    let named = List.flat_map(parts, fn part ->
+      List.flat_map(part.groups, fn group ->
+        if (group.library.name == library), do: [{part.module.name, NamedModules.of(p, group.use)}], else: []
+      end)
+    end)
+
+    %GroupTree{program: p, children: Map.from_pairs(named)}
+  end
+
+  pub fn named_by(tree: GroupTree, name: String) :: [NamedModules.Found], do: Map.get_or(tree.children, name, [])
+
+  pub fn cycles(tree: GroupTree) :: [Problem] do
+    List.flat_map(Circle.all(tree.children), fn circle ->
+      let names = List.map(circle.way, fn name -> short(tree, name) end)
+      let start = List.take(names, 1)
+
+      told(tree, circle.last, circle.at, Msg.of(:group_cycle, start ++ [String.join(names, " -> ")]))
+    end)
+  end
+
+  # Modules reached by two paths, reported at the second.
+  pub fn repeated(tree: GroupTree, program: String, named: [NamedModules.Found]) :: [Problem] do
+    let {_, problems} = placed(tree, program, [program], named, {Map.new(), []})
+
+    problems
+  end
+
+  fn placed(tree: GroupTree, program: String, way: Way, left: [NamedModules.Found], found: Places) :: Places do
+    case left do
+      [] -> found
+
+      [{name, at} | rest] ->
+        let {places, problems} = found
+
+        case Map.get(places, name) do
+          nil ->
+            let known = {Map.put(places, name, way), problems}
+
+            placed(tree, program, way, rest, placed(tree, program, [name | way], named_by(tree, name), known))
+
+          first ->
+            let ways = [shown(tree, [name | first]), shown(tree, [name | way])]
+            let message = Msg.of(:group_twice, [short(tree, name), short(tree, program)] ++ ways)
+            let told = List.flat_map(List.take(way, 1), fn owner -> told(tree, owner, at, message) end)
+
+            placed(tree, program, way, rest, {places, problems ++ told})
+        end
+    end
+  end
+
+  fn told(tree: GroupTree, module: String, at: Int, message: Msg.T) :: [Problem] do
+    case Program.get(tree.program, module) do
+      nil -> []
+      m -> Problem.at(m.file, at, message)
+    end
+  end
+
+  fn shown(tree: GroupTree, way: Way) :: String do
+    String.join(List.map(List.reverse(way), fn name -> short(tree, name) end), " -> ")
+  end
+
+  fn short(tree: GroupTree, name: String) :: String do
+    case Program.get(tree.program, name) do
+      nil -> name
+      m -> m.short
+    end
+  end
+end

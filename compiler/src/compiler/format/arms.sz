@@ -1,0 +1,72 @@
+mod Arms do
+  # Blank lines between the arms when any arm has several lines, and none when all have one.
+  pub fn arranged(lines: [Line]) :: [Line], do: arranged(lines, [])
+
+  fn arranged(lines: [Line], sink done: [Line]) :: [Line] do
+    case lines do
+      [] -> List.reverse(done)
+
+      [first | rest] ->
+        if (opens_arms?(first.pieces)) do
+          let {arms, below} = taken(List.drop_while(rest, &Line.blank?/1), [])
+
+          arranged(spaced(arms, List.any?(arms, &tall?/1)) ++ below, [first | done])
+        else
+          arranged(rest, [first | done])
+        end
+    end
+  end
+
+  fn opens_arms?(pieces: [Piece]) :: Bool do
+    let word = List.last(Pieces.without_last(pieces))
+    let alone = case word do
+      nil -> false
+      piece -> Piece.is?(piece, :cond) or Piece.is?(piece, :receive)
+    end
+
+    Pieces.ends?(pieces, :do) and (alone or List.any?(pieces, fn piece -> Piece.is?(piece, :case) end))
+  end
+
+  # Splits the leading lines into arms. A comment is a group of its own, kept with the arm below.
+  fn taken(lines: [Line], sink found: [[Line]]) :: {[[Line]], [Line]} do
+    case lines do
+      [first | _] when goes_with?(first, found) ->
+        let {arm, rest} = Line.parted(lines)
+
+        taken(List.drop_while(rest, &Line.blank?/1), [arm | found])
+
+      _ -> {List.reverse(found), lines}
+    end
+  end
+
+  fn goes_with?(line: Line, found: [[Line]]) :: Bool do
+    let level = case List.last(found) do
+      [first | _] -> first.indent
+      _ -> line.indent
+    end
+
+    line.indent == level and not Line.closes?(line)
+  end
+
+  fn tall?(arm: [Line]) :: Bool do
+    case arm do
+      [only] -> Line.comment?(only)
+      _ -> true
+    end
+  end
+
+  fn spaced(arms: [[Line]], tall: Bool) :: [Line] do
+    case arms do
+      [] -> []
+      [last] -> last
+      [first | rest] -> first ++ (if (tall and not note?(first)), do: [Line.blank()], else: []) ++ spaced(rest, tall)
+    end
+  end
+
+  fn note?(arm: [Line]) :: Bool do
+    case arm do
+      [first | _] -> Line.comment?(first)
+      [] -> false
+    end
+  end
+end

@@ -1,0 +1,85 @@
+from std.codec import { TomlFault }
+
+mod TomlCursor do
+  pub type Read(t) = {:ok, t} | {:error, Int, TomlFault}
+
+  pub struct
+    text: String,
+    at: Int = 0,
+    line: Int = 1,
+    depth: Int = 0
+
+  pub fn ended?(c: TomlCursor) :: Bool, do: c.at >= String.byte_size(c.text)
+
+  pub fn next?(c: TomlCursor, part: String) :: Bool, do: String.matches_at?(c.text, c.at, part)
+
+  pub fn digit?(c: TomlCursor) :: Bool, do: not ended?(c) and JsonScan.digit?(String.byte_at(c.text, c.at))
+
+  pub fn bare?(c: TomlCursor) :: Bool, do: not ended?(c) and bare?(String.byte_at(c.text, c.at))
+
+  pub fn bare?(byte: Int) :: Bool do
+    let letter = (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+
+    letter or JsonScan.digit?(byte) or byte == 95 or byte == 45
+  end
+
+  pub fn bare?(name: String) :: Bool, do: run_end(name, 0, fn byte -> bare?(byte) end) == String.byte_size(name)
+
+  pub fn newline() :: Int, do: 10
+
+  pub fn moved(inout c: TomlCursor, count: Int) :: :ok do
+    c.at = c.at + count
+    :ok
+  end
+
+  pub fn taken?(inout c: TomlCursor, part: String) :: Bool do
+    let found = next?(c, part)
+
+    if (found), do: moved(&c, String.byte_size(part))
+    found
+  end
+
+  pub fn run(inout c: TomlCursor, keep: (Int) -> Bool) :: String do
+    let start = c.at
+
+    c.at = run_end(c.text, start, keep)
+    String.slice(c.text, start, c.at - start)
+  end
+
+  pub fn skip_space(inout c: TomlCursor) :: :ok do
+    c.at = run_end(c.text, c.at, fn byte -> space?(byte) end)
+    :ok
+  end
+
+  pub fn skip_blank(inout c: TomlCursor) :: :ok do
+    skip_space(&c)
+    skip_comment(&c)
+    if (taken?(&c, "\n")) do
+      c.line = c.line + 1
+      skip_blank(&c)
+    else
+      :ok
+    end
+  end
+
+  pub fn end_of_line(inout c: TomlCursor) :: Read(:ok) do
+    skip_space(&c)
+    skip_comment(&c)
+    if (ended?(c) or next?(c, "\n")), do: {:ok, :ok}, else: {:error, c.line, :text_after_value}
+  end
+
+  fn skip_comment(inout c: TomlCursor) :: :ok do
+    if (next?(c, "#")) do
+      c.at = run_end(c.text, c.at, fn byte -> byte != newline() end)
+      :ok
+    else
+      :ok
+    end
+  end
+
+  fn run_end(text: String, at: Int, keep: (Int) -> Bool) :: Int do
+    if (at < String.byte_size(text) and keep(String.byte_at(text, at))), do: run_end(text, at + 1, keep), else: at
+  end
+
+  fn space?(byte: Int) :: Bool, do: byte == 32 or byte == 9 or byte == 13
+end

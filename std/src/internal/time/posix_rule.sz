@@ -1,0 +1,161 @@
+from std.internal.numbers import { Digits }
+
+# The TZ string of a TZif file (RFC 9636, 3.3.2), as EST5EDT,M3.2.0,M11.1.0/2. Its offsets are behind UTC, not ahead.
+mod PosixRule do
+  type Read(t) = {t, Int}?
+
+  fn second() :: Int, do: 1000000
+
+  pub fn read(text: String) :: ZoneRule? do
+    case named(text, 0) do
+      nil ->
+        nil
+
+      {short, at} ->
+        case clock(text, at, 24) do
+          nil -> nil
+          {behind, stop} -> after_usual(text, stop, %ZoneKind{offset: 0 - behind, summer: false, short: short})
+        end
+    end
+  end
+
+  fn after_usual(text: String, at: Int, usual: ZoneKind) :: ZoneRule? do
+    if (at == String.byte_size(text)) do
+      ZoneRule.steady(usual)
+    else
+      case summer(text, at, usual) do
+        nil -> nil
+        {kind, comma} -> yearly(text, comma, usual, kind)
+      end
+    end
+  end
+
+  # The default is one hour ahead of standard time.
+  fn summer(text: String, at: Int, usual: ZoneKind) :: Read(ZoneKind) do
+    case named(text, at) do
+      nil ->
+        nil
+
+      {short, stop} when Digits.mark?(text, stop, 44) ->
+        {%ZoneKind{offset: usual.offset + 3600 * second(), summer: true, short: short}, stop}
+
+      {short, stop} ->
+        case clock(text, stop, 24) do
+          nil -> nil
+          {behind, comma} -> {%ZoneKind{offset: 0 - behind, summer: true, short: short}, comma}
+        end
+    end
+  end
+
+  fn yearly(text: String, at: Int, usual: ZoneKind, summer: ZoneKind) :: ZoneRule? do
+    case day(text, at) do
+      nil ->
+        nil
+
+      {starts, middle} ->
+        case day(text, middle) do
+          {ends, stop} when stop == String.byte_size(text) -> ZoneRule.yearly(usual, summer, starts, ends)
+          _ -> nil
+        end
+    end
+  end
+
+  fn named(text: String, at: Int) :: Read(String) do
+    let quoted = Digits.mark?(text, at, 60)
+    let first = if (quoted), do: at + 1, else: at
+    let stop = name_end(text, first, quoted)
+    let short = String.slice(text, first, stop - first)
+
+    cond do
+      not Int.between?(stop - first, 3, 6) -> nil
+      not quoted -> {short, stop}
+      Digits.mark?(text, stop, 62) -> {short, stop + 1}
+      true -> nil
+    end
+  end
+
+  fn name_end(text: String, at: Int, quoted: Bool) :: Int do
+    let byte = if (at < String.byte_size(text)), do: String.byte_at(text, at), else: 0
+    let letter = Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122)
+    let more = quoted and (Int.between?(byte, 48, 57) or byte == 43 or byte == 45)
+
+    if (letter or more), do: name_end(text, at + 1, quoted), else: at
+  end
+
+  fn day(text: String, at: Int) :: Read(ZoneDay) do
+    let read = cond do
+      not Digits.mark?(text, at, 44) -> nil
+      Digits.mark?(text, at + 1, 77) -> weekday(text, at + 2)
+      Digits.mark?(text, at + 1, 74) -> numbered(text, at + 2, 1)
+      true -> numbered(text, at + 1, 0)
+    end
+
+    case read do
+      nil ->
+        nil
+
+      {change, stop} when not Digits.mark?(text, stop, 47) ->
+        {change, stop}
+
+      {change, stop} ->
+        case clock(text, stop + 1, 167) do
+          nil -> nil
+          {micros, next} -> {%ZoneDay{change | micros: micros}, next}
+        end
+    end
+  end
+
+  fn numbered(text: String, at: Int, least: Int) :: Read(ZoneDay) do
+    case number(text, at, 3) do
+      {found, stop} when Int.between?(found, least, 365) ->
+        {if (least == 1), do: ZoneDay.julian(found), else: ZoneDay.counted(found), stop}
+
+      _ ->
+        nil
+    end
+  end
+
+  fn weekday(text: String, at: Int) :: Read(ZoneDay) do
+    let size = if (Digits.mark?(text, at + 1, 46)), do: 1, else: 2
+    let month = Digits.number(text, at, size)
+    let week = Digits.number(text, at + size + 1, 1)
+    let weekday = Digits.number(text, at + size + 3, 1)
+    let marked = Digits.mark?(text, at + size, 46) and Digits.mark?(text, at + size + 2, 46)
+    let fits = Int.between?(month, 1, 12) and Int.between?(week, 1, 5) and Int.between?(weekday, 0, 6)
+
+    if (marked and fits), do: {ZoneDay.weekday(month, week, weekday), at + size + 4}, else: nil
+  end
+
+  fn clock(text: String, at: Int, most: Int) :: Read(Int) do
+    let behind = Digits.mark?(text, at, 45)
+    let signed = behind or Digits.mark?(text, at, 43)
+
+    case number(text, if (signed), do: at + 1, else: at, 3) do
+      {hours, stop} when hours <= most ->
+        let {minutes, middle} = sixtieth(text, stop)
+        let {seconds, last} = sixtieth(text, middle)
+        let all = ((hours * 60 + minutes) * 60 + seconds) * second()
+
+        if (minutes < 0 or seconds < 0), do: nil, else: {if (behind), do: 0 - all, else: all, last}
+
+      _ ->
+        nil
+    end
+  end
+
+  fn sixtieth(text: String, at: Int) :: {Int, Int} do
+    let found = Digits.number(text, at + 1, 2)
+
+    if (not Digits.mark?(text, at, 58)), do: {0, at}, else: {if (found > 59), do: -1, else: found, at + 3}
+  end
+
+  fn number(text: String, at: Int, most: Int) :: Read(Int) do
+    let found = Digits.number(text, at, most)
+
+    cond do
+      most == 0 -> nil
+      found >= 0 -> {found, at + most}
+      true -> number(text, at, most - 1)
+    end
+  end
+end

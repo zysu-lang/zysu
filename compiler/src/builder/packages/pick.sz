@@ -1,0 +1,10 @@
+mod Pick do
+  pub type Source = :registry | :tag | :commit
+
+  pub struct
+    name: String,
+    version: String,
+    source: Source,
+    revision: Revision,
+    hash: String? = nil
+end

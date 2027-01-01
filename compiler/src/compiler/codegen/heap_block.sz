@@ -1,0 +1,91 @@
+from compiler.types import { Type }
+from compiler.layout import { Size }
+from compiler.llvm import { Code, Counting, Flow, SpareBlock, Value }
+
+mod HeapBlock do
+  pub fn bytes(context: Context, t: Type.T) :: String do
+    let {size, _} = Size.size(context.program, t)
+
+    "#{if (size < 1), do: 1, else: size}"
+  end
+
+  pub fn spare_box(context: Context, t: Type.T) :: SpareBlock do
+    let size = bytes(context, t)
+
+    %SpareBlock{key: "box #{size}", size: size, release: Context.release(context)}
+  end
+
+  pub fn spare_cell(context: Context, node: String) :: SpareBlock do
+    %SpareBlock{key: "node #{node}", size: Address.size_of(node), release: Context.release(context)}
+  end
+
+  pub fn allocated(context: Context, inout code: Code, bytes: String) :: String do
+    Code.set(&code, allocation(context, bytes))
+  end
+
+  pub fn allocation(context: Context, bytes: String) :: String do
+    "call ptr @\"#{Context.allocator(context)}\"(i64 #{bytes})"
+  end
+
+  pub fn freed(context: Context, inout code: Code, block: String, bytes: String) :: :ok do
+    Code.set(&code, free_text(context, block, bytes))
+    :ok
+  end
+
+  pub fn free_text(context: Context, block: String, bytes: String) :: String do
+    "call i32 @\"#{Context.release(context)}\"(ptr #{block}, i64 #{bytes})"
+  end
+
+  pub fn retained(inout code: Code, block: String) :: :ok, do: Counting.retained(&code, head(&code, block))
+
+  pub fn retained_if_present(inout code: Code, block: String) :: :ok do
+    let absent = Flow.present(&code, block)
+
+    retained(&code, block)
+    Flow.meet(&code, absent)
+  end
+
+  pub fn last_owner(inout code: Code, block: String) :: String, do: Counting.released(&code, head(&code, block))
+
+  pub fn if_last_owner(inout code: Code, block: String) :: String do
+    Flow.only_if(&code, last_owner(&code, block))
+  end
+
+  pub fn newly_shared(inout code: Code, block: String) :: String, do: Counting.shared(&code, head(&code, block))
+
+  pub fn if_newly_shared(inout code: Code, block: String) :: String do
+    Flow.only_if(&code, newly_shared(&code, block))
+  end
+
+  pub fn alone(inout code: Code, block: String) :: Flow do
+    let count = Counting.read(&code, head(&code, block))
+
+    Flow.fork(&code, Code.set(&code, "icmp eq i64 #{count}, 1"))
+  end
+
+  pub fn one_owner_less(inout code: Code, block: String) :: Flow do
+    let place = head(&code, block)
+    let count = Counting.read(&code, place)
+    let fork = Flow.fork(&code, Code.set(&code, "icmp sgt i64 #{count}, 1"))
+
+    Code.store(&code, Code.value(&code, "i64", "sub i64 #{count}, 1"), place)
+    Flow.otherwise(&code, fork)
+    fork
+  end
+
+  # Without owners the count is not needed, so that word links to the previous entry.
+  pub fn queued(inout code: Code, block: String, at: Value, tag: String, queue: String) :: :ok do
+    Code.store(&code, Code.loaded(&code, "i64", queue), head(&code, block))
+    let bits = Code.set(&code, "ptrtoint #{Value.show(at)} to i64")
+
+    Code.store(&code, Code.value(&code, "i64", "or i64 #{bits}, #{tag}"), queue)
+  end
+
+  pub fn unqueued(inout code: Code, block: String, queue: String) :: :ok do
+    Code.store(&code, Code.loaded(&code, "i64", head(&code, block)), queue)
+  end
+
+  fn head(inout code: Code, block: String) :: String do
+    Code.set(&code, "getelementptr i8, ptr #{block}, i64 -8")
+  end
+end

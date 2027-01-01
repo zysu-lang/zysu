@@ -1,0 +1,11 @@
+mod Ask do
+  pub struct
+    asker: String,
+    wanted: Dependency
+
+  pub fn all(asker: String, wanted: [Dependency]) :: [Ask] do
+    List.map(wanted, fn one -> %Ask{asker: asker, wanted: one} end)
+  end
+
+  pub fn of_project?(ask: Ask) :: Bool, do: ask.asker == "zysu.toml"
+end

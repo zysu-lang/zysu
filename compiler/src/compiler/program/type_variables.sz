@@ -1,0 +1,26 @@
+from compiler.types import { Type, TypeParts }
+
+mod TypeVariables do
+  pub fn open?(t: Type.T) :: Bool do
+    case t do
+      {:var, _} -> true
+      _ -> any_open?(TypeParts.of(t))
+    end
+  end
+
+  pub fn any_open?(items: [Type.T]) :: Bool do
+    case items do
+      [] -> false
+      [t | rest] -> open?(t) or any_open?(rest)
+    end
+  end
+
+  pub fn vars_of(types: [Type.T], found: [String]) :: [String] do
+    case types do
+      [] -> found
+      [{:var, name} | rest] -> vars_of(rest, [name | found])
+      [{:fn, params, ret} | rest] -> vars_of(rest, vars_of([ret], vars_of(params, found)))
+      [t | rest] -> vars_of(rest, vars_of(TypeParts.of(t), found))
+    end
+  end
+end

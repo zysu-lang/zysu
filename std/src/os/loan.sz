@@ -1,0 +1,45 @@
+from std.internal.runtime import { Descriptor, Descriptors, Memory, ProcessCore }
+
+# Tells when a lent thing is lost. Put the loan inside the thing: when its last copy goes, even if the holder was
+# killed, `word` is sent once, unless `settle` came first.
+#
+#     let loan = Loan.telling(self(), {:lost, 7})
+mod Loan do
+  pub struct held: Descriptor
+
+  pub fn telling(who: Pid(m), shared word: m) :: Loan do
+    let told: Descriptors.Drop = fn at -> ended(at, who) end
+    let letter: Int = Processes.written(who, word)
+    let words: Pointer(Int) = Memory.allocate(16)
+
+    words[0] = 1
+    words[1] = letter
+    # Another process may drop the last copy, and then it runs this function.
+    Memory.share(told)
+    let at: Int = words
+
+    %Loan{held: Descriptors.holding(at, told)}
+  end
+
+  # Stops the word, for all copies. True only for the call that settled it.
+  pub fn settle(shared loan: Loan) :: Bool, do: ProcessCore.swap(words_of(loan), 0) == 1
+
+  pub fn open?(shared loan: Loan) :: Bool, do: ProcessCore.load(words_of(loan)) == 1
+
+  # Whether the loan is open, and the word from `Processes.written`, made early so that sending it needs no memory.
+  fn words_of(shared loan: Loan) :: Pointer(Int), do: ProcessCore.word_at(Descriptors.value(loan.held))
+
+  fn ended(at: Int, who: Pid(m)) :: :ok do
+    let words = ProcessCore.word_at(at)
+    let letter = ProcessCore.word_at(words[1])
+
+    if (ProcessCore.swap(words, 0) == 1) do
+      Processes.post_written(who, letter)
+    else
+      Processes.drop_written(who, letter)
+    end
+    let raw: Pointer(UInt8) = words
+
+    Memory.release(raw, 16)
+  end
+end

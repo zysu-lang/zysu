@@ -1,0 +1,196 @@
+# Reads the 64-bit block and the rule of a TZif file (RFC 9636). Untrusted: every count is checked against the size.
+mod Tzif do
+  pub type Fault =
+    | :not_tzif | :truncated | :too_large | :bad_count | :bad_order | :bad_index | :bad_offset | :bad_short | :bad_rule
+    | :no_rule | :crowded | :leap_seconds
+  pub type Read(t) = {:ok, t} | {:error, Fault}
+
+  fn header() :: Int, do: 44
+
+  # Seconds from 1970 to 2000.
+  fn start() :: Int, do: 946684800
+
+  pub fn read(bytes: Binary) :: Read(ZoneRules) do
+    with {:ok, narrow} <- block(bytes, 0, 4),
+         {:ok, found} <- widest(bytes, narrow),
+         {:ok, kinds} <- kinds(bytes, found, 0, Array.new()),
+         {:ok, changes} <- changes(bytes, found, 0, earliest() - 1, Array.new()),
+         {:ok, after_change} <- after_changes(bytes, found, 0, Array.new()),
+         {:ok, rule} <- rule(bytes, found, kinds) do
+      whole(%ZoneRules{changes: changes, after_change: after_change, kinds: kinds, rule: rule})
+    end
+  end
+
+  # Version 0 has only the 32-bit block.
+  fn widest(bytes: Binary, narrow: TzifBlock) :: Read(TzifBlock) do
+    if (octet(bytes, 4) == 0), do: {:ok, narrow}, else: block(bytes, TzifBlock.stop(narrow), 8)
+  end
+
+  fn block(bytes: Binary, at: Int, wide: Int) :: Read(TzifBlock) do
+    let size = Binary.size(bytes)
+
+    cond do
+      size >= at + 4 and number(bytes, at, 4) != 1415211366 -> {:error, :not_tzif}
+      size < at + header() -> {:error, :truncated}
+      Int.between?(octet(bytes, at + 4), 1, 49) -> {:error, :not_tzif}
+      true -> counted(bytes, at, wide)
+    end
+  end
+
+  fn counted(bytes: Binary, at: Int, wide: Int) :: Read(TzifBlock) do
+    let universal = number(bytes, at + 20, 4)
+    let standard = number(bytes, at + 24, 4)
+    let found = %TzifBlock{
+      marks: universal + standard,
+      leaps: number(bytes, at + 28, 4),
+      times: number(bytes, at + 32, 4),
+      kinds: number(bytes, at + 36, 4),
+      letters: number(bytes, at + 40, 4),
+      at: at + header(),
+      wide: wide
+    }
+    let marked = (universal == 0 or universal == found.kinds) and (standard == 0 or standard == found.kinds)
+
+    cond do
+      not marked or not Int.between?(found.kinds, 1, 256) or found.letters == 0 -> {:error, :bad_count}
+      TzifBlock.stop(found) > Binary.size(bytes) -> {:error, :truncated}
+      found.leaps != 0 -> {:error, :leap_seconds}
+      true -> {:ok, found}
+    end
+  end
+
+  fn kinds(bytes: Binary, block: TzifBlock, index: Int, sink found: Array(ZoneKind)) :: Read(Array(ZoneKind)) do
+    if (index == block.kinds) do
+      {:ok, found}
+    else
+      with {:ok, kind} <- kind(bytes, block, TzifBlock.kinds_at(block) + index * 6) do
+        kinds(bytes, block, index + 1, Array.push(found, kind))
+      end
+    end
+  end
+
+  fn kind(bytes: Binary, block: TzifBlock, at: Int) :: Read(ZoneKind) do
+    let offset = signed(bytes, at)
+    let summer = octet(bytes, at + 4)
+    let letters = TzifBlock.letters_at(block)
+    let first = letters + octet(bytes, at + 5)
+    let size = short_size(bytes, first, letters + block.letters)
+
+    cond do
+      not Int.between?(offset, -89999, 93599) or summer > 1 -> {:error, :bad_offset}
+      size < 0 -> {:error, :bad_index}
+      not Int.between?(size, 3, 6) -> {:error, :bad_short}
+      true -> short_named(bytes, first, size, offset * 1000000, summer == 1)
+    end
+  end
+
+  fn short_named(bytes: Binary, at: Int, size: Int, offset: Int, summer: Bool) :: Read(ZoneKind) do
+    case Binary.to_string(Binary.slice(bytes, at, size)) do
+      nil -> {:error, :bad_short}
+      short -> {:ok, %ZoneKind{offset: offset, summer: summer, short: short}}
+    end
+  end
+
+  fn short_size(bytes: Binary, first: Int, stop: Int) :: Int do
+    let size = letters_from(bytes, first, stop, 0)
+
+    cond do
+      first + size >= stop -> -1
+      octet(bytes, first + size) == 0 -> size
+      true -> 0
+    end
+  end
+
+  fn letters_from(bytes: Binary, first: Int, stop: Int, size: Int) :: Int do
+    let byte = if (first + size < stop), do: octet(bytes, first + size), else: 0
+    let letter = Int.between?(byte, 65, 90) or Int.between?(byte, 97, 122) or Int.between?(byte, 48, 57)
+
+    if (letter or byte == 43 or byte == 45), do: letters_from(bytes, first, stop, size + 1), else: size
+  end
+
+  # RFC 9636 advises against times before -2^59.
+  fn earliest() :: Int, do: -576460752303423488
+
+  # Keeps later arithmetic within an Int.
+  fn latest() :: Int, do: 9000000000000
+
+  fn changes(bytes: Binary, block: TzifBlock, index: Int, before: Int, sink found: Array(Int)) :: Read(Array(Int)) do
+    if (index == block.times) do
+      {:ok, found}
+    else
+      let time = time(bytes, block, index)
+
+      if (time <= before or time > latest()) do
+        {:error, :bad_order}
+      else
+        changes(bytes, block, index + 1, time, Array.push(found, micros(time)))
+      end
+    end
+  end
+
+  fn after_changes(bytes: Binary, block: TzifBlock, index: Int, sink found: Array(Int)) :: Read(Array(Int)) do
+    if (index == block.times) do
+      {:ok, found}
+    else
+      let kind = octet(bytes, block.at + block.times * block.wide + index)
+
+      if (kind >= block.kinds) do
+        {:error, :bad_index}
+      else
+        after_changes(bytes, block, index + 1, Array.push(found, kind))
+      end
+    end
+  end
+
+  fn time(bytes: Binary, block: TzifBlock, index: Int) :: Int do
+    let at = block.at + index * block.wide
+
+    if (block.wide == 4), do: signed(bytes, at), else: signed(bytes, at) * 4294967296 + number(bytes, at + 4, 4)
+  end
+
+  # Since 2000. Times before the Timestamptz range move to just before it.
+  fn micros(time: Int) :: Int, do: Int.max(time - start(), -211813488001) * 1000000
+
+  # Without a rule, times after the last change are unknown.
+  fn rule(bytes: Binary, block: TzifBlock, kinds: Array(ZoneKind)) :: Read(ZoneRule) do
+    let stop = TzifBlock.stop(block)
+    let size = Binary.size(bytes) - stop
+
+    cond do
+      block.wide == 4 or size == 2 ->
+        if (block.times == 0), do: {:ok, ZoneRule.steady(Array.at(kinds, 0))}, else: {:error, :no_rule}
+
+      size < 2 or octet(bytes, stop) != 10 or octet(bytes, stop + size - 1) != 10 ->
+        {:error, :bad_rule}
+
+      true ->
+        case Binary.to_string(Binary.slice(bytes, stop + 1, size - 2)) do
+          nil -> {:error, :bad_rule}
+          line -> ruled(PosixRule.read(line))
+        end
+    end
+  end
+
+  fn ruled(rule: ZoneRule?) :: Read(ZoneRule), do: if (rule == nil), do: {:error, :bad_rule}, else: {:ok, rule}
+
+  # The rule must agree with the last change (RFC 9636). If not, we cannot tell which is wrong.
+  fn whole(sink rules: ZoneRules) :: Read(ZoneRules) do
+    cond do
+      not ZoneRules.agrees?(rules) -> {:error, :bad_rule}
+      ZoneRules.crowded?(rules) -> {:error, :crowded}
+      true -> {:ok, rules}
+    end
+  end
+
+  fn octet(bytes: Binary, at: Int) :: Int, do: UInt8.to_int(Binary.at(bytes, at))
+
+  fn number(bytes: Binary, at: Int, count: Int) :: Int do
+    if (count == 0), do: 0, else: (number(bytes, at, count - 1) <<< 8) ||| octet(bytes, at + count - 1)
+  end
+
+  fn signed(bytes: Binary, at: Int) :: Int do
+    let found = number(bytes, at, 4)
+
+    if (found >= 2147483648), do: found - 4294967296, else: found
+  end
+end

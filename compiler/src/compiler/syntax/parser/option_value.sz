@@ -1,0 +1,37 @@
+from compiler.syntax import { Ast }
+
+# The value of an option: a constant, a module `Users`, a function `Users.show`, or a list or tuple of these.
+mod OptionValue do
+  pub fn parse(tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:sym, at, :lbracket} | rest] ->
+        with {:ok, items, rest} <- Parsed.enclosed(rest, :rbracket, :expected_rbracket, &parse/1) do
+          {:ok, {:list, at, items, nil}, rest}
+        end
+
+      [{:sym, at, :lbrace} | rest] ->
+        with {:ok, items, rest} <- Parsed.enclosed(rest, :rbrace, :expected_rbrace, &parse/1) do
+          {:ok, {:tuple, at, items}, rest}
+        end
+
+      [{:module, at, _} | _] ->
+        named(at, tokens)
+
+      [{:name, at, _}, {:sym, _, :dot}, {:module, _, _} | _] ->
+        named(at, tokens)
+
+      _ ->
+        Expression.parse(tokens)
+    end
+  end
+
+  fn named(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, module, rest} <- ModulePath.qualified(tokens) do
+      case rest do
+        [{:sym, _, :dot}, {:name, _, _}, {:sym, _, :lparen} | _] -> Expression.parse(tokens)
+        [{:sym, _, :dot}, {:name, _, name} | more] -> {:ok, {:capture, at, module, name, ""}, more}
+        _ -> {:ok, {:type_arg, at, {:t_named, at, module, []}}, rest}
+      end
+    end
+  end
+end

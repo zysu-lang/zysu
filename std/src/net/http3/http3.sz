@@ -1,0 +1,1522 @@
+from std.net import { Ip }
+from std.os import { Mailbox, Processes }
+from std.os.Processes import { ExitReason }
+from std.net.http2 import { H2Request, Http2 }
+from std.os.Clock import { now, monotonic_ms }
+from std.internal.runtime import { Naps, StackRoom }
+from std.net.quic import { Quic, QuicPeer, QuicStreamRef, QuicVarint }
+from std.net.http import { Http, HttpBody, HttpExchange, HttpServerConfig, HttpWire }
+
+mod Http3 do
+  pub type Msg =
+    | {:stream, Int, Binary, Bool}
+    | {:uni, Int, Binary, Bool}
+    | {:decode, Int, Binary, Pid(Answer)}
+    | {:encode, Int, [{String, String}], Pid(Answer)}
+    | {:down, Int, ExitReason}
+    | {:fatal, Int, String}
+    | :shutdown
+    | {:running, Reply(Int)}
+    | :gone
+
+  pub type Answer = {:fields, [{String, String}]} | {:block, Binary} | {:failed, Int}
+
+  pub type Head = {:block, Binary, Binary, Bool} | {:status, Int} | {:fatal, Int, String} | :gone
+
+  pub type Chunk = {:ok, Binary?, HttpExchange} | {:error, Int, HttpExchange}
+
+  pub type Dialed = {:peer, QuicPeer} | :none
+
+  pub fn no_error() :: Int, do: 256
+  pub fn general_protocol_error() :: Int, do: 257
+  pub fn internal_error() :: Int, do: 258
+  pub fn stream_creation_error() :: Int, do: 259
+  pub fn closed_critical_stream() :: Int, do: 260
+  pub fn frame_unexpected() :: Int, do: 261
+  pub fn frame_error() :: Int, do: 262
+  pub fn excessive_load() :: Int, do: 263
+  pub fn id_error() :: Int, do: 264
+  pub fn settings_error() :: Int, do: 265
+  pub fn missing_settings() :: Int, do: 266
+  pub fn request_rejected() :: Int, do: 267
+  pub fn request_cancelled() :: Int, do: 268
+  pub fn request_incomplete() :: Int, do: 269
+  pub fn message_error() :: Int, do: 270
+  pub fn qpack_decompression_failed() :: Int, do: 512
+  pub fn qpack_encoder_stream_error() :: Int, do: 513
+  pub fn qpack_decoder_stream_error() :: Int, do: 514
+
+  pub fn table_capacity() :: Int, do: 4096
+  pub fn blocked_streams() :: Int, do: 16
+
+  fn max_small_frame() :: Int, do: 65536
+
+  fn bin(text: String) :: Binary do
+    let b: Binary = text
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn empty() :: Binary, do: Binary.new(0)
+
+  fn frame_start(kind: Int, length: Int) :: String, do: QuicVarint.encoded(kind) <> QuicVarint.encoded(length)
+
+  fn frame(kind: Int, payload: String) :: String, do: frame_start(kind, String.byte_size(payload)) <> payload
+
+  fn frame_head(data: Binary, at: Int) :: {Int, Int, Int}? do
+    case QuicVarint.read(data, at) do
+      nil -> nil
+
+      {kind, next} ->
+        case QuicVarint.read(data, next) do
+          nil -> nil
+          {length, body} -> {kind, length, body}
+        end
+    end
+  end
+
+  fn priority_update() :: Int, do: 984832
+  fn priority_update_push() :: Int, do: 984833
+
+  # Per 10 s: priority updates, and requests refused because too many run.
+  fn max_updates() :: Int, do: 10000
+
+  # Concurrent handlers. The stream limit does not bound them: a cancelled stream makes room while its handler still
+  # runs. Twice the streams, because handlers may end a little later.
+  fn most_running(c: H3Conn) :: Int, do: c.peer.streams * 2
+  fn max_ranks() :: Int, do: 64
+
+  fn never_on_request?(kind: Int) :: Bool do
+    kind == 2 or kind == 6 or kind == 8 or kind == 9 or kind == 3 or kind == 4 or kind == 5 or kind == 7 or
+      kind == 13 or kind == priority_update() or kind == priority_update_push()
+  end
+
+  fn wrote(stream: QuicStreamRef, text: String) :: Bool, do: Quic.write(stream, bin(text)) == :ok
+
+  pub fn served(
+    peer: QuicPeer,
+    config: HttpServerConfig,
+    handler: (HttpExchange) -> HttpExchange
+  ) :: :ok receives Http3.Msg do
+    case opened(peer, self(), config, handler, false) do
+      nil -> Quic.close(peer, internal_error(), "")
+      c -> owned(owning(c, :empty))
+    end
+  end
+
+  fn opened(
+    peer: QuicPeer,
+    me: Pid(Http3.Msg),
+    config: HttpServerConfig,
+    handler: (HttpExchange) -> HttpExchange,
+    client: Bool
+  ) :: H3Conn? do
+    case Quic.open_stream(peer, :uni) do
+      {:error, _} -> nil
+
+      {:ok, control} ->
+        case Quic.open_stream(peer, :uni) do
+          {:error, _} -> nil
+
+          {:ok, enc_out} ->
+            case Quic.open_stream(peer, :uni) do
+              {:error, _} -> nil
+
+              {:ok, dec_out} ->
+                let settings = String.concat(
+                  [
+                    QuicVarint.encoded(1),
+                    QuicVarint.encoded(table_capacity()),
+                    QuicVarint.encoded(6),
+                    QuicVarint.encoded(config.header_bytes),
+                    QuicVarint.encoded(7),
+                    QuicVarint.encoded(blocked_streams()),
+                    # SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220 3), only from a server.
+                    if (client), do: "", else: QuicVarint.encoded(8) <> QuicVarint.encoded(1),
+                    QuicVarint.encoded(157),
+                    QuicVarint.encoded(0)
+                  ]
+                )
+
+                Quic.set_priority(control, 0, false)
+                Quic.set_priority(enc_out, 0, false)
+                Quic.set_priority(dec_out, 0, false)
+                let a = wrote(control, String.concat([QuicVarint.encoded(0), frame(4, settings), frame(219, "")]))
+                let b = wrote(enc_out, QuicVarint.encoded(2))
+                let d = wrote(dec_out, QuicVarint.encoded(3))
+
+                if (not client), do: Quic.set_default_priority(peer, 3, false)
+                Quic.watch_streams(peer, fn id, data, last -> announced(me, id, data, last) end)
+                Quic.watch_end(peer, me, :gone)
+                %H3Conn{
+                  peer: peer,
+                  me: me,
+                  config: config,
+                  streams_wire: Http.stream_wire(true, config),
+                  handler: handler,
+                  client: client,
+                  enc: Qpack.encoder(),
+                  dec: Qpack.decoder(table_capacity()),
+                  control: control,
+                  enc_out: enc_out,
+                  dec_out: dec_out,
+                  inbox: empty(),
+                  settled: false,
+                  seen: 0,
+                  blocked: [],
+                  calls: 0,
+                  goaway: false,
+                  limit_id: 0,
+                  peer_goaway: -1,
+                  max_push: 0,
+                  ended: not (a and b and d),
+                  served: 0,
+                  ranks: [],
+                  updates: 0,
+                  updates_at: monotonic_ms(),
+                  last_call: -1,
+                  leave_at: 0,
+                  naps: %Naps{}
+                }
+            end
+        end
+    end
+  end
+
+  fn announced(owner: Pid(Http3.Msg), id: Int, data: Binary, last: Bool) :: :ok do
+    if (id < 0), do: Processes.post(owner, :gone), else: Processes.post(owner, {:stream, id, data, last})
+  end
+
+  type Pause = :over | {:quiet, H3Conn}
+
+  # Sleeps here, where the stack is shallow, and returns the stack pages below. Once awake it waits only briefly.
+  fn owned(sink pause: Pause) :: :ok do
+    case pause do
+      :over -> :ok
+
+      {:quiet, c} ->
+        let me = c.me
+        let left = leave_left(c)
+
+        owned(woken(c, StackRoom.asleep(fn -> Processes.take(me, left) end)))
+    end
+  end
+
+  fn woken(sink c: H3Conn, got: Processes.Taken(Http3.Msg)) :: Pause do
+    cold()
+
+    if (got == :empty), do: owning(failed(c, no_error(), ""), :empty), else: owning(c, got)
+  end
+
+  fn leave_left(c: H3Conn) :: Int, do: if (c.leave_at > 0), do: Int.max(0, c.leave_at - monotonic_ms()), else: -1
+
+  fn owning(sink given: H3Conn, got: Processes.Taken(Http3.Msg)) :: Pause do
+    let c = case got do
+      {:value, msg} -> handled(given, msg)
+      :empty -> given
+    end
+
+    if (c.ended) do
+      :over
+    else
+      let left = leave_left(c)
+      let most = if (c.dozing), do: Naps.together_ms(), else: Naps.quiet_ms()
+      let long = left < 0 or left > most
+      let found = Processes.take(c.me, if (long), do: most, else: left)
+
+      case found do
+        {:value, _} -> owning(c, found)
+        :empty -> if (long), do: calmed(c), else: owning(failed(c, no_error(), ""), :empty)
+      end
+    end
+  end
+
+  fn calmed(sink c: H3Conn) :: Pause do
+    cold()
+
+    if (c.dozing) do
+      let {naps, sleeps} = Naps.again(c.naps, monotonic_ms(), c.served, 0)
+
+      if (sleeps), do: {:quiet, %H3Conn{c | naps: naps}}, else: owning(%H3Conn{c | dozing: false}, :empty)
+    else
+      {:quiet, %H3Conn{c | dozing: true, naps: %Naps{work: c.served}}}
+    end
+  end
+
+  fn handled(sink c: H3Conn, msg: Http3.Msg) :: H3Conn do
+    case msg do
+      {:stream, id, data, last} ->
+        if ((id &&& 2) != 0), do: uni_told(c, id, data, last), else: request_opened(c, id, data, last)
+
+      {:uni, id, data, last} -> uni_told(c, id, data, last)
+
+      {:decode, id, block, back} -> decoding(c, id, block, back)
+
+      {:encode, id, fields, back} -> encoding(c, id, fields, back)
+
+      {:down, id, why} -> call_down(c, id, why)
+
+      {:fatal, code, reason} -> failed(c, code, reason)
+
+      :shutdown -> goodbye(c)
+
+      {:running, r} ->
+        let count = c.calls
+
+        reply r, count
+        c
+
+      :gone -> released(%H3Conn{c | ended: true})
+    end
+  end
+
+  fn failed(sink c: H3Conn, code: Int, reason: String) :: H3Conn do
+    Quic.close(c.peer, code, reason)
+    released(%H3Conn{c | ended: true})
+  end
+
+  fn released(sink c: H3Conn) :: H3Conn do
+    List.each(c.blocked, fn b -> Processes.post(waiter(b), {:failed, 0}) end)
+    %H3Conn{c | blocked: []}
+  end
+
+  fn waiter(b: {Int, Binary, Pid(Http3.Answer)}) :: Pid(Http3.Answer) do
+    let {_, _, back} = b
+
+    back
+  end
+
+  fn waiting_id(b: {Int, Binary, Pid(Http3.Answer)}) :: Int do
+    let {id, _, _} = b
+
+    id
+  end
+
+  fn goodbye(sink c: H3Conn) :: H3Conn do
+    if (c.goaway) do
+      c
+    else
+      let _ = wrote(c.control, frame(7, QuicVarint.encoded(if (c.client), do: 0, else: c.limit_id)))
+
+      drained(%H3Conn{c | goaway: true})
+    end
+  end
+
+  fn drained(sink c: H3Conn) :: H3Conn do
+    if (c.goaway and c.calls <= 0) do
+      if (not c.client), do: delivered(c.peer, monotonic_ms() + c.config.write_ms)
+      failed(c, no_error(), "")
+    else
+      c
+    end
+  end
+
+  # Closing would drop answers still on their way.
+  fn delivered(peer: QuicPeer, limit: Int) :: :ok do
+    if (Quic.gone?(peer) or Quic.delivered?(peer) or monotonic_ms() >= limit) do
+      :ok
+    else
+      let nap: Mailbox(Bool) = Mailbox.open()
+      let _ = Mailbox.take(nap, 5)
+
+      delivered(peer, limit)
+    end
+  end
+
+  # Asks for the next bytes of a unidirectional stream, which come as `{:uni, ...}`. Ask only after using the previous
+  # ones: that is the flow control. Small pieces, because requests of the same connection wait behind them.
+  fn uni_asked(c: H3Conn, id: Int) :: :ok do
+    let owner = c.me
+
+    if (not c.ended) do
+      Quic.next_of(Quic.stream_of(c.peer, id), 4096, fn data, last ->
+        Processes.post(owner, {:uni, id, data, last})
+      end)
+    end
+    :ok
+  end
+
+  fn uni_told(sink c: H3Conn, id: Int, data: Binary, last: Bool) :: H3Conn do
+    case List.find(c.unis, fn u -> u.id == id end) do
+      nil -> uni_begun(c, id, data, last)
+
+      found ->
+        if (found.kind >= 0) do
+          let next = uni_in(c, found.kind, false, data, last)
+
+          uni_asked(next, id)
+          next
+        else
+          let others = List.filter(c.unis, fn u -> u.id != id end)
+
+          uni_begun(%H3Conn{c | unis: others}, id, Binary.concat(found.begun, data), last)
+        end
+    end
+  end
+
+  fn uni_begun(sink c: H3Conn, id: Int, data: Binary, last: Bool) :: H3Conn do
+    case QuicVarint.read(data, 0) do
+      nil ->
+        if (last) do
+          c
+        else
+          uni_asked(c, id)
+          %H3Conn{c | unis: [%H3Uni{id: id, kind: -1, begun: data} | c.unis]}
+        end
+
+      {kind, at} ->
+        cond do
+          kind == 0 or kind == 2 or kind == 3 ->
+            let known = %H3Conn{c | unis: [%H3Uni{id: id, kind: kind, begun: empty()} | c.unis]}
+            let next = uni_in(known, kind, true, Binary.slice(data, at, Binary.size(data) - at), last)
+
+            uni_asked(next, id)
+            next
+
+          kind == 1 -> failed(c, if (c.client), do: id_error(), else: stream_creation_error(), "push stream")
+
+          true ->
+            Quic.stop(Quic.stream_of(c.peer, id), stream_creation_error())
+            c
+        end
+    end
+  end
+
+  fn uni_in(sink c: H3Conn, kind: Int, opening: Bool, data: Binary, last: Bool) :: H3Conn do
+    let bit = 1 <<< kind
+
+    cond do
+      opening and (c.seen &&& bit) != 0 -> failed(c, stream_creation_error(), "a second stream of a critical type")
+
+      last -> failed(c, closed_critical_stream(), "a critical stream was closed")
+
+      true ->
+        let noted = %H3Conn{c | seen: c.seen ||| bit}
+
+        cond do
+          kind == 0 ->
+            let all = if (Binary.size(noted.inbox) == 0), do: data, else: Binary.concat(noted.inbox, data)
+
+            control_frames(%H3Conn{noted | inbox: empty()}, all, 0)
+
+          kind == 2 -> encoder_in(noted, data)
+
+          true -> decoder_in(noted, data)
+        end
+    end
+  end
+
+  fn control_frames(sink c: H3Conn, data: Binary, at: Int) :: H3Conn do
+    let size = Binary.size(data)
+
+    if (c.ended or at >= size) do
+      c
+    else
+      case frame_head(data, at) do
+        nil -> %H3Conn{c | inbox: Binary.slice(data, at, size - at)}
+
+        {kind, length, body} ->
+          cond do
+            not c.settled and kind != 4 ->
+              failed(c, missing_settings(), "the control stream does not start with SETTINGS")
+
+            kind == 4 and c.settled -> failed(c, frame_unexpected(), "a second SETTINGS frame")
+
+            kind == 0 or kind == 1 or kind == 5 or kind == 2 or kind == 6 or kind == 8 or kind == 9 ->
+              failed(c, frame_unexpected(), "frame not allowed on the control stream")
+
+            kind == 13 and c.client -> failed(c, frame_unexpected(), "MAX_PUSH_ID from a server")
+
+            (kind == priority_update() or kind == priority_update_push()) and c.client ->
+              failed(c, frame_unexpected(), "PRIORITY_UPDATE from a server")
+
+            length > max_small_frame() -> failed(c, excessive_load(), "control frame too large")
+
+            body + length > size -> %H3Conn{c | inbox: Binary.slice(data, at, size - at)}
+
+            true -> control_frames(control_frame(c, kind, Binary.slice(data, body, length)), data, body + length)
+          end
+      end
+    end
+  end
+
+  fn control_frame(sink c: H3Conn, kind: Int, payload: Binary) :: H3Conn do
+    cond do
+      kind == 4 -> settings_in(c, payload)
+
+      kind == 7 or kind == 13 or kind == 3 ->
+        case QuicVarint.read(payload, 0) do
+          nil -> failed(c, frame_error(), "frame without its identifier")
+
+          {id, next} ->
+            cond do
+              next != Binary.size(payload) -> failed(c, frame_error(), "frame with octets after its identifier")
+
+              kind == 3 -> failed(c, id_error(), "CANCEL_PUSH for a push never promised")
+
+              kind == 13 ->
+                if (id < c.max_push) do
+                  failed(c, id_error(), "MAX_PUSH_ID went down")
+                else
+                  %H3Conn{c | max_push: id}
+                end
+
+              c.peer_goaway >= 0 and id > c.peer_goaway -> failed(c, id_error(), "GOAWAY identifier went up")
+
+              c.client and (id &&& 3) != 0 ->
+                failed(c, id_error(), "GOAWAY with an identifier that is no request stream")
+
+              true -> if (c.client), do: leaving(%H3Conn{c | peer_goaway: id}, id), else: %H3Conn{c | peer_goaway: id}
+            end
+        end
+
+      kind == priority_update() or kind == priority_update_push() -> priority_in(c, kind, payload)
+
+      true -> c
+    end
+  end
+
+  fn update_counted(sink c: H3Conn) :: H3Conn do
+    let t = monotonic_ms()
+    let fresh = t - c.updates_at > 10000
+
+    if (fresh), do: %H3Conn{c | updates: 1, updates_at: t}, else: %H3Conn{c | updates: c.updates + 1}
+  end
+
+  fn priority_in(sink c: H3Conn, kind: Int, payload: Binary) :: H3Conn do
+    let counted = update_counted(c)
+    let count = counted.updates
+
+    case QuicVarint.read(payload, 0) do
+      nil -> failed(counted, frame_error(), "PRIORITY_UPDATE without its identifier")
+
+      {id, next} ->
+        let {urgency, incremental} = Http2.priority_of(
+          text_of(Binary.slice(payload, next, Binary.size(payload) - next))
+        )
+
+        cond do
+          count > max_updates() -> failed(counted, excessive_load(), "PRIORITY_UPDATE flood")
+
+          kind == priority_update_push() -> failed(counted, id_error(), "PRIORITY_UPDATE for a push never promised")
+
+          (id &&& 3) != 0 -> failed(counted, id_error(), "PRIORITY_UPDATE for a stream that is no request stream")
+
+          id < counted.limit_id ->
+            Quic.set_priority(Quic.stream_of(counted.peer, id), urgency, incremental)
+            counted
+
+          not Quic.peer_may_open?(counted.peer, id) ->
+            failed(counted, id_error(), "PRIORITY_UPDATE beyond the stream limit")
+
+          true ->
+            let others = List.filter(counted.ranks, fn r -> rank_id(r) != id end)
+
+            %H3Conn{counted | ranks: List.take([{id, urgency, incremental} | others], max_ranks())}
+        end
+    end
+  end
+
+  fn rank_id(r: {Int, Int, Bool}) :: Int do
+    let {id, _, _} = r
+
+    id
+  end
+
+  fn leave_ms() :: Int, do: 30000
+
+  fn leaving(sink c: H3Conn, id: Int) :: H3Conn do
+    let first = if (c.last_call - id > 16384), do: c.last_call - 16384, else: id
+
+    cancelled_from(c.peer, first, c.last_call)
+    if (c.leave_at > 0), do: c, else: %H3Conn{c | leave_at: monotonic_ms() + leave_ms()}
+  end
+
+  fn cancelled_from(peer: QuicPeer, id: Int, last: Int) :: :ok do
+    if (id > last) do
+      :ok
+    else
+      Quic.stop(Quic.stream_of(peer, id), request_cancelled())
+      cancelled_from(peer, id + 4, last)
+    end
+  end
+
+  fn settings_in(sink c: H3Conn, payload: Binary) :: H3Conn do
+    case settings_read(payload, 0, []) do
+      nil -> failed(c, frame_error(), "SETTINGS cut short")
+
+      pairs ->
+        let ids = List.map(pairs, fn p -> setting_id(p) end)
+
+        if (List.any?(ids, fn id -> id >= 2 and id <= 5 end) or repeated?(ids)) do
+          failed(c, settings_error(), "setting not allowed or given twice")
+        else
+          let capacity = setting(pairs, 1, 0)
+          let blocked = setting(pairs, 7, 0)
+          let {enc, order} = Qpack.configured(c.enc, capacity, blocked, c.config.qpack_table)
+          let _ = if (order == ""), do: true, else: wrote(c.enc_out, order)
+
+          %H3Conn{c | enc: enc, settled: true}
+        end
+    end
+  end
+
+  fn repeated?(ids: [Int]) :: Bool do
+    case ids do
+      [] -> false
+      [first | rest] -> List.member?(rest, first) or repeated?(rest)
+    end
+  end
+
+  fn settings_read(payload: Binary, at: Int, sink acc: [{Int, Int}]) :: [{Int, Int}]? do
+    if (at >= Binary.size(payload)) do
+      List.reverse(acc)
+    else
+      case QuicVarint.read(payload, at) do
+        nil -> nil
+
+        {id, next} ->
+          case QuicVarint.read(payload, next) do
+            nil -> nil
+            {value, after_it} -> settings_read(payload, after_it, [{id, value} | acc])
+          end
+      end
+    end
+  end
+
+  fn setting_id(p: {Int, Int}) :: Int do
+    let {id, _} = p
+
+    id
+  end
+
+  fn setting(pairs: [{Int, Int}], id: Int, fallback: Int) :: Int do
+    case List.find(pairs, fn p -> setting_id(p) == id end) do
+      nil -> fallback
+      {_, value} -> value
+    end
+  end
+
+  fn encoder_in(sink c: H3Conn, data: Binary) :: H3Conn do
+    case Qpack.fed(c.dec, data) do
+      :error -> failed(c, qpack_encoder_stream_error(), "encoder stream")
+
+      {:ok, dec, count} ->
+        let _ = if (count > 0), do: wrote(c.dec_out, Qpack.increment(count)), else: true
+        let waiting = c.blocked
+
+        List.reduce(waiting, %H3Conn{c | dec: dec, blocked: []}, fn b, acc -> again(acc, b) end)
+    end
+  end
+
+  fn again(sink c: H3Conn, b: {Int, Binary, Pid(Http3.Answer)}) :: H3Conn do
+    let {id, block, back} = b
+
+    if (c.ended), do: c, else: decoding(c, id, block, back)
+  end
+
+  fn decoder_in(sink c: H3Conn, data: Binary) :: H3Conn do
+    case Qpack.acknowledged(c.enc, data) do
+      :error -> failed(c, qpack_decoder_stream_error(), "decoder stream")
+      {:ok, enc} -> %H3Conn{c | enc: enc}
+    end
+  end
+
+  fn decoding(sink c: H3Conn, id: Int, block: Binary, back: Pid(Http3.Answer)) :: H3Conn do
+    case Qpack.decoded(c.dec, block, c.config.header_bytes, c.config.fields) do
+      {:ok, fields, required} ->
+        let _ = if (required > 0), do: wrote(c.dec_out, Qpack.section_ack(id)), else: true
+
+        Processes.post(back, {:fields, fields})
+        c
+
+      :blocked ->
+        if (List.length(c.blocked) >= blocked_streams()) do
+          failed(c, qpack_decompression_failed(), "too many blocked streams")
+        else
+          %H3Conn{c | blocked: c.blocked ++ [{id, block, back}]}
+        end
+
+      {:error, :too_large} ->
+        Processes.post(back, {:failed, 431})
+        c
+
+      {:error, :compression} -> failed(c, qpack_decompression_failed(), "field section")
+    end
+  end
+
+  fn encoding(sink c: H3Conn, id: Int, fields: [{String, String}], back: Pid(Http3.Answer)) :: H3Conn do
+    if (c.client and c.peer_goaway >= 0 and id >= c.peer_goaway) do
+      Processes.post(back, {:failed, 7})
+      c
+    else
+      let {enc, block, order} = Qpack.encoded(c.enc, id, fields)
+      let _ = if (order == ""), do: true, else: wrote(c.enc_out, order)
+
+      Processes.post(back, {:block, block})
+      let last = if (id > c.last_call), do: id, else: c.last_call
+
+      %H3Conn{c | enc: enc, last_call: last}
+    end
+  end
+
+  fn request_opened(sink c: H3Conn, id: Int, first: Binary, last: Bool) :: H3Conn do
+    let stream = Quic.stream_of(c.peer, id)
+
+    cond do
+      c.client -> failed(c, stream_creation_error(), "bidirectional stream opened by a server")
+
+      c.goaway and id >= c.limit_id ->
+        Quic.reset(stream, request_rejected())
+        Quic.stop(stream, request_rejected())
+        c
+
+      c.calls >= most_running(c) ->
+        let next = update_counted(%H3Conn{c | limit_id: id + 4})
+
+        # Nothing ran, so the client may retry (RFC 9114 4.1.1).
+        abandoned(stream, request_rejected())
+        if (next.updates > max_updates()), do: failed(next, excessive_load(), "too many requests given up"), else: next
+
+      true ->
+        let owner = c.me
+        let config = c.config
+        let wire = c.streams_wire
+        let handler = c.handler
+        let plain = not Qpack.dynamic?(c.enc)
+        let ranked = c.ranks != [] and List.any?(c.ranks, fn r -> rank_id(r) == id end)
+
+        if (ranked) do
+          List.each(c.ranks, fn r -> ranked_stream(stream, r) end)
+        end
+        let task = Processes.launch_monitored(
+          fn -> request_task(stream, owner, wire, handler, first, last, plain, ranked) end,
+          owner,
+          fn _, why -> {:down, id, why} end
+        )
+
+        if (config.stop != nil), do: Processes.tie(task, owner)
+        let served = c.served + 1
+        let calls = c.calls + 1
+        let ranks = if (ranked), do: List.filter(c.ranks, fn r -> rank_id(r) != id end), else: c.ranks
+        let next = %H3Conn{c | calls: calls, served: served, limit_id: id + 4, ranks: ranks}
+
+        if (config.requests > 0 and served >= config.requests), do: goodbye(next), else: next
+    end
+  end
+
+  fn ranked_stream(stream: QuicStreamRef, r: {Int, Int, Bool}) :: :ok do
+    let {id, urgency, incremental} = r
+
+    if (id == stream.id), do: Quic.set_priority(stream, urgency, incremental), else: :ok
+  end
+
+  fn call_down(sink c: H3Conn, id: Int, why: ExitReason) :: H3Conn do
+    let stream = Quic.stream_of(c.peer, id)
+    let was_blocked = c.blocked != [] and List.any?(c.blocked, fn b -> waiting_id(b) == id end)
+    let _ = if (was_blocked), do: wrote(c.dec_out, Qpack.cancellation(id)), else: true
+    let calls = c.calls - 1
+    let left = %H3Conn{
+      c | calls: calls,
+      blocked: (if (was_blocked), do: List.filter(c.blocked, fn b -> waiting_id(b) != id end), else: c.blocked)
+    }
+
+    if (why == :normal) do
+      drained(left)
+    else
+      if (Quic.written?(stream)) do
+        Quic.reset(stream, internal_error())
+        Quic.stop(stream, internal_error())
+        drained(left)
+      else
+        let {enc, block, order} = Qpack.encoded(left.enc, id, own_head(500, c.config))
+        let _ = if (order == ""), do: true, else: wrote(left.enc_out, order)
+        let _ = Quic.finish_with(stream, bin(frame(1, text_of(block))))
+
+        Quic.stop(stream, no_error())
+        drained(%H3Conn{left | enc: enc})
+      end
+    end
+  end
+
+  fn head_fields(status: Int, fields: [{String, String}]) :: [{String, String}] do
+    [{":status", "#{status}"}, {"date", Http.imf_date(now())} | Http2.response_fields(fields)]
+  end
+
+  fn own_head(status: Int, config: HttpServerConfig) :: [{String, String}] do
+    head_fields(status, Http.own_fields(config) ++ [{"content-length", "0"}])
+  end
+
+  fn request_task(
+    stream: QuicStreamRef,
+    owner: Pid(Http3.Msg),
+    wire: [HttpWire],
+    handler: (HttpExchange) -> HttpExchange,
+    first: Binary,
+    last: Bool,
+    plain: Bool,
+    ranked: Bool
+  ) :: :ok receives Http3.Answer do
+    let me = self()
+    let config = HttpWire.config(wire)
+    let port = %Http3Port{stream: stream, owner: owner, me: me, plain: plain}
+
+    case head_block(stream, first, last, config) do
+      {:block, block, rest, ended} ->
+        case section(port, block, config.header_bytes, config.fields, config.header_ms) do
+          {:fields, fields} ->
+            if (not ranked), do: prioritized(stream, fields)
+            List.each(requested(port, wire, handler, fields, rest, ended), fn run -> run() end)
+
+          {:failed, status} ->
+            cond do
+              status > 0 -> refused(port, status, config)
+              status < 0 -> abandoned(stream, request_incomplete())
+              true -> :ok
+            end
+
+          _ -> abandoned(stream, request_incomplete())
+        end
+
+      {:status, status} -> refused(port, status, config)
+
+      {:fatal, code, reason} -> Processes.post(owner, {:fatal, code, reason})
+
+      :gone -> abandoned(stream, request_incomplete())
+    end
+  end
+
+  fn prioritized(stream: QuicStreamRef, fields: [{String, String}]) :: :ok do
+    case List.find(fields, fn f -> name_of(f) == "priority" end) do
+      nil -> :ok
+
+      {_, value} ->
+        let {urgency, incremental} = Http2.priority_of(value)
+
+        if (urgency == 3 and not incremental), do: :ok, else: Quic.set_priority(stream, urgency, incremental)
+    end
+  end
+
+  fn abandoned(stream: QuicStreamRef, code: Int) :: :ok do
+    Quic.reset(stream, code)
+    Quic.stop(stream, code)
+  end
+
+  fn head_block(stream: QuicStreamRef, buffer: Binary, ended: Bool, config: HttpServerConfig) :: Http3.Head do
+    let size = Binary.size(buffer)
+
+    case frame_head(buffer, 0) do
+      nil ->
+        cond do
+          not ended -> head_more(stream, buffer, config)
+          size == 0 -> :gone
+          true -> {:fatal, frame_error(), "frame cut short"}
+        end
+
+      {kind, length, body} ->
+        cond do
+          kind == 0 or never_on_request?(kind) ->
+            {:fatal, frame_unexpected(), "frame not allowed before the request's fields"}
+
+          kind == 1 and length > config.header_bytes -> {:status, 431}
+
+          kind != 1 and length > max_small_frame() -> {:fatal, excessive_load(), "unknown frame too large"}
+
+          size < body + length ->
+            if (ended), do: {:fatal, frame_error(), "frame cut short"}, else: head_more(stream, buffer, config)
+
+          kind == 1 ->
+            {
+              :block,
+              Binary.slice(buffer, body, length),
+              Binary.slice(buffer, body + length, size - body - length),
+              ended
+            }
+
+          true -> head_block(stream, Binary.slice(buffer, body + length, size - body - length), ended, config)
+        end
+    end
+  end
+
+  fn head_more(stream: QuicStreamRef, buffer: Binary, config: HttpServerConfig) :: Http3.Head do
+    case Quic.read_within(stream, 65536, config.header_ms) do
+      {:data, data, last} ->
+        head_block(stream, (if (Binary.size(buffer) == 0), do: data, else: Binary.concat(buffer, data)), last, config)
+
+      {:error, _} -> :gone
+    end
+  end
+
+  fn refused(port: Http3Port, status: Int, config: HttpServerConfig) :: :ok do
+    case block_for(port, own_head(status, config), 10000) do
+      nil -> abandoned(port.stream, internal_error())
+
+      block ->
+        let _ = Quic.finish_with(port.stream, bin(frame(1, text_of(block))))
+
+        Quic.stop(port.stream, no_error())
+    end
+  end
+
+  fn requested(
+    port: Http3Port,
+    wire: [HttpWire],
+    handler: (HttpExchange) -> HttpExchange,
+    fields: [{String, String}],
+    rest: Binary,
+    ended: Bool
+  ) :: [() -> :ok] do
+    case Http2.request_of(fields) do
+      nil ->
+        abandoned(port.stream, message_error())
+        []
+
+      asked ->
+        let empty_body = ended and Binary.size(rest) == 0
+
+        if (empty_body and asked.declared > 0) do
+          abandoned(port.stream, message_error())
+          []
+        else
+          case Http.h2_exchange(asked, wire, empty_body) do
+            {:error, status} ->
+              refused(port, status, HttpWire.config(wire))
+              []
+
+            {:ok, ex} ->
+              let ready = %HttpExchange{
+                ex | h3: port,
+                version: 30,
+                body: %HttpBody{
+                  ex.body | buffer: rest,
+                  at: (if (ended), do: 1, else: 0),
+                  left: 0,
+                  chunk: asked.declared
+                }
+              }
+              let answered = handler(ready)
+              let done = cond do
+                answered.response == 0 -> Http.respond_broken(answered)
+                answered.response == 2 -> Http.finish(answered)
+                true -> answered
+              end
+
+              left(port, done)
+              done.later
+          end
+        end
+    end
+  end
+
+  pub fn left(port: Http3Port, done: HttpExchange) :: :ok do
+    case done.later do
+      [] ->
+        if (done.failed and done.response != 4), do: Quic.reset(port.stream, internal_error())
+        if (done.body.mode != 4), do: Quic.stop(port.stream, no_error())
+        :ok
+
+      _ -> :ok
+    end
+  end
+
+  fn block_for(port: Http3Port, fields: [{String, String}], ms: Int) :: Binary? do
+    if (port.plain) do
+      Qpack.encoded_plain(fields)
+    else
+      Processes.post(port.owner, {:encode, port.stream.id, fields, port.me})
+      case Processes.take(port.me, ms) do
+        {:value, {:block, block}} -> block
+        _ -> nil
+      end
+    end
+  end
+
+  fn section(port: Http3Port, block: Binary, max_list: Int, max_fields: Int, ms: Int) :: Http3.Answer do
+    if (Qpack.plain?(block)) do
+      case Qpack.decoded_plain(block, max_list, max_fields) do
+        {:ok, fields, _} -> {:fields, fields}
+
+        {:error, :too_large} -> {:failed, 431}
+
+        _ ->
+          Processes.post(port.owner, {:fatal, qpack_decompression_failed(), "field section"})
+          {:failed, 0}
+      end
+    else
+      Processes.post(port.owner, {:decode, port.stream.id, block, port.me})
+      case Processes.take(port.me, ms) do
+        {:value, got} -> got
+        :empty -> {:failed, -1}
+      end
+    end
+  end
+
+  fn fields_for(port: Http3Port, block: Binary, max_list: Int, max_fields: Int, ms: Int) :: [{String, String}]? do
+    case section(port, block, max_list, max_fields, ms) do
+      {:fields, fields} -> fields
+      _ -> nil
+    end
+  end
+
+  fn broken(ex: HttpExchange, status: Int) :: Http3.Chunk do
+    {:error, status, %HttpExchange{ex | keep: false, failed: true}}
+  end
+
+  fn fatal(ex: HttpExchange, port: Http3Port, code: Int, reason: String) :: Http3.Chunk do
+    Processes.post(port.owner, {:fatal, code, reason})
+    broken(ex, 400)
+  end
+
+  pub fn read_chunk(ex: HttpExchange, port: Http3Port) :: Http3.Chunk do
+    if (ex.body.mode == 4), do: {:ok, nil, ex}, else: piece(ex, port, ex.body.buffer, ex.body.at == 1, ex.body.left)
+  end
+
+  fn piece(ex: HttpExchange, port: Http3Port, buffer: Binary, ended: Bool, left: Int) :: Http3.Chunk do
+    let size = Binary.size(buffer)
+
+    cond do
+      left > 0 and size > 0 ->
+        let count = if (size < left), do: size, else: left
+        let data = if (count == size), do: buffer, else: Binary.slice(buffer, 0, count)
+        let rest = if (count == size), do: empty(), else: Binary.slice(buffer, count, size - count)
+        let taken = ex.body.taken + count
+        let body = %HttpBody{ex.body | buffer: rest, at: (if (ended), do: 1, else: 0), left: left - count, taken: taken}
+
+        if (ex.body.limit > 0 and taken > ex.body.limit) do
+          {:error, 413, %HttpExchange{ex | body: body, keep: false}}
+        else
+          {:ok, data, %HttpExchange{ex | body: body}}
+        end
+
+      left > 0 ->
+        if (ended), do: fatal(ex, port, frame_error(), "DATA frame cut short"), else: more(ex, port, buffer, left)
+
+      true ->
+        case frame_head(buffer, 0) do
+          nil ->
+            cond do
+              not ended -> more(ex, port, buffer, 0)
+              size == 0 -> body_ended(ex, port, [])
+              true -> fatal(ex, port, frame_error(), "frame cut short")
+            end
+
+          {kind, length, body} ->
+            let whole = size >= body + length
+
+            cond do
+              kind == 0 -> piece(ex, port, Binary.slice(buffer, body, size - body), ended, length)
+
+              never_on_request?(kind) -> fatal(ex, port, frame_unexpected(), "frame not allowed on a request stream")
+
+              kind == 1 and length > HttpWire.config(ex.body.wire).header_bytes -> broken(ex, 431)
+
+              kind != 1 and length > max_small_frame() -> fatal(ex, port, excessive_load(), "unknown frame too large")
+
+              not whole ->
+                if (ended), do: fatal(ex, port, frame_error(), "frame cut short"), else: more(ex, port, buffer, 0)
+
+              kind == 1 ->
+                case fields_for(
+                  port,
+                  Binary.slice(buffer, body, length),
+                  HttpWire.config(ex.body.wire).header_bytes,
+                  HttpWire.config(ex.body.wire).fields,
+                  HttpWire.config(ex.body.wire).header_ms
+                ) do
+                  nil -> broken(ex, 400)
+                  fields ->
+                    if (Http2.trailers_valid?(fields)), do: body_ended(ex, port, fields), else: malformed(ex, port)
+                end
+
+              true -> piece(ex, port, Binary.slice(buffer, body + length, size - body - length), ended, 0)
+            end
+        end
+    end
+  end
+
+  # For another protocol after a CONNECT: no size limit, no body deadline and no idle timeout.
+  pub fn tunnel(ex: HttpExchange, port: Http3Port) :: HttpExchange do
+    Quic.keep_alive(port.stream)
+    %HttpExchange{ex | body: %HttpBody{ex.body | limit: 0, wait_ms: -1}}
+  end
+
+  pub fn cut(port: Http3Port) :: :ok, do: Quic.reset(port.stream, request_cancelled())
+
+  pub fn unread(port: Http3Port) :: :ok, do: Quic.stop(port.stream, no_error())
+
+  fn malformed(ex: HttpExchange, port: Http3Port) :: Http3.Chunk do
+    Quic.reset(port.stream, message_error())
+    broken(ex, 400)
+  end
+
+  fn body_ended(ex: HttpExchange, port: Http3Port, trailers: [{String, String}]) :: Http3.Chunk do
+    if (ex.body.chunk >= 0 and ex.body.chunk != ex.body.taken) do
+      malformed(ex, port)
+    else
+      {:ok, nil, %HttpExchange{ex | body: %HttpBody{ex.body | mode: 4, trailers: trailers, buffer: empty(), left: 0}}}
+    end
+  end
+
+  fn more(ex: HttpExchange, port: Http3Port, buffer: Binary, left: Int) :: Http3.Chunk do
+    case Quic.read_within(port.stream, 65536, ex.body.wait_ms) do
+      {:data, data, last} ->
+        piece(ex, port, (if (Binary.size(buffer) == 0), do: data, else: Binary.concat(buffer, data)), last, left)
+
+      {:error, :timeout} -> {:error, 408, %HttpExchange{ex | keep: false, failed: ex.response != 0}}
+
+      {:error, _} -> broken(ex, 400)
+    end
+  end
+
+  fn lost(ex: HttpExchange) :: HttpExchange, do: %HttpExchange{ex | failed: true, keep: false}
+
+  pub fn respond(
+    ex: HttpExchange,
+    port: Http3Port,
+    status: Int,
+    fields: [{String, String}],
+    body: Binary
+  ) :: HttpExchange do
+    let size = Binary.size(body)
+    let sized = if (status == 204 or status == 304) do
+      fields
+    else
+      [{"content-length", "#{size}"} | List.filter(fields, fn f -> String.lower(name_of(f)) != "content-length" end)]
+    end
+    let bare = ex.head_only or status == 204 or status == 304 or size == 0
+
+    case block_for(port, head_fields(status, sized), 10000) do
+      nil -> lost(ex)
+
+      block ->
+        let head = frame(1, text_of(block))
+        let sent = cond do
+          bare -> Quic.finish_with(port.stream, bin(head))
+
+          size <= 16384 ->
+            Quic.finish_with(port.stream, bin(String.concat([head, frame_start(0, size), text_of(body)])))
+
+          true ->
+            case Quic.write_within(port.stream, bin(head <> frame_start(0, size)), HttpWire.write_ms(ex.body.wire)) do
+              :ok -> in_pieces(port.stream, body, 0, HttpWire.write_ms(ex.body.wire))
+              other -> other
+            end
+        end
+
+        if (sent == :ok) do
+          %HttpExchange{ex | response: 4, status: status}
+        else
+          Quic.reset(port.stream, request_cancelled())
+          lost(%HttpExchange{ex | response: 4, status: status})
+        end
+    end
+  end
+
+  # Writes in pieces, so a client that stops reading holds little memory, and after `write_ms` loses the request.
+  fn in_pieces(stream: QuicStreamRef, body: Binary, at: Int, ms: Int) :: :ok | {:error, Quic.Error} do
+    let left = Binary.size(body) - at
+
+    if (left <= 65536) do
+      Quic.finish_with(stream, Binary.slice(body, at, left))
+    else
+      with :ok <- Quic.write_within(stream, Binary.slice(body, at, 65536), if (ms > 0), do: ms, else: -1) do
+        in_pieces(stream, body, at + 65536, ms)
+      end
+    end
+  end
+
+  fn name_of(f: {String, String}) :: String do
+    let {name, _} = f
+
+    name
+  end
+
+  pub fn start(ex: HttpExchange, port: Http3Port, status: Int, fields: [{String, String}]) :: HttpExchange do
+    case block_for(port, head_fields(status, fields), 10000) do
+      nil -> lost(ex)
+
+      block ->
+        if (Quic.write_within(port.stream, bin(frame(1, text_of(block))), HttpWire.write_ms(ex.body.wire)) == :ok) do
+          %HttpExchange{ex | response: 2, status: status}
+        else
+          lost(ex)
+        end
+    end
+  end
+
+  pub fn informational(ex: HttpExchange, port: Http3Port, status: Int) :: :ok do
+    case block_for(port, [{":status", "#{status}"}], 10000) do
+      nil -> :ok
+
+      block ->
+        let _ = Quic.write_within(port.stream, bin(frame(1, text_of(block))), HttpWire.write_ms(ex.body.wire))
+
+        :ok
+    end
+  end
+
+  pub fn write(ex: HttpExchange, port: Http3Port, data: Binary) :: HttpExchange do
+    let wait = if (HttpWire.write_ms(ex.body.wire) > 0), do: HttpWire.write_ms(ex.body.wire), else: -1
+    let framed = Binary.concat(bin(frame_start(0, Binary.size(data))), data)
+
+    if (Quic.write_within(port.stream, framed, wait) == :ok), do: ex, else: lost(ex)
+  end
+
+  pub fn finish_with(ex: HttpExchange, port: Http3Port, trailers: [{String, String}]) :: HttpExchange do
+    if (ex.response == 2 and not ex.failed) do
+      let tail = if (trailers == []), do: empty(), else: block_or_empty(port, Http2.response_fields(trailers))
+      let text = if (Binary.size(tail) == 0), do: "", else: frame(1, text_of(tail))
+      let _ = Quic.finish_with(port.stream, bin(text))
+
+      %HttpExchange{ex | response: 4}
+    else
+      %HttpExchange{ex | response: 4}
+    end
+  end
+
+  pub fn ended(port: Http3Port) :: :ok do
+    let _ = Quic.finish_with(port.stream, empty())
+
+    Quic.stop(port.stream, no_error())
+  end
+
+  pub fn on_leaving(port: Http3Port, tell: () -> :ok) :: :ok, do: Quic.on_leaving(port.stream, tell)
+
+  pub fn peer(port: Http3Port) :: {Ip.Address, Int}?, do: Quic.peer_address(port.stream)
+
+  # Sends RESET_STREAM, so that the answer does not look complete.
+  pub fn give_up(port: Http3Port) :: :ok, do: Quic.reset(port.stream, internal_error())
+
+  fn block_or_empty(port: Http3Port, fields: [{String, String}]) :: Binary do
+    case block_for(port, fields, 10000) do
+      nil -> empty()
+      block -> block
+    end
+  end
+
+  pub fn client_connection(origin: String, peer: QuicPeer) :: H3Client, do: client_connection_with(origin, peer, 0)
+
+  pub fn client_connection_with(origin: String, peer: QuicPeer, table: Int) :: H3Client do
+    let owner = spawn fn -> client_owner(peer, table) end
+
+    %H3Client{origin: origin, peer: peer, owner: owner, used: monotonic_ms()}
+  end
+
+  fn client_owner(peer: QuicPeer, table: Int) :: :ok receives Http3.Msg do
+    let me = self()
+
+    case opened(peer, me, %HttpServerConfig{qpack_table: if (table < 0), do: 0, else: table}, fn ex -> ex end, true) do
+      nil -> Quic.close(peer, internal_error(), "")
+      c -> owned(owning(c, :empty))
+    end
+  end
+
+  pub fn client_closed(k: H3Client) :: :ok do
+    Processes.post(k.owner, {:fatal, no_error(), ""})
+  end
+
+  pub fn usable?(k: H3Client) :: Bool, do: Processes.exit_reason(k.owner) == nil and not Quic.gone?(k.peer)
+
+  pub fn fetched(
+    k: H3Client,
+    request: H2Request,
+    limit: Int,
+    wait_ms: Int
+  ) :: {:response, Int, [{String, String}], Binary, [{String, String}]} | {:failed, Int} do
+    case Quic.open_stream(k.peer, :bidi) do
+      {:error, _} -> {:failed, 6}
+
+      {:ok, stream} ->
+        let box: Mailbox(Http3.Answer) = Mailbox.open()
+        let port = %Http3Port{stream: stream, owner: k.owner, me: Mailbox.pid(box), plain: false}
+        let outcome = called(port, request, limit, wait_ms)
+
+        Mailbox.close(box)
+        case outcome do
+          {:failed, _} ->
+            Quic.reset(stream, request_cancelled())
+            Quic.stop(stream, request_cancelled())
+
+          _ -> :ok
+        end
+        outcome
+    end
+  end
+
+  fn called(
+    port: Http3Port,
+    request: H2Request,
+    limit: Int,
+    wait_ms: Int
+  ) :: {:response, Int, [{String, String}], Binary, [{String, String}]} | {:failed, Int} do
+    let size = Binary.size(request.body)
+    let lowered = List.filter(Http2.response_fields(request.fields), fn f ->
+      name_of(f) != "host" and name_of(f) != "content-length"
+    end)
+    let sized = if (size > 0), do: lowered ++ [{"content-length", "#{size}"}], else: lowered
+    let fields = [
+      {":method", request.method},
+      {":scheme", request.scheme},
+      {":authority", request.authority},
+      {":path", request.path} | sized
+    ]
+
+    Processes.post(port.owner, {:encode, port.stream.id, fields, port.me})
+    case Processes.take(port.me, wait_ms) do
+      {:value, {:block, block}} ->
+        let head = frame(1, text_of(block))
+        let text = if (size == 0), do: head, else: String.concat([head, frame_start(0, size), text_of(request.body)])
+
+        case Quic.finish_with(port.stream, bin(text)) do
+          :ok -> answer(port, empty(), false, 0, 0, [], [], 0, limit, wait_ms)
+          {:error, _} -> {:failed, 6}
+        end
+
+      {:value, {:failed, 7}} -> {:failed, 7}
+
+      _ -> {:failed, 6}
+    end
+  end
+
+  fn answer(
+    port: Http3Port,
+    buffer: Binary,
+    ended: Bool,
+    left: Int,
+    status: Int,
+    fields: [{String, String}],
+    sink parts: [String],
+    total: Int,
+    limit: Int,
+    wait_ms: Int
+  ) :: {:response, Int, [{String, String}], Binary, [{String, String}]} | {:failed, Int} do
+    let size = Binary.size(buffer)
+
+    cond do
+      left > 0 and size > 0 ->
+        let count = if (size < left), do: size, else: left
+
+        if (limit > 0 and total + count > limit) do
+          {:failed, 5}
+        else
+          answer(
+            port,
+            Binary.slice(buffer, count, size - count),
+            ended,
+            left - count,
+            status,
+            fields,
+            [text_of(Binary.slice(buffer, 0, count)) | parts],
+            total + count,
+            limit,
+            wait_ms
+          )
+        end
+
+      left > 0 ->
+        if (ended) do
+          {:failed, 4}
+        else
+          answer_more(port, buffer, left, status, fields, parts, total, limit, wait_ms)
+        end
+
+      true ->
+        case frame_head(buffer, 0) do
+          nil ->
+            cond do
+              not ended -> answer_more(port, buffer, 0, status, fields, parts, total, limit, wait_ms)
+              size == 0 and status > 0 -> {:response, status, fields, bin(String.concat(List.reverse(parts))), []}
+              true -> {:failed, 4}
+            end
+
+          {kind, length, body} ->
+            cond do
+              kind == 0 ->
+                if (status == 0) do
+                  {:failed, 4}
+                else
+                  answer(
+                    port,
+                    Binary.slice(buffer, body, size - body),
+                    ended,
+                    length,
+                    status,
+                    fields,
+                    parts,
+                    total,
+                    limit,
+                    wait_ms
+                  )
+                end
+
+              never_on_request?(kind) -> {:failed, 4}
+
+              length > max_small_frame() -> {:failed, 5}
+
+              size < body + length ->
+                if (ended) do
+                  {:failed, 4}
+                else
+                  answer_more(port, buffer, 0, status, fields, parts, total, limit, wait_ms)
+                end
+
+              kind == 1 ->
+                let rest = Binary.slice(buffer, body + length, size - body - length)
+                let limits = %HttpServerConfig{}
+
+                case fields_for(
+                  port,
+                  Binary.slice(buffer, body, length),
+                  limits.header_bytes,
+                  limits.fields,
+                  wait_ms
+                ) do
+                  nil -> {:failed, 4}
+                  got ->
+                    if (status > 0) do
+                      {:response, status, fields, bin(String.concat(List.reverse(parts))), got}
+                    else
+                      case status_of(got) do
+                        nil -> {:failed, 4}
+
+                        code ->
+                          if (code < 200) do
+                            answer(port, rest, ended, 0, 0, [], parts, total, limit, wait_ms)
+                          else
+                            answer(
+                              port,
+                              rest,
+                              ended,
+                              0,
+                              code,
+                              List.filter(got, fn f -> name_of(f) != ":status" end),
+                              parts,
+                              total,
+                              limit,
+                              wait_ms
+                            )
+                          end
+                      end
+                    end
+                end
+
+              true ->
+                answer(
+                  port,
+                  Binary.slice(buffer, body + length, size - body - length),
+                  ended,
+                  0,
+                  status,
+                  fields,
+                  parts,
+                  total,
+                  limit,
+                  wait_ms
+                )
+            end
+        end
+    end
+  end
+
+  fn status_of(fields: [{String, String}]) :: Int? do
+    case fields do
+      [{":status", text} | rest] ->
+        if (List.any?(rest, fn f -> String.starts_with?(name_of(f), ":") end)), do: nil, else: String.to_int(text)
+
+      _ -> nil
+    end
+  end
+
+  fn answer_more(
+    port: Http3Port,
+    buffer: Binary,
+    left: Int,
+    status: Int,
+    fields: [{String, String}],
+    sink parts: [String],
+    total: Int,
+    limit: Int,
+    wait_ms: Int
+  ) :: {:response, Int, [{String, String}], Binary, [{String, String}]} | {:failed, Int} do
+    case Quic.read_within(port.stream, 65536, wait_ms) do
+      {:data, data, last} ->
+        answer(
+          port,
+          (if (Binary.size(buffer) == 0), do: data, else: Binary.concat(buffer, data)),
+          last,
+          left,
+          status,
+          fields,
+          parts,
+          total,
+          limit,
+          wait_ms
+        )
+
+      {:error, :timeout} -> {:failed, 2}
+
+      {:error, {:reset, code}} -> {:failed, if (code == request_rejected()), do: 6, else: 3}
+
+      {:error, :refused} -> {:failed, 7}
+
+      # 8: part of the answer came, so it is not retried.
+      {:error, _} -> {:failed, if (status > 0 or Binary.size(buffer) > 0), do: 8, else: 1}
+    end
+  end
+end
+
+mod Http3Port do
+  pub struct
+    stream: QuicStreamRef,
+    owner: Pid(Http3.Msg),
+    me: Pid(Http3.Answer),
+    plain: Bool
+end
+
+mod H3Conn do
+  pub struct
+    peer: QuicPeer,
+    me: Pid(Http3.Msg),
+    config: HttpServerConfig,
+    streams_wire: [HttpWire],
+    handler: (HttpExchange) -> HttpExchange,
+    client: Bool,
+    enc: QpackEncoder,
+    dec: QpackDecoder,
+    control: QuicStreamRef,
+    enc_out: QuicStreamRef,
+    dec_out: QuicStreamRef,
+    inbox: Binary,
+    settled: Bool,
+    seen: Int,
+    blocked: [{Int, Binary, Pid(Http3.Answer)}],
+    calls: Int,
+    goaway: Bool,
+    limit_id: Int,
+    peer_goaway: Int,
+    max_push: Int,
+    ended: Bool,
+    served: Int,
+    ranks: [{Int, Int, Bool}],
+    updates: Int,
+    updates_at: Int,
+    last_call: Int,
+    leave_at: Int,
+    unis: [H3Uni] = [],
+    dozing: Bool = false,
+    naps: Naps
+end
+
+# A unidirectional stream. `kind`: 0 control, 2 and 3 QPACK, -1 type not complete yet, with its first bytes in `begun`.
+mod H3Uni do
+  pub struct
+    id: Int,
+    kind: Int,
+    begun: Binary
+end

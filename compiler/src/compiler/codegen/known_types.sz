@@ -1,0 +1,42 @@
+from compiler.work import { Deep }
+from compiler.types import { Type }
+from compiler.layout import { KnownShapes }
+from compiler.check import { Body, Tree, Typed }
+from compiler.program import { Instances, Program, StandardLibrary }
+
+mod KnownTypes do
+  pub fn learned(sink p: Program, bodies: [Body], address_limit: Int) :: {Program, [Type.T]} do
+    let known = List.reduce(bodies, KnownShapes.none(), fn b, found ->
+      of_code(p, b.code, KnownShapes.with_all(found, p, [b.fun.ret | b.fun.params]))
+    end)
+    let counted = %Program{p | recursive: known.recursive}
+    let shapes = KnownShapes.table(counted, known.named)
+    let symbols = StandardLibrary.std_symbols(counted)
+    let instances = Instances.instances_of(counted, known.named, Map.new())
+    let program = %Program{
+      counted | shapes: shapes,
+      std_symbols: symbols,
+      instances: instances,
+      address_limit: address_limit
+    }
+
+    {program, known.named}
+  end
+
+  # Walks the tree with frames of about 5 KiB.
+  fn of_code(p: Program, e: Typed.E, sink known: KnownShapes) :: KnownShapes do
+    if (Deep.low?()) do
+      Deep.grown({p, e, known}, fn held ->
+        let {program, part, found} = held
+
+        of_code(program, part, found)
+      end)
+    else
+      let {_, t, x} = e
+
+      Tree.fold_within(x, KnownShapes.learned(known, p, t), p, :none, fn child, found, program, _ ->
+        of_code(program, child, found)
+      end)
+    end
+  end
+end

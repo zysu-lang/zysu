@@ -1,0 +1,1327 @@
+protocol Decode do
+  fn decode(inout d: dec) :: Result(self, DecodeError) when dec: Decoder
+end
+
+impl Decode, for: Int do
+  pub fn decode(inout d), do: Decoder.int(&d)
+end
+
+impl Decode, for: Float do
+  pub fn decode(inout d), do: Decoder.float(&d)
+end
+
+impl Decode, for: Bool do
+  pub fn decode(inout d), do: Decoder.bool(&d)
+end
+
+impl Decode, for: String do
+  pub fn decode(inout d), do: Decoder.string(&d)
+end
+
+impl Decode, for: Binary do
+  pub fn decode(inout d), do: Decoder.binary(&d)
+end
+
+impl Decode, for: Int8 do
+  pub fn decode(inout d) do
+    case Decoder.int(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, n} ->
+        case Int8.from_int(n) do
+          nil -> {:error, Decoder.error_for(d, {:out_of_range, "#{n}", "Int8"})}
+          small -> {:ok, small}
+        end
+    end
+  end
+end
+
+impl Decode, for: Int16 do
+  pub fn decode(inout d) do
+    case Decoder.int(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, n} ->
+        case Int16.from_int(n) do
+          nil -> {:error, Decoder.error_for(d, {:out_of_range, "#{n}", "Int16"})}
+          small -> {:ok, small}
+        end
+    end
+  end
+end
+
+impl Decode, for: Int32 do
+  pub fn decode(inout d) do
+    case Decoder.int(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, n} ->
+        case Int32.from_int(n) do
+          nil -> {:error, Decoder.error_for(d, {:out_of_range, "#{n}", "Int32"})}
+          small -> {:ok, small}
+        end
+    end
+  end
+end
+
+impl Decode, for: Int64 do
+  pub fn decode(inout d) do
+    case Decoder.int(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, n} ->
+        case Int64.from_int(n) do
+          nil -> {:error, Decoder.error_for(d, {:out_of_range, "#{n}", "Int64"})}
+          small -> {:ok, small}
+        end
+    end
+  end
+end
+
+impl Decode, for: UInt8 do
+  pub fn decode(inout d) do
+    case Decoder.int(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, n} ->
+        case UInt8.from_int(n) do
+          nil -> {:error, Decoder.error_for(d, {:out_of_range, "#{n}", "UInt8"})}
+          small -> {:ok, small}
+        end
+    end
+  end
+end
+
+impl Decode, for: UInt16 do
+  pub fn decode(inout d) do
+    case Decoder.int(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, n} ->
+        case UInt16.from_int(n) do
+          nil -> {:error, Decoder.error_for(d, {:out_of_range, "#{n}", "UInt16"})}
+          small -> {:ok, small}
+        end
+    end
+  end
+end
+
+impl Decode, for: UInt32 do
+  pub fn decode(inout d) do
+    case Decoder.int(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, n} ->
+        case UInt32.from_int(n) do
+          nil -> {:error, Decoder.error_for(d, {:out_of_range, "#{n}", "UInt32"})}
+          small -> {:ok, small}
+        end
+    end
+  end
+end
+
+impl Decode, for: UInt64 do
+  pub fn decode(inout d), do: Decoder.uint64(&d)
+end
+
+impl Decode, for: [t] when t: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, _} -> items(&d, [], 0)
+    end
+  end
+
+  fn items(inout d: dec, sink acc: [t], i: Int) :: Result([t], DecodeError) when dec: Decoder, t: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:ok, List.reverse(acc)}
+
+      {:ok, true} ->
+        let got: Result(t, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:ok, v} -> items(&d, [v | acc], i + 1)
+          {:error, e} -> {:error, DecodeError.under(e, {:index, i})}
+        end
+    end
+  end
+end
+
+impl Decode, for: Array(t) when t: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, _} -> items(&d, Array.new(), 0)
+    end
+  end
+
+  fn items(inout d: dec, sink acc: Array(t), i: Int) :: Result(Array(t), DecodeError) when dec: Decoder, t: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:ok, acc}
+
+      {:ok, true} ->
+        let got: Result(t, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:ok, v} -> items(&d, Array.push(acc, v), i + 1)
+          {:error, e} -> {:error, DecodeError.under(e, {:index, i})}
+        end
+    end
+  end
+end
+
+impl Decode, for: %{String => t} when t: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_map(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, _} -> entries(&d, Map.new())
+    end
+  end
+
+  fn entries(
+    inout d: dec,
+    sink acc: %{String => t}
+  ) :: Result(%{String => t}, DecodeError) when dec: Decoder, t: Decode do
+    case Decoder.next_key(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, found} ->
+        case found do
+          nil -> {:ok, acc}
+
+          key ->
+            let got: Result(t, DecodeError) = Decode.decode(&d)
+
+            case got do
+              {:ok, v} -> entries(&d, Map.put(acc, key, v))
+              {:error, e} -> {:error, DecodeError.under(e, {:key, key})}
+            end
+        end
+    end
+  end
+end
+
+impl Decode, for: t? when t: Decode do
+  pub fn decode(inout d) do
+    if (Decoder.null?(&d)) do
+      {:ok, nil}
+    else
+      let got: Result(t, DecodeError) = Decode.decode(&d)
+
+      case got do
+        {:ok, v} -> {:ok, v}
+        {:error, e} -> {:error, e}
+      end
+    end
+  end
+end
+
+impl Decode, for: {t1, t2} when t1: Decode, t2: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, nil} -> at0(&d)
+      {:ok, 2} -> at0(&d)
+      {:ok, other} -> {:error, Decoder.error(d, "expected 2 values, got #{other}")}
+    end
+  end
+
+  fn at0(inout d: dec) :: Result({t1, t2}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "2 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t1, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 0})}
+
+          {:ok, x0} ->
+            at1(&d, x0)
+        end
+    end
+  end
+
+  fn at1(inout d: dec, sink x0: t1) :: Result({t1, t2}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "2 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t2, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 1})}
+
+          {:ok, x1} ->
+            case Decoder.next_element(&d) do
+              {:error, e} -> {:error, e}
+              {:ok, true} -> {:error, Decoder.error_for(d, {:expected, "2 values", nil})}
+              {:ok, false} -> {:ok, {x0, x1}}
+            end
+        end
+    end
+  end
+end
+
+impl Decode, for: {t1, t2, t3} when t1: Decode, t2: Decode, t3: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, nil} -> at0(&d)
+      {:ok, 3} -> at0(&d)
+      {:ok, other} -> {:error, Decoder.error(d, "expected 3 values, got #{other}")}
+    end
+  end
+
+  fn at0(inout d: dec) :: Result({t1, t2, t3}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "3 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t1, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 0})}
+
+          {:ok, x0} ->
+            at1(&d, x0)
+        end
+    end
+  end
+
+  fn at1(
+    inout d: dec,
+    sink x0: t1
+  ) :: Result({t1, t2, t3}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "3 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t2, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 1})}
+
+          {:ok, x1} ->
+            at2(&d, x0, x1)
+        end
+    end
+  end
+
+  fn at2(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2
+  ) :: Result({t1, t2, t3}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "3 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t3, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 2})}
+
+          {:ok, x2} ->
+            case Decoder.next_element(&d) do
+              {:error, e} -> {:error, e}
+              {:ok, true} -> {:error, Decoder.error_for(d, {:expected, "3 values", nil})}
+              {:ok, false} -> {:ok, {x0, x1, x2}}
+            end
+        end
+    end
+  end
+end
+
+impl Decode, for: {t1, t2, t3, t4} when t1: Decode, t2: Decode, t3: Decode, t4: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, nil} -> at0(&d)
+      {:ok, 4} -> at0(&d)
+      {:ok, other} -> {:error, Decoder.error(d, "expected 4 values, got #{other}")}
+    end
+  end
+
+  fn at0(
+    inout d: dec
+  ) :: Result({t1, t2, t3, t4}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "4 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t1, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 0})}
+
+          {:ok, x0} ->
+            at1(&d, x0)
+        end
+    end
+  end
+
+  fn at1(
+    inout d: dec,
+    sink x0: t1
+  ) :: Result({t1, t2, t3, t4}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "4 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t2, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 1})}
+
+          {:ok, x1} ->
+            at2(&d, x0, x1)
+        end
+    end
+  end
+
+  fn at2(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2
+  ) :: Result({t1, t2, t3, t4}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "4 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t3, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 2})}
+
+          {:ok, x2} ->
+            at3(&d, x0, x1, x2)
+        end
+    end
+  end
+
+  fn at3(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3
+  ) :: Result({t1, t2, t3, t4}, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "4 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t4, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 3})}
+
+          {:ok, x3} ->
+            case Decoder.next_element(&d) do
+              {:error, e} -> {:error, e}
+              {:ok, true} -> {:error, Decoder.error_for(d, {:expected, "4 values", nil})}
+              {:ok, false} -> {:ok, {x0, x1, x2, x3}}
+            end
+        end
+    end
+  end
+end
+
+impl Decode, for: {t1, t2, t3, t4, t5} when t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, nil} -> at0(&d)
+      {:ok, 5} -> at0(&d)
+      {:ok, other} -> {:error, Decoder.error(d, "expected 5 values, got #{other}")}
+    end
+  end
+
+  fn at0(
+    inout d: dec
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "5 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t1, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 0})}
+
+          {:ok, x0} ->
+            at1(&d, x0)
+        end
+    end
+  end
+
+  fn at1(
+    inout d: dec,
+    sink x0: t1
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "5 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t2, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 1})}
+
+          {:ok, x1} ->
+            at2(&d, x0, x1)
+        end
+    end
+  end
+
+  fn at2(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "5 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t3, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 2})}
+
+          {:ok, x2} ->
+            at3(&d, x0, x1, x2)
+        end
+    end
+  end
+
+  fn at3(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "5 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t4, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 3})}
+
+          {:ok, x3} ->
+            at4(&d, x0, x1, x2, x3)
+        end
+    end
+  end
+
+  fn at4(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "5 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t5, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 4})}
+
+          {:ok, x4} ->
+            case Decoder.next_element(&d) do
+              {:error, e} -> {:error, e}
+              {:ok, true} -> {:error, Decoder.error_for(d, {:expected, "5 values", nil})}
+              {:ok, false} -> {:ok, {x0, x1, x2, x3, x4}}
+            end
+        end
+    end
+  end
+end
+
+impl Decode, for: {
+  t1,
+  t2,
+  t3,
+  t4,
+  t5,
+  t6
+} when t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, nil} -> at0(&d)
+      {:ok, 6} -> at0(&d)
+      {:ok, other} -> {:error, Decoder.error(d, "expected 6 values, got #{other}")}
+    end
+  end
+
+  fn at0(
+    inout d: dec
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "6 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t1, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 0})}
+
+          {:ok, x0} ->
+            at1(&d, x0)
+        end
+    end
+  end
+
+  fn at1(
+    inout d: dec,
+    sink x0: t1
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "6 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t2, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 1})}
+
+          {:ok, x1} ->
+            at2(&d, x0, x1)
+        end
+    end
+  end
+
+  fn at2(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "6 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t3, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 2})}
+
+          {:ok, x2} ->
+            at3(&d, x0, x1, x2)
+        end
+    end
+  end
+
+  fn at3(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "6 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t4, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 3})}
+
+          {:ok, x3} ->
+            at4(&d, x0, x1, x2, x3)
+        end
+    end
+  end
+
+  fn at4(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "6 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t5, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 4})}
+
+          {:ok, x4} ->
+            at5(&d, x0, x1, x2, x3, x4)
+        end
+    end
+  end
+
+  fn at5(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4,
+    sink x4: t5
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "6 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t6, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 5})}
+
+          {:ok, x5} ->
+            case Decoder.next_element(&d) do
+              {:error, e} -> {:error, e}
+              {:ok, true} -> {:error, Decoder.error_for(d, {:expected, "6 values", nil})}
+              {:ok, false} -> {:ok, {x0, x1, x2, x3, x4, x5}}
+            end
+        end
+    end
+  end
+end
+
+impl Decode, for: {
+  t1,
+  t2,
+  t3,
+  t4,
+  t5,
+  t6,
+  t7
+} when t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, nil} -> at0(&d)
+      {:ok, 7} -> at0(&d)
+      {:ok, other} -> {:error, Decoder.error(d, "expected 7 values, got #{other}")}
+    end
+  end
+
+  fn at0(
+    inout d: dec
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t1, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 0})}
+
+          {:ok, x0} ->
+            at1(&d, x0)
+        end
+    end
+  end
+
+  fn at1(
+    inout d: dec,
+    sink x0: t1
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t2, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 1})}
+
+          {:ok, x1} ->
+            at2(&d, x0, x1)
+        end
+    end
+  end
+
+  fn at2(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t3, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 2})}
+
+          {:ok, x2} ->
+            at3(&d, x0, x1, x2)
+        end
+    end
+  end
+
+  fn at3(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t4, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 3})}
+
+          {:ok, x3} ->
+            at4(&d, x0, x1, x2, x3)
+        end
+    end
+  end
+
+  fn at4(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t5, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 4})}
+
+          {:ok, x4} ->
+            at5(&d, x0, x1, x2, x3, x4)
+        end
+    end
+  end
+
+  fn at5(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4,
+    sink x4: t5
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t6, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 5})}
+
+          {:ok, x5} ->
+            at6(&d, x0, x1, x2, x3, x4, x5)
+        end
+    end
+  end
+
+  fn at6(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4,
+    sink x4: t5,
+    sink x5: t6
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t7, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 6})}
+
+          {:ok, x6} ->
+            case Decoder.next_element(&d) do
+              {:error, e} -> {:error, e}
+              {:ok, true} -> {:error, Decoder.error_for(d, {:expected, "7 values", nil})}
+              {:ok, false} -> {:ok, {x0, x1, x2, x3, x4, x5, x6}}
+            end
+        end
+    end
+  end
+end
+
+impl Decode, for: {
+  t1,
+  t2,
+  t3,
+  t4,
+  t5,
+  t6,
+  t7,
+  t8
+} when t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+  pub fn decode(inout d) do
+    case Decoder.begin_list(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, nil} -> at0(&d)
+      {:ok, 8} -> at0(&d)
+      {:ok, other} -> {:error, Decoder.error(d, "expected 8 values, got #{other}")}
+    end
+  end
+
+  fn at0(
+    inout d: dec
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t1, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 0})}
+
+          {:ok, x0} ->
+            at1(&d, x0)
+        end
+    end
+  end
+
+  fn at1(
+    inout d: dec,
+    sink x0: t1
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t2, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 1})}
+
+          {:ok, x1} ->
+            at2(&d, x0, x1)
+        end
+    end
+  end
+
+  fn at2(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t3, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 2})}
+
+          {:ok, x2} ->
+            at3(&d, x0, x1, x2)
+        end
+    end
+  end
+
+  fn at3(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t4, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 3})}
+
+          {:ok, x3} ->
+            at4(&d, x0, x1, x2, x3)
+        end
+    end
+  end
+
+  fn at4(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t5, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 4})}
+
+          {:ok, x4} ->
+            at5(&d, x0, x1, x2, x3, x4)
+        end
+    end
+  end
+
+  fn at5(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4,
+    sink x4: t5
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t6, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 5})}
+
+          {:ok, x5} ->
+            at6(&d, x0, x1, x2, x3, x4, x5)
+        end
+    end
+  end
+
+  fn at6(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4,
+    sink x4: t5,
+    sink x5: t6
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t7, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 6})}
+
+          {:ok, x6} ->
+            at7(&d, x0, x1, x2, x3, x4, x5, x6)
+        end
+    end
+  end
+
+  fn at7(
+    inout d: dec,
+    sink x0: t1,
+    sink x1: t2,
+    sink x2: t3,
+    sink x3: t4,
+    sink x4: t5,
+    sink x5: t6,
+    sink x6: t7
+  ) :: Result({
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    t8
+  }, DecodeError) when dec: Decoder, t1: Decode, t2: Decode, t3: Decode, t4: Decode, t5: Decode, t6: Decode, t7: Decode, t8: Decode do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+
+      {:ok, true} ->
+        let got: Result(t8, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:error, e} -> {:error, DecodeError.under(e, {:index, 7})}
+
+          {:ok, x7} ->
+            case Decoder.next_element(&d) do
+              {:error, e} -> {:error, e}
+              {:ok, true} -> {:error, Decoder.error_for(d, {:expected, "8 values", nil})}
+              {:ok, false} -> {:ok, {x0, x1, x2, x3, x4, x5, x6, x7}}
+            end
+        end
+    end
+  end
+end

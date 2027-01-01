@@ -1,0 +1,162 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, ParameterNames, Program, Try }
+
+mod TypeOwner do
+  pub type Owner = {String, String, Int}
+
+  pub fn owner(p: Program, m: Mod, name: String) :: Owner? do
+    case owned(scope(p, m), name) do
+      nil ->
+        case brought(p, m.picks, name) do
+          nil -> qualified(p, m, name)
+          found -> found
+        end
+
+      found -> found
+    end
+  end
+
+  fn owned(m: Mod, name: String) :: Owner? do
+    case Mod.type_arity(m, name) do
+      nil -> nil
+      arity -> {m.name, name, arity}
+    end
+  end
+
+  fn scope(p: Program, m: Mod) :: Mod do
+    if (m.scope == m.name) do
+      m
+    else
+      case Program.get(p, m.scope) do
+        nil -> m
+        outer -> outer
+      end
+    end
+  end
+
+  fn brought(p: Program, picks: [Mod.Picked], name: String) :: Owner? do
+    case picks do
+      [] -> nil
+
+      [{local, module, original} | rest] ->
+        let found = if (local == name), do: owned_in(Program.get(p, module), original), else: nil
+
+        if (found == nil), do: brought(p, rest, name), else: found
+    end
+  end
+
+  fn qualified(p: Program, m: Mod, name: String) :: Owner? do
+    case Text.last_dot(name) do
+      nil -> nil
+      dot -> owned_in(Program.find(p, m, String.slice(name, 0, dot)), Mod.short_of(name))
+    end
+  end
+
+  fn owned_in(m: Mod?, name: String) :: Owner? do
+    case m do
+      nil -> nil
+      found -> owned(found, name)
+    end
+  end
+
+  pub fn declared(p: Program, m: Mod, at: Int, name: String, types: [Type.T]) :: Try.T(Type.T) do
+    case owner(p, m, name) do
+      nil -> record_named(p, m, at, name, types)
+
+      {module, short, arity} ->
+        cond do
+          module != m.scope and module != m.home and private_in?(p, module, short) ->
+            {:error, at, Msg.of(:type_private_declare, [short, module])}
+
+          arity == List.length(types) -> {:ok, {:named, module, short, types}}
+
+          true -> {:error, at, wrong_count(short, params(p, Program.get(p, module), short), types)}
+        end
+    end
+  end
+
+  pub fn private_in?(p: Program, module: String, short: String) :: Bool do
+    case Program.get(p, module) do
+      nil -> false
+      m -> Mod.private_type?(m, short)
+    end
+  end
+
+  fn record_named(p: Program, m: Mod, at: Int, name: String, types: [Type.T]) :: Try.T(Type.T) do
+    case Program.record_module(p, m, name) do
+      nil -> {:error, at, unknown(name)}
+
+      found ->
+        cond do
+          not Mod.record?(found) ->
+            if (target?(m, name)), do: module_type(p, m, at, name), else: named_as_module(p, found, at, name, types)
+
+          not Mod.owns_record?(m, found) and Mod.private_record?(found) -> {:error, at, Mod.sealed(found)}
+
+          List.length(types) == List.length(found.vars) -> {:ok, {:record, found.name, types}}
+
+          true -> {:error, at, wrong_count(found.short, params(p, found, ""), types)}
+        end
+    end
+  end
+
+  fn target?(m: Mod, name: String) :: Bool do
+    case m.role do
+      {:impl, _, _, {:t_named, _, written, []}, _} -> written == name
+      _ -> false
+    end
+  end
+
+  # When only the name matters, not the arguments: the declared type, or the module type, which has no values.
+  pub fn module_type(p: Program, m: Mod, at: Int, name: String) :: Try.T(Type.T) do
+    case Program.record_module(p, m, name) do
+      nil -> {:error, at, unknown(name)}
+
+      found ->
+        let alone = found.role == :plain and not Mod.record?(found) and Mod.type_arity(found, found.short) == nil
+
+        if (alone), do: {:ok, {:record, found.name, []}}, else: named_as_module(p, found, at, name, [])
+    end
+  end
+
+  fn unknown(name: String) :: Msg.T do
+    case name do
+      "List" -> Msg.of(:type_needs_import, [name, "list"])
+      "Array" -> Msg.of(:type_needs_import, [name, "array"])
+      "Map" -> Msg.of(:type_needs_import, [name, "map"])
+      _ -> Msg.of(:type_missing, [name])
+    end
+  end
+
+  # The type `Tokens` of module `Tokens` is written `Tokens`.
+  fn named_as_module(p: Program, found: Mod, at: Int, name: String, types: [Type.T]) :: Try.T(Type.T) do
+    case Mod.type_arity(found, found.short) do
+      nil -> {:error, at, Msg.of(:type_missing, [name])}
+
+      arity ->
+        cond do
+          Mod.private_type?(found, found.short) ->
+            {:error, at, Msg.of(:type_private_declare, [found.short, found.name])}
+
+          arity == List.length(types) -> {:ok, {:named, found.name, found.short, types}}
+
+          true -> {:error, at, wrong_count(found.short, params(p, found, found.short), types)}
+        end
+    end
+  end
+
+  fn params(p: Program, m: Mod?, name: String) :: [ParameterNames.Explained] do
+    case m do
+      nil -> []
+      found -> ParameterNames.of_type(p, found, name)
+    end
+  end
+
+  pub fn wrong_count(name: String, params: [ParameterNames.Explained], types: [Type.T]) :: Msg.T do
+    let counts = ["#{List.length(params)}", "#{List.length(types)}"]
+
+    Msg.of(:type_argument_count, [name | counts] ++ [ParameterNames.shown(name, params)])
+  end
+end

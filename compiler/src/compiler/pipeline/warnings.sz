@@ -1,0 +1,110 @@
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program }
+from compiler.entries import { RecordSamples }
+from compiler.program.collect import { Collect }
+from compiler.check import { Body, Comptime, Noted }
+
+mod Warnings do
+  pub type Warning = {String, Int, String}
+
+  # `read` are the modules whose annotations are read at run time.
+  pub fn without_effect(p: Program, noted: [Noted], read: [{String, [String]}]) :: [Warning] do
+    let unread = List.filter(noted, fn n ->
+      of_type?(n.place) and not Comptime.derives?(p, n.owner) and not List.any?(read, fn pair ->
+        let {owner, annotations} = pair
+
+        owner == n.owner and List.member?(annotations, n.annotation)
+      end)
+    end)
+
+    List.flat_map(unread, fn n ->
+      case Program.get(p, n.owner) do
+        nil -> []
+        owner -> if (sampled?(p, owner, n)), do: [], else: about(owner, n.at, annotation(Program.get(p, n.annotation)))
+      end
+    end)
+  end
+
+  fn sampled?(p: Program, owner: Mod, n: Noted) :: Bool do
+    let annotation = Program.get(p, n.annotation)
+
+    n.place == "struct" and annotation != nil and RecordSamples.written?(p, owner, annotation)
+  end
+
+  fn of_type?(place: String) :: Bool, do: place != "mod" and place != "fn" and place != "param"
+
+  pub fn of_bodies(p: Program, bodies: [Body]) :: [Warning] do
+    List.uniq(List.flat_map(List.reverse(List.filter(bodies, fn b -> b.notes != [] end)), fn b ->
+      case Program.get(p, b.fun.module) do
+        nil -> []
+        m -> in_file(m.file, List.reverse(b.notes))
+      end
+    end))
+  end
+
+  pub fn of_problems(found: [Compile.Problem]) :: [Warning] do
+    List.map(found, fn problem ->
+      let {file, fault} = problem
+      let {at, _, _} = fault
+
+      {file, at, Msg.shown(fault)}
+    end)
+  end
+
+  # Warnings in libraries are for their authors, so they are dropped.
+  pub fn of_project(warnings: [Warning], files: Collect.Files, outside: [String]) :: [Warning] do
+    if (warnings == [] or outside == []) do
+      warnings
+    else
+      let theirs = Map.from_pairs(List.flat_map(files, fn file ->
+        let {path, package, _} = file
+
+        if (List.member?(outside, Package.head(package))), do: [{path, true}], else: []
+      end))
+
+      List.filter(warnings, fn warning -> not Map.has?(theirs, file_of(warning)) end)
+    end
+  end
+
+  pub fn in_order(warnings: [Warning]) :: [Warning] do
+    let files = List.uniq(List.map(warnings, fn warning -> file_of(warning) end))
+
+    List.flat_map(files, fn file ->
+      List.sort_by(List.filter(warnings, fn warning -> file_of(warning) == file end), fn warning -> place(warning) end)
+    end)
+  end
+
+  fn file_of(warning: Warning) :: String do
+    let {file, _, _} = warning
+
+    file
+  end
+
+  fn place(warning: Warning) :: Int do
+    let {_, at, _} = warning
+
+    at
+  end
+
+  pub fn annotation(m: Mod?) :: String? do
+    case m do
+      %Mod{annotation: {_, key, _, _}} -> key
+      _ -> nil
+    end
+  end
+
+  fn about(owner: Mod, at: Int, key: String?) :: [Warning] do
+    case key do
+      nil -> []
+      found -> [{owner.file, at, Msg.text(:annotation_no_effect, [found, owner.short])}]
+    end
+  end
+
+  fn in_file(file: String, notes: [{Int, String}]) :: [Warning] do
+    List.map(notes, fn note ->
+      let {at, text} = note
+
+      {file, at, text}
+    end)
+  end
+end

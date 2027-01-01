@@ -1,0 +1,969 @@
+from std.internal.runtime import { Intrinsics, Memory }
+
+mod TlsKeys do
+  var ctx_index: Int = -1
+
+  extern "C", library: "boringssl" do
+    fn ctx_new_index(
+      argl: Int,
+      argp: Pointer(UInt8),
+      unused: Pointer(UInt8),
+      dup: Pointer(UInt8),
+      free: Pointer(UInt8)
+    ) :: Int32 as "SSL_CTX_get_ex_new_index"
+    fn bio_mem_buf(data: Pointer(UInt8), size: Int) :: Pointer(UInt8) as "BIO_new_mem_buf"
+    fn bio_free(bio: Pointer(UInt8)) :: Int32 as "BIO_free"
+    fn read_x509(
+      bio: Pointer(UInt8),
+      out: Pointer(UInt8),
+      callback: Pointer(UInt8),
+      user: Pointer(UInt8)
+    ) :: Pointer(UInt8) as "PEM_read_bio_X509"
+    fn x509_free(cert: Pointer(UInt8)) :: :ok as "X509_free"
+    fn not_before(cert: Pointer(UInt8)) :: Pointer(UInt8) as "X509_get0_notBefore"
+    fn not_after(cert: Pointer(UInt8)) :: Pointer(UInt8) as "X509_get0_notAfter"
+    fn against_now(time: Pointer(UInt8)) :: Int32 as "X509_cmp_current_time"
+    fn x509_der(cert: Pointer(UInt8), out: Pointer(Pointer(UInt8))) :: Int32 as "i2d_X509"
+    fn read_key(
+      bio: Pointer(UInt8),
+      out: Pointer(UInt8),
+      callback: Pointer(UInt8),
+      user: Pointer(UInt8)
+    ) :: Pointer(UInt8) as "PEM_read_bio_PrivateKey"
+    fn key_free(key: Pointer(UInt8)) :: :ok as "EVP_PKEY_free"
+    fn buffer_new(data: Pointer(UInt8), size: Int, pool: Pointer(UInt8)) :: Pointer(UInt8) as "CRYPTO_BUFFER_new"
+    fn buffer_free(buffer: Pointer(UInt8)) :: :ok as "CRYPTO_BUFFER_free"
+    fn credential_new() :: Pointer(UInt8) as "SSL_CREDENTIAL_new_x509"
+    fn credential_free(credential: Pointer(UInt8)) :: :ok as "SSL_CREDENTIAL_free"
+    fn credential_chain(
+      credential: Pointer(UInt8),
+      certs: Pointer(Int),
+      count: Int
+    ) :: Int32 as "SSL_CREDENTIAL_set1_cert_chain"
+    fn credential_key(credential: Pointer(UInt8), key: Pointer(UInt8)) :: Int32 as "SSL_CREDENTIAL_set1_private_key"
+    fn ctx_add_credential(ctx: Pointer(UInt8), credential: Pointer(UInt8)) :: Int32 as "SSL_CTX_add1_credential"
+    fn ssl_add_credential(ssl: Pointer(UInt8), credential: Pointer(UInt8)) :: Int32 as "SSL_add1_credential"
+    fn certs_clear(ssl: Pointer(UInt8)) :: :ok as "SSL_certs_clear"
+    fn ctx_cert_cb(ctx: Pointer(UInt8), callback: Pointer(UInt8), arg: Pointer(UInt8)) :: :ok as "SSL_CTX_set_cert_cb"
+    fn servername(ssl: Pointer(UInt8), kind: Int32) :: Pointer(UInt8) as "SSL_get_servername"
+    fn ctx_verify(ctx: Pointer(UInt8), mode: Int32, callback: Pointer(UInt8)) :: :ok as "SSL_CTX_set_verify"
+    fn ctx_verify_store(ctx: Pointer(UInt8), store: Pointer(UInt8)) :: Int32 as "SSL_CTX_set1_verify_cert_store"
+    fn store_current(store: Pointer(UInt8)) :: Pointer(UInt8) as "X509_STORE_CTX_get_current_cert"
+    fn store_depth(store: Pointer(UInt8)) :: Int32 as "X509_STORE_CTX_get_error_depth"
+    fn store_chain(store: Pointer(UInt8)) :: Pointer(UInt8) as "X509_STORE_CTX_get0_chain"
+    fn store_set_error(store: Pointer(UInt8), code: Int32) :: :ok as "X509_STORE_CTX_set_error"
+    fn store_data(store: Pointer(UInt8), index: Int32) :: Pointer(UInt8) as "X509_STORE_CTX_get_ex_data"
+    fn ssl_store_index() :: Int32 as "SSL_get_ex_data_X509_STORE_CTX_idx"
+    fn stack_count(stack: Pointer(UInt8)) :: Int as "OPENSSL_sk_num"
+    fn public_key(cert: Pointer(UInt8)) :: Pointer(UInt8) as "X509_get0_pubkey"
+    fn key_id(key: Pointer(UInt8)) :: Int32 as "EVP_PKEY_id"
+    fn key_bits(key: Pointer(UInt8)) :: Int32 as "EVP_PKEY_bits"
+    fn signature_nid(cert: Pointer(UInt8)) :: Int32 as "X509_get_signature_nid"
+    fn get_data(ssl: Pointer(UInt8), index: Int32) :: Pointer(UInt8) as "SSL_get_ex_data"
+    fn ssl_ctx_of(ssl: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_get_SSL_CTX"
+    fn ctx_data(ctx: Pointer(UInt8), index: Int32) :: Pointer(UInt8) as "SSL_CTX_get_ex_data"
+    fn ctx_set_data(ctx: Pointer(UInt8), index: Int32, data: Pointer(UInt8)) :: Int32 as "SSL_CTX_set_ex_data"
+    fn ctx_cache_mode(ctx: Pointer(UInt8), mode: Int32) :: Int32 as "SSL_CTX_set_session_cache_mode"
+    fn ctx_new_session(ctx: Pointer(UInt8), callback: Pointer(UInt8)) :: :ok as "SSL_CTX_sess_set_new_cb"
+    fn ctx_reverify(ctx: Pointer(UInt8), enabled: Int32) :: :ok as "SSL_CTX_set_reverify_on_resume"
+    fn ctx_ticket_method(ctx: Pointer(UInt8), method: Pointer(UInt8)) :: :ok as "SSL_CTX_set_ticket_aead_method"
+    fn session_free(session: Pointer(UInt8)) :: :ok as "SSL_SESSION_free"
+    fn session_bytes(
+      session: Pointer(UInt8),
+      out: Pointer(Pointer(UInt8)),
+      size: Pointer(Int)
+    ) :: Int32 as "SSL_SESSION_to_bytes"
+    fn session_from(data: Pointer(UInt8), size: Int, ctx: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_SESSION_from_bytes"
+    fn set_session(ssl: Pointer(UInt8), session: Pointer(UInt8)) :: Int32 as "SSL_set_session"
+    fn session_reused(ssl: Pointer(UInt8)) :: Int32 as "SSL_session_reused"
+    fn aead_aes256() :: Pointer(UInt8) as "EVP_aead_aes_256_gcm"
+    fn aead_new(aead: Pointer(UInt8), key: Pointer(UInt8), size: Int, tag: Int) :: Pointer(UInt8) as "EVP_AEAD_CTX_new"
+    fn aead_free(ctx: Pointer(UInt8)) :: :ok as "EVP_AEAD_CTX_free"
+    fn aead_seal(
+      ctx: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(Int),
+      max: Int,
+      nonce: Pointer(UInt8),
+      nonce_size: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_AEAD_CTX_seal"
+    fn aead_open(
+      ctx: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(Int),
+      max: Int,
+      nonce: Pointer(UInt8),
+      nonce_size: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_AEAD_CTX_open"
+    fn random(out: Pointer(UInt8), size: Int) :: Int32 as "RAND_bytes"
+    fn session_certs(session: Pointer(UInt8)) :: Pointer(UInt8) as "SSL_SESSION_get0_peer_certificates"
+    fn stack_value(stack: Pointer(UInt8), index: Int) :: Pointer(UInt8) as "OPENSSL_sk_value"
+    fn buffer_data(buffer: Pointer(UInt8)) :: Pointer(UInt8) as "CRYPTO_BUFFER_data"
+    fn buffer_size(buffer: Pointer(UInt8)) :: Int as "CRYPTO_BUFFER_len"
+    fn x509_parse(out: Pointer(UInt8), input: Pointer(Pointer(UInt8)), size: Int) :: Pointer(UInt8) as "d2i_X509"
+    fn check_host(
+      cert: Pointer(UInt8),
+      name: Pointer(UInt8),
+      size: Int,
+      flags: UInt32,
+      peer: Pointer(UInt8)
+    ) :: Int32 as "X509_check_host"
+    fn check_ip(cert: Pointer(UInt8), ip: Pointer(UInt8), size: Int, flags: UInt32) :: Int32 as "X509_check_ip"
+    fn error_clear() :: :ok as "ERR_clear_error"
+    fn crypto_malloc(size: Int) :: Pointer(UInt8) as "OPENSSL_malloc"
+    fn crypto_free(block: Pointer(UInt8)) :: :ok as "OPENSSL_free"
+  end
+
+  fn at(raw: Int) :: Pointer(UInt8) do
+    let place: Pointer(UInt8) = address_pointer(raw)
+
+    place
+  end
+
+  fn raw(place: Pointer(UInt8)) :: Int do
+    let n: Int = place
+
+    n
+  end
+
+  fn none?(place: Pointer(UInt8)) :: Bool, do: raw(place) == 0
+
+  fn words(raw_block: Int) :: Pointer(Int) do
+    let place: Pointer(Int) = address_pointer(raw_block)
+
+    place
+  end
+
+  fn zero32() :: Int32 do
+    let n: Int32 = 0
+
+    n
+  end
+
+  fn one32() :: Int32 do
+    let n: Int32 = 1
+
+    n
+  end
+
+  pub fn config_block() :: Int do
+    let block = crypto_malloc(64)
+
+    if (not none?(block)) do
+      Intrinsics.fill(block, 0, 64)
+    end
+    raw(block)
+  end
+
+  fn index() :: Int32 do
+    let word = static_word_address(ctx_index)
+    let seen = atomic_load(word)
+
+    if (seen >= 0) do
+      Int32.wrap(seen)
+    else
+      let made: Int = ctx_new_index(0, nil, nil, nil, TlsEntries.block_free())
+      let before = atomic_compare_exchange(word, -1, made)
+
+      Int32.wrap(if (before == -1), do: made, else: before)
+    end
+  end
+
+  pub fn block_of(ctx: Int) :: Int, do: raw(ctx_data(at(ctx), index()))
+
+  pub fn current_keys(block: Int) :: [Binary] do
+    let table = atomic_load(words(block) + 1)
+
+    if (table == 0), do: [], else: keys_listed(words(table), words(table)[0], [])
+  end
+
+  fn keys_listed(table: Pointer(Int), i: Int, acc: [Binary]) :: [Binary] do
+    if (i <= 0) do
+      acc
+    else
+      let row = table + 1 + (i - 1) * 7
+      let bytes: Pointer(UInt8) = row
+
+      keys_listed(table, i - 1, [copied(bytes, 48) | acc])
+    end
+  end
+
+  pub fn attach(ctx: Int, block: Int) :: Bool, do: ctx_set_data(at(ctx), index(), at(block)) == 1
+
+  fn block_free(
+    _parent: Pointer(UInt8),
+    data: Pointer(UInt8),
+    _ad: Pointer(UInt8),
+    _slot: Int32,
+    _argl: Int,
+    _argp: Pointer(UInt8)
+  ) :: :ok as "zy_tls_block_free" do
+    if (not none?(data)) do
+      free_block(raw(data))
+    end
+    :ok
+  end
+
+  pub fn credential(chain: Binary, key: Binary) :: Int do
+    let made = credential_new()
+
+    if (none?(made)) do
+      0
+    else
+      let chained = chain_set(made, chain)
+      let keyed = chained and key_set(made, key)
+
+      error_clear()
+      cond do
+        not chained -> released_with(made, -1)
+        not keyed -> released_with(made, -2)
+        true -> raw(made)
+      end
+    end
+  end
+
+  fn released_with(made: Pointer(UInt8), code: Int) :: Int do
+    credential_free(made)
+    code
+  end
+
+  fn chain_set(made: Pointer(UInt8), chain: Binary) :: Bool do
+    let slots = crypto_malloc(16 * 8)
+    let list: Pointer(Int) = slots
+    let bio = bio_mem_buf(chain.bytes, chain.size)
+    let count = buffers(bio, list, 0)
+    let _ = bio_free(bio)
+    let fine = count > 0 and credential_chain(made, list, count) == 1
+
+    buffers_freed(list, count)
+    crypto_free(slots)
+    fine
+  end
+
+  fn buffers(bio: Pointer(UInt8), list: Pointer(Int), count: Int) :: Int do
+    if (count >= 16) do
+      count
+    else
+      let cert = read_x509(bio, nil, nil, nil)
+
+      if (none?(cert)) do
+        count
+      else
+        let slot = crypto_malloc(8)
+        let out: Pointer(Pointer(UInt8)) = slot
+
+        out[0] = nil
+        let size: Int = x509_der(cert, out)
+        let der = out[0]
+        let made = if (size > 0), do: buffer_new(der, size, nil), else: nil
+
+        if (not none?(der)) do
+          crypto_free(der)
+        end
+        crypto_free(slot)
+        x509_free(cert)
+        if (none?(made)) do
+          count
+        else
+          list[count] = raw(made)
+          buffers(bio, list, count + 1)
+        end
+      end
+    end
+  end
+
+  fn buffers_freed(list: Pointer(Int), count: Int) :: :ok do
+    if (count <= 0) do
+      :ok
+    else
+      buffer_free(at(list[count - 1]))
+      buffers_freed(list, count - 1)
+    end
+  end
+
+  fn key_set(made: Pointer(UInt8), key: Binary) :: Bool do
+    let bio = bio_mem_buf(key.bytes, key.size)
+    let found = read_key(bio, nil, nil, nil)
+    let _ = bio_free(bio)
+
+    if (none?(found)) do
+      false
+    else
+      let fine = credential_key(made, found) == 1
+
+      key_free(found)
+      fine
+    end
+  end
+
+  pub fn add_default(ctx: Int, credential: Int) :: Bool do
+    let fine = ctx_add_credential(at(ctx), at(credential)) == 1
+
+    credential_free(at(credential))
+    fine
+  end
+
+  # Validity of the first certificate of `chain`: negative when it expired, positive when it is not valid yet.
+  pub fn season(chain: Binary) :: Int do
+    let bio = bio_mem_buf(chain.bytes, chain.size)
+    let cert = read_x509(bio, nil, nil, nil)
+    let _ = bio_free(bio)
+
+    if (none?(cert)) do
+      0
+    else
+      let over = against_now(not_after(cert)) < 0
+      let early = against_now(not_before(cert)) > 0
+
+      x509_free(cert)
+      if (over), do: -1, else: if (early), do: 1, else: 0
+    end
+  end
+
+  # For new connections. A handshake may still hold the old one, so it is freed only with the configuration.
+  pub fn renew_default(block: Int, credential: Int) :: Bool do
+    let slots = words(block)
+    let node = crypto_malloc(16)
+    let cell: Pointer(Int) = node
+
+    if (none?(node)) do
+      credential_free(at(credential))
+      false
+    else
+      cell[0] = credential
+      cell[1] = atomic_load(slots + 5)
+      let _ = atomic_exchange(slots + 5, raw(node))
+
+      true
+    end
+  end
+
+  fn renewed_freed(node: Int) :: :ok do
+    if (node != 0) do
+      let cell = words(node)
+      let before = cell[1]
+
+      credential_free(at(cell[0]))
+      crypto_free(at(node))
+      renewed_freed(before)
+    end
+    :ok
+  end
+
+  pub fn free_credential(credential: Int) :: :ok, do: credential_free(at(credential))
+
+  pub fn strict_verify(ctx: Int, mode: Int) :: :ok do
+    ctx_verify(at(ctx), Int32.wrap(mode), TlsEntries.verify_strength())
+  end
+
+  pub fn client_roots(ctx: Int, store: Int, required: Bool) :: Bool do
+    strict_verify(ctx, if (required), do: 3, else: 1)
+    ctx_verify_store(at(ctx), at(store)) == 1
+  end
+
+  fn verify_strength(ok: Int32, store: Pointer(UInt8)) :: Int32 as "zy_tls_verify_strength" do
+    if (ok == 0) do
+      ok
+    else
+      let cert = store_current(store)
+      let depth: Int = store_depth(store)
+      let chain = store_chain(store)
+      let top = if (none?(chain)), do: 0, else: stack_count(chain) - 1
+      let key = public_key(cert)
+      let id = if (none?(key)), do: 0, else: wide(key_id(key))
+      let bits = if (none?(key)), do: 0, else: wide(key_bits(key))
+      let nid: Int = signature_nid(cert)
+      let weak_key = id == 6 and bits < 2048
+      let weak_signature = depth < top and weak_digest?(nid)
+
+      if (weak_key or weak_signature) do
+        let ssl = store_data(store, ssl_store_index())
+
+        if (not none?(ssl)) do
+          let conn = get_data(ssl, zero32())
+
+          if (not none?(conn)) do
+            let slots: Pointer(Int) = conn
+
+            slots[7] = if (weak_key), do: 1, else: 2
+          end
+        end
+        store_set_error(store, Int32.wrap(50))
+        zero32()
+      else
+        one32()
+      end
+    end
+  end
+
+  fn wide(n: Int32) :: Int do
+    let w: Int = n
+
+    w
+  end
+
+  fn weak_digest?(nid: Int) :: Bool do
+    nid == 65 or nid == 416 or nid == 113 or nid == 115 or nid == 70 or nid == 8 or nid == 104 or nid == 7
+  end
+
+  pub fn add_named(block: Int, names: [String], credential: Int) :: Bool do
+    let slots = words(block)
+    let table = slots[2]
+    let used = if (table == 0), do: 0, else: words(table)[0]
+    let wanted = used + count_of(names, 0)
+    let grown = crypto_malloc(8 + wanted * 16)
+
+    if (none?(grown)) do
+      false
+    else
+      let fresh: Pointer(Int) = grown
+
+      if (table != 0) do
+        Memory.copy_bytes(grown + 8, at(table) + 8, used * 16)
+        crypto_free(at(table))
+      end
+      fresh[0] = used
+      rows_added(fresh, names, credential)
+      slots[2] = raw(grown)
+      true
+    end
+  end
+
+  fn count_of(items: [t], n: Int) :: Int do
+    case items do
+      [] -> n
+      [_ | rest] -> count_of(rest, n + 1)
+    end
+  end
+
+  fn rows_added(table: Pointer(Int), names: [String], credential: Int) :: :ok do
+    case names do
+      [] ->
+        :ok
+
+      [name | rest] ->
+        let used = table[0]
+        let text = crypto_malloc(name.size + 1)
+
+        lowered(text, name.bytes, name.size, 0)
+        text[name.size] = 0
+        table[1 + used * 2] = raw(text)
+        table[2 + used * 2] = credential
+        table[0] = used + 1
+        rows_added(table, rest, credential)
+    end
+  end
+
+  fn lowered(target: Pointer(UInt8), source: Pointer(UInt8), size: Int, i: Int) :: :ok do
+    if (i >= size) do
+      :ok
+    else
+      let byte: Int = source[i]
+
+      target[i] = UInt8.wrap(if (byte >= 65 and byte <= 90), do: byte + 32, else: byte)
+      lowered(target, source, size, i + 1)
+    end
+  end
+
+  pub fn enable_names(ctx: Int, block: Int) :: :ok, do: ctx_cert_cb(at(ctx), TlsEntries.cert_select(), at(block))
+
+  fn cert_select(ssl: Pointer(UInt8), arg: Pointer(UInt8)) :: Int32 as "zy_tls_cert_select" do
+    let slots: Pointer(Int) = arg
+    let table = slots[2]
+    let name = servername(ssl, zero32())
+
+    if (table == 0 or none?(name)) do
+      renewed(ssl, slots)
+    else
+      let rows = words(table)
+      let count = rows[0]
+      let exact = matched(rows, count, name, 0, false)
+      let found = if (exact >= 0), do: exact, else: matched(rows, count, name, 0, true)
+
+      if (found >= 0) do
+        certs_clear(ssl)
+        let added = credentials_added(ssl, rows, count, at(rows[1 + found * 2]), 0)
+
+        if (added > 0), do: one32(), else: zero32()
+      else
+        renewed(ssl, slots)
+      end
+    end
+  end
+
+  fn renewed(ssl: Pointer(UInt8), slots: Pointer(Int)) :: Int32 do
+    let node = atomic_load(slots + 5)
+
+    if (node == 0) do
+      one32()
+    else
+      certs_clear(ssl)
+      ssl_add_credential(ssl, at(words(node)[0]))
+    end
+  end
+
+  fn matched(rows: Pointer(Int), count: Int, name: Pointer(UInt8), i: Int, wild: Bool) :: Int do
+    cond do
+      i >= count -> -1
+      fits?(at(rows[1 + i * 2]), name, wild) -> i
+      true -> matched(rows, count, name, i + 1, wild)
+    end
+  end
+
+  fn fits?(pattern: Pointer(UInt8), name: Pointer(UInt8), wild: Bool) :: Bool do
+    let first: Int = pattern[0]
+    let second: Int = pattern[1]
+
+    if (wild) do
+      if (first == 42 and second == 46) do
+        let dot = dot_at(name, 0)
+
+        dot > 0 and same_text?(pattern + 1, name + dot, 0)
+      else
+        false
+      end
+    else
+      same_text?(pattern, name, 0)
+    end
+  end
+
+  fn dot_at(name: Pointer(UInt8), i: Int) :: Int do
+    let byte: Int = name[i]
+
+    cond do
+      byte == 0 -> -1
+      byte == 46 -> i
+      true -> dot_at(name, i + 1)
+    end
+  end
+
+  fn same_text?(pattern: Pointer(UInt8), name: Pointer(UInt8), i: Int) :: Bool do
+    let a: Int = pattern[i]
+    let raw_b: Int = name[i]
+    let b = if (raw_b >= 65 and raw_b <= 90), do: raw_b + 32, else: raw_b
+
+    cond do
+      a != b -> false
+      a == 0 -> true
+      true -> same_text?(pattern, name, i + 1)
+    end
+  end
+
+  fn credentials_added(ssl: Pointer(UInt8), rows: Pointer(Int), count: Int, pattern: Pointer(UInt8), i: Int) :: Int do
+    if (i >= count) do
+      0
+    else
+      let here = at(rows[1 + i * 2])
+      let mine = same_text?(here, pattern, 0)
+      let added = if (mine and ssl_add_credential(ssl, at(rows[2 + i * 2])) == 1), do: 1, else: 0
+
+      added + credentials_added(ssl, rows, count, pattern, i + 1)
+    end
+  end
+
+  fn free_block(block: Int) :: :ok do
+    if (block != 0) do
+      let slots = words(block)
+
+      if (slots[2] != 0) do
+        table_freed(words(slots[2]), words(slots[2])[0], at(slots[2]))
+      end
+      keys_freed(slots[1])
+      retired_freed(slots[3])
+      renewed_freed(slots[5])
+      if (slots[4] != 0) do
+        crypto_free(at(slots[4]))
+      end
+      crypto_free(at(block))
+    end
+    :ok
+  end
+
+  fn table_freed(rows: Pointer(Int), count: Int, table: Pointer(UInt8)) :: :ok do
+    if (count <= 0) do
+      crypto_free(table)
+    else
+      let i = count - 1
+
+      crypto_free(at(rows[1 + i * 2]))
+      let credential = rows[2 + i * 2]
+
+      if (not shared_before?(rows, i, credential, 0)) do
+        credential_free(at(credential))
+      end
+      table_freed(rows, i, table)
+    end
+  end
+
+  fn shared_before?(rows: Pointer(Int), limit: Int, credential: Int, i: Int) :: Bool do
+    cond do
+      i >= limit -> false
+      rows[2 + i * 2] == credential -> true
+      true -> shared_before?(rows, limit, credential, i + 1)
+    end
+  end
+
+  pub fn reverify(ctx: Int, enabled: Bool) :: :ok, do: ctx_reverify(at(ctx), if (enabled), do: one32(), else: zero32())
+
+  pub fn client_sessions(ctx: Int, platform: Bool) :: :ok do
+    let client: Int32 = 1
+    let _ = ctx_cache_mode(at(ctx), client)
+
+    ctx_new_session(at(ctx), TlsEntries.new_session())
+    ctx_reverify(at(ctx), if (platform), do: one32(), else: zero32())
+  end
+
+  fn new_session(ssl: Pointer(UInt8), session: Pointer(UInt8)) :: Int32 as "zy_tls_new_session" do
+    let conn = get_data(ssl, zero32())
+
+    if (none?(conn)) do
+      zero32()
+    else
+      let slots: Pointer(Int) = conn
+      let old = slots[6]
+
+      slots[6] = raw(session)
+      if (old != 0) do
+        session_free(at(old))
+      end
+      one32()
+    end
+  end
+
+  pub fn session_of(conn: Int) :: Binary? do
+    let held = words(conn)[6]
+
+    if (held == 0) do
+      nil
+    else
+      let block = crypto_malloc(16)
+      let out: Pointer(Pointer(UInt8)) = block
+      let size: Pointer(Int) = block + 8
+
+      out[0] = nil
+      size[0] = 0
+      let fine = session_bytes(at(held), out, size) == 1
+      let found = if (fine), do: copied(out[0], size[0]), else: nil
+
+      if (fine) do
+        crypto_free(out[0])
+      end
+      crypto_free(block)
+      found
+    end
+  end
+
+  fn copied(data: Pointer(UInt8), size: Int) :: Binary do
+    let room = size + 1
+    let bytes = Memory.allocate(room)
+
+    Memory.copy_bytes(bytes, data, size)
+    bytes[size] = 0
+    let made: Binary = %String{bytes: bytes, size: size, capacity: room}
+
+    made
+  end
+
+  pub fn session_released(conn: Int) :: :ok do
+    let slots = words(conn)
+
+    if (slots[6] != 0) do
+      session_free(at(slots[6]))
+      slots[6] = 0
+    end
+    :ok
+  end
+
+  pub fn offer_session(conn: Int, ctx: Int, data: Binary, name: String, ip: [Int]) :: Bool do
+    let ssl = at(words(conn)[0])
+    let session = session_from(data.bytes, data.size, at(ctx))
+
+    if (none?(session)) do
+      error_clear()
+      false
+    else
+      let fine = names_session?(session, name, ip) and set_session(ssl, session) == 1
+
+      session_free(session)
+      error_clear()
+      fine
+    end
+  end
+
+  fn names_session?(session: Pointer(UInt8), name: String, ip: [Int]) :: Bool do
+    let chain = session_certs(session)
+
+    if (none?(chain) or stack_count(chain) < 1) do
+      false
+    else
+      let leaf = stack_value(chain, 0)
+      let slot = crypto_malloc(8)
+      let cursor: Pointer(Pointer(UInt8)) = slot
+
+      cursor[0] = buffer_data(leaf)
+      let cert = x509_parse(nil, cursor, buffer_size(leaf))
+
+      crypto_free(slot)
+      if (none?(cert)) do
+        false
+      else
+        let fits = case ip do
+          [_ | _] ->
+            let count = List.length(ip)
+            let block = crypto_malloc(count)
+
+            Boringssl.ip_placed(block, ip, 0)
+            let found = check_ip(cert, block, count, UInt32.wrap(0)) == 1
+
+            crypto_free(block)
+            found
+
+          [] ->
+            let text = crypto_malloc(name.size + 1)
+
+            Memory.copy_bytes(text, name.bytes, name.size)
+            text[name.size] = 0
+            let found = check_host(cert, text, name.size, UInt32.wrap(32), nil) == 1
+
+            crypto_free(text)
+            found
+        end
+
+        x509_free(cert)
+        fits
+      end
+    end
+  end
+
+  pub fn reused?(conn: Int) :: Bool, do: session_reused(at(words(conn)[0])) == 1
+
+  pub fn ticket_keys(ctx: Int, block: Int, keys: [Binary]) :: Bool do
+    let count = count_of(keys, 0)
+    let made = crypto_malloc(8 + count * 56)
+
+    if (none?(made) or count == 0 or not sized?(keys)) do
+      if (not none?(made)) do
+        crypto_free(made)
+      end
+      false
+    else
+      let table: Pointer(Int) = made
+
+      table[0] = 0
+      let filled = keys_filled(table, keys)
+
+      if (not filled) do
+        keys_freed(raw(made))
+        false
+      else
+        let slots = words(block)
+        let old = atomic_exchange(slots + 1, raw(made))
+
+        if (old != 0) do
+          retire(slots, old)
+        end
+        if (slots[4] == 0) do
+          let method = crypto_malloc(24)
+          let pointers: Pointer(Int) = method
+
+          pointers[0] = raw(TlsEntries.ticket_overhead())
+          pointers[1] = raw(TlsEntries.ticket_seal())
+          pointers[2] = raw(TlsEntries.ticket_open())
+          slots[4] = raw(method)
+          ctx_ticket_method(at(ctx), method)
+        end
+        true
+      end
+    end
+  end
+
+  fn sized?(keys: [Binary]) :: Bool do
+    case keys do
+      [] -> true
+      [k | rest] -> k.size == 48 and sized?(rest)
+    end
+  end
+
+  fn keys_filled(table: Pointer(Int), keys: [Binary]) :: Bool do
+    case keys do
+      [] ->
+        true
+
+      [k | rest] ->
+        let i = table[0]
+        let row = table + 1 + i * 7
+        let bytes: Pointer(UInt8) = row
+
+        Memory.copy_bytes(bytes, k.bytes, 48)
+        let ctx = aead_new(aead_aes256(), k.bytes + 16, 32, 16)
+
+        if (none?(ctx)) do
+          false
+        else
+          row[6] = raw(ctx)
+          table[0] = i + 1
+          keys_filled(table, rest)
+        end
+    end
+  end
+
+  fn keys_freed(table_raw: Int) :: :ok do
+    if (table_raw != 0) do
+      let table = words(table_raw)
+
+      aeads_freed(table, table[0])
+      Intrinsics.fill_volatile(at(table_raw), 0, 8 + table[0] * 56)
+      crypto_free(at(table_raw))
+    end
+    :ok
+  end
+
+  fn aeads_freed(table: Pointer(Int), count: Int) :: :ok do
+    if (count <= 0) do
+      :ok
+    else
+      let row = table + 1 + (count - 1) * 7
+
+      aead_free(at(row[6]))
+      aeads_freed(table, count - 1)
+    end
+  end
+
+  fn retire(slots: Pointer(Int), table: Int) :: :ok do
+    let node = crypto_malloc(16)
+    let cell: Pointer(Int) = node
+
+    cell[0] = table
+    cell[1] = slots[3]
+    slots[3] = raw(node)
+    :ok
+  end
+
+  fn retired_freed(node: Int) :: :ok do
+    if (node != 0) do
+      let cell = words(node)
+      let next = cell[1]
+
+      keys_freed(cell[0])
+      crypto_free(at(node))
+      retired_freed(next)
+    end
+    :ok
+  end
+
+  fn table_of(ssl: Pointer(UInt8)) :: Pointer(Int) do
+    let block = ctx_data(ssl_ctx_of(ssl), index())
+    let slots: Pointer(Int) = block
+
+    words(atomic_load(slots + 1))
+  end
+
+  fn ticket_overhead(_ssl: Pointer(UInt8)) :: Int as "zy_tls_ticket_overhead", do: 44
+
+  fn ticket_seal(
+    ssl: Pointer(UInt8),
+    out: Pointer(UInt8),
+    out_size: Pointer(Int),
+    max: Int,
+    input: Pointer(UInt8),
+    input_size: Int
+  ) :: Int32 as "zy_tls_ticket_seal" do
+    let table = table_of(ssl)
+
+    out_size[0] = 0
+    if (max < input_size + 44) do
+      zero32()
+    else
+      let row = table + 1
+      let name: Pointer(UInt8) = row
+      let copy = crypto_malloc(input_size + 1)
+
+      Memory.copy_bytes(copy, input, input_size)
+      Memory.copy_bytes(out, name, 16)
+      let nonce_ok = random(out + 16, 12) == 1
+      let sealed = crypto_malloc(8)
+      let size: Pointer(Int) = sealed
+
+      size[0] = 0
+      let fine = nonce_ok and
+        aead_seal(at(row[6]), out + 28, size, max - 28, out + 16, 12, copy, input_size, out, 16) == 1
+
+      if (fine) do
+        out_size[0] = size[0] + 28
+      end
+      crypto_free(sealed)
+      crypto_free(copy)
+      if (fine), do: one32(), else: zero32()
+    end
+  end
+
+  fn ticket_open(
+    ssl: Pointer(UInt8),
+    out: Pointer(UInt8),
+    out_size: Pointer(Int),
+    max: Int,
+    input: Pointer(UInt8),
+    input_size: Int
+  ) :: Int32 as "zy_tls_ticket_open" do
+    let table = table_of(ssl)
+    let ignore: Int32 = 2
+
+    out_size[0] = 0
+    if (input_size < 44) do
+      ignore
+    else
+      let found = key_named(table, table[0], input, 0)
+
+      if (found < 0) do
+        ignore
+      else
+        let row = table + 1 + found * 7
+        let plain = crypto_malloc(input_size)
+        let opened = crypto_malloc(8)
+        let size: Pointer(Int) = opened
+
+        size[0] = 0
+        let fine = aead_open(
+          at(row[6]),
+          plain,
+          size,
+          input_size,
+          input + 16,
+          12,
+          input + 28,
+          input_size - 28,
+          input,
+          16
+        ) == 1 and size[0] <= max
+
+        if (fine) do
+          Memory.copy_bytes(out, plain, size[0])
+          out_size[0] = size[0]
+        end
+        crypto_free(opened)
+        crypto_free(plain)
+        error_clear()
+        if (fine), do: zero32(), else: ignore
+      end
+    end
+  end
+
+  fn key_named(table: Pointer(Int), count: Int, input: Pointer(UInt8), i: Int) :: Int do
+    if (i >= count) do
+      -1
+    else
+      let row = table + 1 + i * 7
+      let name: Pointer(UInt8) = row
+
+      if (Memory.same?(name, input, 16)), do: i, else: key_named(table, count, input, i + 1)
+    end
+  end
+end

@@ -1,0 +1,114 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program, Try }
+from compiler.check import { AnnotationUse, AnnotationWord }
+
+mod ModuleEntries do
+  pub struct
+    module: Mod,
+    entries: [EntryCode],
+    providers: [Provider],
+    groups: [ModuleGroup],
+    faults: [Msg.Fault]
+
+  type Found = {Decl, Ast.Note, AnnotationUse}
+
+  pub fn of(p: Program, annotations: [Mod], m: Mod, said: %{String => ImpliedSources.Said}) :: ModuleEntries do
+    let found = List.flat_map(Ast.functions(m.items), fn d ->
+      if (d.private or d.body == nil) do
+        []
+      else
+        List.flat_map(d.notes, fn note -> run(p, annotations, m, d, note) end)
+      end
+    end)
+    let made = List.map_with_index(found, fn one, index ->
+      let {d, _, use} = one
+
+      entry(p, annotations, m, {one, ImpliedSources.of(said, m, d, use.annotation)}, List.take(found, index))
+    end)
+    let {entries, faults} = Try.split(made)
+    let {groups, repeated} = ModuleGroup.all(p, annotations, m)
+    let {providers, unread} = Provider.all(p, annotations, m)
+
+    %ModuleEntries{
+      module: m,
+      entries: List.flatten(entries),
+      providers: providers,
+      groups: groups,
+      faults: faults ++ repeated ++ unread
+    }
+  end
+
+  pub fn without_asking(part: ModuleEntries) :: ModuleEntries do
+    let entries = List.filter(part.entries, fn e -> Provider.asked(e.sources) == [] end)
+
+    %ModuleEntries{part | entries: entries, providers: [], groups: []}
+  end
+
+  fn run(p: Program, annotations: [Mod], m: Mod, d: Decl, note: Ast.Note) :: [Found] do
+    case AnnotationUse.on_function(p, annotations, m, d, note) do
+      {:ok, use} -> if (AnnotationWord.runs?(use.annotation)), do: [{d, note, use}], else: []
+      _ -> []
+    end
+  end
+
+  fn entry(
+    p: Program,
+    annotations: [Mod],
+    m: Mod,
+    one: {Found, ImpliedSources.Said?},
+    before: [Found]
+  ) :: Try.T([EntryCode]) do
+    let {found, said} = one
+    let {d, {:note, at, _, _, _}, use} = found
+
+    case {EntryLibrary.of(p, use.annotation), said} do
+      {nil, _} -> {:ok, []}
+
+      {_, :unknown} -> {:ok, []}
+
+      {_, {:fault, why}} -> {:error, at, why}
+
+      {library, names} when library != nil ->
+        let implied = case names do
+          {:names, params} -> params
+          _ -> nil
+        end
+        let owner = %ToldParameter.Owner{program: p, module: m, decl: d, use: use}
+
+        with :ok <- AnnotationUse.heard(use, m, d, at),
+             {:ok, sources} <- ParameterSource.all(p, annotations, m, d, implied: implied),
+             {:ok, told} <- ToldParameter.of(owner, sources) do
+          let e = %EntryCode{
+            program: p,
+            module: m,
+            library: library,
+            decl: d,
+            at: at,
+            note: use,
+            name: name(found, before),
+            sources: sources,
+            told: told
+          }
+
+          {:ok, [e]}
+        end
+
+      _ -> {:ok, []}
+    end
+  end
+
+  # `@` cannot appear in a program. Functions with the same name are numbered.
+  fn name(found: Found, before: [Found]) :: String do
+    let own = plain_name(found)
+    let same = List.count(before, fn other -> plain_name(other) == own end)
+
+    if (same == 0), do: own, else: "#{own}@#{same}"
+  end
+
+  fn plain_name(found: Found) :: String do
+    let {d, _, use} = found
+
+    d.name <> "@" <> String.replace(use.annotation.name, ".", "_")
+  end
+end

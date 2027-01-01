@@ -1,0 +1,162 @@
+from compiler.program import { Types }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+mod Temporaries do
+  pub fn named(context: Context, scope: Scope, items: [Typed.E], acc: [Typed.E]) :: {[Typed.E], Scope} do
+    case items do
+      [] ->
+        {List.reverse(acc), scope}
+
+      [item | rest] ->
+        let {changed, found} = lifted(context, scope, item, scope.next)
+
+        case found do
+          nil ->
+            named(context, scope, rest, [item | acc])
+
+          temp ->
+            let {id, next} = Scope.holder(scope, Typed.type_of(temp))
+
+            named(context, next, [changed | rest], [Tree.bound(id, temp) | acc])
+        end
+    end
+  end
+
+  pub fn held(scope: Scope, values: [Typed.E], lets: [Typed.E], names: [Typed.E]) :: {[Typed.E], [Typed.E], Scope} do
+    case values do
+      [] ->
+        {List.reverse(lets), List.reverse(names), scope}
+
+      [value | rest] ->
+        let t = Typed.type_of(value)
+        let {holder, next} = Scope.holder(scope, t)
+
+        held(next, rest, [Tree.bound(holder, value) | lets], [Tree.name(t, holder) | names])
+    end
+  end
+
+  pub fn moved(context: Context, name: Typed.E) :: Typed.E do
+    case name do
+      {_, t, {:var, id}} ->
+        if (Trivial.by_value?(context.program, t)), do: name, else: Typed.new(t, {:take_var, id})
+
+      _ -> name
+    end
+  end
+
+  fn lifted(context: Context, scope: Scope, e: Typed.E, id: Int) :: {Typed.E, Typed.E?} do
+    let {at, t, x} = e
+    let {made, found} = case x do
+      {:let, _, init} -> lifted_first(context, scope, x, [init], id)
+      {:match, _, value} -> lifted_first(context, scope, x, [value], id)
+      {:case, subject, _} -> lifted_first(context, scope, x, [subject], id)
+      {:if, test, _, _} -> lifted_first(context, scope, x, [test], id)
+      {:cast, inner} -> lifted_first(context, scope, x, [inner], id)
+      {:field, inner, _} -> lifted_first(context, scope, x, [inner], id)
+      {:call, symbol, args} -> lifted_call(context, scope, symbol, args, id)
+      {:concat, a, b} -> lifted_arguments(context, scope, [a, b], id, [])
+      {:same, _, a, b} -> lifted_arguments(context, scope, [a, b], id, [])
+      _ -> {[], nil}
+    end
+
+    if (found == nil), do: {e, nil}, else: {{at, t, Tree.rebuilt(x, made)}, found}
+  end
+
+  fn lifted_first(context: Context, scope: Scope, x: Typed.X, first: [Typed.E], id: Int) :: {[Typed.E], Typed.E?} do
+    let {made, found} = lifted(context, scope, Tree.nth(first, 0), id)
+
+    if (found == nil), do: {[], nil}, else: {[made | List.drop(Tree.children(x), 1)], found}
+  end
+
+  fn lifted_call(context: Context, scope: Scope, symbol: String, args: [Typed.E], id: Int) :: {[Typed.E], Typed.E?} do
+    case Borrow.lent_index(context, symbol) do
+      nil ->
+        lifted_arguments(context, scope, args, id, [])
+
+      slot when slot < List.length(args) and simple_before?(args, slot) ->
+        let arg = Tree.nth(args, slot)
+        let {inner, found} = lifted(context, scope, arg, id)
+
+        cond do
+          found != nil -> {List.replace_at(args, slot, inner), found}
+          temporary?(context, scope, arg) -> {List.replace_at(args, slot, Tree.name(Typed.type_of(arg), id)), arg}
+          true -> lifted_arguments(context, scope, args, id, [])
+        end
+
+      _ ->
+        lifted_arguments(context, scope, args, id, [])
+    end
+  end
+
+  fn lifted_arguments(
+    context: Context,
+    scope: Scope,
+    args: [Typed.E],
+    id: Int,
+    done: [Typed.E]
+  ) :: {[Typed.E], Typed.E?} do
+    case args do
+      [] ->
+        {List.reverse(done), nil}
+
+      [arg | rest] ->
+        let {made, found} = lifted(context, scope, arg, id)
+
+        cond do
+          found != nil -> {List.reverse(done) ++ [made | rest], found}
+          simple?(arg) -> lifted_arguments(context, scope, rest, id, [arg | done])
+          true -> {List.reverse(done) ++ args, nil}
+        end
+    end
+  end
+
+  fn temporary?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    let {_, t, x} = e
+    let made = case x do
+      {:call, _, _} -> true
+      {:concat, _, _} -> true
+      _ -> false
+    end
+
+    made and not Trivial.type?(context.program, t) and Types.head(context.program, t) != :never and
+      not Borrow.borrowed?(context, scope, e) and not writes?(e)
+  end
+
+  fn writes?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:call_io, _, _, _} -> true
+      {:assign, _, _} -> true
+      {:address, _} -> true
+      {:let, _, _} -> true
+      _ -> Tree.fold_children(x, false, fn child, found -> found or writes?(child) end)
+    end
+  end
+
+  fn simple_before?(args: [Typed.E], slot: Int) :: Bool do
+    case args do
+      [] -> true
+      [arg | rest] -> slot <= 0 or (simple?(arg) and simple_before?(rest, slot - 1))
+    end
+  end
+
+  fn simple?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:var, _} -> true
+      {:text, _} -> true
+      {:int, _, _} -> true
+      {:float, _} -> true
+      {:bool, _} -> true
+      {:atom, _} -> true
+      {:nothing} -> true
+      {:unit} -> true
+      {:field, inner, _} -> simple?(inner)
+      {:cast, inner} -> simple?(inner)
+      _ -> false
+    end
+  end
+end

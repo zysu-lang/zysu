@@ -1,0 +1,37 @@
+from std.io import { File }
+from builder.versions import { Version }
+from builder.system import { Blake3, Shell }
+from compiler.entries import { ProgramCheck }
+
+# Programs that a library already accepted, by a key of all that it saw. Errors are never kept.
+mod Judged do
+  pub fn known(place: String) :: ProgramCheck.Known do
+    {
+      fn seen -> List.member?(kept(place), key(seen)) end,
+      fn seen ->
+        # If this fails, the next build only checks again.
+        let _ = keep(place, key(seen))
+
+        :ok
+      end
+    }
+  end
+
+  fn key(seen: String) :: String, do: Blake3.hex(Version.of_zysu() <> "\n" <> seen)
+
+  fn kept(place: String) :: [String] do
+    case File.read(place) do
+      {:ok, text} -> String.split(text, "\n")
+      {:error, _} -> []
+    end
+  end
+
+  # Keeps the last 32 keys.
+  fn keep(place: String, key: String) :: Shell.Done do
+    let lines = [key | List.take(List.filter(kept(place), fn line -> line != "" end), 31)]
+
+    with :ok <- Shell.made_folder(place) do
+      Shell.placed(place, fn draft -> Shell.written(draft, String.join(lines, "\n")) end)
+    end
+  end
+end

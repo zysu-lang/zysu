@@ -1,0 +1,163 @@
+from compiler.types import { Type, TypeParts }
+
+mod Impls do
+  pub type Env = [{String, Type.T}]
+
+  pub type Wanted = {String, Type.T}
+
+  pub type Refusal = {Impl, Wanted}
+
+  # The reason in depth. `:too_deep` when an implementation keeps making the type larger; nothing is reported then.
+  pub type Missing = :too_deep | {:lacks, Wanted, [Refusal]}
+
+  # The matching implementation whose constraints hold. There is at most one.
+  pub fn find(p: Program, wanted: Wanted, held: [Impl.Constraint]) :: {Impl, Env}? do
+    let {protocol_name, _} = wanted
+
+    first(p, Program.impls_of(p, protocol_name), wanted, held, [])
+  end
+
+  fn first(p: Program, impls: [Impl], wanted: Wanted, held: [Impl.Constraint], above: [Wanted]) :: {Impl, Env}? do
+    let {_, t} = wanted
+
+    case impls do
+      [] -> nil
+
+      [found | rest] ->
+        case matched(p, found.target, t, []) do
+          env when env != nil and unheld(p, found, env, held, [wanted | above]) == nil -> {found, env}
+          _ -> first(p, rest, wanted, held, above)
+        end
+    end
+  end
+
+  pub fn holds?(p: Program, wanted: Wanted, held: [Impl.Constraint]) :: Bool, do: holds?(p, wanted, held, [])
+
+  # A goal that depends on itself fails; `above` has the goals in progress.
+  fn holds?(p: Program, wanted: Wanted, held: [Impl.Constraint], above: [Wanted]) :: Bool do
+    let {protocol_name, _} = wanted
+
+    cond do
+      given?(wanted, held) -> true
+      List.length(above) > 32 or List.member?(above, wanted) -> false
+      true -> first(p, Program.impls_of(p, protocol_name), wanted, held, above) != nil
+    end
+  end
+
+  pub fn given?(wanted: Wanted, held: [Impl.Constraint]) :: Bool do
+    case wanted do
+      {protocol_name, {:var, name}} -> List.member?(held, {name, protocol_name})
+      _ -> false
+    end
+  end
+
+  fn unheld(p: Program, found: Impl, env: Env, held: [Impl.Constraint], above: [Wanted]) :: Wanted? do
+    List.find(asked(found, env), fn wanted -> not holds?(p, wanted, held, above) end)
+  end
+
+  pub fn asked(found: Impl, env: Env) :: [Wanted] do
+    List.map(found.constraints, fn constraint ->
+      let {name, protocol_name} = constraint
+
+      case Named.find(env, name) do
+        nil -> {protocol_name, {:var, name}}
+        t -> {protocol_name, t}
+      end
+    end)
+  end
+
+  pub fn missing(p: Program, wanted: Wanted, held: [Impl.Constraint]) :: Missing do
+    let last = deepest(p, wanted, held)
+    let fitting = fitting(p, last, held)
+
+    if (List.any?(fitting, &whole?/1)) do
+      :too_deep
+    else
+      {:lacks, last, List.flat_map(fitting, fn found -> refusal(p, found, held) end)}
+    end
+  end
+
+  # Follows the cause into the type while only one specific implementation matches. A generic one says nothing about it.
+  fn deepest(p: Program, wanted: Wanted, held: [Impl.Constraint]) :: Wanted do
+    case fitting(p, wanted, held) do
+      [{found, inner}] when inner != nil and not general?(p, found) -> deepest(p, inner, held)
+      _ -> wanted
+    end
+  end
+
+  fn fitting(p: Program, wanted: Wanted, held: [Impl.Constraint]) :: [{Impl, Wanted?}] do
+    let {protocol_name, t} = wanted
+
+    List.flat_map(Program.impls_of(p, protocol_name), fn found ->
+      case matched(p, found.target, t, []) do
+        nil -> []
+        env -> [{found, unheld(p, found, env, held, [])}]
+      end
+    end)
+  end
+
+  fn general?(p: Program, found: Impl) :: Bool do
+    case Types.unaliased(p, found.target) do
+      {:var, _} -> true
+      _ -> false
+    end
+  end
+
+  fn whole?(fitting: {Impl, Wanted?}) :: Bool do
+    let {_, inner} = fitting
+
+    inner == nil
+  end
+
+  fn refusal(p: Program, fitting: {Impl, Wanted?}, held: [Impl.Constraint]) :: [Refusal] do
+    case fitting do
+      {_, nil} -> []
+      {found, inner} -> [{found, deepest(p, inner, held)}]
+    end
+  end
+
+  pub fn shown(found: Impl) :: String do
+    let held = List.map(found.constraints, fn constraint ->
+      let {name, protocol_name} = constraint
+
+      name <> ": " <> Mod.short_of(protocol_name)
+    end)
+    let limits = if (held == []), do: "", else: " when " <> String.join(held, ", ")
+
+    "impl " <> Mod.short_of(found.proto_name) <> ", for: " <> Type.show(found.target) <> limits
+  end
+
+  pub fn same_outline?(a: Type.T, b: Type.T) :: Bool do
+    TypeParts.mapped(a, fn _ -> :never end) == TypeParts.mapped(b, fn _ -> :never end)
+  end
+
+  fn matched(p: Program, pattern: Type.T, t: Type.T, env: Env) :: Env? do
+    case pattern do
+      {:var, name} ->
+        case Named.find(env, name) do
+          nil -> [{name, t} | env]
+          found -> if (Types.unaliased(p, found) == Types.unaliased(p, t)), do: env, else: nil
+        end
+
+      _ ->
+        let a = Types.unaliased(p, pattern)
+        let b = Types.unaliased(p, t)
+
+        if (same_outline?(a, b)), do: all_matched(p, TypeParts.of(a), TypeParts.of(b), env), else: nil
+    end
+  end
+
+  fn all_matched(p: Program, patterns: [Type.T], types: [Type.T], env: Env) :: Env? do
+    case {patterns, types} do
+      {[], []} -> env
+
+      {[pattern | more], [t | others]} ->
+        case matched(p, pattern, t, env) do
+          nil -> nil
+          next -> all_matched(p, more, others, next)
+        end
+
+      _ -> nil
+    end
+  end
+end

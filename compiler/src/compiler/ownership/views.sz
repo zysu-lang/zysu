@@ -1,0 +1,395 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Program, Types }
+from compiler.check import { Body, Tree, Typed }
+
+mod Views do
+  pub type Problem = {String, Msg.Fault}
+  pub type Seen = {[View], [Msg.Fault]}
+
+  pub fn faults(context: Context, sources: [{String, String}], bodies: [Body]) :: [Problem] do
+    let table = List.reduce(bodies, Map.new(), fn b, acc -> Map.put(acc, b.fun.symbol, b) end)
+
+    List.flat_map(bodies, fn b ->
+      let types = types_in(context.program, b.code, List.zip(b.params, b.fun.params))
+
+      if (followed?(context, b, types)) do
+        let file = file_of(context.program, b.fun.module)
+        let source = source_of(sources, file)
+        let k = %ViewContext{
+          context: context,
+          body: b,
+          source: source,
+          types: types,
+          here: -1,
+          bodies: table,
+          soon: Ids.none()
+        }
+
+        List.map(List.reverse(in_body(k)), fn fault -> {file, fault} end)
+      else
+        []
+      end
+    end)
+  end
+
+  pub fn last_of(e: Typed.E) :: Typed.E do
+    case e do
+      {_, _, {:block, [first | rest]}} -> last_of(Tree.last([first | rest]))
+      _ -> e
+    end
+  end
+
+  fn file_of(p: Program, module: String) :: String do
+    case Program.get(p, module) do
+      nil -> ""
+      m -> m.file
+    end
+  end
+
+  fn source_of(sources: [{String, String}], file: String) :: String do
+    case sources do
+      [] -> ""
+      [{path, source} | rest] -> if (path == file), do: source, else: source_of(rest, file)
+    end
+  end
+
+  fn types_in(p: Program, e: Typed.E, acc: [{Int, Type.T}]) :: [{Int, Type.T}] do
+    let {_, t, x} = e
+
+    case x do
+      {:let, id, init} -> types_in(p, init, [{id, Typed.type_of(init)} | acc])
+      {:lambda, ids, _, body} -> types_in(p, body, List.zip(ids, parameter_types(p, t)) ++ acc)
+      _ -> Tree.fold_children(x, acc, fn child, inner -> types_in(p, child, inner) end)
+    end
+  end
+
+  fn parameter_types(p: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(p, t) do
+      {:fn, params, _} -> params
+      _ -> []
+    end
+  end
+
+  fn followed?(context: Context, b: Body, types: [{Int, Type.T}]) :: Bool do
+    let batches = List.any?(types, fn pair ->
+      let {_, t} = pair
+
+      View.batch?(context.program, t)
+    end)
+    let edits = List.any?(b.calls, fn site ->
+      let {_, symbol} = site
+
+      ViewContext.edit?(context, symbol)
+    end)
+    let {changes, _} = changes_in(context.modes, b.code, {false, Ids.none()})
+
+    batches or edits or changes
+  end
+
+  fn changes_in(modes: Context.Modes, e: Typed.E, acc: {Bool, Ids.T}) :: {Bool, Ids.T} do
+    let {found, bound} = acc
+    let {_, _, x} = e
+    let here = found or (case x do
+      {:assign, _, _} -> true
+      {:call_io, _, _, _} -> true
+      {:let, id, _} -> Ids.has?(bound, id)
+      {:call, symbol, _} -> List.member?(ParameterModes.of(modes, symbol), :changed)
+      _ -> false
+    end)
+    let names = case x do
+      {:let, id, _} -> Ids.added(bound, id)
+      _ -> bound
+    end
+
+    case x do
+      _ when here -> {true, bound}
+      {:lambda, _, _, body} -> changes_in(modes, body, {false, names})
+      _ -> Tree.fold_children(x, {false, names}, fn child, inner -> changes_in(modes, child, inner) end)
+    end
+  end
+
+  fn in_body(k: ViewContext) :: [Msg.Fault] do
+    let {views, found} = settled(k, [])
+    let result = last_of(k.body.code)
+
+    case View.of_batch(k, views, result) do
+      nil -> found
+
+      view ->
+        let given = List.member?(k.body.params, view.owner)
+
+        if (given), do: found, else: [stored(k, view, -1, :view_in_result) | found]
+    end
+  end
+
+  # If a recursive call passes a slice, the parameter is a slice in the next turn.
+  fn settled(k: ViewContext, given: [View]) :: Seen do
+    let {views, found} = checked(k, k.body.code, Ids.none(), {given, []})
+    let known = List.map(given, fn view -> view.name end)
+    let more = List.filter(views, fn view ->
+      List.member?(k.body.params, view.name) and not List.member?(known, view.name)
+    end)
+
+    if (more == []), do: {views, found}, else: settled(k, more ++ given)
+  end
+
+  fn checked(k: ViewContext, e: Typed.E, later: Ids.T, seen: Seen) :: Seen do
+    let {_, _, x} = e
+
+    case x do
+      {:block, items} -> statements(k, items, later, seen)
+      {:let, id, init} -> bound(Places.reached(k, id), id, init, later, seen)
+      {:assign, id, init} -> assigned(k, id, init, later, checked(k, init, later, seen))
+      {:match, pat, init} -> matched(k, pat, init, checked(k, init, later, seen))
+      {:again, args} -> again_checked(k, args, parts(k, args, later, seen))
+      {:call, symbol, args} -> call_checked(k, symbol, args, later, seen)
+      {:call_io, symbol, args, _} -> call_checked(k, symbol, args, later, seen)
+      {:tuple, _, _} -> built(k, Tree.children(x), later, seen, :view_in_tuple)
+      {:record, _, _, _, _} -> built(k, Tree.children(x), later, seen, :view_in_record)
+      {:update, _, _, _} -> built(k, Tree.children(x), later, seen, :view_in_record)
+      {:list, _, _} -> built(k, Tree.children(x), later, seen, :view_in_list)
+      {:array, items} -> built(k, items, later, seen, :view_in_list)
+      {:lambda, _, captured, body} -> captured_views(k, captured, seen, checked(k, body, later, seen))
+      {:if, test, yes, no} -> in_answers(k, [test], [yes | Tree.present(no)], later, seen)
+      {:cond, tests} -> in_tests(k, tests, later, seen)
+      {:case, subject, arms} -> in_arms(k, subject, arms, later, seen)
+      {:with, _, steps, body, other} -> in_steps(k, steps, [body | Tree.present(other)], later, seen)
+      {:while, test, body} -> looped(k, [test, body], later, seen)
+      {:for, _, _, items, body} -> over(k, items, body, later, seen)
+      {:for_range, _, range, body} -> over(k, range, body, later, seen)
+      _ -> parts(k, Tree.children(x), later, seen)
+    end
+  end
+  fn statements(k: ViewContext, items: [Typed.E], later: Ids.T, seen: Seen) :: Seen do
+    let alive = List.zip(LaterNames.after_each(items, later), LaterNames.after_each(items, k.soon))
+
+    in_turn(k, List.zip(items, alive), seen)
+  end
+
+  fn in_turn(k: ViewContext, items: [{Typed.E, {Ids.T, Ids.T}}], seen: Seen) :: Seen do
+    case items do
+      [] ->
+        seen
+
+      [{item, {later, soon}} | rest] ->
+        let done = checked(%ViewContext{k | soon: soon}, item, later, seen)
+        let next = case item do
+          {_, _, {:let, id, _}} -> Places.reached(k, id)
+          _ -> k
+        end
+
+        in_turn(next, rest, done)
+    end
+  end
+
+  fn parts(k: ViewContext, items: [Typed.E], later: Ids.T, seen: Seen) :: Seen do
+    List.reduce(List.zip(items, LaterNames.after_each(items, k.soon)), seen, fn part, acc ->
+      let {item, soon} = part
+
+      checked(%ViewContext{k | soon: soon}, item, later, acc)
+    end)
+  end
+
+  fn in_answers(k: ViewContext, tests: [Typed.E], answers: [Typed.E], later: Ids.T, seen: Seen) :: Seen do
+    let tested = parts(ViewContext.before(k, answers), tests, later, seen)
+
+    List.reduce(answers, tested, fn answer, acc -> checked(k, answer, later, acc) end)
+  end
+
+  fn in_tests(k: ViewContext, tests: [Typed.Test], later: Ids.T, seen: Seen) :: Seen do
+    case tests do
+      [] ->
+        seen
+
+      [{test, answer} | rest] ->
+        let others = ViewContext.before(k, Tree.children({:cond, rest}))
+        let tested = checked(ViewContext.before(others, [answer]), test, later, seen)
+
+        in_tests(k, rest, later, checked(k, answer, later, tested))
+    end
+  end
+
+  fn in_arms(k: ViewContext, subject: Typed.E, arms: [Typed.Arm], later: Ids.T, seen: Seen) :: Seen do
+    let inside = List.drop(Tree.children({:case, subject, arms}), 1)
+    let start = checked(ViewContext.before(k, inside), subject, later, seen)
+
+    List.reduce(arms, start, fn arm, acc ->
+      let {pat, guard, body} = arm
+
+      in_answers(k, Tree.present(guard), [body], later, matched(k, pat, subject, acc))
+    end)
+  end
+
+  fn in_steps(k: ViewContext, steps: [Typed.Step], ends: [Typed.E], later: Ids.T, seen: Seen) :: Seen do
+    case steps do
+      [] ->
+        in_answers(k, [], ends, later, seen)
+
+      [step | rest] ->
+        let {pat, guards, value} = case step do
+          {:try, pat, guard, value} -> {pat, Tree.present(guard), value}
+          {:set, pat, value} -> {pat, [], value}
+        end
+        let others = ViewContext.before(k, Tree.children({:with, 0, rest, Tree.unit(), nil}) ++ ends)
+        let done = checked(ViewContext.before(others, guards), value, later, seen)
+
+        in_steps(k, rest, ends, later, parts(others, guards, later, matched(k, pat, value, done)))
+    end
+  end
+
+  fn over(k: ViewContext, items: Typed.E, body: Typed.E, later: Ids.T, seen: Seen) :: Seen do
+    looped(k, [body], later, checked(ViewContext.before(k, [body]), items, later, seen))
+  end
+
+  fn looped(k: ViewContext, turn: [Typed.E], later: Ids.T, seen: Seen) :: Seen do
+    parts(%ViewContext{k | soon: LaterNames.next_turn(turn, k.soon)}, turn, later, seen)
+  end
+
+  fn matched(k: ViewContext, pat: Typed.Pat, init: Typed.E, seen: Seen) :: Seen do
+    let {views, found} = seen
+
+    case View.of_batch(k, views, init) do
+      nil -> seen
+      view -> {List.map(BatchEdit.names_of(k, pat, []), fn id -> %View{view | name: id} end) ++ views, found}
+    end
+  end
+
+  fn bound(k: ViewContext, id: Int, init: Typed.E, later: Ids.T, seen: Seen) :: Seen do
+    let inside = %ViewContext{k | soon: Ids.removed(k.soon, id)}
+    let {known, found} = checked(inside, init, later, seen)
+    let views = List.filter(known, fn view -> view.name != id end)
+    let faults = case View.live(k, views, id, later) do
+      [] -> found
+      [view | _] -> [changed(k, view, k.here) | found]
+    end
+
+    case View.of(k, known, init) do
+      nil ->
+        {views, faults}
+
+      view ->
+        let born = if (Places.of_name(k, id) >= 0), do: k.here, else: view.born
+
+        if (view.owner == id), do: {views, faults}, else: {[%View{view | name: id, born: born} | views], faults}
+    end
+  end
+
+  fn assigned(k: ViewContext, id: Int, init: Typed.E, later: Ids.T, seen: Seen) :: Seen do
+    let {views, found} = seen
+    let faults = case View.live(k, views, id, later) do
+      [] -> found
+      [view | _] -> [changed(k, view, Places.of_name(k, id)) | found]
+    end
+
+    case View.of(k, views, init) do
+      nil -> {views, faults}
+      view -> {[%View{view | name: id} | views], faults}
+    end
+  end
+
+  fn built(k: ViewContext, items: [Typed.E], later: Ids.T, seen: Seen, how: Msg.Key) :: Seen do
+    let {views, found} = parts(k, items, later, seen)
+
+    {views, List.reduce(items, found, fn item, faults -> kept(k, views, item, how, faults) end)}
+  end
+
+  fn captured_views(k: ViewContext, captured: [Int], before: Seen, seen: Seen) :: Seen do
+    let {outer, _} = before
+    let {views, found} = seen
+
+    case List.filter(outer, fn view -> not view.text and List.member?(captured, view.name) end) do
+      [] -> seen
+      [view | _] -> {views, [stored(k, view, -1, :view_in_capture) | found]}
+    end
+  end
+
+  fn again_checked(k: ViewContext, args: [Typed.E], seen: Seen) :: Seen do
+    let {views, found} = seen
+    let given = List.flat_map(List.zip(k.body.params, args), fn pair ->
+      let {param, arg} = pair
+
+      case View.of_batch(k, views, arg) do
+        nil -> []
+        view -> if (List.member?(k.body.params, view.owner)), do: [%View{view | name: param}], else: []
+      end
+    end)
+
+    {given ++ views, found}
+  end
+
+  fn call_checked(k: ViewContext, symbol: String, args: [Typed.E], later: Ids.T, seen: Seen) :: Seen do
+    let modes = ParameterModes.of(k.context.modes, symbol)
+    let at = Places.of_call(k, symbol)
+    let given = List.map_with_index(List.zip(args, LaterNames.after_each(args, k.soon)), fn part, i ->
+      let {arg, soon} = part
+
+      {arg, soon, ParameterMode.at(modes, i)}
+    end)
+    let shared = ViewContext.before(k, List.filter(args, fn arg -> BatchEdit.lambda?(arg) end))
+    let {views, found} = List.reduce(given, seen, fn one, acc -> argument(shared, at, one, later, acc) end)
+    let edits = ViewContext.edit?(k.context, symbol)
+
+    {views, if (edits), do: BatchEdit.faults(k, symbol, Tree.nth(args, 2), found), else: found}
+  end
+
+  fn argument(k: ViewContext, at: Int, given: {Typed.E, Ids.T, ParameterMode.T}, later: Ids.T, seen: Seen) :: Seen do
+    let {arg, soon, mode} = given
+    let inside = %ViewContext{k | soon: soon}
+    let {views, found} = case arg do
+      {_, _, {:lambda, _, captured, body}} ->
+        let walked = checked(inside, body, later, seen)
+
+        if (mode == :sunk), do: captured_views(k, captured, seen, walked), else: walked
+
+      _ -> checked(inside, arg, later, seen)
+    end
+
+    case mode do
+      :sunk ->
+        case View.of_batch(k, views, arg) do
+          nil -> {views, found}
+          view -> {views, [stored(k, view, at, :view_in_sink) | found]}
+        end
+
+      :changed ->
+        case View.live(k, views, View.named(arg), later) do
+          [] -> {views, found}
+          [view | _] -> {views, [changed(k, view, at) | found]}
+        end
+
+      :lent ->
+        {views, found}
+
+      :shared ->
+        {views, found}
+    end
+  end
+
+  fn kept(k: ViewContext, views: [View], e: Typed.E, how: Msg.Key, found: [Msg.Fault]) :: [Msg.Fault] do
+    case View.of_batch(k, views, e) do
+      nil -> found
+      view -> [stored(k, view, -1, how) | found]
+    end
+  end
+
+  fn stored(k: ViewContext, view: View, at: Int, how: Msg.Key) :: Msg.Fault do
+    let used = if (view.name >= 0), do: Places.of_use(k, view.name, view.born), else: -1
+    let here = cond do
+      at >= 0 -> at
+      used >= 0 -> used
+      true -> k.here
+    end
+
+    {here, :view_stored, [Msg.text(how, []), Places.line(k, view.born)]}
+  end
+
+  fn changed(k: ViewContext, view: View, at: Int) :: Msg.Fault do
+    let here = if (at >= 0), do: at, else: k.here
+    let ahead = Places.of_use(k, view.name, here)
+    let used = if (ahead >= 0), do: ahead, else: Places.of_use(k, view.name, view.born)
+    let key = if (view.text), do: :text_view_changed, else: :view_changed
+
+    {here, key, [Places.line(k, view.born), Places.line(k, used)]}
+  end
+end

@@ -1,0 +1,43 @@
+mod Intrinsics do
+  extern "C" do
+    fn llvm_trap() :: :ok as "llvm.trap"
+    fn llvm_debugtrap() :: :ok as "llvm.debugtrap"
+    fn llvm_memset(target: Pointer(UInt8), value: UInt8, count: Int, volatile: Bool) :: :ok as "llvm.memset.p0.i64"
+    fn llvm_memcpy(
+      target: Pointer(UInt8),
+      source: Pointer(UInt8),
+      count: Int,
+      volatile: Bool
+    ) :: :ok as "llvm.memcpy.p0.p0.i64"
+    fn llvm_memmove(
+      target: Pointer(UInt8),
+      source: Pointer(UInt8),
+      count: Int,
+      volatile: Bool
+    ) :: :ok as "llvm.memmove.p0.p0.i64"
+    fn llvm_ctlz(value: Int, poison: Bool) :: Int as "llvm.ctlz.i64"
+    fn llvm_cttz(value: Int, poison: Bool) :: Int as "llvm.cttz.i64"
+  end
+
+  pub fn trap() :: :ok, do: llvm_trap()
+
+  pub fn debug_trap() :: :ok, do: llvm_debugtrap()
+
+  pub fn fill(target: Pointer(UInt8), value: UInt8, count: Int) :: :ok, do: llvm_memset(target, value, count, false)
+
+  pub fn fill_volatile(target: Pointer(UInt8), value: UInt8, count: Int) :: :ok do
+    llvm_memset(target, value, count, true)
+  end
+
+  pub fn copy(target: Pointer(UInt8), source: Pointer(UInt8), count: Int) :: :ok do
+    llvm_memcpy(target, source, count, false)
+  end
+
+  pub fn move(target: Pointer(UInt8), source: Pointer(UInt8), count: Int) :: :ok do
+    llvm_memmove(target, source, count, false)
+  end
+
+  pub fn leading_zeros(value: Int) :: Int, do: llvm_ctlz(value, false)
+
+  pub fn trailing_zeros_nonzero(value: Int) :: Int, do: llvm_cttz(value, true)
+end

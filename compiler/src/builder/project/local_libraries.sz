@@ -1,0 +1,123 @@
+from std.io import { File }
+from compiler.messages import { Msg }
+from builder.system import { Path, Shell }
+from compiler.pipeline import { Compile, Package }
+
+mod LocalLibraries do
+  pub type Visited = {String, String}
+
+  pub struct
+    file: String,
+    folder: String,
+    base: String,
+    trail: [Visited]
+
+  pub fn of(p: Project, folder: String, base: String) :: LocalLibraries do
+    let place = Package.joined(base, if (folder == ""), do: ".", else: folder)
+
+    %LocalLibraries{file: Package.joined(folder, "zysu.toml"), folder: folder, base: base, trail: [{place, p.name}]}
+  end
+
+  pub fn all(here: LocalLibraries, wanted: [Dependency]) :: Compile.Result([Library]) do
+    with {:ok, newest_first} <- added(here, wanted, []) do
+      {:ok, List.reverse(newest_first)}
+    end
+  end
+
+  fn added(here: LocalLibraries, wanted: [Dependency], sink found: [Library]) :: Compile.Result([Library]) do
+    case wanted do
+      [] ->
+        {:ok, found}
+
+      [first | rest] ->
+        with {:ok, more} <- with_one(here, first, found) do
+          added(here, rest, more)
+        end
+    end
+  end
+
+  fn with_one(here: LocalLibraries, wanted: Dependency, sink found: [Library]) :: Compile.Result([Library]) do
+    case wanted.origin do
+      {:path, path} -> in_folder(here, wanted.name, Package.joined(here.folder, path), found)
+      _ -> {:ok, found}
+    end
+  end
+
+  fn in_folder(
+    here: LocalLibraries,
+    name: String,
+    folder: String,
+    sink found: [Library]
+  ) :: Compile.Result([Library]) do
+    let place = Package.joined(here.base, folder)
+    let known = List.find(found, fn library -> library.place == place or library.name == name end)
+
+    case known do
+      _ when in_trail?(here, place) -> {:error, Msg.text(:dependency_cycle, [here.file, cycle(here.trail, place)])}
+
+      nil -> read(here, name, folder, found)
+
+      library when library.place != place ->
+        {:error, Msg.text(:dependency_two_places, [name, library.folder, library.asked, folder, here.file])}
+
+      library ->
+        with :ok <- same_name(here.file, name, library.file, library.name) do
+          {:ok, found}
+        end
+    end
+  end
+
+  fn in_trail?(here: LocalLibraries, place: String) :: Bool do
+    List.any?(here.trail, fn visited -> place_of(visited) == place end)
+  end
+
+  fn cycle(trail: [Visited], place: String) :: String do
+    let since = List.take_while(trail, fn visited -> place_of(visited) != place end)
+    let start = List.map(List.filter(trail, fn visited -> place_of(visited) == place end), &name_of/1)
+
+    String.join(start ++ List.reverse(List.map(since, &name_of/1)) ++ start, " -> ")
+  end
+
+  fn place_of(visited: Visited) :: String do
+    let {place, _} = visited
+
+    place
+  end
+
+  fn name_of(visited: Visited) :: String do
+    let {_, name} = visited
+
+    name
+  end
+
+  fn same_name(file: String, name: String, other: String, real: String) :: Shell.Done do
+    if (name == real), do: :ok, else: {:error, Msg.text(:dependency_name_differs, [file, name, other, real])}
+  end
+
+  fn read(here: LocalLibraries, name: String, folder: String, sink found: [Library]) :: Compile.Result([Library]) do
+    let file = Package.joined(folder, "zysu.toml")
+    let place = Package.joined(here.base, folder)
+
+    if (not File.exists?(file)) do
+      {:error, Msg.text(:dependency_missing, [here.file, name, file])}
+    else
+      with {:ok, p} <- Project.read_file(file, Path.base_name(place)),
+           :ok <- same_name(here.file, name, file, p.name) do
+        let library = %Library{
+          name: name,
+          version: p.version,
+          origin: folder,
+          folder: folder,
+          place: place,
+          file: file,
+          asked: here.file,
+          root: Package.joined(folder, p.root),
+          asks: p.dependencies
+        }
+        let there = %LocalLibraries{file: file, folder: folder, base: here.base, trail: [{place, name} | here.trail]}
+
+        added(there, p.dependencies, [library | found])
+      end
+    end
+  end
+end

@@ -1,0 +1,9 @@
+# `CrcFold` needs PMULL and CRC32, which early ARMv8 processors may lack.
+mod CrcAbility do
+  extern "C" do
+    fn about_system(what: Int) :: Int as "getauxval"
+  end
+
+  # AT_HWCAP is 16; HWCAP_PMULL is bit 4 and HWCAP_CRC32 bit 7.
+  pub fn found?() :: Bool, do: (about_system(16) &&& 144) == 144
+end

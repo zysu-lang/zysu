@@ -1,0 +1,66 @@
+from compiler.llvm import { Code, Counting, Flow }
+mod Counting do
+  pub fn retained(inout code: Code, head: String) :: :ok do
+    let count = read(&code, head)
+    let single = Code.set(&code, "icmp sgt i64 #{count}, 0")
+    let plain = Code.label(&code)
+    let other = Code.label(&code)
+    let atomic = Code.label(&code)
+    let done = Code.label(&code)
+
+    Code.branch(&code, single, plain, other)
+    Code.start(&code, plain)
+    Code.store(&code, Code.value(&code, "i64", "add i64 #{count}, 1"), head)
+    Code.jump(&code, done)
+    Code.start(&code, other)
+    Code.branch(&code, Code.set(&code, "icmp slt i64 #{count}, 0"), atomic, done)
+    Code.start(&code, atomic)
+    Code.set(&code, "atomicrmw sub ptr #{head}, i64 1 monotonic")
+    Flow.meet(&code, done)
+  end
+
+  pub fn released(inout code: Code, head: String) :: String do
+    let count = read(&code, head)
+    let single = Code.set(&code, "icmp sgt i64 #{count}, 0")
+    let plain = Code.label(&code)
+    let other = Code.label(&code)
+    let atomic = Code.label(&code)
+    let kept = Code.label(&code)
+    let done = Code.label(&code)
+
+    Code.branch(&code, single, plain, other)
+    Code.start(&code, plain)
+    Code.store(&code, Code.value(&code, "i64", "sub i64 #{count}, 1"), head)
+    let plain_last = Code.set(&code, "icmp eq i64 #{count}, 1")
+
+    Code.jump(&code, done)
+    Code.start(&code, other)
+    Code.branch(&code, Code.set(&code, "icmp slt i64 #{count}, 0"), atomic, kept)
+    Code.start(&code, atomic)
+    let previous = Code.set(&code, "atomicrmw add ptr #{head}, i64 1 acq_rel")
+    let atomic_last = Code.set(&code, "icmp eq i64 #{previous}, -1")
+
+    Code.jump(&code, done)
+    Code.start(&code, kept)
+    Flow.meet(&code, done)
+    Code.set(&code, "phi i1 [ #{plain_last}, %#{plain} ], [ #{atomic_last}, %#{atomic} ], [ false, %#{kept} ]")
+  end
+
+  pub fn shared(inout code: Code, head: String) :: String do
+    let count = read(&code, head)
+    let fresh = Code.set(&code, "icmp sgt i64 #{count}, 0")
+    let done = Flow.only_if(&code, fresh)
+
+    Code.store(&code, Code.value(&code, "i64", "sub i64 0, #{count}"), head)
+    Flow.meet(&code, done)
+    fresh
+  end
+
+  pub fn read(inout code: Code, head: String) :: String do
+    if (code.threads) do
+      Code.set(&code, "load atomic i64, ptr #{head} monotonic, align 8")
+    else
+      Code.load(&code, "i64", head)
+    end
+  end
+end

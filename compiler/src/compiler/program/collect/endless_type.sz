@@ -1,0 +1,60 @@
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Mod, Program, Substitution, Types }
+
+mod EndlessType do
+  # Types that only refer to themselves, as `type A = A` and `type A = A | :b`.
+  pub fn faults(p: Program, m: Mod) :: [Msg.Fault] do
+    List.flat_map(m.items, fn item ->
+      case item do
+        {:type, at, _, name, vars, _, _} ->
+          let own: Type.T = {:named, m.name, name, List.map(vars, fn variable -> {:var, variable} end)}
+
+          if (reached?(p, own, meanings(p, own), [])), do: Msg.faults(at, Msg.of(:type_endless, [name])), else: []
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn reached?(p: Program, own: Type.T, open: [Type.T], seen: [Type.T]) :: Bool do
+    case open do
+      [] -> false
+
+      [t | rest] ->
+        cond do
+          t == own or grown?(t) -> true
+          List.member?(seen, t) -> reached?(p, own, rest, seen)
+          true -> reached?(p, own, meanings(p, t) ++ rest, [t | seen])
+        end
+    end
+  end
+
+  fn meanings(p: Program, t: Type.T) :: [Type.T] do
+    case t do
+      {:union, alternatives} -> alternatives
+
+      {:opt, inner} -> [inner]
+
+      {:named, module, name, args} ->
+        case Types.definition(p, module, name) do
+          nil -> []
+          d -> [Substitution.replace(d.body, d.vars, args)]
+        end
+
+      _ -> []
+    end
+  end
+
+  # With `type A(t) = B([t])` and `type B(t) = A(t)`, the arguments grow at each step.
+  fn grown?(t: Type.T) :: Bool do
+    case t do
+      {:named, _, _, args} -> List.any?(args, fn arg -> deeper?(arg, 0) end)
+      _ -> false
+    end
+  end
+
+  fn deeper?(t: Type.T, depth: Int) :: Bool do
+    TypeParts.too_deep?(depth) or List.any?(TypeParts.of(t), fn part -> deeper?(part, depth + 1) end)
+  end
+end

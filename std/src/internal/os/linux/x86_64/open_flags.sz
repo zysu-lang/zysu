@@ -1,0 +1,5 @@
+mod OpenFlags do
+  pub fn folder() :: Int, do: 65536
+
+  pub fn no_link() :: Int, do: 131072
+end

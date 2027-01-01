@@ -1,0 +1,13 @@
+from std.internal.os import { OsClock }
+
+# `now` is the wall clock, which may jump at any moment. For durations and limits use the monotonic one, which also
+# counts while the machine sleeps.
+mod Clock do
+  pub fn now() :: Int, do: OsClock.wall_ns() / 1000000000
+
+  pub fn now_ms() :: Int, do: OsClock.wall_ns() / 1000000
+
+  pub fn monotonic_ns() :: Int, do: OsClock.monotonic_ns()
+
+  pub fn monotonic_ms() :: Int, do: OsClock.monotonic_ns() / 1000000
+end

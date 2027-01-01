@@ -1,0 +1,27 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+mod InternalImport do
+  pub fn faults(p: Program, loads: [Ast.Item]) :: [Msg.Fault] do
+    List.flat_map(loads, fn load ->
+      case load do
+        {:load, at, package, module, _} -> fault(at, reached(p, package, module))
+        {:pick, at, package, nil, [{_, name, _}]} -> fault(at, reached(p, package, name))
+        {:pick, at, package, module, _} -> fault(at, reached(p, package, module))
+        _ -> []
+      end
+    end)
+  end
+
+  fn reached(p: Program, package: String, module: String?) :: String do
+    case module do
+      nil -> package
+      short -> if (Program.get(p, Mod.full(package, short)) == nil), do: package, else: Mod.full(package, short)
+    end
+  end
+
+  fn fault(at: Int, target: String) :: [Msg.Fault] do
+    if (StandardLibrary.internal?(target)), do: Msg.faults(at, Msg.of(:internal_import, [target])), else: []
+  end
+end

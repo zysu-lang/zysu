@@ -1,0 +1,8 @@
+mod Codec do
+  pub type ValueKind = :null | :bool | :number | :string | :list | :map | :unknown
+
+  pub type Scalar = :date | :time | :timestamp | :timestamptz | :interval | :uuid | :decimal
+
+  pub annotation NoNote, on: [:mod, :struct, :type, :field, :variant] do
+  end
+end

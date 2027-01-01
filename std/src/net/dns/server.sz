@@ -1,0 +1,13 @@
+from std.net import { Ip }
+
+mod DnsServer do
+  pub struct
+    address: Ip.Address,
+    port: Int
+end
+
+mod DnsTlsServer do
+  pub struct
+    server: DnsServer,
+    auth_name: String
+end

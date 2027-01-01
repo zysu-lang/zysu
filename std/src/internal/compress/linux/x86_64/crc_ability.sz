@@ -1,0 +1,29 @@
+# `CrcFold` needs PCLMULQDQ.
+mod CrcAbility do
+  # 0 unknown, 1 no, 2 yes. Cached because CPUID is slow in a virtual machine: it exits to the host.
+  var known: Int = 0
+
+  pub fn found?() :: Bool do
+    let answer = atomic_load(static_word_address(known))
+
+    if (answer == 0), do: asked?(), else: answer == 2
+  end
+
+  fn asked?() :: Bool do
+    let has = (features() &&& 2) != 0
+
+    atomic_exchange(static_word_address(known), if (has), do: 2, else: 1)
+    has
+  end
+
+  # CPUID leaf 1, ECX. PCLMULQDQ is bit 1.
+  asm(@x86_64.att) fn features() :: Int do
+    movq %rbx, %rsi
+    movl $1, %eax
+    xorl %ecx, %ecx
+    cpuid
+    movq %rsi, %rbx
+    movl %ecx, %eax
+    ret
+  end
+end

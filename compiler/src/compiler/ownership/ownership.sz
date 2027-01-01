@@ -1,0 +1,111 @@
+from compiler.check import { Body }
+from compiler.work import { Parallel }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+mod Ownership do
+  type Made = {Body, Ids.T, [HandedCall.Wish]}
+
+  pub fn program(program: Program, functions: %{String => Fun}, bodies: [Body], entry: String) :: {[Body], Context} do
+    let prepared = Parallel.map(bodies, 256, fn b -> prepared(program, b) end)
+    let modes = ParameterModes.starting(bodies, entry, Map.new())
+    let start = %Context{program: program, functions: functions, modes: modes, lends: Map.new()}
+    let forms = OwnedForms.of(program, functions, prepared)
+    var signatures = Signatures.settled(start, Parallel.map(prepared, 256, fn b -> Caller.of(b) end))
+    let made = finished(&signatures, Array.from_list(List.map(bodies, fn b -> {b, Ids.none(), []} end)))
+    let places = List.filter(List.range(0, Array.length(made)), fn place ->
+      OwnedForms.member?(forms, Caller.symbol(Array.at(signatures.callers, place)))
+    end)
+    let {all, last} = jumping(&signatures, forms, places, made)
+
+    let kept = [entry | StandardLibrary.implicit_symbols(program)]
+
+    {OwnedForms.called(last, bodies_of(Array.to_list(all)), kept), signatures.context}
+  end
+
+  # Redoes bodies where a needed jump still has code after it. A new form may need others, so this repeats.
+  fn jumping(
+    inout signatures: Signatures,
+    sink forms: OwnedForms,
+    places: [Int],
+    sink made: Array(Made)
+  ) :: {Array(Made), OwnedForms} do
+    var known = forms
+    var changes: [{Int, Body}] = []
+    var fresh: [Body] = []
+
+    for (place in places) do
+      let {body, _, wishes} = Array.at(made, place)
+      let written = Array.at(signatures.callers, place).body
+
+      case OwnedForms.changed(known, signatures.context, written, {body, wishes}) do
+        nil ->
+          :ok
+
+        {next, wanted} ->
+          changes = [{place, next} | changes]
+          fresh = List.reverse_onto(OwnedForms.made(&known, wanted), fresh)
+          :ok
+      end
+    end
+    if (changes == []) do
+      {made, known}
+    else
+      let first = Array.length(made)
+      let more = List.reverse(fresh)
+      let all = List.reduce(more, made, fn b, found -> Array.push(found, {b, Ids.none(), []}) end)
+
+      Signatures.changed(&signatures, changes, List.map(more, fn b -> {b, OwnedForms.slots(known, b.fun.symbol)} end))
+      jumping(&signatures, known, places ++ List.range(first, Array.length(all)), finished(&signatures, all))
+    end
+  end
+
+  # Each round can only add taken parameters, so it ends.
+  fn finished(inout signatures: Signatures, sink made: Array(Made)) :: Array(Made) do
+    let {context, callers} = {signatures.context, signatures.callers}
+    let places = Signatures.renewed(&signatures)
+
+    if (places == []) do
+      made
+    else
+      let fresh = Parallel.map(places, 256, fn place -> {place, owned(context, Array.at(callers, place))} end)
+
+      Signatures.widened(&signatures, List.map(fresh, fn pair ->
+        let {place, {_, wants, _}} = pair
+
+        {place, wants}
+      end))
+      finished(&signatures, List.reduce(fresh, made, fn pair, all ->
+        let {place, body} = pair
+
+        Array.set(all, place, body)
+      end))
+    end
+  end
+
+  fn prepared(program: Program, b: Body) :: Body do
+    let plain = OwnFields.body(program, Desugar.body(b))
+    let code = UnusedValues.removed(plain.code)
+
+    %Body{plain | code: Reassignment.marked(code, Ids.from_list(b.params))}
+  end
+
+  fn owned(context: Context, caller: Caller) :: Made do
+    let b = caller.body
+    let scope = Caller.scope_with_taken(context, caller)
+    let role = Borrow.result_role(context, b.fun.symbol)
+    let given = Ids.union(scope.owned, scope.inouts)
+
+    # The caller still reads `inout` parameters when the function returns.
+    let whole = [KnownNames.marked(b.code)]
+    let {code, done, _, _} = Statements.block(context, scope, whole, %Use{later: scope.inouts, role: role}, given)
+
+    {%Body{b | code: code}, done.wants, done.wishes}
+  end
+
+  fn bodies_of(made: [Made]) :: [Body] do
+    case made do
+      [] -> []
+      [{b, _, _} | rest] -> [b | bodies_of(rest)]
+    end
+  end
+end

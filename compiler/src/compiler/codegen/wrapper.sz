@@ -1,0 +1,74 @@
+from compiler.check import { Body }
+from compiler.llvm import { Value }
+from compiler.types import { Type }
+from compiler.layout import { Shape }
+from compiler.ownership import { LastCalls }
+
+mod Wrapper do
+  pub fn returning(context: Context, b: Body, params: [Value], contract: Contract) :: String do
+    let symbol = b.fun.symbol
+    let given = Value.show(params)
+    let {place, target} = case contract.field do
+      nil ->
+        {"", "%out"}
+
+      index ->
+        let layout = Context.held(context, b.fun.ret)
+
+        {"  %w = getelementptr #{layout}, ptr %out, i32 0, i32 #{index}\n", "%w"}
+    end
+    let home = case List.at(b.params, contract.parameter) do
+      nil -> "null"
+      id -> "%p#{id}"
+    end
+    let layout = Context.held(context, Shape.nth(b.fun.params, contract.parameter))
+
+    "define #{FunctionCode.linkage(symbol)}void @\"#{symbol}\"(#{given}) {\nentry:\n" <>
+      "  call void @\"#{ThreadedResult.symbol(symbol)}\"(#{given})\n" <> place <>
+      "  #{Address.copy_text(target, home, layout)}\n  ret void\n}\n\n"
+  end
+
+  pub fn wide_params(context: Context, b: Body, slots: SharedSlots) :: [Value] do
+    let refs = List.map(b.params, fn id -> "%p#{id}" end)
+
+    FunctionCode.result_place(context, b) ++ SharedSlots.filled(slots, refs, fn slot -> "%x#{slot}" end)
+  end
+
+  pub fn jumping(context: Context, b: Body, made: FunctionCode, slots: SharedSlots) :: String do
+    let symbol = b.fun.symbol
+    let refs = List.map(List.zip(b.params, b.fun.params), fn pair ->
+      let {id, t} = pair
+
+      if (loaded?(context, b, id, t)), do: "%l#{id}", else: "%p#{id}"
+    end)
+    let given = FunctionCode.result_place(context, b) ++ SharedSlots.filled(slots, refs, fn _ -> "undef" end)
+    let target = "@\"#{TailGroups.body_symbol(symbol)}\"(#{Value.show(given)})"
+
+    forwarding(context, b, made.params, loads(context, b), target)
+  end
+
+  pub fn forwarding(context: Context, b: Body, params: [Value], before: String, target: String) :: String do
+    let symbol = b.fun.symbol
+    let returned = ReturnPlace.returned(context, b.fun)
+    let callee = "call #{returned} #{target}"
+    let void = returned == "void"
+    let result = if (void), do: "  #{callee}\n  ret void\n", else: "  %r = #{callee}\n  ret #{returned} %r\n"
+
+    "define #{FunctionCode.linkage(symbol)}#{returned} @\"#{symbol}\"(#{Value.show(params)}) {\nentry:\n" <>
+      "#{before}#{result}}\n\n"
+  end
+
+  fn loads(context: Context, b: Body) :: String do
+    let lines = List.map(List.zip(b.params, b.fun.params), fn pair ->
+      let {id, t} = pair
+
+      if (loaded?(context, b, id, t)), do: "  %l#{id} = load #{Context.held(context, t)}, ptr %p#{id}\n", else: ""
+    end)
+
+    String.concat(lines)
+  end
+
+  fn loaded?(context: Context, b: Body, id: Int, t: Type.T) :: Bool do
+    Context.by_address?(context, t) and not List.member?(LastCalls.inouts(b), id)
+  end
+end

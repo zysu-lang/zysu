@@ -1,0 +1,582 @@
+mod DnsRecord do
+  pub struct
+    name: String,
+    rtype: Int,
+    class: Int,
+    ttl: Int,
+    data: DnsWire.Data,
+    rdata: Binary
+end
+
+mod DnsQuestion do
+  pub struct
+    name: String,
+    qtype: Int,
+    qclass: Int
+end
+
+mod DnsMessage do
+  pub struct
+    id: Int,
+    response: Bool,
+    opcode: Int,
+    authoritative: Bool,
+    truncated: Bool,
+    recursion_desired: Bool,
+    recursion_available: Bool,
+    rcode: Int,
+    questions: [DnsQuestion],
+    answers: [DnsRecord],
+    authority: [DnsRecord],
+    additional: [DnsRecord],
+    edns_size: Int,
+    edns_version: Int,
+    do_bit: Bool
+
+  pub type Error = :short | :bad_label | :bad_pointer | :name_too_long | :bad_rdata | :bad_count | :bad_name
+
+  pub fn a() :: Int, do: 1
+  pub fn ns() :: Int, do: 2
+  pub fn cname() :: Int, do: 5
+  pub fn soa() :: Int, do: 6
+  pub fn ptr() :: Int, do: 12
+  pub fn mx() :: Int, do: 15
+  pub fn txt() :: Int, do: 16
+  pub fn aaaa() :: Int, do: 28
+  pub fn srv() :: Int, do: 33
+  pub fn opt() :: Int, do: 41
+  pub fn class_in() :: Int, do: 1
+
+  pub fn noerror() :: Int, do: 0
+  pub fn formerr() :: Int, do: 1
+  pub fn servfail() :: Int, do: 2
+  pub fn nxdomain() :: Int, do: 3
+  pub fn notimp() :: Int, do: 4
+  pub fn refused() :: Int, do: 5
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn u16(data: Binary, i: Int) :: Int, do: byte(data, i) * 256 + byte(data, i + 1)
+
+  fn u32(data: Binary, i: Int) :: Int, do: u16(data, i) * 65536 + u16(data, i + 2)
+
+  fn text_of(data: Binary) :: String do
+    let text: String = data
+
+    text
+  end
+
+  fn bytes_of(text: String) :: Binary do
+    let data: Binary = text
+
+    data
+  end
+
+  fn two(n: Int) :: String, do: String.concat([String.from_byte((n / 256) &&& 255), String.from_byte(n &&& 255)])
+
+  fn four(n: Int) :: String, do: two((n / 65536) &&& 65535) <> two(n &&& 65535)
+
+  pub fn canonical(name: String) :: String do
+    let size = String.byte_size(name)
+
+    cond do
+      size == 0 -> "."
+
+      size > 1 and String.byte_at(name, size - 1) == 46 and not escaped_dot?(name, size - 1) ->
+        String.slice(name, 0, size - 1)
+
+      true -> name
+    end
+  end
+
+  fn escaped_dot?(name: String, at: Int) :: Bool do
+    at > 0 and String.byte_at(name, at - 1) == 92 and not escaped_dot?(name, at - 1)
+  end
+
+  pub fn same_name?(a: String, b: String) :: Bool, do: String.lower(canonical(a)) == String.lower(canonical(b))
+
+  pub fn encoded_name(name: String) :: Result(String, Error) do
+    let text = canonical(name)
+
+    if (text == ".") do
+      {:ok, String.from_byte(0)}
+    else
+      case labels_of(text, 0, 0, [], []) do
+        {:error, why} -> {:error, why}
+
+        {:ok, labels} ->
+          let wire = String.concat(List.map(labels, fn l -> String.from_byte(String.byte_size(l)) <> l end)) <>
+            String.from_byte(0)
+
+          if (String.byte_size(wire) > 255), do: {:error, :name_too_long}, else: {:ok, wire}
+      end
+    end
+  end
+
+  fn labels_of(
+    text: String,
+    i: Int,
+    size: Int,
+    sink current: [String],
+    sink acc: [String]
+  ) :: Result([String], Error) do
+    let n = String.byte_size(text)
+
+    if (i >= n) do
+      if (size == 0), do: {:error, :bad_label}, else: {:ok, List.reverse([String.concat(List.reverse(current)) | acc])}
+    else
+      let c = String.byte_at(text, i)
+
+      cond do
+        c == 46 ->
+          if (size == 0) do
+            {:error, :bad_label}
+          else
+            labels_of(text, i + 1, 0, [], [String.concat(List.reverse(current)) | acc])
+          end
+
+        size >= 63 -> {:error, :bad_label}
+
+        c == 92 ->
+          if (
+            i + 3 < n + 0 and
+            digit?(String.byte_at(text, i + 1)) and
+            digit?(String.byte_at(text, i + 2)) and
+            digit?(String.byte_at(text, i + 3))
+          ) do
+            let value = (
+              String.byte_at(text, i + 1) - 48
+            ) * 100 + (String.byte_at(text, i + 2) - 48) * 10 + String.byte_at(text, i + 3) - 48
+
+            if (value > 255) do
+              {:error, :bad_label}
+            else
+              labels_of(text, i + 4, size + 1, [String.from_byte(value) | current], acc)
+            end
+          else
+            if (i + 1 < n and printable?(String.byte_at(text, i + 1))) do
+              labels_of(text, i + 2, size + 1, [String.from_byte(String.byte_at(text, i + 1)) | current], acc)
+            else
+              {:error, :bad_label}
+            end
+          end
+
+        printable?(c) -> labels_of(text, i + 1, size + 1, [String.from_byte(c) | current], acc)
+
+        true -> {:error, :bad_name}
+      end
+    end
+  end
+
+  fn digit?(c: Int) :: Bool, do: c >= 48 and c <= 57
+
+  fn printable?(c: Int) :: Bool, do: c > 32 and c < 127
+
+  pub fn name_at(data: Binary, at: Int) :: Result({String, Int}, Error) do
+    read_labels(data, at, -1, at, 0, [])
+  end
+
+  fn read_labels(
+    data: Binary,
+    at: Int,
+    resume: Int,
+    limit: Int,
+    length: Int,
+    sink acc: [String]
+  ) :: Result({String, Int}, Error) do
+    let size = Binary.size(data)
+
+    if (at >= size) do
+      {:error, :short}
+    else
+      let len = byte(data, at)
+      let kind = len &&& 192
+
+      cond do
+        len == 0 ->
+          if (length + 1 > 255) do
+            {:error, :name_too_long}
+          else
+            let name = if (acc == []), do: ".", else: String.join(List.reverse(acc), ".")
+
+            {:ok, {name, if (resume >= 0), do: resume, else: at + 1}}
+          end
+
+        kind == 192 ->
+          if (at + 1 >= size) do
+            {:error, :short}
+          else
+            let target = u16(data, at) &&& 16383
+
+            if (target >= limit) do
+              {:error, :bad_pointer}
+            else
+              read_labels(data, target, if (resume >= 0), do: resume, else: at + 2, target, length, acc)
+            end
+          end
+
+        kind != 0 -> {:error, :bad_label}
+
+        at + 1 + len > size -> {:error, :short}
+
+        length + 1 + len > 255 -> {:error, :name_too_long}
+
+        true -> read_labels(data, at + 1 + len, resume, limit, length + 1 + len, [label_text(data, at + 1, len) | acc])
+      end
+    end
+  end
+
+  fn label_text(data: Binary, start: Int, len: Int) :: String do
+    if (plain_label?(data, start, start + len)) do
+      text_of(Binary.slice(data, start, len))
+    else
+      String.concat(escaped_bytes(data, start, start + len, []))
+    end
+  end
+
+  fn plain_label?(data: Binary, i: Int, finish: Int) :: Bool do
+    cond do
+      i >= finish -> true
+      printable?(byte(data, i)) and byte(data, i) != 46 and byte(data, i) != 92 -> plain_label?(data, i + 1, finish)
+      true -> false
+    end
+  end
+
+  fn escaped_bytes(data: Binary, i: Int, finish: Int, sink acc: [String]) :: [String] do
+    if (i >= finish) do
+      List.reverse(acc)
+    else
+      let c = byte(data, i)
+      let piece = cond do
+        c == 46 or c == 92 -> "\\" <> String.from_byte(c)
+        printable?(c) -> String.from_byte(c)
+        true -> "\\" <> three(c)
+      end
+
+      escaped_bytes(data, i + 1, finish, [piece | acc])
+    end
+  end
+
+  fn three(n: Int) :: String do
+    String.from_byte(48 + n / 100) <> String.from_byte(48 + (n / 10) - (n / 100) * 10) <>
+      String.from_byte(48 + n - (n / 10) * 10)
+  end
+
+  pub fn query(id: Int, name: String, qtype: Int, udp_size: Int) :: Result(Binary, Error) do
+    case encoded_name(name) do
+      {:error, why} -> {:error, why}
+
+      {:ok, wire} ->
+        let header = String.concat([two(id), two(256), two(1), two(0), two(0), two(if (udp_size > 0), do: 1, else: 0)])
+        let question = wire <> two(qtype) <> two(class_in())
+        let edns = if (udp_size > 0) do
+          String.concat([String.from_byte(0), two(opt()), two(udp_size), four(0), two(0)])
+        else
+          ""
+        end
+
+        {:ok, bytes_of(header <> question <> edns)}
+    end
+  end
+
+  pub fn mdns_query(id: Int, name: String, qtypes: [Int], unicast: Bool) :: Result(Binary, Error) do
+    case encoded_name(name) do
+      {:error, why} -> {:error, why}
+
+      {:ok, wire} ->
+        let header = String.concat([two(id), two(0), two(List.length(qtypes)), two(0), two(0), two(0)])
+        let class = if (unicast), do: 32769, else: class_in()
+        let questions = String.concat(List.map(qtypes, fn t -> wire <> two(t) <> two(class) end))
+
+        {:ok, bytes_of(header <> questions)}
+    end
+  end
+
+  pub fn parse(data: Binary) :: Result(DnsMessage, Error) do
+    if (Binary.size(data) < 12) do
+      {:error, :short}
+    else
+      let flags = u16(data, 2)
+      let qd = u16(data, 4)
+      let an = u16(data, 6)
+      let ns_count = u16(data, 8)
+      let ar = u16(data, 10)
+
+      case questions_at(data, 12, qd, []) do
+        {:error, why} -> {:error, why}
+
+        {:ok, questions, after_q} ->
+          case records_at(data, after_q, an, []) do
+            {:error, why} -> {:error, why}
+
+            {:ok, answers, after_a} ->
+              case records_at(data, after_a, ns_count, []) do
+                {:error, why} -> {:error, why}
+
+                {:ok, authority, after_ns} ->
+                  case records_at(data, after_ns, ar, []) do
+                    {:error, why} -> {:error, why}
+
+                    {:ok, extra, _} ->
+                      let edns = opt_of(extra)
+                      let {edns_size, high_rcode, version, dnssec_ok} = edns
+
+                      {
+                        :ok,
+                        %DnsMessage{
+                          id: u16(data, 0),
+                          response: (flags &&& 32768) != 0,
+                          opcode: (flags / 2048) &&& 15,
+                          authoritative: (flags &&& 1024) != 0,
+                          truncated: (flags &&& 512) != 0,
+                          recursion_desired: (flags &&& 256) != 0,
+                          recursion_available: (flags &&& 128) != 0,
+                          rcode: (flags &&& 15) + high_rcode * 16,
+                          questions: questions,
+                          answers: answers,
+                          authority: authority,
+                          additional: List.filter(extra, fn r -> r.rtype != opt() end),
+                          edns_size: edns_size,
+                          edns_version: version,
+                          do_bit: dnssec_ok
+                        }
+                      }
+                  end
+              end
+          end
+      end
+    end
+  end
+
+  fn opt_of(records: [DnsRecord]) :: {Int, Int, Int, Bool} do
+    case records do
+      [] -> {0, 0, -1, false}
+
+      [r | rest] ->
+        if (r.rtype == opt()) do
+          {r.class, (r.ttl / 16777216) &&& 255, (r.ttl / 65536) &&& 255, (r.ttl &&& 32768) != 0}
+        else
+          opt_of(rest)
+        end
+    end
+  end
+
+  fn questions_at(
+    data: Binary,
+    at: Int,
+    left: Int,
+    sink acc: [DnsQuestion]
+  ) :: {:ok, [DnsQuestion], Int} | {:error, Error} do
+    if (left == 0) do
+      {:ok, List.reverse(acc), at}
+    else
+      case name_at(data, at) do
+        {:error, why} -> {:error, why}
+
+        {:ok, {name, next}} ->
+          if (next + 4 > Binary.size(data)) do
+            {:error, :short}
+          else
+            questions_at(
+              data,
+              next + 4,
+              left - 1,
+              [%DnsQuestion{name: name, qtype: u16(data, next), qclass: u16(data, next + 2)} | acc]
+            )
+          end
+      end
+    end
+  end
+
+  fn records_at(data: Binary, at: Int, left: Int, sink acc: [DnsRecord]) :: {:ok, [DnsRecord], Int} | {:error, Error} do
+    if (left == 0) do
+      {:ok, List.reverse(acc), at}
+    else
+      case name_at(data, at) do
+        {:error, why} -> {:error, why}
+
+        {:ok, {name, next}} ->
+          if (next + 10 > Binary.size(data)) do
+            {:error, :short}
+          else
+            let rtype = u16(data, next)
+            let class = u16(data, next + 2)
+            let ttl_raw = u32(data, next + 4)
+            let rdlength = u16(data, next + 8)
+            let start = next + 10
+
+            if (start + rdlength > Binary.size(data)) do
+              {:error, :short}
+            else
+              case rdata(data, rtype, start, rdlength) do
+                {:error, why} -> {:error, why}
+
+                {:ok, value} ->
+                  let ttl = if (rtype != opt() and ttl_raw > 2147483647), do: 0, else: ttl_raw
+                  let plain = uncompressed(value, Binary.slice(data, start, rdlength))
+
+                  records_at(
+                    data,
+                    start + rdlength,
+                    left - 1,
+                    [%DnsRecord{name: name, rtype: rtype, class: class, ttl: ttl, data: value, rdata: plain} | acc]
+                  )
+              end
+            end
+          end
+      end
+    end
+  end
+
+  fn uncompressed(value: DnsWire.Data, raw: Binary) :: Binary do
+    case value do
+      {:name, n} -> bytes_of(wire_or_root(n))
+
+      {:mx, p, n} -> bytes_of(two(p) <> wire_or_root(n))
+
+      {:srv, p, w, port, n} -> bytes_of(two(p) <> two(w) <> two(port) <> wire_or_root(n))
+
+      {:soa, m, rn, serial, refresh, retry, expire, minimum} ->
+        bytes_of(
+          String.concat(
+            [wire_or_root(m), wire_or_root(rn), four(serial), four(refresh), four(retry), four(expire), four(minimum)]
+          )
+        )
+
+      _ -> raw
+    end
+  end
+
+  fn wire_or_root(n: String) :: String do
+    case encoded_name(n) do
+      {:ok, w} -> w
+      {:error, _} -> String.from_byte(0)
+    end
+  end
+
+  pub fn name_wire(name: String, lower: Bool) :: Binary do
+    bytes_of(wire_or_root(if (lower), do: lowered_name(name), else: name))
+  end
+
+  pub fn lowered_name(name: String) :: String, do: String.lower(name)
+
+  pub fn query_dnssec(id: Int, name: String, qtype: Int, udp_size: Int) :: Result(Binary, Error) do
+    case encoded_name(name) do
+      {:error, why} -> {:error, why}
+
+      {:ok, wire} ->
+        let size = if (udp_size > 0), do: udp_size, else: 1232
+        let header = String.concat([two(id), two(272), two(1), two(0), two(0), two(1)])
+        let question = wire <> two(qtype) <> two(class_in())
+        let edns = String.concat([String.from_byte(0), two(opt()), two(size), four(32768), two(0)])
+
+        {:ok, bytes_of(header <> question <> edns)}
+    end
+  end
+
+  fn rdata(data: Binary, rtype: Int, start: Int, len: Int) :: Result(DnsWire.Data, Error) do
+    cond do
+      rtype == a() ->
+        if (len == 4) do
+          {:ok, {:a, byte(data, start), byte(data, start + 1), byte(data, start + 2), byte(data, start + 3)}}
+        else
+          {:error, :bad_rdata}
+        end
+
+      rtype == aaaa() -> if (len == 16), do: {:ok, {:aaaa, Binary.slice(data, start, 16)}}, else: {:error, :bad_rdata}
+
+      rtype == cname() or rtype == ns() or rtype == ptr() -> name_filling(data, start, len, fn n -> {:name, n} end)
+
+      rtype == mx() ->
+        if (len < 3) do
+          {:error, :bad_rdata}
+        else
+          let preference = u16(data, start)
+
+          name_filling(data, start + 2, len - 2, fn n -> {:mx, preference, n} end)
+        end
+
+      rtype == srv() ->
+        if (len < 7) do
+          {:error, :bad_rdata}
+        else
+          let priority = u16(data, start)
+          let weight = u16(data, start + 2)
+          let port = u16(data, start + 4)
+
+          name_filling(data, start + 6, len - 6, fn n -> {:srv, priority, weight, port, n} end)
+        end
+
+      rtype == txt() ->
+        case strings_at(data, start, start + len, []) do
+          nil -> {:error, :bad_rdata}
+          parts -> {:ok, {:txt, parts}}
+        end
+
+      rtype == soa() -> soa_at(data, start, len)
+
+      true -> {:ok, {:raw, Binary.slice(data, start, len)}}
+    end
+  end
+
+  fn name_filling(data: Binary, start: Int, len: Int, made: (String) -> DnsWire.Data) :: Result(DnsWire.Data, Error) do
+    case name_at(data, start) do
+      {:error, why} -> {:error, why}
+      {:ok, {n, next}} -> if (next == start + len), do: {:ok, made(n)}, else: {:error, :bad_rdata}
+    end
+  end
+
+  fn strings_at(data: Binary, at: Int, finish: Int, sink acc: [Binary]) :: [Binary]? do
+    cond do
+      at == finish -> List.reverse(acc)
+      at + 1 + byte(data, at) > finish -> nil
+      true -> strings_at(data, at + 1 + byte(data, at), finish, [Binary.slice(data, at + 1, byte(data, at)) | acc])
+    end
+  end
+
+  fn soa_at(data: Binary, start: Int, len: Int) :: Result(DnsWire.Data, Error) do
+    case name_at(data, start) do
+      {:error, why} -> {:error, why}
+
+      {:ok, {mname, after_m}} ->
+        case name_at(data, after_m) do
+          {:error, why} -> {:error, why}
+
+          {:ok, {rname, after_r}} ->
+            if (after_r + 20 != start + len) do
+              {:error, :bad_rdata}
+            else
+              {
+                :ok,
+                {
+                  :soa,
+                  mname,
+                  rname,
+                  u32(data, after_r),
+                  u32(data, after_r + 4),
+                  u32(data, after_r + 8),
+                  u32(data, after_r + 12),
+                  u32(data, after_r + 16)
+                }
+              }
+            end
+        end
+    end
+  end
+end
+
+mod DnsWire do
+  pub type Data =
+    | {:a, Int, Int, Int, Int}
+    | {:aaaa, Binary}
+    | {:name, String}
+    | {:mx, Int, String}
+    | {:txt, [Binary]}
+    | {:srv, Int, Int, Int, String}
+    | {:soa, String, String, Int, Int, Int, Int, Int}
+    | {:raw, Binary}
+end

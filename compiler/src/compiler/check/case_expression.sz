@@ -1,0 +1,163 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Program, StandardLibrary }
+
+mod CaseExpression do
+  type Progress = {[Typed.Arm], Type.T, [Msg.Fault], ArmPresence.Before}
+
+  pub fn case_expr(context: Context, scope: Scope, at: Int, subject: Ast.Expr, clauses: [Ast.Clause]) :: Scope.Value do
+    let patterns = List.map(clauses, fn clause ->
+      let {:clause, _, pattern, _, _} = clause
+
+      pattern
+    end)
+    let start = Presence.for_arms(scope, subject, patterns)
+
+    with {:ok, given, next} <- Expression.value(context, start, subject) do
+      given_case(context, Scope.sourced(Presence.restored(next, scope), scope), at, given, clauses)
+    end
+  end
+
+  pub fn given_case(context: Context, scope: Scope, at: Int, given: Typed.E, clauses: [Ast.Clause]) :: Scope.Value do
+    let {subject, next} = viewed(context, scope, given, clauses)
+
+    with {:ok, found, last} <- arms(context, Scope.open(next), subject, clauses, :never),
+         :ok <- covered(context, at, Typed.type_of(subject), clauses, :case_not_covered) do
+      {:ok, found, last}
+    end
+  end
+
+  pub fn covered(context: Context, at: Int, t: Type.T, clauses: [Ast.Clause], refusal: Msg.Key) :: Scope.Passed do
+    case Coverage.missing(context.program, t, unguarded(clauses)) do
+      nil -> :ok
+      example -> {:error, at, Msg.of(refusal, [plain(example)])}
+    end
+  end
+
+  fn plain(example: String) :: String do
+    case String.strip_prefix(example, "{:zy_done, ") do
+      nil -> example
+      inside -> String.slice(inside, 0, String.byte_size(inside) - 1)
+    end
+  end
+
+  pub fn unguarded(clauses: [Ast.Clause]) :: [Ast.Pat] do
+    List.flat_map(clauses, fn clause ->
+      let {:clause, _, pattern, guard, _} = clause
+
+      if (guard == nil), do: [pattern], else: []
+    end)
+  end
+
+  fn viewed(context: Context, scope: Scope, given: Typed.E, clauses: [Ast.Clause]) :: {Typed.E, Scope} do
+    let module = StandardLibrary.std_full(context.program, "Slice")
+    let as_list = List.any?(clauses, fn clause -> list?(clause) end)
+
+    case {Context.resolve(context, given), as_list and Program.get(context.program, module) != nil} do
+      {{:array, item}, true} ->
+        let slice = {:named, module, "Slice", [item]}
+        let {made, needs} = Need.library(context.program, module, "of", slice, [given])
+
+        {made, Scope.need(scope, needs)}
+
+      _ -> {given, scope}
+    end
+  end
+
+  fn list?(clause: Ast.Clause) :: Bool do
+    case clause do
+      {:clause, _, {:p_list, _, _, _}, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn arms(context: Context, scope: Scope, subject: Typed.E, clauses: [Ast.Clause], t: Type.T) :: Scope.Value do
+    let given = Typed.type_of(subject)
+    let open = Narrowing.opened(context.program, given)
+    let start: Progress = {[], t, [], {given, []}}
+
+    with {:ok, {arms, joined}, next} <- each(context, %Scope{scope | ends: []}, clauses, open, start) do
+      let coerced = List.map(arms, fn arm ->
+        let {pattern, guard, value} = arm
+
+        {pattern, guard, Conversion.coerce(context, value, joined)}
+      end)
+
+      {:ok, Typed.new(joined, {:case, subject, coerced}), Scope.settle(Scope.met(next, scope))}
+    end
+  end
+
+  fn each(
+    context: Context,
+    scope: Scope,
+    clauses: [Ast.Clause],
+    open: Narrowing.Open,
+    progress: Progress
+  ) :: Scope.Out({[Typed.Arm], Type.T}) do
+    let {done, t, faults, before} = progress
+    let {left, _} = open
+
+    case {clauses, faults} do
+      {[], []} -> {:ok, {List.reverse(done), t}, scope}
+
+      {[], _} -> Msg.joined(faults)
+
+      {[clause | rest], _} ->
+        let {:clause, _, pattern, guard, _} = clause
+
+        let {given, patterns} = before
+
+        # An arm with `when` may not match, so it covers nothing.
+        let taken: ArmPresence.Before = {given, if (guard == nil), do: [pattern | patterns], else: patterns}
+
+        case arm(context, scope, {left, before}, clause, t) do
+          {:ok, {found, joined}, next} ->
+            let remaining = Narrowing.remaining(context.program, open, pattern, guard)
+
+            each(context, next, rest, remaining, {[found | done], joined, faults, taken})
+
+          {:error, at, message} ->
+            each(context, scope, rest, open, {done, t, faults ++ Msg.faults(at, message), taken})
+        end
+    end
+  end
+
+  fn arm(
+    context: Context,
+    scope: Scope,
+    open: {Type.T, ArmPresence.Before},
+    clause: Ast.Clause,
+    t: Type.T
+  ) :: Scope.Out({Typed.Arm, Type.T}) do
+    let {:clause, at, pattern, guard, statements} = clause
+
+    with {:ok, made, s1} <- bound(context, scope, open, pattern),
+         {:ok, condition, s2} <- guarded(context, s1, guard),
+         {:ok, value, s3} <- Block.block(context, s2, statements),
+         {:ok, joined} <- Conversion.merged(context, at, t, Typed.type_of(value)) do
+      let known = Scope.unwritten(s2, scope, scope.present)
+
+      {:ok, {{made, condition, value}, joined}, Scope.leave_arm(s3, scope, known, Branch.returns?(context, value))}
+    end
+  end
+
+  fn bound(context: Context, scope: Scope, open: {Type.T, ArmPresence.Before}, pattern: Ast.Pat) :: Pattern.Made do
+    let {left, before} = open
+
+    with {:ok, made, next} <- Pattern.pattern(context, scope, pattern, left) do
+      {:ok, made, ArmPresence.known(context, next, pattern, before)}
+    end
+  end
+
+  pub fn guarded(context: Context, scope: Scope, guard: Ast.Expr?) :: Scope.Out(Typed.E?) do
+    case guard do
+      nil -> {:ok, nil, scope}
+
+      test ->
+        with {:ok, value, next} <- Expression.test(context, scope, test, :where_guard) do
+          {:ok, value, Presence.learned(next, scope, test, true)}
+        end
+    end
+  end
+end

@@ -1,0 +1,118 @@
+from std.io import { Console }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.toolchain import { Toolchain }
+from builder.system import { FileLock, Shell, Target }
+from builder.project import { Dependencies, Discover, Options }
+from builder.driver import { Artifact, Frontend, Inputs, LastBuild, Sources }
+
+mod Build do
+  pub fn run(args: [String]) :: Shell.Done do
+    with {:ok, o} <- Command.build_options(args, "build") do
+      cond do
+        o.ownership -> ownership(o)
+        o.entry == "" and o.function == "main" and o.emit == "bin" -> program_or_library(o)
+        true -> program(o)
+      end
+    end
+  end
+
+  pub fn program(o: Options) :: Shell.Done do
+    unless_same(o, false, fn inputs ->
+      with {:ok, loaded} <- Sources.program(o) do
+        Artifact.made(o, loaded, inputs: holding(inputs, loaded))
+      end
+    end)
+  end
+
+  fn program_or_library(o: Options) :: Shell.Done do
+    unless_same(o, true, fn inputs ->
+      with {:ok, loaded} <- Discover.run(o.roots, o.dependencies, "") do
+        if (Discover.starts?(loaded, Dependencies.roots(o.dependencies))) do
+          Artifact.made(o, loaded, inputs: holding(inputs, loaded))
+        else
+          library(o, inputs: inputs)
+        end
+      end
+    end)
+  end
+
+  fn unless_same(o: Options, may_be_library: Bool, build: (Inputs?) -> Shell.Done) :: Shell.Done do
+    case inputs(o) do
+      nil -> build(nil)
+
+      read when o.fresh -> build(read)
+
+      read ->
+        case LastBuild.looked(read) do
+          {:same, last} when may_be_library or not LastBuild.library?(last) ->
+            FileLock.released(o.dependencies.turn)
+            LastBuild.said(last)
+            if (LastBuild.library?(last)), do: checked_alone(o), else: :ok
+
+          {:same, _} -> build(read)
+
+          {:other, known} -> build(known)
+        end
+    end
+  end
+
+  # Nil when the build cannot be skipped: what clang reads is unknown, and objects and IR are always made.
+  fn inputs(o: Options) :: Inputs? do
+    case Target.chosen(o.target, o.cpu) do
+      {:ok, target} when o.emit == "bin" and Toolchain.embeds?(target) ->
+        Inputs.read(%Options{o | home: Frontend.home(o)}, target)
+
+      _ -> nil
+    end
+  end
+
+  # Nil when the build did not read exactly these inputs, so its result is not kept.
+  fn holding(inputs: Inputs?, loaded: Compile.Loaded) :: Inputs? do
+    case inputs do
+      nil -> nil
+      read -> if (Inputs.hold?(read, loaded)), do: read, else: nil
+    end
+  end
+
+  pub fn library(o: Options, inputs: Inputs? = nil) :: Shell.Done do
+    with {:ok, loaded} <- Sources.everything(o), {:ok, target} <- Target.chosen(o.target, o.cpu) do
+      let {sources, parsed} = loaded
+      let read = holding(inputs, loaded)
+      let checked = Frontend.compiled(
+        %Frontend{
+          loaded: {[start() | sources], parsed},
+          target: target,
+          home: Frontend.home(o),
+          roots: o.roots,
+          outside: Dependencies.library_names(o.dependencies),
+          entry: "ZysuCheck",
+          turn: o.dependencies.turn,
+          inputs: read
+        }
+      )
+
+      with {:ok, done} <- checked do
+        LastBuild.kept(read, done.warnings, nil)
+        checked_alone(o)
+      end
+    end
+  end
+
+  fn checked_alone(o: Options) :: Shell.Done do
+    if (not o.quiet) do
+      Console.error(Msg.text(:checked_alone, []))
+    end
+    :ok
+  end
+
+  fn start() :: {String, String} do
+    {"zysu-check", "mod ZysuCheck do\n  pub fn main(args: [String]) :: :ok, do: :ok\nend\n"}
+  end
+
+  fn ownership(o: Options) :: Shell.Done do
+    with {:ok, target} <- Target.chosen(o.target, o.cpu), {:ok, loaded} <- Sources.program(o) do
+      Frontend.ownership_shown(Frontend.of(o, target, loaded))
+    end
+  end
+end

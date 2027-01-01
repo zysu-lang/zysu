@@ -1,0 +1,71 @@
+from compiler.syntax import { Ast }
+
+mod TypeText do
+  type Form = :short | :long
+
+  # `[T]` and `%{K => V}`, as in the source.
+  pub fn short(t: Ast.Type) :: String, do: show(t, :short)
+
+  # `List(T)` and `Map(K, V)`, for the name of an implementation.
+  pub fn long(t: Ast.Type) :: String, do: show(t, :long)
+
+  fn show(t: Ast.Type, form: Form) :: String do
+    case t do
+      {:t_named, _, "List", [item]} when form == :short -> "[" <> short(item) <> "]"
+
+      {:t_named, _, "Map", [key, value]} when form == :short -> "%{" <> short(key) <> " => " <> short(value) <> "}"
+
+      {:t_named, _, name, []} -> name
+
+      {:t_named, _, name, args} -> name <> "(" <> list(args, form) <> ")"
+
+      {:t_var, _, name} -> name
+
+      {:t_atom, _, name} -> ":" <> name
+
+      {:t_tuple, _, items} -> "{" <> list(items, form) <> "}"
+
+      {:t_fn, _, params, returned} ->
+        "(" <> Show.joined(params, ", ", fn param -> param_text(param, form) end) <> ") -> " <> show(returned, form)
+
+      {:t_union, _, alternatives} -> Show.joined(alternatives, " | ", fn one -> nested(one, form) end)
+
+      {:t_opt, _, inner} -> nested(inner, form) <> "?"
+    end
+  end
+
+  fn list(items: [Ast.Type], form: Form) :: String, do: Show.joined(items, ", ", fn item -> show(item, form) end)
+
+  fn nested(t: Ast.Type, form: Form) :: String do
+    case t do
+      {:t_fn, _, _, _} -> "(" <> show(t, form) <> ")"
+      {:t_union, _, _} -> "(" <> show(t, form) <> ")"
+      _ -> show(t, form)
+    end
+  end
+
+  fn param_text(param: Ast.TypeParam, form: Form) :: String do
+    let {takes, t} = param
+
+    (if (takes), do: "sink ", else: "") <> show(t, form)
+  end
+
+  pub fn noted(t: Ast.Type, notes: Ast.Notes) :: String do
+    let {_, members, _} = notes
+
+    case t do
+      {:t_union, _, items} when members != [] -> alternatives(items, members)
+      _ when members != [] -> alternatives([t], members)
+      _ -> short(t)
+    end
+  end
+
+  fn alternatives(items: [Ast.Type], members: [Ast.Member]) :: String do
+    String.concat(List.map_with_index(items, fn item, index ->
+      let notes = AnnotationText.all(Ast.member_notes(members, index))
+      let bar = if (index == 0 and notes == ""), do: "", else: "| "
+
+      (if (index == 0), do: "", else: " ") <> notes <> bar <> nested(item, :short)
+    end))
+  end
+end

@@ -1,0 +1,28 @@
+mod Names do
+  # A blank line between the `let`s at the start of a block and the rest.
+  pub fn arranged(lines: [Line]) :: [Line], do: arranged(lines, [])
+
+  fn arranged(lines: [Line], sink done: [Line]) :: [Line] do
+    case lines do
+      [] -> List.reverse(done)
+
+      [first | rest] when not name?(first) -> arranged(rest, [first | done])
+
+      [first | _] ->
+        let {name, below} = Line.parted(lines)
+        let apart = first_other?(below, first.indent)
+        let more = if (apart), do: [Line.blank() | below], else: below
+
+        arranged(List.drop(name, 1) ++ more, [first | done])
+    end
+  end
+
+  fn name?(line: Line) :: Bool, do: Line.starts?(line, :let) or Line.starts?(line, :var)
+
+  fn first_other?(lines: [Line], indent: Int) :: Bool do
+    case lines do
+      [next | _] -> not Line.blank?(next) and next.indent == indent and not name?(next)
+      [] -> false
+    end
+  end
+end

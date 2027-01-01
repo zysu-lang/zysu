@@ -1,0 +1,35 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod WithExpression do
+  pub fn parse(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, steps, rest} <- Parsed.ended(Parsed.separated(tokens, &step/1), :do, :expected_do),
+         {:ok, body, rest} <- Statement.block(rest),
+         {:ok, otherwise, rest} <- Parsed.optional(rest, :else, &Clause.without_exception/1),
+         {:ok, rest} <- Parsed.expect(rest, :end, :expected_end) do
+      {:ok, {:with, at, steps, body, otherwise}, rest}
+    end
+  end
+
+  fn step(tokens: Tokens) :: Parsed(Ast.Step) do
+    with {:ok, e, rest} <- Expression.parse(tokens),
+         {:ok, pattern} <- Pattern.of(e),
+         {:ok, guard, rest} <- Clause.guard(rest) do
+      case rest do
+        [{:sym, _, :larrow} | more] ->
+          with {:ok, value, more} <- Expression.parse(more) do
+            {:ok, {:match, pattern, guard, value}, more}
+          end
+
+        [{:sym, at, :assign} | _] when guard != nil ->
+          {:error, at, Msg.of(:guard_with_assign, [])}
+
+        _ ->
+          with {:ok, more} <- Parsed.expect(rest, :assign, :expected_bind_or_assign),
+               {:ok, value, more} <- Expression.parse(more) do
+            {:ok, {:let, pattern, value}, more}
+          end
+      end
+    end
+  end
+end

@@ -1,0 +1,157 @@
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.system import { Shell, Target }
+
+mod Options do
+  pub struct
+    files: [String] = [],
+    out: String? = nil,
+    home: String = "",
+    roots: [String] = [],
+    entry: String = "",
+    function: String = "main",
+    clang: String = "clang",
+    system: String = "",
+    target: String = "",
+    cpu: String = "",
+    output: Compile.Output = :program,
+    emit: String = "bin",
+    profile: String = "",
+    debug: Bool = false,
+    jobs: Int = 0,
+    name: String = "",
+    whole: Bool = false,
+    ownership: Bool = false,
+    problem: String? = nil,
+    dependencies: Dependencies,
+    locked: Bool = false,
+    offline: Bool = false,
+    quiet: Bool = false,
+    fresh: Bool = false
+
+  pub fn blank() :: Options, do: %Options{dependencies: Dependencies.none()}
+
+  pub fn parsed(args: [String], o: Options) :: Options do
+    case args do
+      [] -> with_debug(%Options{o | files: List.reverse(o.files), roots: List.reverse(o.roots)})
+      ["-o", out | rest] -> parsed(rest, %Options{o | out: out})
+      ["--home", home | rest] -> parsed(rest, %Options{o | home: home})
+      ["--root", root | rest] -> parsed(rest, %Options{o | roots: [root | o.roots]})
+      ["--entry", entry | rest] -> parsed(rest, %Options{o | entry: entry})
+      ["--count-copies" | rest] -> parsed(rest, %Options{o | output: :counted})
+      ["--whole" | rest] -> parsed(rest, %Options{o | whole: true})
+      ["--locked" | rest] -> parsed(rest, %Options{o | locked: true})
+      ["--offline" | rest] -> parsed(rest, %Options{o | offline: true})
+      ["--quiet" | rest] -> parsed(rest, %Options{o | quiet: true})
+      ["--fresh" | rest] -> parsed(rest, %Options{o | fresh: true})
+      ["--ownership" | rest] -> parsed(rest, %Options{o | ownership: true})
+      ["--clang", clang | rest] -> parsed(rest, %Options{o | clang: clang})
+      ["--system", system | rest] -> parsed(rest, %Options{o | system: system})
+      ["--target", target | rest] -> parsed(rest, %Options{o | target: target})
+      ["--cpu", cpu | rest] -> parsed(rest, %Options{o | cpu: cpu})
+      ["--emit", emit | rest] -> parsed(rest, %Options{o | emit: emit})
+      ["--profile", profile | rest] -> parsed(rest, %Options{o | profile: profile})
+      ["--debug" | rest] -> parsed(rest, %Options{o | debug: true})
+      ["--jobs", jobs | rest] -> parsed(rest, %Options{o | jobs: count_of(jobs)})
+      ["-j", jobs | rest] -> parsed(rest, %Options{o | jobs: count_of(jobs)})
+      [arg | rest] -> parsed(rest, loose(o, arg, rest == []))
+    end
+  end
+
+  fn with_debug(o: Options) :: Options do
+    cond do
+      not o.debug -> o
+      o.profile == "" or o.profile == "debug" -> %Options{o | profile: "debug"}
+      o.problem != nil -> o
+      true -> %Options{o | problem: Msg.text(:profile_twice, [o.profile])}
+    end
+  end
+
+  fn loose(o: Options, arg: String, last: Bool) :: Options do
+    cond do
+      not String.starts_with?(arg, "-") or arg == "-" -> %Options{o | files: [arg | o.files]}
+      o.problem != nil -> o
+      last and takes_value?(arg) -> %Options{o | problem: Msg.text(:option_needs_value, [arg])}
+      true -> %Options{o | problem: Msg.text(:option_unknown, [arg])}
+    end
+  end
+
+  fn takes_value?(arg: String) :: Bool do
+    let options = ["-o", "--home", "--root", "--entry", "--clang", "--system", "--target", "--cpu", "--emit"]
+
+    List.member?(options ++ ["--profile", "--jobs", "-j"], arg)
+  end
+
+  pub fn bare(o: Options, command: String) :: Shell.Done do
+    case o.files do
+      [] -> :ok
+      found -> {:error, Msg.text(:argument_loose, [command, String.join(found, " ")])}
+    end
+  end
+
+  pub fn sources_only(files: [String]) :: Shell.Done do
+    case List.find(files, fn file -> not String.ends_with?(file, ".sz") end) do
+      nil -> :ok
+      file -> {:error, Msg.text(:file_not_source, [file])}
+    end
+  end
+
+  pub fn checked(o: Options) :: Shell.Done do
+    case o.problem do
+      nil -> valid(o)
+      found -> {:error, found}
+    end
+  end
+
+  fn valid(o: Options) :: Shell.Done do
+    cond do
+      o.system != "" -> {:error, Msg.text(:system_replaced, [Target.replacing(o.system)])}
+
+      not List.member?(["bin", "ll", "obj"], o.emit) -> {:error, Msg.text(:emit_unknown, [o.emit])}
+
+      not List.member?(["", "debug", "release", "max", "small"], o.profile) ->
+        {:error, Msg.text(:profile_unknown, [o.profile])}
+
+      o.jobs < 0 -> {:error, Msg.text(:jobs_invalid, [])}
+
+      true -> :ok
+    end
+  end
+
+  pub fn unset(o: Options) :: Options do
+    let roots = if (o.roots == []), do: ["src"], else: o.roots
+
+    %Options{o | roots: roots, name: first_set(o.name, Project.folder_name())}
+  end
+
+  pub fn applied(o: Options, p: Project) :: Options do
+    let from_project = with_entry(o, p)
+
+    %Options{
+      from_project | profile: first_set(o.profile, p.profile),
+      target: first_set(o.target, p.target),
+      cpu: first_set(o.cpu, p.cpu),
+      jobs: if (o.jobs == 0), do: p.jobs, else: o.jobs
+    }
+  end
+
+  fn with_entry(o: Options, p: Project) :: Options do
+    case {o.roots, o.entry} do
+      {[], ""} ->
+        %Options{o | roots: [p.root], entry: p.module, function: p.function, name: first_set(o.name, p.name)}
+
+      {[], _} -> %Options{o | roots: [p.root], name: first_set(o.name, p.name)}
+
+      _ -> %Options{o | name: first_set(o.name, Project.folder_name())}
+    end
+  end
+
+  fn first_set(chosen: String, fallback: String) :: String, do: if (chosen == ""), do: fallback, else: chosen
+
+  fn count_of(text: String) :: Int do
+    case String.to_int(text) do
+      nil -> -1
+      n -> n
+    end
+  end
+end

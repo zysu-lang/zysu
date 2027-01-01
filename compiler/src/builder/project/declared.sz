@@ -1,0 +1,103 @@
+from compiler.text import { Text }
+from builder.system import { Shell }
+from builder.versions import { Span }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from compiler.pipeline import { Compile }
+
+mod Declared do
+  type Origin = Compile.Result(Dependency.Origin)
+
+  pub struct
+    file: ProjectText,
+    name: String,
+    written: WrittenDependency
+
+  pub fn dependencies(file: ProjectText, written: %{String => WrittenDependency}?) :: Compile.Result([Dependency]) do
+    case written do
+      nil -> {:ok, []}
+      found -> Attempt.map(by_name(file, found), &dependency/1)
+    end
+  end
+
+  fn by_name(file: ProjectText, written: %{String => WrittenDependency}) :: [Declared] do
+    let found = List.map(Map.pairs(written), fn pair ->
+      let {name, one} = pair
+
+      %Declared{file: file, name: name, written: one}
+    end)
+
+    List.sort(found, fn a, b -> String.before?(a.name, b.name) end)
+  end
+
+  fn dependency(d: Declared) :: Compile.Result(Dependency) do
+    with :ok <- allowed(d), {:ok, origin} <- origin(d) do
+      {:ok, %Dependency{name: d.name, origin: origin}}
+    end
+  end
+
+  fn allowed(d: Declared) :: Shell.Done do
+    let place = ["dependencies", d.name]
+
+    cond do
+      d.name == "std" -> ProjectText.refused(d.file, place, :dependency_name_std, [])
+      not Project.package_name?(d.name) -> ProjectText.refused(d.file, place, :dependency_name_form, [d.name])
+      true -> :ok
+    end
+  end
+
+  fn origin(d: Declared) :: Origin do
+    case d.written do
+      {:versions, versions} ->
+        with :ok <- accepted(d, [], versions) do
+          {:ok, {:registry, versions}}
+        end
+
+      {:table, table} ->
+        if (table.git == nil), do: from_path(d, table), else: from_git(d, table)
+    end
+  end
+
+  fn from_path(d: Declared, table: WrittenOrigin) :: Origin do
+    let path = Text.or_empty(table.path)
+
+    cond do
+      path == "" -> refused(d, [], :dependency_origin_missing, [])
+      table.version != nil or table.rev != nil -> refused(d, [], :dependency_path_alone, [])
+      true -> {:ok, {:path, path}}
+    end
+  end
+
+  fn from_git(d: Declared, table: WrittenOrigin) :: Origin do
+    let git = Text.or_empty(table.git)
+    let versions = Text.or_empty(table.version)
+    let commit = Text.or_empty(table.rev)
+
+    cond do
+      table.path != nil -> refused(d, [], :dependency_origin_twice, [])
+
+      not GitName.address?(git) -> refused(d, ["git"], :dependency_git_form, [git])
+
+      (versions == "") == (commit == "") -> refused(d, [], :dependency_git_choice, [])
+
+      commit == "" ->
+        with :ok <- accepted(d, ["version"], versions) do
+          {:ok, {:version, git, versions}}
+        end
+
+      GitName.commit?(commit) -> {:ok, {:rev, git, commit}}
+
+      true -> refused(d, ["rev"], :dependency_rev_form, [commit])
+    end
+  end
+
+  fn accepted(d: Declared, key: [String], versions: String) :: Shell.Done do
+    let known = Span.of(versions) != nil and Screen.clean?(versions)
+
+    if (known), do: :ok, else: refused(d, key, :dependency_version_form, [versions])
+  end
+
+  fn refused(d: Declared, key: [String], why: Msg.Key, args: [String]) :: {:error, String} do
+    ProjectText.refused(d.file, ["dependencies", d.name] ++ key, why, ["dependencies.#{d.name}" | args])
+  end
+end

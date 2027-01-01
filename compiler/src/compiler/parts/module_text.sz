@@ -1,0 +1,132 @@
+from compiler.syntax import { Lines }
+from compiler.work import { Parallel }
+
+mod ModuleText do
+  type Item =
+    | {:head, String}
+    | {:declare, String}
+    | {:global, SharedText}
+    | {:helper, SharedText}
+    | {:owned, Definition}
+
+  type Reading = {Int, Bool}
+
+  pub struct
+    head: [String] = [],
+    declares: %{String => String},
+    owned: [Definition] = [],
+    definitions: %{String => Definition},
+    helpers: %{String => SharedText},
+    globals: %{String => SharedText}
+
+  pub fn read(ll: String, lines: Bool) :: ModuleText do
+    let items = List.flatten(Parallel.map(spans(ll, 0), 1, fn span -> items(ll, span, lines) end))
+    let none = %ModuleText{declares: Map.new(), definitions: Map.new(), helpers: Map.new(), globals: Map.new()}
+    let found = List.reduce(items, none, fn item, found -> with_item(found, item) end)
+
+    %ModuleText{found | head: List.reverse(found.head), owned: List.reverse(found.owned)}
+  end
+
+  pub fn owned_by(sink found: ModuleText, owned: [Definition]) :: ModuleText do
+    let definitions = Map.from_pairs(List.map(owned, fn one -> {one.symbol, one} end))
+
+    %ModuleText{found | owned: owned, definitions: definitions}
+  end
+
+  pub fn copied(found: ModuleText, name: String) :: SharedText? do
+    case Map.get(found.helpers, name) do
+      nil -> Map.get(found.globals, name)
+      helper -> helper
+    end
+  end
+
+  fn with_item(sink found: ModuleText, item: Item) :: ModuleText do
+    case item do
+      {:head, line} -> %ModuleText{found | head: [line | found.head]}
+
+      {:declare, line} -> %ModuleText{found | declares: Map.put(found.declares, Symbols.first(line), line)}
+
+      {:global, shared} -> %ModuleText{found | globals: Map.put(found.globals, shared.symbol, shared)}
+
+      {:helper, shared} -> %ModuleText{found | helpers: Map.put(found.helpers, shared.symbol, shared)}
+
+      {:owned, definition} ->
+        %ModuleText{
+          found | owned: [definition | found.owned],
+          definitions: Map.put(found.definitions, definition.symbol, definition)
+        }
+    end
+  end
+
+  fn spans(ll: String, start: Int) :: [{Int, Int}] do
+    let bytes_of_a_task = 4194304
+    let size = String.byte_size(ll)
+
+    if (start + bytes_of_a_task >= size) do
+      [{start, size}]
+    else
+      let stop = function_end(ll, Lines.line_end(ll, start + bytes_of_a_task))
+
+      [{start, stop} | spans(ll, stop)]
+    end
+  end
+
+  fn function_end(ll: String, line_end: Int) :: Int do
+    cond do
+      line_end >= String.byte_size(ll) -> line_end
+      String.matches_at?(ll, line_end, "\n}\n") -> line_end + 2
+      true -> function_end(ll, Lines.line_end(ll, line_end + 1))
+    end
+  end
+
+  fn items(ll: String, span: {Int, Int}, lines: Bool) :: [Item] do
+    let {start, stop} = span
+
+    List.reverse(items(ll, start, {stop, lines}, [], []))
+  end
+
+  fn items(ll: String, at: Int, reading: Reading, notes: [String], sink found: [Item]) :: [Item] do
+    let {stop, lines} = reading
+
+    if (at >= stop) do
+      found
+    else
+      let line_end = Lines.line_end(ll, at)
+      let line = String.slice(ll, at, line_end - at)
+
+      if (String.starts_with?(line, "define ")) do
+        let after_all = function_end(ll, line_end)
+        let definition = Definition.of(List.reverse(notes), line, String.slice(ll, at, after_all - at), lines)
+
+        items(ll, after_all + 1, reading, [], [function(definition) | found])
+      else
+        let {waiting, more} = outside(line, notes, found)
+
+        items(ll, line_end + 1, reading, waiting, more)
+      end
+    end
+  end
+
+  fn outside(line: String, notes: [String], sink found: [Item]) :: {[String], [Item]} do
+    cond do
+      line == "" -> {notes, found}
+      String.starts_with?(line, ";") -> {[line | notes], found}
+      String.starts_with?(line, "declare ") -> {[], [{:declare, line} | found]}
+      not String.starts_with?(line, "@") -> {notes, [{:head, line} | found]}
+      private?(line) -> {[], [{:global, SharedText.of(Symbols.first(line), line)} | found]}
+      true -> {[], found}
+    end
+  end
+
+  fn function(definition: Definition) :: Item do
+    if (Definition.helper?(definition)) do
+      {:helper, SharedText.of(definition.symbol, definition.text)}
+    else
+      {:owned, definition}
+    end
+  end
+
+  fn private?(line: String) :: Bool do
+    String.contains?(line, " = private ") or String.contains?(line, " = internal ")
+  end
+end

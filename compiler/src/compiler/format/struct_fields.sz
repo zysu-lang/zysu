@@ -1,0 +1,88 @@
+mod StructFields do
+  # One field on each line. A struct with one field stays on one line; one with a comment is not changed.
+  pub fn arranged(lines: [Line]) :: [Line], do: arranged(lines, [])
+
+  fn arranged(lines: [Line], sink done: [Line]) :: [Line] do
+    let {of_struct, below} = List.split_at(lines, height(lines))
+
+    case {of_struct, lines} do
+      {_, []} -> List.reverse(done)
+
+      {[], [first | rest]} -> arranged(rest, [first | done])
+
+      {[first | _], _} ->
+        let noted = List.any?(of_struct, fn line -> List.any?(line.pieces, &Piece.comment?/1) end)
+
+        arranged(below, List.reverse_onto(if (noted), do: of_struct, else: opened(of_struct, first), done))
+    end
+  end
+
+  pub fn height(lines: [Line]) :: Int do
+    case lines do
+      [first | _] when struct?(first.pieces) -> height(lines, 0, 0, false)
+      _ -> 0
+    end
+  end
+
+  # Ends at a line with a field name when nothing continues on the next line.
+  fn height(lines: [Line], count: Int, depth: Int, named: Bool) :: Int do
+    case lines do
+      [] -> count
+
+      [line | rest] ->
+        let code = List.filter(line.pieces, fn piece -> not Piece.comment?(piece) end)
+        let after_line = List.reduce(code, depth, fn piece, sum -> sum + Piece.depth(piece) end)
+        let has_name = named or List.any?(code, &Piece.named?/1)
+        let comma = Pieces.ends?(code, :comma)
+
+        if (after_line == 0 and has_name and code != [] and not comma and Line.last?(code, rest)) do
+          count + 1
+        else
+          height(rest, count + 1, after_line, has_name and not (comma and after_line == 0))
+        end
+    end
+  end
+
+  fn struct?(pieces: [Piece]) :: Bool do
+    case Pieces.unmarked(pieces) do
+      [%Piece{token: {:kw, _, :struct}}, %Piece{token: {:module, _, _}} | _] -> false
+      rest -> Pieces.starts?(rest, :struct)
+    end
+  end
+
+  fn opened(lines: [Line], first: Line) :: [Line] do
+    let {words, content} = List.split_at(first.pieces, if (Line.starts?(first, :pub)), do: 2, else: 1)
+
+    case rows([%Line{first | pieces: content} | List.drop(lines, 1)]) do
+      [only] -> [Line.at(first.indent, words ++ only)]
+      rows -> [Line.at(first.indent, words) | List.flat_map(rows, fn row -> Opening.opened(row, first.indent + 2) end)]
+    end
+  end
+
+  fn rows(lines: [Line]) :: [[Piece]] do
+    case lines do
+      [] -> []
+
+      [first | rest] when note?(first) -> [first.pieces | rows(rest)]
+
+      _ ->
+        let fields = List.take_while(lines, fn line -> not note?(line) end)
+        let parts = Division.by(List.flat_map(fields, fn line -> line.pieces end), fn piece ->
+          Piece.is?(piece, :comma)
+        end)
+
+        List.filter(parts, fn part -> part != [] end) ++ rows(List.drop(lines, List.length(fields)))
+    end
+  end
+
+  fn note?(line: Line) :: Bool do
+    let named = Pieces.index(line.pieces, fn rest ->
+      case rest do
+        [first | _] -> Piece.named?(first)
+        [] -> false
+      end
+    end)
+
+    Line.starts?(line, :at) and named == nil
+  end
+end

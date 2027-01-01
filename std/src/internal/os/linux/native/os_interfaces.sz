@@ -1,0 +1,19 @@
+mod OsInterface do
+  pub struct
+    name: String,
+    index: Int,
+    flags: Int,
+    family: Int,
+    address: Binary,
+    netmask: Binary
+end
+
+mod OsInterfaces do
+  pub fn up() :: Int, do: 1
+
+  pub fn loopback() :: Int, do: 8
+
+  pub fn multicast() :: Int, do: 4096
+
+  pub fn entries() :: [OsInterface], do: []
+end

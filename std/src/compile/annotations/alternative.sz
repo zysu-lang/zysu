@@ -1,0 +1,4 @@
+# A message named by its atom in an option of a parameter: `:socket` stands for `{:socket, Event}`.
+mod Alternative do
+  pub struct name: String
+end

@@ -1,0 +1,70 @@
+# `limit`: bytes for the tables of a search.
+mod Search do
+  pub fn whole?(code: StepCode, text: String, limit: Int) :: Bool do
+    var finder = Finder.new(code, text, 2, limit)
+
+    Finder.whole?(&finder)
+  end
+
+  pub fn inside?(code: StepCode, text: String, limit: Int) :: Bool do
+    var finder = Finder.new(code, text, 2, limit)
+
+    Finder.any?(&finder)
+  end
+
+  pub fn first(code: StepCode, text: String, slots: Int, limit: Int) :: Array(Int)? do
+    var finder = Finder.new(code, text, slots, limit)
+
+    Finder.next(&finder, 0)
+  end
+
+  pub fn all(code: StepCode, text: String, request: Request, limit: Int) :: [Array(Int)] do
+    var finder = Finder.new(code, text, request.slots, limit)
+
+    counted(&finder, request)
+  end
+
+  # A search may read past its match, and the next one reads that again. If it exceeds the text, TwoPasses takes over.
+  pub fn counted(inout finder: Finder, request: Request) :: [Array(Int)] do
+    let size = String.byte_size(finder.text)
+    var found: [Array(Int)] = []
+    var count = 0
+    var again = 0
+    var last = request.last
+    var at = 0
+
+    while (at <= size and count < request.most and again <= size) do
+      case Finder.next(&finder, at) do
+        nil ->
+          at = size + 1
+          :ok
+
+        slots ->
+          let stop = Slots.stop(slots)
+
+          if (stop > at or Slots.start(slots) != last) do
+            found = [slots | found]
+            count = count + 1
+          end
+          again = again + Int.max(0, finder.pace.far - stop)
+          last = stop
+          at = Int.max(stop, at + 1)
+          :ok
+      end
+    end
+    if (at <= size and count < request.most) do
+      List.reverse(found) ++ left(&finder, at, %Request{request | most: request.most - count, last: last})
+    else
+      List.reverse(found)
+    end
+  end
+
+  fn left(inout finder: Finder, at: Int, request: Request) :: [Array(Int)] do
+    let span = %Span{code: finder.code, text: finder.text, start: at, stop: String.byte_size(finder.text)}
+    var pace = finder.pace
+    let found = TwoPasses.all(span, request, &pace)
+
+    finder.pace = pace
+    found
+  end
+end

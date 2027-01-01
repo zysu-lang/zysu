@@ -1,0 +1,39 @@
+mod CpuMemory do
+  pub asm(@x86_64.att) fn memcpy(target: Pointer(UInt8), source: Pointer(UInt8), count: Int) :: Pointer(UInt8) as "memcpy" do
+    movq %rdi, %rax
+    movq %rdx, %rcx
+    rep movsb
+    ret
+  end
+
+  pub asm(@x86_64.att) fn memmove(target: Pointer(UInt8), source: Pointer(UInt8), count: Int) :: Pointer(UInt8) as "memmove" do
+    movq %rdi, %rax
+    testq %rdx, %rdx
+    je .Lmemmove_done
+    movq %rdi, %rcx
+    subq %rsi, %rcx
+    cmpq %rdx, %rcx
+    jae .Lmemmove_forward
+    leaq -1(%rsi,%rdx), %rsi
+    leaq -1(%rdi,%rdx), %rdi
+    movq %rdx, %rcx
+    std
+    rep movsb
+    cld
+    ret
+    .Lmemmove_forward:
+    movq %rdx, %rcx
+    rep movsb
+    .Lmemmove_done:
+    ret
+  end
+
+  pub asm(@x86_64.att) fn memset(target: Pointer(UInt8), value: Int32, count: Int) :: Pointer(UInt8) as "memset" do
+    movq %rdi, %r8
+    movl %esi, %eax
+    movq %rdx, %rcx
+    rep stosb
+    movq %r8, %rax
+    ret
+  end
+end

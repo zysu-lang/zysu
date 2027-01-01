@@ -1,0 +1,9 @@
+from std.net.quic import { QuicPeer }
+
+mod H3Client do
+  pub struct
+    origin: String,
+    peer: QuicPeer,
+    owner: Pid(Http3.Msg),
+    used: Int
+end

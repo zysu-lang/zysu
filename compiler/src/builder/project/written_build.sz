@@ -1,0 +1,12 @@
+from std.text import { Toml }
+from std.codec import { Decode }
+
+mod WrittenBuild do
+  @toml(deny_unknown)
+  pub struct
+    profile: String = "",
+    jobs: Int = 0,
+    target: String = "",
+    cpu: String = ""
+  derive Decode
+end

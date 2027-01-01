@@ -1,0 +1,26 @@
+from std.io import { File }
+from builder.system import { Cache, FileLock, Home, Shell, Turn }
+
+mod Clean do
+  pub fn project() :: Shell.Done, do: deleted("build", "build/lib.turn")
+
+  pub fn cache() :: Shell.Done do
+    case Home.cache() do
+      nil -> :ok
+      folder -> deleted(folder, Cache.turn_in(folder))
+    end
+  end
+
+  fn deleted(folder: String, place: String) :: Shell.Done do
+    if (not File.exists?(folder)) do
+      :ok
+    else
+      with {:ok, turn} <- Turn.taken(place, :alone, false) do
+        let result = Shell.run("rm -rf " <> Shell.quoted(folder))
+
+        FileLock.released(turn)
+        result
+      end
+    end
+  end
+end

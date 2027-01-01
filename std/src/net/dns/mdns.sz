@@ -1,0 +1,334 @@
+from std.os import { Random }
+from std.os.Clock import { monotonic_ms }
+from std.net import { Ip, NetInterface, Udp, UdpSocket }
+
+mod Mdns do
+  pub fn port() :: Int, do: 5353
+
+  pub fn group4() :: Ip.Address, do: {:v4, 224, 0, 0, 251}
+
+  pub fn group6(index: Int) :: Ip.Address do
+    case Ip.parse("ff02::fb") do
+      {:v6, raw, _} -> {:v6, raw, index}
+      _ -> {:v4, 224, 0, 0, 251}
+    end
+  end
+
+  pub fn grace_ms() :: Int, do: 250
+
+  pub fn query(name: String, qtypes: [Int], timeout_ms: Int, all: Bool) :: [DnsMessage] do
+    case Random.below_bytes(2) do
+      nil -> []
+
+      id ->
+        case DnsMessage.mdns_query(id, name, qtypes, true) do
+          {:error, _} -> []
+
+          {:ok, packet} ->
+            let links = List.filter(NetInterface.all(), fn i -> i.up and i.multicast end)
+            let started = monotonic_ms()
+            let four = opened(false)
+            let six = opened(true)
+
+            sent(four, six, links, packet)
+            let records = collected(
+              four,
+              six,
+              links,
+              packet,
+              id,
+              name,
+              qtypes,
+              all,
+              started + timeout_ms,
+              started + 1000,
+              3000,
+              [],
+              -1
+            )
+
+            closed(four)
+            closed(six)
+            List.map(qtypes, fn t ->
+              message_for(id, name, t, List.filter(records, fn r -> r.rtype == t or r.rtype == DnsMessage.cname() end))
+            end)
+        end
+    end
+  end
+
+  fn opened(v6: Bool) :: UdpSocket? do
+    case Udp.bind(if (v6), do: Ip.any6(), else: Ip.any4(), 0) do
+      {:error, _} -> nil
+
+      {:ok, s} ->
+        case Udp.multicast_options(s, v6, 255, true) do
+          {:ok, ready} -> ready
+
+          {:error, _} ->
+            Udp.close(s)
+            nil
+        end
+    end
+  end
+
+  fn closed(s: UdpSocket?) :: :ok do
+    case s do
+      nil -> :ok
+      socket -> Udp.close(socket)
+    end
+  end
+
+  fn sent(four: UdpSocket?, six: UdpSocket?, links: [NetInterface], packet: Binary) :: :ok do
+    case links do
+      [] -> :ok
+
+      [link | rest] ->
+        sent4(four, link, packet)
+        sent6(six, link, packet)
+        sent(four, six, rest, packet)
+    end
+  end
+
+  fn sent4(socket: UdpSocket?, link: NetInterface, packet: Binary) :: :ok do
+    let local = case List.find(link.addresses, fn a -> v4_of(a) end) do
+      nil -> nil
+      found -> address_of(found)
+    end
+
+    case socket do
+      nil -> :ok
+
+      s ->
+        case local do
+          nil -> :ok
+
+          address ->
+            case Udp.multicast_from(s, address, link.index) do
+              {:error, _} -> :ok
+
+              {:ok, _} ->
+                let _ = Udp.write_to(s, group4(), port(), packet)
+
+                :ok
+            end
+        end
+    end
+  end
+
+  fn sent6(socket: UdpSocket?, link: NetInterface, packet: Binary) :: :ok do
+    case socket do
+      nil -> :ok
+
+      s ->
+        if (List.any?(link.addresses, fn a -> not v4_of(a) end)) do
+          case Udp.multicast_from(s, Ip.any6(), link.index) do
+            {:error, _} -> :ok
+
+            {:ok, _} ->
+              let _ = Udp.write_to(s, group6(link.index), port(), packet)
+
+              :ok
+          end
+        else
+          :ok
+        end
+    end
+  end
+
+  fn address_of(a: {Ip.Address, Int}) :: Ip.Address do
+    let {addr, _} = a
+
+    addr
+  end
+
+  fn v4_of(a: {Ip.Address, Int}) :: Bool do
+    let {addr, _} = a
+
+    Ip.v4?(addr)
+  end
+
+  fn collected(
+    four: UdpSocket?,
+    six: UdpSocket?,
+    links: [NetInterface],
+    packet: Binary,
+    id: Int,
+    name: String,
+    qtypes: [Int],
+    all: Bool,
+    deadline: Int,
+    resend: Int,
+    gap: Int,
+    sink acc: [DnsRecord],
+    first_at: Int
+  ) :: [DnsRecord] do
+    let moment = monotonic_ms()
+    let done_early = not all and first_at >= 0 and
+      (moment >= first_at + grace_ms() or List.all?(qtypes, fn t -> List.any?(acc, fn r -> r.rtype == t end) end))
+
+    cond do
+      moment >= deadline or done_early -> acc
+
+      moment >= resend ->
+        sent(four, six, links, packet)
+        collected(four, six, links, packet, id, name, qtypes, all, deadline, resend + gap, gap * 3, acc, first_at)
+
+      true ->
+        let limit = List.reduce(
+          [deadline, resend, if (first_at >= 0 and not all), do: first_at + grace_ms(), else: deadline],
+          deadline,
+          fn t, m -> if (t < m), do: t, else: m end
+        )
+        let slice = (limit - moment) / 2 + 1
+        let got = List.reduce([four, six], [], fn s, found ->
+          heard(s, links, id, name, qtypes, slice, drain_max(), found)
+        end)
+        let merged = List.reduce(got, acc, fn r, known ->
+          if (List.any?(known, fn o -> same_record?(o, r) end)), do: known, else: known ++ [r]
+        end)
+        let first = if (first_at < 0 and List.length(merged) > List.length(acc)), do: monotonic_ms(), else: first_at
+
+        collected(four, six, links, packet, id, name, qtypes, all, deadline, resend, gap, merged, first)
+    end
+  end
+
+  fn same_record?(a: DnsRecord, b: DnsRecord) :: Bool do
+    a.rtype == b.rtype and DnsMessage.same_name?(a.name, b.name) and same_data?(a.data, b.data)
+  end
+
+  fn same_data?(a: DnsWire.Data, b: DnsWire.Data) :: Bool do
+    case a do
+      {:a, w, x, y, z} ->
+        case b do
+          {:a, w2, x2, y2, z2} -> w == w2 and x == x2 and y == y2 and z == z2
+          _ -> false
+        end
+
+      {:aaaa, raw} ->
+        case b do
+          {:aaaa, raw2} -> Binary.size(raw) == Binary.size(raw2) and same_bytes?(raw, raw2, 0)
+          _ -> false
+        end
+
+      {:name, n} ->
+        case b do
+          {:name, n2} -> DnsMessage.same_name?(n, n2)
+          _ -> false
+        end
+
+      _ -> false
+    end
+  end
+
+  fn same_bytes?(a: Binary, b: Binary, i: Int) :: Bool do
+    if (i >= Binary.size(a)) do
+      true
+    else
+      let x: Int = Binary.at(a, i)
+      let y: Int = Binary.at(b, i)
+
+      x == y and same_bytes?(a, b, i + 1)
+    end
+  end
+
+  fn drain_max() :: Int, do: 64
+
+  fn heard(
+    socket: UdpSocket?,
+    links: [NetInterface],
+    id: Int,
+    name: String,
+    qtypes: [Int],
+    ms: Int,
+    left: Int,
+    sink acc: [DnsRecord]
+  ) :: [DnsRecord] do
+    case socket do
+      nil -> acc
+
+      s ->
+        case Udp.read_source_within(s, 9000, ms) do
+          {:error, _} -> acc
+
+          {:ok, {data, source, from_port}} ->
+            let found = acc ++ answered(data, source, from_port, links, id, name, qtypes)
+
+            if (left <= 1), do: found, else: heard(socket, links, id, name, qtypes, 1, left - 1, found)
+        end
+    end
+  end
+
+  fn answered(
+    data: Binary,
+    source: Ip.Address,
+    from_port: Int,
+    links: [NetInterface],
+    id: Int,
+    name: String,
+    qtypes: [Int]
+  ) :: [DnsRecord] do
+    if (from_port != port() or not on_link?(source, links)) do
+      []
+    else
+      case DnsMessage.parse(data) do
+        {:error, _} -> []
+
+        {:ok, m} ->
+          if (not m.response or m.opcode != 0 or m.rcode != 0 or m.id != id) do
+            []
+          else
+            List.map(List.filter(m.answers ++ m.additional, fn r -> relevant?(r, name, qtypes) end), fn r ->
+              unflushed(r)
+            end)
+          end
+      end
+    end
+  end
+
+  fn relevant?(r: DnsRecord, name: String, qtypes: [Int]) :: Bool do
+    (r.class &&& 32767) == DnsMessage.class_in() and
+      (List.any?(qtypes, fn t -> t == r.rtype end) or r.rtype == DnsMessage.cname()) and
+      DnsMessage.same_name?(r.name, name)
+  end
+
+  fn unflushed(r: DnsRecord) :: DnsRecord, do: %DnsRecord{r | class: r.class &&& 32767}
+
+  fn on_link?(source: Ip.Address, links: [NetInterface]) :: Bool do
+    case source do
+      {:v6, raw, _} ->
+        let b0: Int = Binary.at(raw, 0)
+        let b1: Int = Binary.at(raw, 1)
+
+        (b0 == 254 and (b1 &&& 192) == 128) or
+          List.any?(links, fn l -> List.any?(l.addresses, fn a -> inside?(source, a) end) end)
+
+      _ -> List.any?(links, fn l -> List.any?(l.addresses, fn a -> inside?(source, a) end) end)
+    end
+  end
+
+  fn inside?(source: Ip.Address, net_address: {Ip.Address, Int}) :: Bool do
+    let {base, bits} = net_address
+
+    Ip.within?(source, base, bits)
+  end
+
+  fn message_for(id: Int, name: String, qtype: Int, records: [DnsRecord]) :: DnsMessage do
+    %DnsMessage{
+      id: id,
+      response: true,
+      opcode: 0,
+      authoritative: true,
+      truncated: false,
+      recursion_desired: false,
+      recursion_available: false,
+      rcode: if (records == []), do: DnsMessage.nxdomain(), else: 0,
+      questions: [%DnsQuestion{name: name, qtype: qtype, qclass: DnsMessage.class_in()}],
+      answers: records,
+      authority: [],
+      additional: [],
+      edns_size: 0,
+      edns_version: -1,
+      do_bit: false
+    }
+  end
+end

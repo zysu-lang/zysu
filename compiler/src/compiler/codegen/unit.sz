@@ -1,0 +1,11 @@
+from compiler.check import { Body }
+from compiler.program import { Fun }
+
+mod Unit do
+  pub struct
+    bodies: [Body],
+    entry: Fun,
+    weak: %{String => Bool},
+    atoms: [String],
+    settings: Settings
+end

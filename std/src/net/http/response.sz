@@ -1,0 +1,9 @@
+mod HttpResponse do
+  pub struct
+    status: Int,
+    reason: String,
+    version: Int,
+    fields: [{String, String}],
+    body: Binary,
+    trailers: [{String, String}]
+end

@@ -1,0 +1,215 @@
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.program import { Const, Mod, Program }
+
+# Evaluates each module const once, after those it reads, and replaces its uses by the value.
+mod ConstantValues do
+  pub type Values = %{String => Typed.E}
+
+  pub struct
+    values: Values,
+    failed: %{String => Bool},
+    problems: [Problem.T] = []
+
+  # Evaluated in parallel. The first error depends on the order, so after any error all are evaluated again in sequence.
+  pub fn of(program: Program) :: ConstantValues do
+    let consts = all(program)
+    let parts = Parallel.parts(consts, 16, fn some ->
+      List.reduce(some, none(), fn c, done -> with_value(program, c, done) end)
+    end)
+
+    if (List.all?(parts, fn part -> part.problems == [] and Map.size(part.failed) == 0 end)) do
+      let values = List.reduce(parts, Map.new(), fn part, known -> Map.merge(known, part.values) end)
+
+      %ConstantValues{values: values, failed: Map.new()}
+    else
+      List.reduce(consts, none(), fn c, done -> with_value(program, c, done) end)
+    end
+  end
+
+  pub fn none() :: ConstantValues, do: %ConstantValues{values: Map.new(), failed: Map.new()}
+
+  fn all(program: Program) :: [Const] do
+    List.flat_map(Program.modules(program, program.names), fn m -> m.consts end)
+  end
+
+  pub fn wrong(program: Program, m: Mod) :: [Problem.T] do
+    List.flat_map(List.filter(m.consts, fn c -> c.decl.written != nil end), fn c ->
+      case Check.const_value(program, m, c.decl, false) do
+        {:ok, _} -> []
+        {:error, at, message} -> Problem.of(m.file, at, message)
+      end
+    end)
+  end
+
+  pub fn untyped(program: Program) :: [Problem.T] do
+    List.flat_map(Program.modules(program, program.names), fn m ->
+      List.flat_map(List.filter(m.consts, fn c -> c.decl.written == nil end), fn c ->
+        let t = case Check.const_value(program, m, c.decl, true) do
+          {:ok, {value, _}} -> Typed.type_of(value)
+          {:error, _, _} -> nil
+        end
+
+        Problem.of(m.file, c.decl.at, ConstantRun.untyped(program, c.name, t))
+      end)
+    end)
+  end
+
+  fn with_value(program: Program, c: Const, sink done: ConstantValues) :: ConstantValues do
+    if (Map.has?(done.values, c.symbol) or Map.has?(done.failed, c.symbol)) do
+      done
+    else
+      case CallGraph.reach(program, c, done.values) do
+        {:error, chain, reason} -> unreachable(program, c, chain, reason, done)
+
+        {:ok, graph} ->
+          case cycle(graph, {:const, c.symbol}) do
+            nil -> computed(program, c, graph, done)
+            path -> going_round(program, c, path, done)
+          end
+      end
+    end
+  end
+
+  # If the path goes through another const, that one reports the error.
+  fn unreachable(
+    program: Program,
+    c: Const,
+    chain: [String],
+    reason: Msg.T,
+    sink done: ConstantValues
+  ) :: ConstantValues do
+    let names = List.map(all(program), fn other -> CallGraph.shown(program, other) end)
+    let through = List.any?(List.drop(chain, 1), fn step -> List.member?(names, step) end)
+    let message = Msg.of(:constant_unknown, [c.name, ConstantRun.steps(chain, reason)])
+
+    if (through), do: failing(done, [c.symbol]), else: refused(program, c, message, done)
+  end
+
+  fn computed(program: Program, c: Const, graph: CallGraph, sink done: ConstantValues) :: ConstantValues do
+    let read = List.filter(Map.keys(graph.consts), fn symbol -> symbol != c.symbol end)
+    let known = List.reduce(read, done, fn symbol, sofar ->
+      case Map.get(program.consts, symbol) do
+        nil -> sofar
+        other -> with_value(program, other, sofar)
+      end
+    end)
+
+    if (List.any?(read, fn symbol -> Map.has?(known.failed, symbol) end)) do
+      failing(known, [c.symbol])
+    else
+      let ready = %CallGraph{graph | consts: Map.merge(graph.consts, known.values)}
+
+      valued(program, c, ready, known)
+    end
+  end
+
+  fn valued(program: Program, c: Const, graph: CallGraph, sink done: ConstantValues) :: ConstantValues do
+    case Map.get(graph.consts, c.symbol) do
+      nil -> done
+
+      code ->
+        case ConstantRun.evaluated(program, graph, c.name, code, []) do
+          {:ok, _, value} -> %ConstantValues{done | values: Map.put(done.values, c.symbol, value)}
+          {:error, why} -> refused(program, c, why, done)
+        end
+    end
+  end
+
+  fn cycle(graph: CallGraph, start: CompiledBody.Step) :: [CompiledBody.Step]? do
+    way(graph, start, [{start, [start]}], [])
+  end
+
+  fn way(
+    graph: CallGraph,
+    start: CompiledBody.Step,
+    todo: [{CompiledBody.Step, [CompiledBody.Step]}],
+    seen: [CompiledBody.Step]
+  ) :: [CompiledBody.Step]? do
+    case todo do
+      [] -> nil
+
+      [{step, _} | rest] when List.member?(seen, step) -> way(graph, start, rest, seen)
+
+      [{step, path} | rest] ->
+        let next = needed(graph, step)
+
+        if (List.member?(next, start)) do
+          List.reverse([start | path])
+        else
+          way(graph, start, rest ++ List.map(next, fn one -> {one, [one | path]} end), [step | seen])
+        end
+    end
+  end
+
+  fn needed(graph: CallGraph, step: CompiledBody.Step) :: [CompiledBody.Step] do
+    let code = case step do
+      {:const, symbol} -> Map.get(graph.consts, symbol)
+
+      {:function, symbol} ->
+        case Map.get(graph.bodies, symbol) do
+          nil -> nil
+          body -> body.code
+        end
+    end
+
+    case code do
+      nil -> []
+      found -> CompiledBody.needed(found, [])
+    end
+  end
+
+  # All consts of the cycle fail, but only one reports it.
+  fn going_round(program: Program, c: Const, path: [CompiledBody.Step], sink done: ConstantValues) :: ConstantValues do
+    let shown = List.map(path, fn step -> CallGraph.label(program, CallGraph.empty(), step) end)
+    let round = List.flat_map(path, fn step ->
+      case step do
+        {:const, symbol} -> [symbol]
+        _ -> []
+      end
+    end)
+    let message = Msg.of(:constant_cycle, [c.name, String.join(shown, " -> ")])
+
+    refused(program, c, message, failing(done, round))
+  end
+
+  fn refused(program: Program, c: Const, message: Msg.T, sink done: ConstantValues) :: ConstantValues do
+    let file = case Program.get(program, c.module) do
+      nil -> ""
+      m -> m.file
+    end
+    let known = failing(done, [c.symbol])
+
+    %ConstantValues{known | problems: known.problems ++ Problem.of(file, c.decl.at, message)}
+  end
+
+  fn failing(sink done: ConstantValues, symbols: [String]) :: ConstantValues do
+    let failed = List.reduce(symbols, done.failed, fn symbol, sofar -> Map.put(sofar, symbol, true) end)
+
+    %ConstantValues{done | failed: failed}
+  end
+
+  pub fn placed(values: Values, bodies: [Body]) :: [Body] do
+    List.map(bodies, fn b -> if (b.reads == []), do: b, else: %Body{b | code: written(values, b.code), reads: []} end)
+  end
+
+  fn written(values: Values, e: Typed.E) :: Typed.E do
+    let {at, t, x} = e
+
+    case x do
+      {:const, symbol} ->
+        case Map.get(values, symbol) do
+          nil -> e
+
+          found ->
+            let {_, _, value} = found
+
+            {at, t, value}
+        end
+
+      {:lambda, ids, captured, code} -> {at, t, {:lambda, ids, captured, written(values, code)}}
+
+      _ -> {at, t, Tree.mapped(x, fn child -> written(values, child) end)}
+    end
+  end
+end

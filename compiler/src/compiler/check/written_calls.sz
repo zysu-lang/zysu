@@ -1,0 +1,72 @@
+from compiler.syntax import { Ast }
+
+# The calls written in a body, to explain in errors how messages reach their reader. Arguments and lambdas are skipped.
+mod WrittenCalls do
+  pub type Found = {Bool, [{String, String}]}
+
+  pub fn of(e: Ast.Expr) :: Found do
+    let {reads, calls} = into(e, {false, []})
+
+    {reads, List.reverse(calls)}
+  end
+
+  fn all(items: [Ast.Expr], found: Found) :: Found, do: List.reduce(items, found, fn item, acc -> into(item, acc) end)
+
+  fn into(e: Ast.Expr, found: Found) :: Found do
+    let {reads, calls} = found
+
+    case e do
+      {:call, _, {:name, _, name}, _} -> {reads, [{"", name} | calls]}
+      {:remote, _, module, name, _} -> {reads, [{module, name} | calls]}
+      {:receive, _, _, _} -> {true, calls}
+      {:block, _, items} -> all(items, found)
+      {:bind, _, _, _, value} -> into(value, found)
+      {:typed, _, value, _} -> into(value, found)
+      {:if, _, test, yes, no} -> in_other(no, all([test, yes], found))
+      {:while, _, test, body} -> all([test, body], found)
+      {:for, _, _, items, body} -> all([items, body], found)
+      {:binary, _, _, left, right} -> all([left, right], found)
+      {:case, _, subject, clauses} -> in_clauses(clauses, into(subject, found))
+      {:cond, _, tests} -> List.reduce(tests, found, fn one, acc -> in_test(one, acc) end)
+      {:with, _, steps, body, clauses} -> in_rest(clauses, into(body, in_steps(steps, found)))
+      _ -> found
+    end
+  end
+
+  fn in_other(e: Ast.Expr?, found: Found) :: Found do
+    case e do
+      nil -> found
+      code -> into(code, found)
+    end
+  end
+
+  fn in_rest(clauses: [Ast.Clause]?, found: Found) :: Found do
+    case clauses do
+      nil -> found
+      some -> in_clauses(some, found)
+    end
+  end
+
+  fn in_clauses(clauses: [Ast.Clause], found: Found) :: Found do
+    List.reduce(clauses, found, fn clause, acc ->
+      let {:clause, _, _, _, body} = clause
+
+      all(body, acc)
+    end)
+  end
+
+  fn in_test(one: Ast.Test, found: Found) :: Found do
+    let {:test, test, body} = one
+
+    all([test | body], found)
+  end
+
+  fn in_steps(steps: [Ast.Step], found: Found) :: Found do
+    List.reduce(steps, found, fn step, acc ->
+      case step do
+        {:match, _, _, value} -> into(value, acc)
+        {:let, _, value} -> into(value, acc)
+      end
+    end)
+  end
+end

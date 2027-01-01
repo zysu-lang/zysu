@@ -1,0 +1,183 @@
+mod Transition do
+  pub type State =
+    | :start | :stop | :name | :name_mark | :module | :bad_module | :colon | :dcolon | :atom | :atom_mark | :atom_module
+    | :zero | :int | :int_sep | :hex_start | :hex | :hex_sep | :oct_start | :octal | :oct_sep | :bin_start | :binary
+    | :bin_sep | :int_dot | :frac | :frac_sep | :exp_mark | :exp_sign | :exp | :space | :newline | :semicolon | :comment
+    | :quote | :sym | :minus | :lt | :gt | :equals | :bang | :pipe | :amp | :plus | :percent | :bad_or | :bad_and
+    | :bad_char | :bad_quote | :bad_assign | :bad_update | :bad_comment | :slash | :lt2 | :gt2 | :caret | :caret2
+    | :tilde | :tilde2 | :star | :dot | :dot2
+
+  pub fn next(state: State, c: Character.Class) :: State do
+    case state do
+      :start -> from_start(c)
+      :name -> in_word(c, :name, :name_mark)
+      :atom -> if (c == :minus), do: :atom, else: in_word(c, :atom, :atom_mark)
+      :module -> in_module(c, :module)
+      :atom_module -> in_module(c, :atom_module)
+      :colon -> after_colon(c)
+      :space -> only(c == :space, :space)
+      :comment -> only(c != :newline and c != :eof, :comment)
+      :sym -> :stop
+      _ -> in_symbol(state, c)
+    end
+  end
+
+  fn from_start(c: Character.Class) :: State do
+    case c do
+      :underscore -> :name
+
+      :zero -> :zero
+
+      :space -> :space
+
+      :newline -> :newline
+
+      :semicolon -> :semicolon
+
+      :hash -> :comment
+
+      :quote -> :quote
+
+      :colon -> :colon
+
+      :minus -> :minus
+
+      :lt -> :lt
+
+      :gt -> :gt
+
+      :equals -> :equals
+
+      :bang -> :bang
+
+      :pipe -> :pipe
+
+      :amp -> :amp
+
+      :plus -> :plus
+
+      :star -> :star
+
+      :dot -> :dot
+
+      :percent -> :percent
+
+      :caret -> :caret
+
+      :tilde -> :tilde
+
+      :eof -> :stop
+
+      :slash -> :slash
+
+      :apostrophe -> :bad_quote
+
+      :other -> :bad_char
+
+      :backslash -> :bad_char
+
+      _ ->
+        cond do
+          Character.lower?(c) -> :name
+          Character.upper?(c) -> :module
+          Character.digit?(c) -> :int
+          true -> :sym
+        end
+    end
+  end
+
+  fn only(wanted: Bool, state: State) :: State, do: if (wanted), do: state, else: :stop
+
+  fn in_word(c: Character.Class, same: State, marked: State) :: State do
+    cond do
+      Character.word?(c) -> same
+      c == :question or c == :bang -> marked
+      true -> :stop
+    end
+  end
+
+  fn in_module(c: Character.Class, same: State) :: State do
+    if (c == :underscore), do: :bad_module, else: only(Character.word?(c), same)
+  end
+
+  fn after_colon(c: Character.Class) :: State do
+    cond do
+      c == :colon -> :dcolon
+      c == :equals -> :bad_assign
+      Character.lower?(c) or c == :underscore -> :atom
+      true -> only(Character.upper?(c), :atom_module)
+    end
+  end
+
+  fn in_symbol(state: State, c: Character.Class) :: State do
+    case state do
+      :minus -> updated(c, c == :gt or c == :percent)
+      :lt -> if (c == :lt), do: :lt2, else: only(c == :minus or c == :equals or c == :gt, :sym)
+      :lt2 -> only(c == :lt, :sym)
+      :gt -> if (c == :gt), do: :gt2, else: only(c == :equals, :sym)
+      :gt2 -> only(c == :gt, :sym)
+      :equals -> only(c == :equals or c == :gt, :sym)
+      :bang -> only(c == :equals, :sym)
+      :plus -> updated(c, c == :plus or c == :percent)
+      :star -> updated(c, c == :star or c == :percent)
+      :slash -> if (c == :slash), do: :bad_comment, else: updated(c, false)
+      :dot -> only(c == :dot, :dot2)
+      :dot2 -> only(c == :dot, :sym)
+      :pipe -> if (c == :pipe), do: :bad_or, else: only(c == :gt, :sym)
+      :bad_or -> only(c == :pipe, :sym)
+      :amp -> only(c == :amp, :bad_and)
+      :bad_and -> only(c == :amp, :sym)
+      :caret -> only(c == :caret, :caret2)
+      :caret2 -> only(c == :caret, :sym)
+      :tilde -> only(c == :tilde, :tilde2)
+      :tilde2 -> only(c == :tilde, :sym)
+      :percent -> only(c == :lbrace, :sym)
+      _ -> in_number(state, c)
+    end
+  end
+
+  fn updated(c: Character.Class, symbol: Bool) :: State do
+    if (c == :equals), do: :bad_update, else: only(symbol, :sym)
+  end
+
+  fn in_number(state: State, c: Character.Class) :: State do
+    case state do
+      :zero -> after_zero(c)
+      :int -> after_digit(c)
+      :int_sep -> only(Character.digit?(c), :int)
+      :hex_start -> only(Character.hex?(c), :hex)
+      :hex -> in_digits(Character.hex?(c), c, :hex, :hex_sep)
+      :hex_sep -> only(Character.hex?(c), :hex)
+      :oct_start -> only(Character.octal?(c), :octal)
+      :octal -> in_digits(Character.octal?(c), c, :octal, :oct_sep)
+      :oct_sep -> only(Character.octal?(c), :octal)
+      :bin_start -> only(Character.binary?(c), :binary)
+      :binary -> in_digits(Character.binary?(c), c, :binary, :bin_sep)
+      :bin_sep -> only(Character.binary?(c), :binary)
+      :int_dot -> only(Character.digit?(c), :frac)
+      :frac -> if (c == :e or c == :big_e), do: :exp_mark, else: in_digits(Character.digit?(c), c, :frac, :frac_sep)
+      :frac_sep -> only(Character.digit?(c), :frac)
+      :exp_mark -> if (c == :plus or c == :minus), do: :exp_sign, else: only(Character.digit?(c), :exp)
+      :exp_sign -> only(Character.digit?(c), :exp)
+      :exp -> only(Character.digit?(c), :exp)
+      _ -> :stop
+    end
+  end
+
+  fn in_digits(digit: Bool, c: Character.Class, same: State, separator: State) :: State do
+    if (digit), do: same, else: only(c == :underscore, separator)
+  end
+
+  fn after_zero(c: Character.Class) :: State do
+    case c do
+      :x -> :hex_start
+      :o -> :oct_start
+      :b -> :bin_start
+      _ -> after_digit(c)
+    end
+  end
+
+  fn after_digit(c: Character.Class) :: State do
+    if (c == :dot), do: :int_dot, else: in_digits(Character.digit?(c), c, :int, :int_sep)
+  end
+end

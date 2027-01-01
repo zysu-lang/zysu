@@ -1,0 +1,158 @@
+from compiler.syntax import { Ast }
+from compiler.check import { Typed }
+
+mod Span do
+  pub fn of(context: RangeContext, e: Typed.E, facts: Facts.T) :: Interval.T do
+    let {_, _, x} = e
+
+    case x do
+      {:int_op, op, a, b} -> arithmetic(op, of(context, a, facts), of(context, b, facts))
+      {:bit_op, op, 64, true, a, b} -> bitwise(op, of(context, a, facts), of(context, b, facts))
+      {:neg, a} -> Interval.negated(of(context, a, facts))
+      {:call, symbol, args} -> answered(context, symbol, args, facts)
+      {:block, _} -> Interval.or_whole(ResultRange.result(context, e, facts))
+      {:if, _, _, _} -> Interval.or_whole(ResultRange.result(context, e, facts))
+      {:cond, _} -> Interval.or_whole(ResultRange.result(context, e, facts))
+      {:case, _, _} -> Interval.or_whole(ResultRange.result(context, e, facts))
+      _ -> Facts.interval(e, facts)
+    end
+  end
+
+  pub fn bound_by(context: RangeContext, item: Typed.E, facts: Facts.T) :: Facts.T do
+    case item do
+      {_, _, {:let, id, value}} when not List.member?(context.changing, id) ->
+        let found = of(context, value, facts)
+
+        if (Interval.whole?(found)), do: facts, else: [{id, found} | facts]
+
+      _ ->
+        facts
+    end
+  end
+
+  pub fn decided(context: RangeContext, test: Typed.E, facts: Facts.T) :: Bool? do
+    let {_, _, x} = test
+
+    case x do
+      {:bool, value} ->
+        value
+
+      {:not, inner} ->
+        case decided(context, inner, facts) do
+          nil -> nil
+          known -> not known
+        end
+
+      {:both, a, b} ->
+        case decided(context, a, facts) do
+          false -> false
+          first -> settled(first, false, decided(context, b, RangeContext.learned(context, a, true, facts)))
+        end
+
+      {:either, a, b} ->
+        case decided(context, a, facts) do
+          true -> true
+          first -> settled(first, true, decided(context, b, RangeContext.learned(context, a, false, facts)))
+        end
+
+      {:int_cmp, op, a, b} ->
+        ordered(op, of(context, a, facts), of(context, b, facts))
+
+      _ ->
+        nil
+    end
+  end
+
+  fn settled(first: Bool?, ending: Bool, second: Bool?) :: Bool? do
+    if (first == nil and second != ending), do: nil, else: second
+  end
+
+  fn answered(context: RangeContext, symbol: String, args: [Typed.E], facts: Facts.T) :: Interval.T do
+    if (context.measure >= 0 and symbol == context.symbol) do
+      ResultRange.looked(context, args, facts)
+    else
+      Interval.or_whole(Map.get(context.results, symbol))
+    end
+  end
+
+  pub fn arithmetic(op: Ast.Op, a: Interval.T, b: Interval.T) :: Interval.T do
+    let {a_lo, a_hi} = a
+    let {b_lo, _} = b
+
+    cond do
+      op != :div -> Interval.or_whole(Interval.operated(op, a, b))
+      a_lo >= 0 and b_lo >= 1 -> {0, a_hi}
+      true -> Interval.whole()
+    end
+  end
+
+  fn bitwise(op: Ast.Op, a: Interval.T, b: Interval.T) :: Interval.T do
+    let {a_lo, a_hi} = a
+    let {b_lo, b_hi} = b
+    let positive = a_lo >= 0 and b_lo >= 0
+    let fixed = positive and b_lo == b_hi and b_lo <= 62
+
+    case op do
+      :band when positive -> {0, Interval.smaller(a_hi, b_hi)}
+
+      :band when a_lo >= 0 -> {0, a_hi}
+
+      :band when b_lo >= 0 -> {0, b_hi}
+
+      :bor when positive -> {0, masked(Interval.larger(a_hi, b_hi), 1)}
+
+      :bxor when positive -> {0, masked(Interval.larger(a_hi, b_hi), 1)}
+
+      :shr when fixed -> {a_lo / Interval.power(b_lo), a_hi / Interval.power(b_lo)}
+
+      :shr when positive -> {0, if (b_lo == 63 and b_hi == 63), do: 0, else: a_hi}
+
+      :shl when fixed ->
+        case Interval.multiplied(a_hi, Interval.power(b_lo)) do
+          nil -> Interval.whole()
+          high -> {a_lo * Interval.power(b_lo), high}
+        end
+
+      :wadd -> arithmetic(:add, a, b)
+
+      :wsub -> arithmetic(:sub, a, b)
+
+      :wmul -> arithmetic(:mul, a, b)
+
+      _ -> Interval.whole()
+    end
+  end
+
+  fn masked(n: Int, power: Int) :: Int do
+    cond do
+      power - 1 >= n -> power - 1
+      power >= 2305843009213693952 -> Interval.highest()
+      true -> masked(n, power * 2)
+    end
+  end
+
+  fn ordered(op: Ast.Op, a: Interval.T, b: Interval.T) :: Bool? do
+    let {a_lo, a_hi} = a
+    let {b_lo, b_hi} = b
+    let apart = a_hi < b_lo or a_lo > b_hi
+    let equal = a_lo == a_hi and b_lo == b_hi and a_lo == b_lo
+
+    case op do
+      :lt -> sure(a_hi < b_lo, a_lo >= b_hi)
+      :le -> sure(a_hi <= b_lo, a_lo > b_hi)
+      :gt -> sure(a_lo > b_hi, a_hi <= b_lo)
+      :ge -> sure(a_lo >= b_hi, a_hi < b_lo)
+      :eq -> sure(equal, apart)
+      :ne -> sure(apart, equal)
+      _ -> nil
+    end
+  end
+
+  fn sure(yes: Bool, no: Bool) :: Bool? do
+    cond do
+      yes -> true
+      no -> false
+      true -> nil
+    end
+  end
+end

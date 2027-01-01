@@ -1,0 +1,7 @@
+from std.io import { Console }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+
+mod Help do
+  pub fn run() :: Shell.Done, do: Console.print(Msg.text(:usage, []))
+end

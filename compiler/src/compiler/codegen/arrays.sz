@@ -1,0 +1,38 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Value }
+
+mod Arrays do
+  pub fn item(context: Context, t: Type.T) :: Type.T do
+    case Types.resolve(context.program, t) do
+      {:array, item} -> item
+      _ -> :never
+    end
+  end
+
+  pub fn array(context: Context, inout code: Code, items: [Typed.E], t: Type.T) :: Value do
+    let item = item(context, t)
+    let kind = Context.held(context, item)
+    let count = List.length(items)
+    let values = Operands.values(context, &code, items)
+    let stride = Code.size_of(&code, kind)
+    let bytes = Code.temp(&code)
+    let data = Code.temp(&code)
+
+    if (count == 0) do
+      Code.set(&code, data, "getelementptr i8, ptr null, i64 0")
+    else
+      Code.set(&code, bytes, "mul i64 #{stride}, #{count}")
+      Code.set(&code, data, HeapBlock.allocation(context, bytes))
+    end
+    for (pair in List.with_index(List.zip(values, items))) do
+      let {{value, e}, index} = pair
+      let made = Conversion.converted(context, &code, value, Typed.type_of(e), item)
+      let at = Code.item(&code, kind, data, "#{index}")
+
+      Address.put(context, &code, made, %Place{at: at, holds: item, kind: kind})
+    end
+    Code.built(&code, "%zy.array", [Value.pointer(data), Value.int("#{count}"), Value.int("#{count}")])
+  end
+end

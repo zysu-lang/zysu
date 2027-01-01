@@ -1,0 +1,22 @@
+# Writes bits, lowest bit of each byte first. It stores 8 bytes at a time, so `bytes` needs 7 spare bytes.
+mod BitOutput do
+  pub struct
+    bytes: Pointer(UInt8),
+    at: Int = 0,
+    bits: Int = 0,
+    held: Int = 0
+
+  # `count` is at most 32.
+  pub fn put(o: BitOutput, value: Int, count: Int) :: BitOutput do
+    whole(%BitOutput{o | bits: o.bits ||| (value <<< o.held), held: o.held + count})
+  end
+
+  pub fn whole(o: BitOutput) :: BitOutput do
+    let count = o.held >>> 3
+
+    Bytes.put_word64(o.bytes + o.at, o.bits)
+    %BitOutput{o | at: o.at + count, bits: o.bits >>> (count * 8), held: o.held &&& 7}
+  end
+
+  pub fn aligned(o: BitOutput) :: BitOutput, do: if (o.held == 0), do: o, else: put(o, 0, 8 - o.held)
+end

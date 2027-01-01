@@ -1,0 +1,28 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+# A key repeated in a map literal: only the last value stays.
+mod RepeatedKeys do
+  pub fn found(pairs: [Ast.Pair], sink acc: [RepeatedArms.Found]) :: [RepeatedArms.Found] do
+    let {_, all} = List.fold(pairs, {Map.new(), acc}, &with_pair/2)
+
+    all
+  end
+
+  fn with_pair(
+    pair: Ast.Pair,
+    seen: {%{String => Bool}, [RepeatedArms.Found]}
+  ) :: {%{String => Bool}, [RepeatedArms.Found]} do
+    let {key, _} = pair
+    let {names, acc} = seen
+
+    case key do
+      {:string, at, [{:text, _, name}]} ->
+        let repeated = Map.has?(names, name)
+
+        {Map.put(names, name, true), if (repeated), do: [{at, Msg.text(:map_key_repeated, [name])} | acc], else: acc}
+
+      _ -> seen
+    end
+  end
+end

@@ -1,0 +1,12 @@
+# The gzip format (RFC 1952).
+mod Gzip do
+  pub fn compress(bytes: Binary) :: Binary, do: Compressor.whole(:gzip, bytes)
+
+  # `max` limits the output: a small input can expand to gigabytes.
+  pub fn decompress(bytes: Binary, max: Int) :: Result(Binary, CompressError), do: Decompressor.whole(:gzip, bytes, max)
+
+  # The same in parts: see `Compressor` and `Decompressor`.
+  pub fn compressor() :: Compressor, do: Compressor.new(:gzip)
+
+  pub fn decompressor(max: Int) :: Decompressor, do: Decompressor.new(:gzip, max)
+end

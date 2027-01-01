@@ -1,0 +1,124 @@
+from compiler.syntax import { Ast, Bound, Children }
+
+# `let`s that could move to the start of their block: they only compute, from names that nothing in between changed. One
+# that calls a function is never reported: it may depend on earlier effects.
+
+mod LateNames do
+  pub type Late = {Int, String}
+
+  struct
+    changed: [String],
+    above: [Ast.Expr],
+    late: [Late] = []
+
+  # `globals` are the module variables, which any call may change.
+  pub fn of(e: Ast.Expr, globals: [String]) :: [Late] do
+    let here = List.flat_map(Children.bodies(e), fn body -> in_body(body, globals) end)
+
+    here ++ List.flat_map(Children.of(e), fn child -> of(child, globals) end)
+  end
+
+  fn in_body(statements: [Ast.Expr], globals: [String]) :: [Late] do
+    let work = List.drop_while(statements, &named?/1)
+    let names = List.take(statements, List.length(statements) - List.length(work))
+
+    List.reverse(all(work, %LateNames{changed: globals, above: names}).late)
+  end
+
+  fn named?(statement: Ast.Expr) :: Bool do
+    case statement do
+      {:bind, _, kind, _, _} -> kind != :plain
+      _ -> false
+    end
+  end
+
+  fn all(statements: [Ast.Expr], sink found: LateNames) :: LateNames do
+    List.reduce(statements, found, fn statement, found ->
+      let next = case statement do
+        {:bind, at, :let, pattern, value} -> with_let(found, at, names_of(pattern), value)
+        _ -> %LateNames{found | changed: changed_by(statement) ++ found.changed}
+      end
+
+      %LateNames{next | above: [statement | next.above]}
+    end)
+  end
+
+  fn with_let(sink found: LateNames, at: Int, names: [String], value: Ast.Expr) :: LateNames do
+    let free = computes?(value) and not reads?(value, found.changed)
+
+    # If the value is moved into something, it must stay after its last use.
+    let kept = names ++ given(value)
+
+    cond do
+      names == [] -> found
+
+      free and not List.any?(found.above, fn statement -> reads?(statement, kept) end) ->
+        %LateNames{found | late: [{at, String.join(names, ", ")} | found.late]}
+
+      true -> %LateNames{found | changed: names ++ found.changed}
+    end
+  end
+
+  fn names_of(pattern: Ast.Pat) :: [String] do
+    let {_, names} = List.unzip(Bound.names(pattern))
+
+    List.filter(names, fn name -> not String.starts_with?(name, "_") end)
+  end
+
+  # Indexing may fail, and an earlier line may be the check that prevents it.
+  fn computes?(e: Ast.Expr) :: Bool do
+    case e do
+      {:call, _, _, _} -> false
+      {:remote, _, _, _, _} -> false
+      {:binary, _, :pipe, _, _} -> false
+      {:index, _, _, _} -> false
+      {:receive, _, _, _} -> false
+      {:assign, _, _, _} -> false
+      {:inout, _, _} -> false
+      {:while, _, _, _} -> false
+      {:for, _, _, _, _} -> false
+      {:lambda, _, _, _} -> true
+      _ -> List.all?(Children.of(e), &computes?/1)
+    end
+  end
+
+  fn given(e: Ast.Expr) :: [String] do
+    case e do
+      {:name, _, name} -> [name]
+      {:unary, _, _, _} -> []
+      {:binary, _, op, _, _} when op != :concat -> []
+      {:string, _, _} -> []
+      {:field, _, _, _} -> []
+      {:copy, _, _} -> []
+      _ -> List.flat_map(Children.of(e), &given/1)
+    end
+  end
+
+  fn reads?(e: Ast.Expr, names: [String]) :: Bool do
+    case e do
+      {:name, _, name} -> List.member?(names, name)
+      {:inout, _, name} -> List.member?(names, name)
+      _ -> List.any?(Children.of(e), fn child -> reads?(child, names) end)
+    end
+  end
+
+  fn changed_by(e: Ast.Expr) :: [String] do
+    let inside = List.flat_map(Children.of(e), &changed_by/1)
+
+    case e do
+      {:inout, _, name} -> [name]
+      {:assign, _, target, _} -> changed_place(target) ++ inside
+      {:bind, _, _, pattern, _} -> names_of(pattern) ++ inside
+      _ -> inside
+    end
+  end
+
+  fn changed_place(target: Ast.Expr) :: [String] do
+    case target do
+      {:name, _, name} -> [name]
+      {:field, _, inner, _} -> changed_place(inner)
+      {:index, _, inner, _} -> changed_place(inner)
+      _ -> []
+    end
+  end
+end

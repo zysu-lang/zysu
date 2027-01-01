@@ -1,0 +1,82 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod BitOperator do
+  pub fn name(op: Ast.Op) :: String? do
+    case op do
+      :band -> "band"
+      :bor -> "bor"
+      :bxor -> "bxor"
+      :bnot -> "bnot"
+      :shl -> "shl"
+      :shr -> "shr"
+      :wadd -> "+%"
+      :wsub -> "-%"
+      :wmul -> "*%"
+      _ -> nil
+    end
+  end
+
+  pub fn bits(context: Context, scope: Scope, at: Int, op: Ast.Op, operands: Operator.Operands) :: Scope.Value do
+    let {left, right} = operands
+    let shift = op == :shl or op == :shr
+
+    with {:ok, first, s1} <- Expression.check(context, scope, left, nil),
+         {:ok, second, s2} <- Expression.check(context, s1, right, if (shift), do: :int, else: Typed.type_of(first)) do
+      let int = {64, true}
+      let size = whole(context, second)
+
+      if (not shift and whole(context, first) == int and size != nil and size != int) do
+        with {:ok, again, s3} <- Expression.check(context, scope, left, Typed.type_of(second)) do
+          made(context, s3, at, op, {again, second})
+        end
+      else
+        made(context, s2, at, op, {first, second})
+      end
+    end
+  end
+
+  fn made(context: Context, scope: Scope, at: Int, op: Ast.Op, sides: {Typed.E, Typed.E}) :: Scope.Value do
+    let {first, second} = sides
+    let same = Context.resolve(context, first) == Context.resolve(context, second)
+    let fits = if (op == :shl or op == :shr), do: whole(context, second) == {64, true}, else: same
+
+    let left = whole(context, first) != nil or Ending.never?(context, first)
+    let ended = if (left), do: Ending.either(context, first, second), else: nil
+
+    case {ended, whole(context, first), fits} do
+      {found, _, _} when found != nil -> {:ok, found, scope}
+
+      {_, {size, signed}, true} ->
+        {:ok, Typed.new(Typed.type_of(first), {:bit_op, op, size, signed, first, second}), scope}
+
+      _ -> refused(at, op, [first, second])
+    end
+  end
+
+  fn refused(at: Int, op: Ast.Op, values: [Typed.E]) :: {:error, Int, Msg.T} do
+    let types = Type.shown(List.map(values, &Typed.type_of/1), ", ")
+
+    {:error, at, Msg.of(:no_definition_accepts, [Text.or_empty(name(op)), types])}
+  end
+
+  pub fn flipped(context: Context, scope: Scope, at: Int, operand: Ast.Expr) :: Scope.Value do
+    with {:ok, value, next} <- Expression.check(context, scope, operand, context.want) do
+      case whole(context, value) do
+        nil when Ending.never?(context, value) -> {:ok, Ending.of(value), next}
+        nil -> refused(at, :bnot, [value])
+        {size, signed} -> {:ok, Typed.new(Typed.type_of(value), {:bit_not, size, signed, value}), next}
+      end
+    end
+  end
+
+  fn whole(context: Context, value: Typed.E) :: {Int, Bool}? do
+    case Context.resolve(context, value) do
+      :int -> {64, true}
+      {:sized, bits, signed} -> {bits, signed}
+      _ -> nil
+    end
+  end
+end

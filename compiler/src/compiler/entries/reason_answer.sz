@@ -1,0 +1,135 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program.collect import { Problem }
+from compiler.check import { AnnotationUse, AnnotationWord }
+from compiler.program import { Assignable, Mod, Program, Types }
+
+# The function with `refuses: true`: it answers every reason with which entries and providers refuse. A reason that its
+# type does not include is an error where it is raised.
+mod ReasonAnswer do
+  pub struct
+    library: String,
+    module: Mod,
+    decl: Decl,
+    at: Int,
+    takes: Type.T
+
+  pub struct Refusal do
+    library: String
+    owner: String
+    file: String
+    at: Int
+    reason: Type.T
+  end
+
+  pub fn all(p: Program, annotations: [Mod], modules: [Mod]) :: {[ReasonAnswer], [Problem]} do
+    let found = List.flat_map(modules, fn m ->
+      List.flat_map(Ast.functions(m.items), fn d ->
+        List.flat_map(d.notes, fn note -> of(p, annotations, m, d, note) end)
+      end)
+    end)
+    let {answers, wrong} = List.unzip(found)
+
+    {List.flatten(answers), List.flatten(wrong)}
+  end
+
+  fn of(p: Program, annotations: [Mod], m: Mod, d: Decl, note: Ast.Note) :: [{[ReasonAnswer], [Problem]}] do
+    let {:note, at, _, key, _} = note
+
+    case AnnotationUse.on_function(p, annotations, m, d, note) do
+      {:ok, use} when AnnotationWord.refuses?(use.annotation) ->
+        let types = List.flat_map(d.params, fn param ->
+          let {:param, _, _, _, written} = param
+
+          ProviderLibrary.known(p, m, written)
+        end)
+
+        case types do
+          [t] when d.params != [] and List.length(d.params) == 1 ->
+            [{[%ReasonAnswer{library: use.annotation.scope, module: m, decl: d, at: at, takes: t}], []}]
+
+          _ when d.params != [] and List.length(d.params) == 1 -> []
+
+          _ -> [{[], Problem.at(m.file, at, Msg.of(:reason_answer_parameters, [m.short <> "." <> d.name, key]))}]
+        end
+
+      _ -> []
+    end
+  end
+
+  pub fn name(answer: ReasonAnswer) :: String, do: answer.module.name <> "." <> answer.decl.name
+
+  pub fn same?(one: ReasonAnswer, other: ReasonAnswer) :: Bool do
+    one.library == other.library and name(one) == name(other)
+  end
+
+  pub fn shown(answer: ReasonAnswer) :: String, do: answer.module.short <> "." <> answer.decl.name
+
+  fn one_of(answers: [ReasonAnswer], library: String) :: ReasonAnswer? do
+    List.find(answers, fn one -> one.library == library end)
+  end
+
+  # The library's answer, built from the program's when there is one.
+  pub fn refused(answers: [ReasonAnswer], library: String, at: Int, why: Ast.Expr) :: Ast.Expr do
+    let given = case one_of(answers, library) do
+      nil -> []
+      one -> [{:remote, at, Program.reference(one.module.name), one.decl.name, [why]}]
+    end
+
+    {:remote, at, Program.reference(library), "refused", given ++ [why]}
+  end
+
+  # `[{"sold", Main.status(:sold)}]`: only for reasons that are plain atoms. Others need a value from a run.
+  pub fn known(p: Program, answers: [ReasonAnswer], library: String, at: Int, reason: Type.T) :: Ast.Expr do
+    let pairs = case one_of(answers, library) do
+      nil -> []
+
+      one ->
+        List.map(List.uniq(atoms(p, reason)), fn name ->
+          let answered = {:remote, at, Program.reference(one.module.name), one.decl.name, [{:atom, at, name}]}
+
+          {:tuple, at, [{:string, at, [{:text, at, name}]}, answered]}
+        end)
+    end
+
+    {:list, at, pairs, nil}
+  end
+
+  fn atoms(p: Program, t: Type.T) :: [String] do
+    case Types.resolve(p, t) do
+      {:atom, name} -> [name]
+      {:union, alternatives} -> List.flat_map(alternatives, fn one -> atoms(p, one) end)
+      _ -> []
+    end
+  end
+
+  pub fn problems(p: Program, answers: [ReasonAnswer], refusals: [Refusal]) :: [Problem] do
+    List.flat_map(refusals, fn one ->
+      case one_of(answers, one.library) do
+        nil -> []
+
+        answer ->
+          case List.filter(parts(p, one.reason), fn t -> not Assignable.assignable?(p, t, answer.takes) end) do
+            [] -> []
+
+            left ->
+              let names = [one.owner, Type.shown(left, " | "), shown(answer)]
+
+              Problem.at(one.file, one.at, Msg.of(:reason_without_answer, names))
+          end
+      end
+    end)
+  end
+
+  fn parts(p: Program, t: Type.T) :: [Type.T] do
+    if (Assignable.assignable?(p, t, :never)) do
+      []
+    else
+      case Types.resolve(p, t) do
+        {:union, alternatives} -> alternatives
+        _ -> [t]
+      end
+    end
+  end
+end

@@ -1,0 +1,38 @@
+from std.internal.crypto import { CurveCrypto }
+from std.internal.runtime import { Descriptor, Descriptors, Runtime }
+
+mod EcdsaPublicKey do
+  pub type Failure = EcdsaKey.Failure
+
+  pub struct held: Descriptor
+
+  # An uncompressed point of 65 bytes (SEC 1, 2.3.3). `:bad_key` for anything else, also a point off the curve.
+  pub fn from_bytes(octets: Binary) :: Result(EcdsaPublicKey, Failure) do
+    if (not CurveCrypto.available?()) do
+      {:error, :unsupported}
+    else
+      case CurveCrypto.public_of(octets) do
+        0 -> {:error, :bad_key}
+        key -> {:ok, kept(key)}
+      end
+    end
+  end
+
+  pub fn to_bytes(key: EcdsaPublicKey) :: Binary, do: CurveCrypto.point(Descriptors.value(key.held))
+
+  # Do not use signatures as identifiers: anyone can turn a valid one into another for the same message.
+  pub fn valid?(key: EcdsaPublicKey, message: Binary, signature: Binary, form: EcdsaKey.Form = :der) :: Bool do
+    CurveCrypto.valid?(Descriptors.value(key.held), message, signature, form == :raw)
+  end
+
+  pub fn of(private: Descriptor) :: EcdsaPublicKey do
+    case CurveCrypto.public_of(CurveCrypto.point(Descriptors.value(private))) do
+      0 -> Runtime.no_match()
+      key -> kept(key)
+    end
+  end
+
+  fn kept(key: Int) :: EcdsaPublicKey do
+    %EcdsaPublicKey{held: Descriptors.holding(key, fn made -> CurveCrypto.released(made) end)}
+  end
+end

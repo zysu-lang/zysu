@@ -1,0 +1,176 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+# Writes values of any depth: the text grows at its end, and pending parts wait in a list.
+mod DeepText do
+  type Piece = {:now, Need.Made} | {:later, Typed.E}
+
+  pub fn started(work: WorkList, first: Type.T, value: Typed.E) :: Need.Made do
+    let pending = WorkList.list(work, [waiting(work, "value", Typed.type_of(value), value)], nil)
+
+    Derive.asked({:inspect_deep, first}, :string, [pending, Typed.text("")])
+  end
+
+  pub fn of(p: Program, types: [Type.T]) :: WorkList do
+    let work = WorkList.of(p, types, fn t ->
+      let uses = case Types.resolve(p, t) do
+        {:list, _} -> ["value", "items", "more_items", "pairs", "more_pairs"]
+        _ -> ["value"]
+      end
+
+      List.map(uses, fn use -> {use, [t]} end)
+    end)
+    let text: WorkList.Kind = {"text", [:string]}
+
+    %WorkList{work | kinds: [text | work.kinds]}
+  end
+
+  fn waiting(work: WorkList, use: String, t: Type.T, value: Typed.E) :: Typed.E do
+    WorkList.waiting(work, use, t, [value])
+  end
+
+  pub fn body(work: WorkList) :: Need.Made do
+    let item = WorkList.item(work)
+    let pending = WorkList.type_of(work)
+    let kinds = work.kinds
+    let {codes, needs} = List.unzip(List.map(kinds, fn kind -> step(work, kind) end))
+    let arms = List.zip_with(kinds, codes, fn kind, code -> {{:alternative, WorkList.shape(kind)}, nil, code} end)
+    let one = Typed.new(:string, {:case, Typed.variable(2, item), arms})
+    let cell = {:list, [{:bind, 2, item}], {:bind, 3, pending}}
+    let ends = {{:list, [], nil}, nil, Typed.variable(1, :string)}
+
+    {Typed.new(:string, {:case, Typed.variable(0, pending), [ends, {cell, nil, one}]}), List.flatten(needs)}
+  end
+
+  fn step(work: WorkList, kind: WorkList.Kind) :: Need.Made do
+    let {name, _} = kind
+    let id = WorkList.first_name(work, kind)
+
+    case WorkList.values(work, kind, Typed.variable(2, WorkList.item(work))) do
+      [value] ->
+        let t = Typed.type_of(value)
+
+        cond do
+          name == "text" -> next(work, [{:now, {value, []}}])
+          String.starts_with?(name, "value") -> written(work, t, value)
+          String.starts_with?(name, "items") -> items(work, value, {"", "items"}, id)
+          String.starts_with?(name, "more_items") -> items(work, value, {", ", "items"}, id)
+          String.starts_with?(name, "pairs") -> items(work, value, {"", "pairs"}, id)
+          true -> items(work, value, {", ", "pairs"}, id)
+        end
+
+      _ -> next(work, [])
+    end
+  end
+
+  fn next(work: WorkList, pieces: [Piece]) :: Need.Made do
+    let ready = List.take_while(pieces, fn piece -> made(piece) != [] end)
+    let left = List.drop(pieces, List.length(ready))
+    let now = List.flat_map(ready, &made/1)
+    let {later, needs} = List.unzip(List.map(left, fn piece -> kept(work, piece) end))
+    let {text, more} = DerivedText.concat([{Typed.variable(1, :string), []} | now])
+    let rest = Typed.variable(3, WorkList.type_of(work))
+
+    {Typed.new(:never, {:again, [WorkList.list(work, later, rest), text]}), List.flatten(needs) ++ more}
+  end
+
+  fn made(piece: Piece) :: [Need.Made] do
+    case piece do
+      {:now, found} -> [found]
+      _ -> []
+    end
+  end
+
+  fn kept(work: WorkList, piece: Piece) :: Need.Made do
+    case piece do
+      {:now, {text, needs}} -> {WorkList.made(work, "text", [text]), needs}
+      {:later, item} -> {item, []}
+    end
+  end
+
+  fn written(work: WorkList, t: Type.T, value: Typed.E) :: Need.Made do
+    let p = work.program
+
+    case Types.resolve(p, t) do
+      {:opt, inner} ->
+        let missing = Typed.new(:bool, {:same, false, value, Typed.new(:nothing, {:nothing})})
+        let {nothing, _} = next(work, [known("nil")])
+        let {present, needs} = next(work, [{:later, waiting(work, "value", inner, value)}])
+
+        {Typed.new(:string, {:if, missing, nothing, present}), needs}
+
+      {:union, types} ->
+        let found = Derive.alternatives(p, types)
+        let {codes, needs} = List.unzip(List.map(found, fn one -> next(work, [piece(work, one, value)]) end))
+        let arms = List.zip_with(found, codes, fn one, code -> {Derive.pattern(p, one), nil, code} end)
+
+        {Typed.new(:string, {:case, value, arms}), List.flatten(needs)}
+
+      _ ->
+        let parts = List.map(DerivedText.parts(p, t, value), fn part -> pieces(work, part) end)
+        let {found, needs} = List.unzip(parts)
+        let {code, more} = next(work, List.flatten(found))
+
+        {code, List.flatten(needs) ++ more}
+    end
+  end
+
+  fn pieces(work: WorkList, part: DerivedText.Part) :: {[Piece], [Need.T]} do
+    case part do
+      {:said, found} -> {[{:now, found}], []}
+
+      {:value, value} -> {[piece(work, Typed.type_of(value), value)], []}
+
+      {:items, open, _, {list, needs}} ->
+        {[known(open), {:later, waiting(work, "items", Typed.type_of(list), list)}], needs}
+
+      {:pairs, open, _, {list, needs}} ->
+        {[known(open), {:later, waiting(work, "pairs", Typed.type_of(list), list)}], needs}
+    end
+  end
+
+  fn piece(work: WorkList, t: Type.T, value: Typed.E) :: Piece do
+    let atom = Derive.atom(work.program, t)
+
+    cond do
+      atom != nil -> known(":" <> atom)
+      WorkList.has?(work, t) -> {:later, waiting(work, "value", t, value)}
+      true -> {:now, DerivedText.inspect(Derive.cast(work.program, t, value))}
+    end
+  end
+
+  fn known(text: String) :: Piece, do: {:now, {Typed.text(text), []}}
+
+  fn items(work: WorkList, list: Typed.E, form: {String, String}, id: Int) :: Need.Made do
+    let {before, place} = form
+    let lists = Typed.type_of(list)
+    let {item, code} = case Types.resolve(work.program, lists) do
+      {:list, item} ->
+        let head = Typed.variable(id, item)
+        let shown = if (place == "items"), do: [piece(work, item, head)], else: pair(work, item, head)
+        let tail = {:later, waiting(work, "more_" <> place, lists, Typed.variable(id + 1, lists))}
+
+        {item, next(work, [known(before) | shown] ++ [tail])}
+
+      _ -> {:never, next(work, [])}
+    end
+    let {more, needs} = code
+    let {ended, _} = next(work, [])
+    let arms = [{{:list, [], nil}, nil, ended}, {Derive.cell(id, id + 1, item), nil, more}]
+
+    {Typed.new(:string, {:case, list, arms}), needs}
+  end
+
+  fn pair(work: WorkList, t: Type.T, value: Typed.E) :: [Piece] do
+    case Types.resolve(work.program, t) do
+      {:tuple, types} ->
+        let parts = List.map(Derive.items(work.program, types, value), fn one ->
+          piece(work, Typed.type_of(one), one)
+        end)
+
+        List.intersperse(parts, known(" => "))
+
+      _ -> [piece(work, t, value)]
+    end
+  end
+end

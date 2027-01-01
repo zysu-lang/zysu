@@ -1,0 +1,335 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Named }
+
+mod Arguments do
+  # `:late` waits for the function to be known. `:again` was checked, but its type is incomplete.
+  pub type Slot = {:ready, Int, Typed.E} | {:late, Ast.Expr} | {:again, Ast.Expr}
+  pub type Completed = Scope.Out({[Typed.E], Unify.Env})
+
+  pub fn slots(context: Context, scope: Scope, args: [Ast.Expr]) :: Scope.Out([Slot]) do
+    case args do
+      [] -> {:ok, [], scope}
+
+      [arg | rest] ->
+        with {:ok, slot, next} <- slot(context, scope, arg), {:ok, others, last} <- slots(context, next, rest) do
+          {:ok, [slot | others], last}
+        end
+    end
+  end
+
+  # After a call that did not fit: arguments with open types wait for the function. With `only` one candidate, all that
+  # depend on a parameter type wait. Nil when none does.
+  pub fn waiting(context: Context, scope: Scope, args: [Ast.Expr], only: Bool) :: {[Slot], Scope}? do
+    let {found, last} = List.fold(args, {[], scope}, fn arg, done ->
+      let {before, now} = done
+
+      case slot(context, now, arg) do
+        {:ok, {:ready, at, value}, next} ->
+          if (asks?(arg) and (only or Assignable.unsaid?(Typed.type_of(value)))) do
+            {[{:again, arg} | before], now}
+          else
+            {[{:ready, at, value} | before], next}
+          end
+
+        {:ok, made, next} -> {[made | before], next}
+
+        {:error, _, _} -> {[{:again, arg} | before], now}
+      end
+    end)
+    let any = List.any?(found, fn slot ->
+      case slot do
+        {:again, _} -> true
+        _ -> false
+      end
+    end)
+
+    if (any), do: {List.reverse(found), last}, else: nil
+  end
+
+  # Named arguments come after the positional ones. If `again`, the function is already known.
+  pub fn named(context: Context, scope: Scope, args: [Ast.Expr], again: Bool) :: Scope.Out([Slot]) do
+    case if (again), do: waiting(context, scope, args, true), else: nil do
+      nil -> slots(context, scope, args)
+      {found, next} -> {:ok, found, next}
+    end
+  end
+
+  pub fn asks?(arg: Ast.Expr) :: Bool do
+    case arg do
+      {:call, _, _, _} -> true
+      {:remote, _, _, _, _} -> true
+      {:record, _, _, nil, _} -> true
+      {:if, _, _, _, _} -> true
+      {:case, _, _, _} -> true
+      {:cond, _, _} -> true
+      {:with, _, _, _, _} -> true
+      {:block, _, _} -> true
+      {:binary, _, :pipe, _, _} -> true
+      {:piped, _, inner} -> asks?(inner)
+      {:tuple, _, items} -> List.any?(items, &asks?/1)
+      {:list, _, items, _} -> List.any?(items, &asks?/1)
+      _ -> false
+    end
+  end
+
+  fn slot(context: Context, scope: Scope, arg: Ast.Expr) :: Scope.Out(Slot) do
+    if (late?(arg) or undecided?(context, arg)) do
+      {:ok, {:late, arg}, scope}
+    else
+      let given = case arg do
+        {:inout, at, name} when Scope.find(scope, name) == nil and ConstantRead.named(context, name) != nil ->
+          {:error, at, Msg.of(:inout_needs_variable, [name])}
+
+        {:inout, at, name} -> NamedValue.declared(scope, at, name)
+
+        _ -> Expression.value(context, scope, arg)
+      end
+
+      with {:ok, value, next} <- given do
+        {:ok, {:ready, Ast.at(arg), value}, next}
+      end
+    end
+  end
+
+  fn late?(arg: Ast.Expr) :: Bool do
+    case arg do
+      {:list, _, _, _} -> true
+      {:map, _, _} -> true
+      {:lambda, _, _, _} -> true
+      {:capture, _, _, _, _} -> true
+      {:int, _, _, _} -> true
+      {:tuple, _, items} -> number_in?(items) or ShortRecord.asks?(arg)
+      _ -> ShortRecord.asks?(arg)
+    end
+  end
+
+  fn number_in?(items: [Ast.Expr]) :: Bool do
+    List.any?(items, fn item ->
+      case item do
+        {:int, _, _, _} -> true
+        {:tuple, _, inner} -> number_in?(inner)
+        _ -> false
+      end
+    end)
+  end
+
+  fn undecided?(context: Context, arg: Ast.Expr) :: Bool do
+    case arg do
+      {:call, _, {:name, _, name}, []} ->
+        List.count(Candidate.all(context, context.module, false, name), fn f -> f.params == [] end) > 1
+
+      _ -> false
+    end
+  end
+
+  pub fn hole(slot: Slot) :: Overload.Hole do
+    case slot do
+      {:ready, _, value} -> {:known, Typed.type_of(value)}
+      {:late, {:call, _, _, _}} -> :any
+      {:late, {:list, _, _, _}} -> :seq
+      {:late, {:map, _, _}} -> :map
+      {:late, {:int, _, _, _}} -> :number
+      {:late, {:tuple, _, _}} -> :shape
+      {:late, {:record, _, _, _, fields}} -> {:fields, Named.names(fields)}
+      {:late, {:if, _, _, _, _}} -> :any
+      {:late, {:block, _, _}} -> :any
+      {:late, _} -> :function
+      {:again, _} -> :any
+    end
+  end
+
+  # `wanted` is what the expected result says of the variables; the arguments have priority.
+  pub fn completed(
+    context: Context,
+    scope: Scope,
+    params: [Type.T],
+    slots: [Slot],
+    envs: {Unify.Env, Unify.Env}
+  ) :: Completed do
+    let {start, wanted} = envs
+
+    settled(context, scope, {List.zip(params, slots), wanted}, start, most_turns())
+  end
+
+  fn most_turns() :: Int, do: 8
+
+  # A lambda's result may widen the types that its body was checked with, as in a fold that starts from []. Repeats
+  # until stable.
+  fn settled(
+    context: Context,
+    scope: Scope,
+    given: {[{Type.T, Slot}], Unify.Env},
+    env: Unify.Env,
+    turns: Int
+  ) :: Completed do
+    let {pairs, _} = given
+
+    with {:ok, {values, wider}, next} <- filled(context, scope, pairs, with_replies(context, scope, given, env)) do
+      case List.find(pairs, fn pair -> lambda?(pair) end) do
+        {param, slot} when wider != env ->
+          if (turns == 0) do
+            let shown = List.map([env, wider], fn found -> Type.show(Unify.subst(param, found)) end)
+
+            {:error, position(slot), Msg.of(:parameter_mismatch, shown)}
+          else
+            settled(context, scope, given, wider, turns - 1)
+          end
+
+        nil -> {:ok, {values, wider}, next}
+
+        _ ->
+          case unanswered(context, scope, pairs, wider) do
+            nil -> {:ok, {values, wider}, next}
+            {at, why} -> {:error, at, why}
+          end
+      end
+    end
+  end
+
+  fn unanswered(context: Context, scope: Scope, pairs: [{Type.T, Slot}], env: Unify.Env) :: {Int, Msg.T}? do
+    case pairs do
+      [] -> nil
+
+      [pair | rest] ->
+        case AskedReply.fault(context, scope, asked(pair), env) do
+          nil -> unanswered(context, scope, rest, env)
+          found -> found
+        end
+    end
+  end
+
+  fn asked(pair: {Type.T, Slot}) :: {Type.T, AskedReply.Written?} do
+    case pair do
+      {param, {:late, {:lambda, at, params, code}}} -> {param, {at, params, code}}
+      {param, _} -> {param, nil}
+    end
+  end
+
+  fn lambda?(pair: {Type.T, Slot}) :: Bool do
+    case pair do
+      {_, {:late, {:lambda, _, _, _}}} -> true
+      _ -> false
+    end
+  end
+
+  fn filled(context: Context, scope: Scope, pairs: [{Type.T, Slot}], env: Unify.Env) :: Completed do
+    case pairs do
+      [] -> {:ok, {[], env}, scope}
+
+      [{param, slot} | rest] ->
+        with {:ok, value, next} <- filled(context, scope, slot, param, env) do
+          case Unify.run(context.program, param, Typed.type_of(value), env) do
+            nil ->
+              let shown = [Type.show(Unify.subst(param, env)), Type.show(Typed.type_of(value))]
+
+              {:error, position(slot), Msg.of(:parameter_mismatch, shown)}
+
+            bound ->
+              with {:ok, {values, last}, done} <- filled(context, next, rest, bound) do
+                {:ok, {[value | values], last}, done}
+              end
+          end
+        end
+    end
+  end
+
+  fn filled(context: Context, scope: Scope, slot: Slot, param: Type.T, env: Unify.Env) :: Scope.Value do
+    case slot do
+      {:ready, _, value} -> {:ok, value, scope}
+
+      {:late, {:lambda, at, params, code}} ->
+        let shape = Lambda.shape(Context.resolve(context, param), env)
+
+        Lambda.lambda(context, scope, at, {params, code}, shape)
+
+      {:late, {:capture, at, module, name, count}} ->
+        let wanted = Narrowing.plain(context.program, param)
+
+        Capture.shaped(context, scope, at, {module, name, count}, Lambda.shape(wanted, env))
+
+      {:again, e} -> filled(context, scope, {:late, e}, param, env)
+
+      {:late, e} ->
+        let open = Unify.unbound?(param, env) and not record?(e)
+        let want = if (open), do: nil, else: Unify.subst(param, env)
+
+        Expression.check(context, scope, e, want)
+    end
+  end
+
+  fn record?(e: Ast.Expr) :: Bool do
+    case e do
+      {:record, _, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn position(slot: Slot) :: Int do
+    case slot do
+      {:ready, at, _} -> at
+      {:late, e} -> Ast.at(e)
+      {:again, e} -> Ast.at(e)
+    end
+  end
+
+  fn or_known(found: Unify.Env?, known: Unify.Env) :: Unify.Env, do: if (found == nil), do: known, else: found
+
+  # Types known from replies. Only a function that builds a message with a `Reply` may look at later arguments.
+  fn with_replies(context: Context, scope: Scope, given: {[{Type.T, Slot}], Unify.Env}, env: Unify.Env) :: Unify.Env do
+    let {pairs, wanted} = given
+
+    # The Pid may come after the function, and decides what the function must build.
+    let said = List.fold(pairs, env, fn pair, known ->
+      case pair do
+        {param, {:ready, _, value}} -> or_known(Unify.run(context.program, param, Typed.type_of(value), known), known)
+        _ -> known
+      end
+    end)
+    let found = List.fold(pairs, said, fn pair, bound ->
+      AskedReply.known(context, scope, asked(pair), bound, wanted)
+    end)
+
+    if (found == said), do: env, else: found
+  end
+
+  pub fn applied(context: Context, scope: Scope, args: [Ast.Expr], params: [Type.T]) :: Scope.Out([Typed.E]) do
+    case {args, params} do
+      {[arg | rest], [param | more]} ->
+        with {:ok, value, next} <- Expression.fitting(context, scope, arg, param, :where_parameter),
+             {:ok, others, last} <- applied(context, next, rest, more) do
+          {:ok, [Conversion.coerce(context, value, param) | others], last}
+        end
+
+      _ -> {:ok, [], scope}
+    end
+  end
+
+  pub fn variadic(context: Context, scope: Scope, slots: [Slot]) :: Scope.Out([Typed.E]) do
+    case slots do
+      [] -> {:ok, [], scope}
+
+      [slot | rest] ->
+        with {:ok, value, next} <- filled(context, scope, slot, :int, []) do
+          if (c_word?(Context.resolve(context, value))) do
+            with {:ok, others, last} <- variadic(context, next, rest) do
+              {:ok, [value | others], last}
+            end
+          else
+            {:error, position(slot), Msg.of(:variadic_argument, [Type.show(Typed.type_of(value))])}
+          end
+        end
+    end
+  end
+
+  fn c_word?(t: Type.T) :: Bool do
+    case t do
+      :int -> true
+      :float -> true
+      {:sized, bits, _} -> bits == 32 or bits == 64
+      {:pointer, _} -> true
+      _ -> false
+    end
+  end
+end

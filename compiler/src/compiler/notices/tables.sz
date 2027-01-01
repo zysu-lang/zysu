@@ -1,0 +1,32 @@
+from compiler.syntax import { Ast, Children }
+
+# A function that is only a `case` with one value in each arm is a table: long, but not hard to read.
+
+mod Tables do
+  pub fn of(body: Ast.Expr) :: [Int] do
+    case body do
+      {:block, _, [{:case, at, _, clauses}]} -> if (List.all?(clauses, &row?/1)), do: [at], else: []
+      _ -> []
+    end
+  end
+
+  fn row?(clause: Ast.Clause) :: Bool do
+    case clause do
+      {:clause, _, _, nil, [value]} -> plain?(value)
+      _ -> false
+    end
+  end
+
+  fn plain?(e: Ast.Expr) :: Bool do
+    case e do
+      {:lambda, _, _, _} -> false
+      {:if, _, _, _, _} -> false
+      {:while, _, _, _} -> false
+      {:for, _, _, _, _} -> false
+      {:with, _, _, _, _} -> false
+      {:assign, _, _, _} -> false
+      {:bind, _, _, _, _} -> false
+      _ -> Children.bodies(e) == [] and List.all?(Children.of(e), &plain?/1)
+    end
+  end
+end

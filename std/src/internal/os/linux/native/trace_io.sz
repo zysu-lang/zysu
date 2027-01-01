@@ -1,0 +1,34 @@
+mod TraceIo do
+  pub fn open_read(path: Pointer(UInt8)) :: Int do
+    let at: Int = path
+
+    Syscalls.open_file(at, :read_only, 0)
+  end
+
+  pub fn file_size(fd: Int) :: Int, do: Syscalls.invoke_kernel(:seek, fd, 0, 2, 0, 0)
+
+  pub fn map_file(fd: Int, size: Int) :: Pointer(UInt8) do
+    let file: Int32 = fd
+    let found = Syscalls.map(nil, size, 1, 2, file, 0)
+
+    if (Syscalls.mapped?(found)), do: found, else: nil
+  end
+
+  pub fn map_scratch(size: Int) :: Pointer(UInt8) do
+    let found = OsMemory.map(size)
+
+    if (Syscalls.mapped?(found)), do: found, else: nil
+  end
+
+  pub fn unmap(address: Pointer(UInt8), size: Int) :: :ok do
+    let _ = Syscalls.unmap(address, size)
+
+    :ok
+  end
+
+  pub fn close(fd: Int) :: :ok do
+    let _ = Syscalls.invoke_kernel(:close, fd, 0, 0, 0, 0)
+
+    :ok
+  end
+end

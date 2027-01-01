@@ -1,0 +1,35 @@
+from std.collections import { Slice }
+from compiler.syntax.lexer import { Lexer }
+
+# Gives each `assert` its place and the source after it, which a failure shows. The parser does not have the text.
+mod Asserted do
+  # `test` and `assert` only exist under tests/.
+  pub fn of_tests?(path: String) :: Bool, do: String.starts_with?(path, "tests/") or String.contains?(path, "/tests/")
+
+  # Marks an `assert` in any other file, so that the parser refuses it.
+  pub fn outside() :: String, do: "outside"
+
+  pub fn placed(tokens: Lexer.Tokens, path: String, src: String) :: Lexer.Tokens do
+    if (String.contains?(src, "assert ")) do
+      let lines = Lines.new(src)
+      let last = String.byte_size(src)
+
+      Slice.of(Slice.reduce(tokens, Array.new(), fn token, all ->
+        case token do
+          {:name, at, "assert"} when at + 7 < last and String.byte_at(src, at + 6) == 32 ->
+            let start = at + 7
+            let after_it = String.slice(src, start, Int.min(last - start, longest()))
+            let said = if (of_tests?(path)), do: "#{path}:#{Lines.line_at(lines, at)}\n#{after_it}", else: outside()
+
+            Array.push(Array.push(all, copy token), {:str_text, start, said})
+
+          _ -> Array.push(all, copy token)
+        end
+      end))
+    else
+      tokens
+    end
+  end
+
+  fn longest() :: Int, do: 400
+end

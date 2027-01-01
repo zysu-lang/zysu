@@ -1,0 +1,30 @@
+from std.internal.runtime import { ProcessIo }
+
+mod IoDeadline do
+  pub fn read_guarded(fd: Int, ms: Int, op: () -> r) :: {r, Bool}, do: guarded(fd, false, ms, op)
+
+  pub fn write_guarded(fd: Int, ms: Int, op: () -> r) :: {r, Bool}, do: guarded(fd, true, ms, op)
+
+  fn guarded(fd: Int, writing: Bool, ms: Int, op: () -> r) :: {r, Bool} do
+    if (ms > 0 and ProcessIo.io_deadline_started(fd, writing, ms)) do
+      let got = op()
+      let fired = ProcessIo.io_deadline_ended(fd, writing)
+
+      {got, fired}
+    else
+      {op(), false}
+    end
+  end
+
+  # One deadline for all reads, until set again or cleared. false if the descriptor cannot have one.
+  pub fn reads_until(fd: Int, ms: Int) :: Bool, do: ProcessIo.io_deadline_started(fd, false, ms)
+
+  pub fn reads_free(fd: Int) :: Bool, do: ProcessIo.io_deadline_ended(fd, false)
+
+  pub fn cleared(fd: Int) :: Bool do
+    let read = ProcessIo.io_deadline_ended(fd, false)
+    let wrote = ProcessIo.io_deadline_ended(fd, true)
+
+    read or wrote
+  end
+end

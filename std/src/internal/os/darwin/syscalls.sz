@@ -1,0 +1,185 @@
+mod Syscalls do
+  pub type Operation =
+    | :read | :close | :socket | :bind | :listen | :getsockname | :setsockopt | :accept | :connect | :send_to
+    | :recv_from | :send_message | :recv_message | :shutdown | :setsockopt_raw | :fcntl | :getsockopt | :getpeername
+
+  extern "C" do
+    fn read(fd: Int32, buffer: Pointer(UInt8), size: Int) :: Int
+    fn close(fd: Int32) :: Int32
+    fn socket(domain: Int32, kind: Int32, proto: Int32) :: Int32
+    fn bind(fd: Int32, address: Pointer(UInt8), length: Int32) :: Int32
+    fn listen(fd: Int32, backlog: Int32) :: Int32
+    fn getsockname(fd: Int32, address: Pointer(UInt8), length: Pointer(UInt32)) :: Int32
+    fn getpeername(fd: Int32, address: Pointer(UInt8), length: Pointer(UInt32)) :: Int32
+    fn setsockopt(fd: Int32, level: Int32, option: Int32, value: Pointer(UInt8), length: UInt32) :: Int32
+    fn accept(fd: Int32, address: Pointer(UInt8), length: Pointer(UInt32)) :: Int32
+    fn connect(fd: Int32, address: Pointer(UInt8), length: Int32) :: Int32
+    fn c_send(fd: Int32, buffer: Pointer(UInt8), size: Int, flags: Int32) :: Int as "send"
+    fn recv(fd: Int32, buffer: Pointer(UInt8), size: Int, flags: Int32) :: Int
+    fn sendmsg(fd: Int32, message: Pointer(UInt8), flags: Int32) :: Int
+    fn recvmsg(fd: Int32, message: Pointer(UInt8), flags: Int32) :: Int
+    fn shutdown(fd: Int32, how: Int32) :: Int32
+    fn poll(records: Pointer(UInt8), count: UInt32, timeout: Int32) :: Int32
+    fn c_fcntl(fd: Int32, command: Int32, ...) :: Int32 as "fcntl"
+    fn getsockopt(fd: Int32, level: Int32, option: Int32, value: Pointer(UInt8), length: Pointer(UInt32)) :: Int32
+    fn pipe(ends: Pointer(UInt8)) :: Int32
+    fn c_write(fd: Int32, buffer: Pointer(UInt8), size: Int) :: Int as "write"
+  end
+
+  pub fn fd_wait_pair(record: Pointer(UInt8), timeout: Int) :: Int do
+    let two: UInt32 = 2
+    let limit: Int32 = timeout
+
+    failed(signed(poll(record, two, limit)))
+  end
+
+  pub fn wake_open() :: Int do
+    let raw = OsMemory.allocate(8)
+
+    if (empty?(raw)) do
+      -12
+    else
+      let made = failed(signed(pipe(raw)))
+      let ends: Pointer(Int32) = raw
+      let reader: Int = ends[0]
+      let writer: Int = ends[1]
+
+      OsMemory.release(raw)
+      if (made < 0) do
+        made
+      else
+        unblocked(reader)
+        unblocked(writer)
+        reader ||| (writer <<< 32)
+      end
+    end
+  end
+
+  fn unblocked(fd: Int) :: :ok do
+    let target: Int32 = fd
+    let flags: Int32 = 4
+    let closing: Int32 = 1
+    let _ = c_fcntl(target, 4, flags)
+    let _ = c_fcntl(target, 2, closing)
+
+    :ok
+  end
+
+  pub fn wake_raise(fd: Int, one: Pointer(UInt8)) :: :ok do
+    let target: Int32 = fd
+    let _ = c_write(target, one, 1)
+
+    :ok
+  end
+
+  pub fn wake_drain(fd: Int, room: Pointer(UInt8)) :: :ok, do: drained(fd, room)
+
+  fn drained(fd: Int, raw: Pointer(UInt8)) :: :ok do
+    let target: Int32 = fd
+
+    if (read(target, raw, 64) == 64) do
+      drained(fd, raw)
+    end
+    :ok
+  end
+
+  pub fn fd_ready(record: Pointer(UInt8)) :: Int do
+    let one: UInt32 = 1
+    let now: Int32 = 0
+
+    failed(signed(poll(record, one, now)))
+  end
+
+  pub fn fd_wait(record: Pointer(UInt8)) :: Int, do: fd_wait_for(record, -1)
+
+  pub fn fd_wait_for(record: Pointer(UInt8), timeout: Int) :: Int do
+    let one: UInt32 = 1
+    let limit: Int32 = timeout
+
+    failed(signed(poll(record, one, limit)))
+  end
+
+  pub fn invoke_kernel(operation: Operation, a: Int, b: Int, c: Int, d: Int, e: Int) :: Int do
+    let raw: Pointer(UInt8) = nil
+    let address: Pointer(UInt8) = raw + b
+    let length: Pointer(UInt32) = raw + c
+    let fd: Int32 = a
+    let second: Int32 = b
+    let third: Int32 = c
+    let fourth: Int32 = d
+    let fifth: UInt32 = e
+
+    failed(case operation do
+      :read -> read(fd, address, c)
+
+      :close -> signed(close(fd))
+
+      :socket ->
+        if ((b &&& 524288) != 0) do
+          closed_on_exec(signed(socket(fd, second &&& 255, third)))
+        else
+          signed(socket(fd, second &&& 255, third))
+        end
+
+      :connect -> signed(connect(fd, address, third))
+
+      :accept -> closed_on_exec(signed(accept(fd, nil, nil)))
+
+      :send_to -> c_send(fd, address, c, fourth)
+
+      :recv_from -> recv(fd, address, c, fourth)
+
+      :send_message -> sendmsg(fd, address, third)
+
+      :recv_message -> recvmsg(fd, address, third)
+
+      :bind -> signed(bind(fd, address, third))
+
+      :listen -> signed(listen(fd, second))
+
+      :getsockname -> signed(getsockname(fd, address, length))
+
+      :getpeername -> signed(getpeername(fd, address, length))
+
+      :setsockopt -> signed(setsockopt(fd, 65535, 4, raw + d, fifth))
+
+      :setsockopt_raw -> signed(setsockopt(fd, second, third, raw + d, fifth))
+
+      :shutdown -> signed(shutdown(fd, second))
+
+      :fcntl -> signed(c_fcntl(fd, second, c))
+
+      :getsockopt -> signed(getsockopt(fd, second, third, raw + d, length_at(e)))
+    end)
+  end
+
+  fn failed(result: Int) :: Int, do: if (result == -1), do: 0 - System.error_number(), else: result
+
+  fn closed_on_exec(fd: Int) :: Int do
+    if (fd >= 0) do
+      let target: Int32 = fd
+      let closing: Int32 = 1
+      let _ = c_fcntl(target, 2, closing)
+    end
+    fd
+  end
+
+  fn length_at(address: Int) :: Pointer(UInt32) do
+    let raw: Pointer(UInt8) = nil
+    let place: Pointer(UInt32) = raw + address
+
+    place
+  end
+
+  fn empty?(given: Pointer(UInt8)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+
+  fn signed(value: Int32) :: Int do
+    let widened: Int = value
+
+    widened
+  end
+end

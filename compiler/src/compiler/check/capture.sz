@@ -1,0 +1,195 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Assignable, Fun, Lookup, Mod, Program }
+
+mod Capture do
+  pub type Written = {String, String, String}
+
+  type Found = {Int, Fun}
+
+  pub fn capture(context: Context, scope: Scope, at: Int, name: {String, String}, count: String) :: Scope.Value do
+    let {module, short} = name
+
+    shaped(context, scope, at, {module, short, count}, Lambda.shape(Context.wanted(context)))
+  end
+
+  pub fn shaped(context: Context, scope: Scope, at: Int, written: Written, shape: Lambda.Shape?) :: Scope.Value do
+    let {module, short, count} = written
+    let own = context.module
+    let full = module <> "." <> short
+    let found = if (module == ""), do: own, else: Program.find(context.program, own, module)
+
+    case found do
+      nil ->
+        if (Candidate.picked?(own, full)) do
+          captured(context, scope, Candidate.all(context, own, false, full), {at, {module, full, count}}, shape)
+        else
+          {:error, at, Msg.of(:module_missing, [module])}
+        end
+
+      m -> captured(context, scope, Candidate.all(context, m, module != "", short), {at, written}, shape)
+    end
+  end
+
+  fn captured(
+    context: Context,
+    scope: Scope,
+    functions: [Fun],
+    place: {Int, Written},
+    shape: Lambda.Shape?
+  ) :: Scope.Value do
+    let {at, {module, name, count}} = place
+    let named = List.filter(functions, fn f ->
+      let visible = not f.private or f.module == context.module.name
+
+      visible and String.to_int(count) == Fun.arity(f) - f.named
+    end)
+
+    let fitting = List.filter(named, fn f -> fits?(context, f, shape) end)
+
+    # With only one function of that name, reports its type mismatch and not that it is missing.
+    case if (fitting == [] and List.length(named) == 1), do: named, else: fitting do
+      [] ->
+        {
+          :error,
+          at,
+          if (const?(context, module, name)), do: of_const(module, name, count), else: missing(functions, name, count)
+        }
+
+      [f] ->
+        cond do
+          Fun.type_places(f) != [] -> {:error, at, Msg.of(:type_param_capture, [name, count, as_lambda(f)])}
+
+          ConstantArgument.taken?(f) -> {:error, at, Msg.of(:const_capture, [f.name])}
+
+          f.inbox != nil and not context.starts ->
+            let shown = [CallGraph.shown(context.program, f), Type.show(ProcessLibrary.inbox(f))]
+
+            {:error, at, Msg.of(:receives_capture, shown)}
+
+          Inbox.raw(context, f) != nil -> {:error, at, Msg.of(:capture_missing, [name, count])}
+
+          f.generic -> with_types(context, scope, {at, f}, {module, name, count}, shape)
+
+          f.named > 0 -> as_call(context, scope, {at, f}, module, {Fun.positional(f), f.ret})
+
+          true ->
+            let reference = {:fun_ref, f.symbol, List.length(f.params)}
+            let known = %Scope{Scope.called(scope, at, f.symbol) | started: f.inbox}
+
+            {:ok, Typed.new({:fn, f.params, f.ret}, reference), known}
+        end
+
+      _ -> {:error, at, Msg.of(:capture_ambiguous, [name, count])}
+    end
+  end
+
+  fn const?(context: Context, module: String, name: String) :: Bool do
+    case if (module == ""), do: nil, else: Program.find(context.program, context.module, module) do
+      nil -> ConstantRead.named(context, name) != nil
+      m -> Lookup.consts(m, name) != []
+    end
+  end
+
+  fn of_const(module: String, name: String, count: String) :: Msg.T do
+    Msg.of(:constant_capture, [if (module == ""), do: name, else: module <> "." <> name, count])
+  end
+
+  # The user may have counted named parameters too, so gives the right number.
+  fn missing(functions: [Fun], name: String, count: String) :: Msg.T do
+    let written = case String.to_int(count) do
+      nil -> 0
+      found -> found
+    end
+    let counted = List.find(functions, fn f ->
+      f.named > 0 and written > Fun.arity(f) - f.named and written <= Fun.arity(f)
+    end)
+
+    case counted do
+      nil -> Msg.of(:capture_missing, [name, count])
+      f -> Msg.of(:named_fun_ref, [name, count, "#{Fun.arity(f) - f.named}"])
+    end
+  end
+
+  fn with_types(context: Context, scope: Scope, found: Found, written: Written, shape: Lambda.Shape?) :: Scope.Value do
+    let {at, f} = found
+    let {module, name, count} = written
+    let shown = if (module == ""), do: name, else: module <> "." <> name
+
+    case shape do
+      {params, returned} when not List.any?(params, &Assignable.unsaid?/1) ->
+        if (List.length(params) == List.length(Fun.positional(f))) do
+          as_call(context, scope, {at, f}, module, {params, returned})
+        else
+          let wanted: Type.T = {:fn, params, if (returned == nil), do: f.ret, else: returned}
+
+          Conversion.expected(at, :where_variable, wanted, {:fn, Fun.positional(f), f.ret})
+        end
+
+      _ -> {:error, at, Msg.of(:capture_types_unknown, [shown, count, as_lambda(f)])}
+    end
+  end
+
+  # With named parameters or type variables, `&price/1` becomes `fn x -> price(x) end`, so that defaults and overloads
+  # work. The parameter names cannot be written in a program, so they never clash.
+  fn as_call(context: Context, scope: Scope, found: Found, module: String, shape: Lambda.Shape) :: Scope.Value do
+    let {at, f} = found
+    let modes = case f.decl do
+      nil -> []
+      decl -> List.map(List.take(decl.params, List.length(Fun.positional(f))), &mode_of/1)
+    end
+    let params: [Ast.Param] = List.map(List.with_index(modes), fn pair ->
+      let {mode, index} = pair
+
+      {:param, at, "#{index}", mode, nil}
+    end)
+    let args: [Ast.Expr] = List.map(List.range(0, List.length(params)), fn index -> {:name, at, "#{index}"} end)
+    let shadowed = Scope.find(scope, f.name) != nil
+    let code: Ast.Expr = cond do
+      module != "" -> {:remote, at, module, f.name, args}
+      shadowed -> {:remote, at, context.module.short, f.name, args}
+      true -> {:call, at, {:name, at, f.name}, args}
+    end
+
+    Lambda.lambda(context, scope, at, {params, code}, shape)
+  end
+
+  fn mode_of(param: Ast.Param) :: Ast.Mode do
+    let {:param, _, _, mode, _} = param
+
+    mode
+  end
+
+  fn fits?(context: Context, f: Fun, shape: Lambda.Shape?) :: Bool do
+    let taken = Fun.positional(f)
+
+    case shape do
+      {params, _} ->
+        List.length(params) != List.length(taken) or Unify.all(context.program, taken, params, []) != nil
+
+      _ -> true
+    end
+  end
+
+  fn as_lambda(f: Fun) :: String do
+    case f.decl do
+      nil -> ""
+
+      decl ->
+        let names = List.map(decl.params, fn param ->
+          let {:param, _, name, _, _} = param
+
+          name
+        end)
+        let given = List.map(Decl.written(decl), fn param ->
+          let {:param, _, name, takes, _} = param
+
+          if (takes == :type), do: String.upper(name), else: name
+        end)
+        let target = Mod.short_of(f.module) <> "." <> f.name
+
+        "fn #{String.join(names, ", ")} -> #{target}(#{String.join(given, ", ")}) end"
+    end
+  end
+end

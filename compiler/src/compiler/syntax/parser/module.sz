@@ -1,0 +1,144 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Lines }
+
+mod Module do
+  pub fn parse(lines: Lines, at: Int, tokens: Tokens, own: [Ast.Note]) :: Parsed.Many(Ast.Item?) do
+    case Parsed.ended(name(tokens), :do, :expected_do) do
+      {:error, place, message} ->
+        {nil, Msg.faults(place, message), Recovery.top(tokens)}
+
+      {:ok, name, rest} ->
+        let {items, faults, more} = items(lines, rest, false, [], [])
+
+        case distinct(lines, items) do
+          {:error, place, message} -> {{:module, at, name, items, own}, faults ++ Msg.faults(place, message), more}
+          :ok -> {{:module, at, name, items, own}, faults, more}
+        end
+    end
+  end
+
+  fn distinct(lines: Lines, items: [Ast.Item]) :: Parsed.Done do
+    with :ok <- ConstantItem.apart(lines, items) do
+      Duplicate.none(lines, Ast.functions(items), :same_types)
+    end
+  end
+
+  fn name(tokens: Tokens) :: Parsed(String) do
+    case tokens do
+      [{:name, _, name} | rest] -> {:ok, name, rest}
+      _ -> ModulePath.parse(tokens)
+    end
+  end
+
+  fn items(
+    lines: Lines,
+    tokens: Tokens,
+    has_struct: Bool,
+    found: [Ast.Item],
+    sink faults: [Msg.Fault]
+  ) :: Parsed.Many([Ast.Item]) do
+    let next = Tokens.skip_lines(tokens)
+
+    cond do
+      Tokens.at?(next, :end) -> {List.reverse(found), List.reverse(faults), Tokens.drop(next)}
+
+      faults != [] and Recovery.outside?(next) -> {List.reverse(found), List.reverse(faults), next}
+
+      true ->
+        case whole_item(lines, next, has_struct) do
+          {:ok, one, rest} -> items(lines, rest, has_struct or Ast.struct?(one), [one | found], faults)
+
+          {:error, at, message} ->
+            let after_item = Recovery.item(Tokens.drop(next))
+
+            items(lines, after_item, has_struct, found, List.reverse_onto(Msg.faults(at, message), faults))
+        end
+    end
+  end
+
+  fn whole_item(lines: Lines, tokens: Tokens, has_struct: Bool) :: Parsed(Ast.Item) do
+    with {:ok, one, rest} <- item(lines, tokens, has_struct) do
+      if (item_end?(rest)), do: {:ok, one, rest}, else: Parsed.unexpected(rest, :expected_line_end)
+    end
+  end
+
+  fn item_end?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:nl, _} | _] -> true
+      _ -> Tokens.at?(tokens, :end)
+    end
+  end
+
+  fn item(lines: Lines, tokens: Tokens, has_struct: Bool) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:kw, _, :pub} | rest] -> visible(rest, false, has_struct)
+      [{:kw, at, :alias} | _] -> {:error, at, Msg.of(:alias_removed, [])}
+      [{:kw, at, :import} | _] -> {:error, at, Msg.of(:import_at_top, [])}
+      [{:sym, _, :at} | _] -> noted(tokens, has_struct)
+      [{:name, at, "derive"}, {:module, _, _} | _] -> StructDeclaration.derive(at, Tokens.drop(tokens), [])
+      [{:name, at, "test"}, {:str_start, _} | _] -> TestItem.parse(at, Tokens.drop(tokens), [])
+      [{:kw, at, :extern} | rest] -> Foreign.block(at, rest)
+      [{:kw, _, :var} | rest] -> global(rest, false)
+      [{:name, _, "thread"}, {:kw, _, :var} | rest] -> global(rest, true)
+      [{:kw, at, :protocol} | rest] -> Protocol.parse(lines, at, rest)
+      [{:kw, at, :impl} | rest] -> Implementation.parse(lines, at, rest)
+      _ -> visible(tokens, true, has_struct)
+    end
+  end
+
+  # Items that `pub` may precede. `unsupported` requires it.
+  fn visible(tokens: Tokens, private: Bool, has_struct: Bool) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:kw, _, :type} | rest] -> TypeDeclaration.parse(rest, private, [])
+
+      [{:kw, at, :struct} | rest] -> StructDeclaration.item(at, rest, has_struct, private, [])
+
+      [{:name, at, "annotation"}, {:module, _, _} | _] ->
+        AnnotationDeclaration.parse(at, Tokens.drop(tokens), private)
+
+      [{:kw, _, :fn} | rest] -> Function.item(rest, private, [])
+
+      [{:name, _, "compile"}, {:kw, _, :fn} | rest] -> Function.compiled_item(rest, private)
+
+      [{:asm, at, arch, dialect}, {:kw, _, :fn} | rest] -> Foreign.assembly(at, arch, dialect, rest, private)
+
+      [{:name, _, "unsupported"}, {:kw, _, :fn} | rest] when not private -> Function.unsupported_item(rest)
+
+      _ when ConstantItem.follows?(tokens) -> ConstantItem.parse(tokens, private, [])
+
+      _ -> Parsed.unexpected(tokens, if (private), do: :expected_module_item, else: :expected_after_pub)
+    end
+  end
+
+  fn noted(tokens: Tokens, has_struct: Bool) :: Parsed(Ast.Item) do
+    with {:ok, notes, rest} <- Annotation.list(tokens) do
+      let next = Tokens.skip_lines(rest)
+
+      case next do
+        [{:kw, _, :type} | more] -> TypeDeclaration.parse(more, true, notes)
+        [{:kw, _, :pub}, {:kw, _, :type} | more] -> TypeDeclaration.parse(more, false, notes)
+        [{:kw, at, :struct} | more] -> StructDeclaration.item(at, more, has_struct, true, notes)
+        [{:kw, _, :pub}, {:kw, at, :struct} | more] -> StructDeclaration.item(at, more, has_struct, false, notes)
+        [{:kw, _, :fn} | more] -> Function.item(more, true, notes)
+        [{:kw, _, :pub}, {:kw, _, :fn} | more] -> Function.item(more, false, notes)
+        [{:name, at, "test"}, {:str_start, _} | _] -> TestItem.parse(at, Tokens.drop(next), notes)
+        _ when ConstantItem.follows?(next) -> ConstantItem.parse(next, true, notes)
+        [{:kw, _, :pub} | more] when ConstantItem.follows?(more) -> ConstantItem.parse(more, false, notes)
+        _ -> Annotation.misplaced(next)
+      end
+    end
+  end
+
+  fn global(tokens: Tokens, thread: Bool) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:key, at, name} | rest] ->
+        with {:ok, t, rest} <- Parsed.ended(WrittenType.parse(rest), :assign, :expected_assign_value),
+             {:ok, value, rest} <- Expression.value(rest) do
+          {:ok, {:global, at, name, t, value, thread}, rest}
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_module_item)
+    end
+  end
+end

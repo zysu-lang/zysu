@@ -1,0 +1,76 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Impl, Mod, Program, Try, TypeVariables }
+
+mod Constraint do
+  pub fn resolved(p: Program, m: Mod, at: Int, written: [Ast.Constraint]) :: Try.T([Impl.Constraint]) do
+    Try.all(List.map(written, fn constraint -> resolved(p, m, at, constraint) end))
+  end
+
+  fn resolved(p: Program, m: Mod, at: Int, written: Ast.Constraint) :: Try.T(Impl.Constraint) do
+    let {variable, path} = written
+
+    case Program.protocol_named(p, m, path) do
+      nil -> {:error, at, Msg.of(:constraint_protocol_missing, [path, variable])}
+      found -> {:ok, {variable, found.name}}
+    end
+  end
+
+  pub fn held(p: Program, m: Mod, d: Decl, contract: Contract?, types: [Type.T]) :: Try.T([Impl.Constraint]) do
+    let {_, type_params} = List.unzip(d.types)
+    let names = TypeVariables.vars_of(types, type_params)
+    let {limited, _} = List.unzip(d.constraints)
+
+    case List.find(limited, fn name -> not List.member?(names, name) end) do
+      nil -> held_with(p, m, d, contract)
+      name -> {:error, d.at, Msg.of(:constraint_var_missing, [name, d.name])}
+    end
+  end
+
+  fn held_with(p: Program, m: Mod, d: Decl, contract: Contract?) :: Try.T([Impl.Constraint]) do
+    case contract do
+      nil -> resolved(p, m, d.at, d.constraints)
+
+      c ->
+        with {:ok, own} <- resolved(p, m, d.at, d.constraints ++ c.held),
+             {:ok, given} <- resolved(p, c.source, d.at, c.decl.constraints) do
+          {:ok, own ++ given}
+        end
+    end
+  end
+
+  # `t.field_note` needs exactly one protocol of `t` with that slot.
+  pub fn slots_known(p: Program, at: Int, names: [String], held: [Impl.Constraint]) :: Try.Done do
+    case names do
+      [] -> :ok
+
+      [name | rest] ->
+        with :ok <- slot_known(p, at, String.split_once(name, "."), held) do
+          slots_known(p, at, rest, held)
+        end
+    end
+  end
+
+  fn slot_known(p: Program, at: Int, name: {String, String}?, held: [Impl.Constraint]) :: Try.Done do
+    case name do
+      nil -> :ok
+
+      {owner, slot} ->
+        let having = List.filter(held, fn constraint ->
+          let {variable, required} = constraint
+
+          variable == owner and AnnotationSlot.has_slot?(p, required, slot)
+        end)
+
+        case having do
+          [_] -> :ok
+
+          [] -> {:error, at, Msg.of(:slot_no_owner, [owner, slot])}
+
+          [{_, a}, {_, b} | _] ->
+            {:error, at, Msg.of(:slot_ambiguous, [owner, slot, Mod.short_of(a), Mod.short_of(b)])}
+        end
+    end
+  end
+end

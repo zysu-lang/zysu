@@ -1,0 +1,162 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Named }
+
+# The words after the places of a declaration, such as `first: path`.
+mod AnnotationWord do
+  type Takes = :option | :function | :module | :nothing
+
+  fn known() :: [{String, {Takes, String?}}] do
+    [
+      {"first", {:option, nil}},
+      {"reads", {:function, "param"}},
+      {"late", {:nothing, "param"}},
+      {"asks", {:option, "param"}},
+      {"keeps", {:option, "fn"}},
+      {"runs", {:nothing, "fn"}},
+      {"starts", {:function, "fn"}},
+      {"reached", {:nothing, "fn"}},
+      {"refuses", {:nothing, "fn"}},
+      {"implies", {:function, "fn"}},
+      {"fills", {:function, "fn"}},
+      {"through", {:function, "fn"}},
+      {"sample", {:option, "struct"}},
+      {"samples", {:option, "struct"}},
+      {"builds", {:module, "mod"}},
+      {"copies", {:option, "mod"}},
+      {"swaps", {:option, "mod"}},
+      {"groups", {:nothing, "mod"}}
+    ]
+  end
+
+  pub fn first(annotation: Mod) :: String?, do: name(annotation, "first")
+
+  pub fn reads(annotation: Mod) :: String?, do: name(annotation, "reads")
+
+  pub fn starts(annotation: Mod) :: String?, do: name(annotation, "starts")
+
+  pub fn implies(annotation: Mod) :: String?, do: name(annotation, "implies")
+
+  pub fn asks(annotation: Mod) :: String?, do: name(annotation, "asks")
+
+  pub fn keeps(annotation: Mod) :: String?, do: name(annotation, "keeps")
+
+  # The option with one sample of the record; `samples` is a list.
+  pub fn sample(annotation: Mod) :: String?, do: name(annotation, "sample")
+
+  pub fn samples(annotation: Mod) :: String?, do: name(annotation, "samples")
+
+  pub fn copies(annotation: Mod) :: String?, do: name(annotation, "copies")
+
+  pub fn swaps(annotation: Mod) :: String?, do: name(annotation, "swaps")
+
+  pub fn late?(annotation: Mod) :: Bool, do: value(annotation, "late") != nil
+
+  pub fn runs?(annotation: Mod) :: Bool, do: value(annotation, "runs") != nil
+
+  pub fn reached?(annotation: Mod) :: Bool, do: value(annotation, "reached") != nil
+
+  pub fn refuses?(annotation: Mod) :: Bool, do: value(annotation, "refuses") != nil
+
+  pub fn groups?(annotation: Mod) :: Bool, do: value(annotation, "groups") != nil
+
+  pub fn builds(annotation: Mod) :: String? do
+    case value(annotation, "builds") do
+      {:type_arg, _, {:t_named, _, name, _}} -> name
+      _ -> nil
+    end
+  end
+
+  fn name(annotation: Mod, word: String) :: String? do
+    case value(annotation, word) do
+      {:name, _, found} -> found
+      _ -> nil
+    end
+  end
+
+  fn value(annotation: Mod, word: String) :: Ast.Expr? do
+    case List.find(written(annotation), fn option -> name_of(option) == word end) do
+      nil -> nil
+      {_, _, found} -> found
+    end
+  end
+
+  pub fn position(annotation: Mod, word: String) :: Int do
+    case List.find(written(annotation), fn option -> name_of(option) == word end) do
+      nil -> 0
+      {at, _, _} -> at
+    end
+  end
+
+  fn written(annotation: Mod) :: [Ast.Option] do
+    case annotation.annotation do
+      nil -> []
+      {_, _, _, words} -> words
+    end
+  end
+
+  fn name_of(option: Ast.Option) :: String do
+    let {_, name, _} = option
+
+    name
+  end
+
+  pub fn problems(annotation: Mod) :: [Problem.T], do: problems(annotation, written(annotation), [])
+
+  fn problems(annotation: Mod, words: [Ast.Option], seen: [String]) :: [Problem.T] do
+    case words do
+      [] -> []
+
+      [{at, name, value} | rest] ->
+        let found = if (List.member?(seen, name)) do
+          Msg.of(:annotation_word_twice, [name, annotation.short])
+        else
+          fault(annotation, name, value)
+        end
+        let others = problems(annotation, rest, [name | seen])
+
+        case found do
+          nil -> others
+          message -> Problem.of(annotation.file, at, message) ++ others
+        end
+    end
+  end
+
+  fn fault(annotation: Mod, name: String, value: Ast.Expr?) :: Msg.T? do
+    case Named.find(known(), name) do
+      nil ->
+        let all = List.map(Named.names(known()), fn word -> word <> ":" end)
+
+        Msg.of(:annotation_word_unknown, [name, String.join(all, ", ")])
+
+      {_, place} when place != nil and Annotation.places(annotation) != [place] ->
+        Msg.of(:annotation_word_place, [name, place])
+
+      {takes, _} ->
+        value_fault(annotation, name, takes, value)
+    end
+  end
+
+  fn value_fault(annotation: Mod, name: String, takes: Takes, value: Ast.Expr?) :: Msg.T? do
+    case {takes, value} do
+      {:option, {:name, _, option}} ->
+        if (Named.has?(Declaration.fields(annotation), option)) do
+          nil
+        else
+          Msg.of(:annotation_word_option, [name, option, annotation.short])
+        end
+
+      {:function, {:name, _, _}} -> nil
+
+      {:module, {:type_arg, _, _}} -> nil
+
+      {:nothing, {:bool, _, _}} -> nil
+
+      {:nothing, _} -> Msg.of(:annotation_word_true, [name, annotation.short])
+
+      {:module, _} -> Msg.of(:annotation_word_module, [name, annotation.short])
+
+      _ -> Msg.of(:annotation_word_name, [name, annotation.short])
+    end
+  end
+end

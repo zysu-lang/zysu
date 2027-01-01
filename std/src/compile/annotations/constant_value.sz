@@ -1,0 +1,8 @@
+# The value of an option of the type `self`, as `@example(%{name: "Ana"})`, checked and with its defaults filled in.
+mod ConstantValue do
+  pub type ConstantValue = {:int, Int} | {:float, Float} | {:bool, Bool} | {:text, String} | {:atom, String} | :nothing
+    # The value of a `hidden` field, which the library does not get.
+    | :hidden | {:list, [ConstantValue]} | {:tuple, [ConstantValue]} | {:map, [{String, ConstantValue}]}
+    # The name, as in a `TypeName`, and the fields.
+    | {:record, String, [{String, ConstantValue}]}
+end

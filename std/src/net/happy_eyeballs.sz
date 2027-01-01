@@ -1,0 +1,166 @@
+from std.os import { Processes }
+from std.os.Clock import { monotonic_ms }
+from std.internal.os import { OsSleep, Sockets }
+from std.internal.runtime import { Descriptors, RaceCell }
+
+mod Eyeballs do
+  pub type Error = :unreachable | :refused | :timeout
+end
+
+mod HappyEyeballs do
+  pub fn attempt_delay_ms() :: Int, do: 250
+
+  pub fn interleaved(addresses: [Ip.Address]) :: [Ip.Address] do
+    case addresses do
+      [] -> []
+
+      [first | _] ->
+        let same = List.filter(addresses, fn a -> Ip.v4?(a) == Ip.v4?(first) end)
+        let other = List.filter(addresses, fn a -> Ip.v4?(a) != Ip.v4?(first) end)
+
+        zipped(same, other, [])
+    end
+  end
+
+  fn zipped(a: [Ip.Address], b: [Ip.Address], sink acc: [Ip.Address]) :: [Ip.Address] do
+    case a do
+      [] -> List.reverse(acc) ++ b
+
+      [x | rest_a] ->
+        case b do
+          [] -> List.reverse([x | acc]) ++ rest_a
+          [y | rest_b] -> zipped(rest_a, rest_b, [y, x | acc])
+        end
+    end
+  end
+
+  pub fn connect(addresses: [Ip.Address], port: Int, connect_ms: Int) :: Result(TcpSocket, Eyeballs.Error) do
+    let order = interleaved(addresses)
+
+    case order do
+      [] -> {:error, :unreachable}
+      [_] -> one_by_one(order, port, connect_ms, :refused)
+      _ -> raced(order, port, connect_ms)
+    end
+  end
+
+  fn one_by_one(
+    order: [Ip.Address],
+    port: Int,
+    connect_ms: Int,
+    last: Eyeballs.Error
+  ) :: Result(TcpSocket, Eyeballs.Error) do
+    case order do
+      [] -> {:error, last}
+
+      [a | rest] ->
+        case Tcp.connect_to(a, port, connect_ms) do
+          {:ok, s} -> {:ok, s}
+          {:error, why} -> one_by_one(rest, port, connect_ms, failure(why, last))
+        end
+    end
+  end
+
+  fn failure(why: NetError, last: Eyeballs.Error) :: Eyeballs.Error do
+    cond do
+      why == :timeout -> :timeout
+      why == :refused and last == :refused -> :refused
+      true -> :unreachable
+    end
+  end
+
+  fn raced(order: [Ip.Address], port: Int, connect_ms: Int) :: Result(TcpSocket, Eyeballs.Error) do
+    let raw = RaceCell.made()
+    let limit = if (connect_ms > 0), do: monotonic_ms() + connect_ms, else: -1
+    let outcome = launched(order, port, connect_ms, raw, 0, List.length(order), limit)
+
+    RaceCell.left(raw)
+    outcome
+  end
+
+  fn launched(
+    order: [Ip.Address],
+    port: Int,
+    connect_ms: Int,
+    raw: Int,
+    started: Int,
+    total: Int,
+    limit: Int
+  ) :: Result(TcpSocket, Eyeballs.Error) do
+    case order do
+      [] ->
+        case waited(raw, started, total, limit) do
+          {:error, :timeout} ->
+            RaceCell.cancel_others(raw, -1, fn fd -> Tcp.shutdown_fd(fd) end)
+            {:error, :timeout}
+
+          other -> other
+        end
+
+      [a | rest] ->
+        RaceCell.joined(raw)
+        let slot = started
+        let _ = Processes.launch_task(fn -> attempted(a, port, connect_ms, raw, slot) end)
+        let next_at = monotonic_ms() + attempt_delay_ms()
+        let until = if (limit >= 0 and limit < next_at), do: limit, else: next_at
+
+        case waited(raw, started + 1, total, until) do
+          {:ok, s} -> {:ok, s}
+
+          {:error, why} ->
+            if (rest == [] and why != :timeout) do
+              {:error, why}
+            else
+              launched(rest, port, connect_ms, raw, started + 1, total, limit)
+            end
+        end
+    end
+  end
+
+  fn waited(raw: Int, started: Int, total: Int, deadline: Int) :: Result(TcpSocket, Eyeballs.Error) do
+    let winner = RaceCell.winner(raw)
+    let failed = RaceCell.failures(raw)
+
+    cond do
+      winner > 0 ->
+        RaceCell.cancel_others(raw, winner - 1, fn fd -> Tcp.shutdown_fd(fd) end)
+        {:ok, %TcpSocket{handle: Descriptors.made(winner - 1), read_ms: 0, write_ms: 0}}
+
+      failed >= started and started >= total ->
+        {:error, if (RaceCell.refusals(raw) >= total), do: :refused, else: :unreachable}
+
+      failed >= started -> {:error, :refused}
+
+      deadline >= 0 and monotonic_ms() >= deadline -> {:error, :timeout}
+
+      true ->
+        OsSleep.millis(5)
+        waited(raw, started, total, deadline)
+    end
+  end
+
+  fn attempted(a: Ip.Address, port: Int, connect_ms: Int, raw: Int, slot: Int) :: :ok do
+    case Tcp.socket_for(a) do
+      {:error, _} -> RaceCell.failed(raw)
+
+      {:ok, socket} ->
+        RaceCell.running(raw, slot, TcpSocket.fd(socket))
+        let result = Tcp.connect_socket(socket, a, port, connect_ms)
+
+        RaceCell.finishing(raw, slot)
+        case result do
+          {:ok, s} ->
+            let fd = Descriptors.detached(s.handle)
+
+            if (not RaceCell.won?(raw, fd + 1)) do
+              let _ = Sockets.close(fd)
+            end
+
+          {:error, why} ->
+            TcpSocket.close(socket)
+            if (why == :refused), do: RaceCell.refused(raw), else: RaceCell.failed(raw)
+        end
+    end
+    RaceCell.left(raw)
+  end
+end

@@ -1,0 +1,67 @@
+from compiler.check import { Body, Tree, Typed }
+
+mod Caller do
+  # `names_parts`: the body names a new aggregate or a lambda. Only then the taken names matter.
+  pub struct
+    body: Body,
+    callees: [String],
+    scope: Scope,
+    names_parts: Bool
+
+  pub fn of(b: Body) :: Caller do
+    %Caller{body: b, callees: callees(b), scope: Scope.of(b), names_parts: names_parts?(b.code)}
+  end
+
+  pub fn callees(b: Body) :: [String], do: callees(b.code, [])
+
+  pub fn symbol(caller: Caller) :: String, do: caller.body.fun.symbol
+
+  pub fn scope(context: Context, caller: Caller) :: Scope do
+    Scope.with_modes(caller.scope, caller.body.params, ParameterModes.of(context.modes, symbol(caller)))
+  end
+
+  pub fn scope_with_taken(context: Context, caller: Caller) :: Scope do
+    let start = scope(context, caller)
+
+    if (caller.names_parts) do
+      let role = Borrow.result_role(context, symbol(caller))
+
+      %Scope{start | taken: Demands.of(context, start, caller.body.code, role)}
+    else
+      start
+    end
+  end
+
+  fn names_parts?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:let, _, {_, _, {:tuple, _, _}}} -> true
+      {:let, _, {_, _, {:record, _, _, _, _}}} -> true
+      {:let, _, {_, _, {:update, _, _, _}}} -> true
+      {:let, _, {_, _, {:lambda, _, _, _}}} -> true
+      {:lambda, _, _, code} -> names_parts?(code)
+      _ -> false
+    end
+
+    here or Tree.fold_children(x, false, fn child, found -> found or names_parts?(child) end)
+  end
+
+  fn callees(e: Typed.E, sink acc: [String]) :: [String] do
+    let {_, _, x} = e
+
+    case x do
+      {:call, symbol, _} -> callees_inside(x, noted(symbol, acc))
+      {:call_io, symbol, _, _} -> callees_inside(x, noted(symbol, acc))
+      {:lambda, _, _, code} -> callees(code, acc)
+      _ -> callees_inside(x, acc)
+    end
+  end
+
+  fn callees_inside(x: Typed.X, sink acc: [String]) :: [String] do
+    Tree.fold_children(x, acc, fn child, found -> callees(child, found) end)
+  end
+
+  fn noted(symbol: String, sink acc: [String]) :: [String] do
+    if (List.member?(acc, symbol)), do: acc, else: [symbol | acc]
+  end
+end

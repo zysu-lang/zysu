@@ -1,0 +1,22 @@
+from builder.system import { Shell }
+from compiler.pipeline import { Compile }
+from builder.project import { Edit, Options }
+from builder.packages import { Install, LibraryStore }
+from terminal.libraries import { Candidate, Manifest }
+
+mod Add do
+  pub fn run(args: [String]) :: Shell.Done do
+    # `true`: always refresh the registry, since the library may have been published a minute ago.
+    Command.changed_by(args, "add", true, fn store, o, asked -> added(store, o, asked) end)
+  end
+
+  fn added(store: LibraryStore, o: Options, asked: String) :: Compile.Result(:ok) do
+    with {:ok, before} <- Manifest.read(),
+         {:ok, wanted} <- Candidate.found(store, before.project, asked),
+         {:ok, text} <- Edit.with_dependency(before.text, before.project, wanted),
+         {:ok, next} <- Manifest.parsed(text),
+         {:ok, _} <- Install.within(next.project, store, o, :keep) do
+      Manifest.saved(before.text, text)
+    end
+  end
+end

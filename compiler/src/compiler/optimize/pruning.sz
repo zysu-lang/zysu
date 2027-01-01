@@ -1,0 +1,95 @@
+from compiler.work import { Parallel }
+from compiler.check import { Body, Tree, Typed }
+
+mod Pruning do
+  pub type Names = %{String => Bool}
+
+  type Counts = %{String => Int}
+  type Caller = {String, [String]}
+
+  pub fn candidates(keys: [String], made: [String]) :: Names do
+    let fronts = List.flat_map(keys, fn key ->
+      case String.split_once(key, "|") do
+        nil -> []
+        {front, _} -> [front]
+      end
+    end)
+
+    named(fronts ++ made, Map.new())
+  end
+
+  pub fn pruned(bodies: [Body], open: Names) :: [Body] do
+    let callers = Parallel.map(bodies, 256, fn b ->
+      {b.fun.symbol, Map.keys(called(b.code, b.fun.symbol, open, Map.new()))}
+    end)
+    let counts = List.reduce(callers, Map.new(), fn caller, all -> counted(callees(caller), 1, all) end)
+    let made = List.filter(callers, fn caller -> Map.has?(open, symbol(caller)) end)
+    let unused = List.filter(List.map(made, &symbol/1), fn name -> Map.get_or(counts, name, 0) == 0 end)
+    let gone = removed(Map.from_pairs(made), unused, counts, Map.new())
+
+    List.filter(bodies, fn b -> not Map.has?(gone, b.fun.symbol) end)
+  end
+
+  fn named(names: [String], sink acc: Names) :: Names do
+    case names do
+      [] -> acc
+      [name | rest] -> named(rest, Map.put(acc, name, true))
+    end
+  end
+
+  fn removed(made: %{String => [String]}, unused: [String], sink counts: Counts, sink gone: Names) :: Names do
+    case unused do
+      [] ->
+        gone
+
+      [name | rest] ->
+        let freed = Map.get_or(made, name, [])
+        let left = counted(freed, -1, counts)
+        let more = List.filter(freed, fn callee -> Map.get_or(left, callee, 0) == 0 end)
+
+        removed(made, more ++ rest, left, Map.put(gone, name, true))
+    end
+  end
+
+  fn counted(names: [String], change: Int, sink counts: Counts) :: Counts do
+    case names do
+      [] -> counts
+      [name | rest] -> counted(rest, change, Map.put(counts, name, Map.get_or(counts, name, 0) + change))
+    end
+  end
+
+  fn symbol(caller: Caller) :: String do
+    let {name, _} = caller
+
+    name
+  end
+
+  fn callees(caller: Caller) :: [String] do
+    let {_, names} = caller
+
+    names
+  end
+
+  fn called(e: Typed.E, self: String, open: Names, sink acc: Names) :: Names do
+    let {_, _, x} = e
+
+    case x do
+      {:call, symbol, args} -> called_in(args, self, open, noted(symbol, self, open, acc))
+      {:call_io, symbol, args, _} -> called_in(args, self, open, noted(symbol, self, open, acc))
+      {:fun_ref, symbol, _} -> noted(symbol, self, open, acc)
+      {:lambda, _, _, code} -> called(code, self, open, acc)
+      _ -> called_in(Tree.children(x), self, open, acc)
+    end
+  end
+
+  fn called_in(items: [Typed.E], self: String, open: Names, sink acc: Names) :: Names do
+    case items do
+      [] -> acc
+      [item | rest] -> called_in(rest, self, open, called(item, self, open, acc))
+    end
+  end
+
+  fn noted(symbol: String, self: String, open: Names, sink acc: Names) :: Names do
+    if (symbol != self and Map.has?(open, symbol)), do: Map.put(acc, symbol, true), else: acc
+  end
+end

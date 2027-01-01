@@ -1,0 +1,131 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.program import { Mod, Program }
+
+mod TypeShape do
+  pub struct
+    evaluator: Evaluator,
+    noted: %{String => [Noted]},
+    notes: [String],
+    files: [String]
+
+  pub fn of(shape: TypeShape, inout budget: Budget, m: Mod, type_name: String) :: Value.Result do
+    let own = %AnnotationSite{owner: m.name, place: if (type_name == ""), do: "struct", else: "type", member: type_name}
+    let info = made(shape, ShapeInfo.of(told(shape), {m, type_name, List.map(m.vars, fn name -> {:var, name} end)}))
+
+    with {:ok, module_note} <- note(shape, &budget, m, %AnnotationSite{owner: m.name, place: "mod"}),
+         {:ok, own_note} <- note(shape, &budget, m, own),
+         {:ok, parts} <- parts(shape, &budget, m, type_name) do
+      let tag = if (type_name == ""), do: "struct", else: "union"
+
+      {:ok, tagged(shape, tag, [info, module_note, own_note, parts])}
+    end
+  end
+
+  fn told(shape: TypeShape) :: ShapeInfo, do: %ShapeInfo{program: shape.evaluator.program, files: shape.files}
+
+  fn made(shape: TypeShape, constant: Constant.T) :: Value.T, do: Constant.value(shape.evaluator.program, constant)
+
+  fn tagged(shape: TypeShape, tag: String, parts: [Value.T]) :: Value.T do
+    made(shape, Constant.tagged(tag, List.map(parts, fn part -> {:made, part} end)))
+  end
+
+  fn parts(shape: TypeShape, inout budget: Budget, m: Mod, type_name: String) :: Value.Result do
+    if (type_name == "") do
+      fields(shape, &budget, m, List.with_index(Declaration.struct_fields(m)), [])
+    else
+      let written = List.with_index(Declaration.alternatives(m, type_name))
+
+      variants(shape, &budget, {m, type_name}, written, [])
+    end
+  end
+
+  fn fields(
+    shape: TypeShape,
+    inout budget: Budget,
+    m: Mod,
+    left: [{Ast.FieldDecl, Int}],
+    sink done: [Value.T]
+  ) :: Value.Result do
+    case left do
+      [] -> {:ok, {:list, List.reverse(done)}}
+
+      [{{name, _}, index} | rest] ->
+        let site = %AnnotationSite{owner: m.name, place: "field", member: name, index: index}
+
+        with {:ok, note} <- note(shape, &budget, m, site) do
+          let info = made(shape, ShapeInfo.field(told(shape), m, index, ShapeInfo.declared(m, index)))
+
+          fields(shape, &budget, m, rest, [tagged(shape, "field", [info, note]) | done])
+        end
+    end
+  end
+
+  fn variants(
+    shape: TypeShape,
+    inout budget: Budget,
+    union: {Mod, String},
+    left: [{Ast.Type, Int}],
+    sink done: [Value.T]
+  ) :: Value.Result do
+    let {m, type_name} = union
+
+    case left do
+      [] -> {:ok, {:list, List.reverse(done)}}
+
+      [{written, index} | rest] ->
+        let program = shape.evaluator.program
+        let t = Declaration.alternative(m, type_name, index)
+        let site = %AnnotationSite{owner: m.name, place: "variant", member: type_name, index: index}
+
+        with {:ok, note} <- note(shape, &budget, m, site),
+             {:ok, payload} <- payload(shape, &budget, ShapeInfo.payload(program, t)) do
+          let info = made(shape, ShapeInfo.variant(told(shape), m, type_name, {written, index, index}, t))
+          let variant = tagged(shape, "variant", [info, note, payload])
+
+          variants(shape, &budget, union, rest, [variant | done])
+        end
+    end
+  end
+
+  fn payload(shape: TypeShape, inout budget: Budget, record: ShapeName.Shaped?) :: Value.Result do
+    case record do
+      nil -> {:ok, {:nil}}
+      {m, _, _} -> of(shape, &budget, m, "")
+    end
+  end
+
+  fn note(shape: TypeShape, inout budget: Budget, m: Mod, site: AnnotationSite) :: Value.Result do
+    let program = shape.evaluator.program
+    let name = annotation(shape, site.place)
+
+    case List.find(Map.get_or(shape.noted, site.owner, []), fn noted -> Noted.at?(noted, site, name) end) do
+      nil ->
+        let unfilled = case site.place do
+          "mod" -> nil
+          _ -> Annotation.unfilled(program, Declaration.position(m, site.member), site, name)
+        end
+
+        case unfilled do
+          nil -> Evaluator.evaluate(shape.evaluator, &budget, empty(program, m, name))
+          why -> {:stop, why}
+        end
+
+      found -> Evaluator.evaluate(shape.evaluator, &budget, found.value)
+    end
+  end
+
+  fn annotation(shape: TypeShape, place: String) :: String do
+    case List.index_of(Annotation.type_places(), place) do
+      nil -> ""
+      index -> Text.or_empty(List.at(shape.notes, index))
+    end
+  end
+
+  fn empty(program: Program, m: Mod, name: String) :: Typed.E do
+    case Check.constant(program, m, {:record, 0, name, nil, []}, {:record, name, []}) do
+      {:ok, value} -> value
+      {:error, _, _} -> Tree.unit()
+    end
+  end
+end

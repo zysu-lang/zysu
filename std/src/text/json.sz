@@ -1,0 +1,399 @@
+from std.io import { ByteSource, ReadError }
+from std.compile.annotations.TypeShape import { FieldShape, VariantShape }
+from std.compile.annotations import { CompileError, FieldInfo, TypeShape, VariantInfo }
+from std.codec import { Codec, Decode, DecodeError, Decoder, Encode, Encoder, WrittenName }
+
+mod Json do
+  pub type Value =
+    | :null
+    | {:bool, Bool}
+    | {:int, Int}
+    | {:number, String}
+    | {:text, String}
+    | {:array, [Value]}
+    | {:object, %{String => Value}}
+
+  pub type ReadFailure = {:decode, DecodeError} | {:read, ReadError}
+
+  pub annotation StructOptions, key: :json, on: :struct do
+    rename_all: :none | :camel_case | :snake_case = :none
+  end
+
+  pub annotation UnionOptions, key: :json, on: :type do
+    tag: String? = nil
+    rename_all: :none | :camel_case | :snake_case = :none
+  end
+
+  pub annotation FieldOptions, key: :json, on: :field do
+    name: String? = nil
+    skip: Bool = false
+    omit_nil: Bool = false
+  end
+
+  pub annotation VariantOptions, key: :json, on: :variant do
+    name: String? = nil
+  end
+
+  type Variant = VariantShape(Codec.NoNote, StructOptions, UnionOptions, FieldOptions, VariantOptions)
+
+  pub compile fn check(
+    shape: TypeShape(Codec.NoNote, StructOptions, UnionOptions, FieldOptions, VariantOptions)
+  ) :: [CompileError] do
+    case shape do
+      {:struct, _, _, record, fields} ->
+        skip_errors(fields) ++ WrittenName.repeated(field_names(record, fields))
+
+      {:union, info, _, union, variants} ->
+        WrittenName.repeated(variant_names(union, variants)) ++ tag_errors(info.name, tag_name(union), variants)
+    end
+  end
+
+  pub fn tag_name(union: UnionOptions) :: String do
+    case union.tag do
+      nil -> "type"
+      tag -> tag
+    end
+  end
+
+  compile fn skip_errors(fields: [FieldShape(FieldOptions)]) :: [CompileError] do
+    case fields do
+      [] ->
+        []
+
+      [{:field, field, note} | rest] ->
+        if (note.skip), do: WrittenName.skipped(field, "json") ++ skip_errors(rest), else: skip_errors(rest)
+    end
+  end
+
+  compile fn field_names(record: StructOptions, fields: [FieldShape(FieldOptions)]) :: [WrittenName] do
+    case fields do
+      [] ->
+        []
+
+      [{:field, field, note} | rest] ->
+        let others = field_names(record, rest)
+        let written = %WrittenName{name: field.name, key: wire_name(record, field, note), at: field.at}
+
+        if (note.skip), do: others, else: [written | others]
+    end
+  end
+
+  compile fn variant_names(union: UnionOptions, variants: [Variant]) :: [WrittenName] do
+    case variants do
+      [] ->
+        []
+
+      [{:variant, variant, note, _} | rest] ->
+        let written = %WrittenName{name: variant.tag, key: variant_name(union, variant, note), at: variant.at}
+
+        [written | variant_names(union, rest)]
+    end
+  end
+
+  compile fn tag_errors(name: String, tag: String, variants: [Variant]) :: [CompileError] do
+    case variants do
+      [] ->
+        []
+
+      [{:variant, _, _, {:struct, info, _, record, fields}} | rest] ->
+        WrittenName.clashes(field_names(record, fields), tag, info.name, name) ++ tag_errors(name, tag, rest)
+
+      [_ | rest] ->
+        tag_errors(name, tag, rest)
+    end
+  end
+
+  pub fn wire_name(record: StructOptions, field: FieldInfo, note: FieldOptions) :: String do
+    case note.name do
+      nil -> WrittenName.renamed(field.name, record.rename_all)
+      name -> name
+    end
+  end
+
+  pub fn variant_name(union: UnionOptions, variant: VariantInfo, note: VariantOptions) :: String do
+    case note.name do
+      nil -> WrittenName.renamed(variant.tag, union.rename_all)
+      name -> name
+    end
+  end
+
+  pub fn quoted_key(name: String) :: String do
+    case quote("", name) do
+      {:ok, text} -> text
+      {:error, _} -> "\"\""
+    end
+  end
+
+  pub fn encode(value: t) :: Result(String, String) when t: Encode do
+    var e = JsonEncoder.new()
+
+    Encode.encode(value, &e)
+    JsonEncoder.finish(e)
+  end
+
+  pub fn encode_binary(value: t) :: Result(Binary, String) when t: Encode do
+    var e = JsonEncoder.new()
+
+    Encode.encode(value, &e)
+    JsonEncoder.finish_binary(e)
+  end
+
+  pub fn decode(type t, text: String) :: Result(t, DecodeError) when t: Decode do
+    var d = JsonDecoder.new(text)
+    let got: Result(t, DecodeError) = Decode.decode(&d)
+
+    case got do
+      {:ok, v} -> if (JsonDecoder.ended?(&d)), do: {:ok, v}, else: {:error, JsonDecoder.syntax(d, :text_after_value)}
+      {:error, e} -> {:error, e}
+    end
+  end
+
+  pub fn read(type t, sink source: s) :: Result(t, ReadFailure) when t: Decode, s: ByteSource do
+    read(t, source, %JsonReadOptions{})
+  end
+
+  pub fn read(
+    type t,
+    sink source: s,
+    options: JsonReadOptions
+  ) :: Result(t, ReadFailure) when t: Decode, s: ByteSource do
+    var r = JsonReader.new(source, options)
+
+    JsonReader.blank(&r)
+    let got: Result(t, DecodeError) = Decode.decode(&r)
+
+    case got do
+      {:error, e} -> {:error, JsonReader.failure_of(r, e)}
+
+      {:ok, v} ->
+        let {ended, _} = JsonReader.finished(r)
+
+        case ended do
+          {:ok, _} -> {:ok, v}
+          {:error, f} -> {:error, f}
+        end
+    end
+  end
+
+  pub fn decode(type t, bytes: Binary) :: Result(t, DecodeError) when t: Decode do
+    let text: String = bytes
+
+    decode(t, text)
+  end
+
+  pub fn decode(text: String) :: Result(t, DecodeError) when t: Decode, do: decode(t, text)
+
+  pub fn decode(bytes: Binary) :: Result(t, DecodeError) when t: Decode, do: decode(t, bytes)
+
+  pub fn encode_into(inout out: Binary, value: t) :: Result(:ok, String) when t: Encode do
+    var e = JsonEncoder.following(out)
+
+    Encode.encode(value, &e)
+    case JsonEncoder.finish_binary(e) do
+      {:ok, made} ->
+        out = made
+        {:ok, :ok}
+
+      {:error, why} -> {:error, why}
+    end
+  end
+  pub type Encoded = Result(String, String)
+
+  pub fn number_end(text: String, index: Int) :: Int do
+    let first = if (at(text, index) == 45), do: index + 1, else: index
+    let byte = at(text, first)
+
+    cond do
+      byte == 48 -> fraction(text, first + 1)
+      digit?(byte) -> fraction(text, digits(text, first + 1))
+      true -> -1
+    end
+  end
+
+  fn at(text: String, index: Int) :: Int do
+    if (index < String.byte_size(text)), do: String.byte_at(text, index), else: -1
+  end
+
+  fn digit?(byte: Int) :: Bool, do: byte >= 48 and byte <= 57
+
+  fn digits(text: String, index: Int) :: Int do
+    if (digit?(at(text, index))), do: digits(text, index + 1), else: index
+  end
+
+  fn fraction(text: String, index: Int) :: Int do
+    cond do
+      at(text, index) != 46 -> exponent(text, index)
+      digit?(at(text, index + 1)) -> exponent(text, digits(text, index + 2))
+      true -> -1
+    end
+  end
+
+  fn exponent(text: String, index: Int) :: Int do
+    let byte = at(text, index)
+
+    if (byte == 101 or byte == 69) do
+      let sign = at(text, index + 1)
+      let first = if (sign == 43 or sign == 45), do: index + 2, else: index + 1
+
+      if (digit?(at(text, first))), do: digits(text, first + 1), else: -1
+    else
+      index
+    end
+  end
+
+  fn trailing?(byte: Int) :: Bool, do: byte >= 128 and byte < 192
+
+  pub fn utf8_width(text: String, index: Int, first: Int) :: Int do
+    let second = at(text, index + 1)
+
+    cond do
+      not trailing?(second) or first < 194 or first > 244 -> 0
+      first < 224 -> 2
+      not trailing?(at(text, index + 2)) -> 0
+      first == 224 and second < 160 -> 0
+      first == 237 and second >= 160 -> 0
+      first < 240 -> 3
+      first == 240 and second < 144 -> 0
+      first == 244 and second >= 144 -> 0
+      trailing?(at(text, index + 3)) -> 4
+      true -> 0
+    end
+  end
+
+  pub fn quote(sink out: String, text: String) :: Encoded, do: quoted(String.appended(out, "\""), text, 0, 0)
+
+  fn quoted(sink out: String, text: String, start: Int, index: Int) :: Encoded do
+    let byte = at(text, index)
+
+    cond do
+      byte < 0 ->
+        let last = String.appended(out, String.slice(text, start, index - start))
+
+        {:ok, String.appended(last, "\"")}
+
+      byte == 34 or byte == 92 or byte < 32 ->
+        let plain = String.appended(out, String.slice(text, start, index - start))
+        let next = String.appended(plain, escape(byte))
+
+        quoted(next, text, index + 1, index + 1)
+
+      byte < 128 -> quoted(out, text, start, index + 1)
+
+      true ->
+        let width = utf8_width(text, index, byte)
+
+        if (width == 0), do: {:error, "invalid UTF-8 in JSON string"}, else: quoted(out, text, start, index + width)
+    end
+  end
+
+  pub fn escape(byte: Int) :: String do
+    cond do
+      byte == 34 -> "\\\""
+      byte == 92 -> "\\\\"
+      byte == 10 -> "\\n"
+      byte == 13 -> "\\r"
+      byte == 9 -> "\\t"
+      true -> "\\u00" <> hex_byte(byte / 16) <> hex_byte(byte &&& 15)
+    end
+  end
+
+  fn hex_byte(digit: Int) :: String, do: String.from_byte(if (digit < 10), do: 48 + digit, else: 87 + digit)
+end
+
+impl Encode, for: Json.Value do
+  pub fn encode(value, inout e) do
+    case value do
+      :null -> Encoder.null(&e)
+
+      {:bool, flag} -> Encoder.bool(&e, flag)
+
+      {:int, number} -> Encoder.int(&e, number)
+
+      {:number, text} -> Encoder.number_text(&e, text)
+
+      {:text, text} -> Encoder.string(&e, text)
+
+      {:array, items} ->
+        let count = List.length(items)
+
+        Encoder.begin_list(&e, count)
+        var i = 0
+
+        for (item in items) do
+          if (Encoder.element(&e, i)), do: Encode.encode(item, &e)
+          i = i + 1
+        end
+        Encoder.end_list(&e, count)
+
+      {:object, fields} -> Encode.encode(fields, &e)
+    end
+  end
+end
+
+impl Decode, for: Json.Value do
+  pub fn decode(inout d) do
+    case Decoder.kind(d) do
+      :null ->
+        Decoder.null?(&d)
+        {:ok, :null}
+
+      :bool ->
+        case Decoder.bool(&d) do
+          {:ok, flag} -> {:ok, {:bool, flag}}
+          {:error, e} -> {:error, e}
+        end
+
+      :number ->
+        case Decoder.number_text(&d) do
+          {:ok, spelled} ->
+            case String.to_int(spelled) do
+              nil -> {:ok, {:number, spelled}}
+              n -> {:ok, {:int, n}}
+            end
+
+          {:error, e} -> {:error, e}
+        end
+
+      :string ->
+        case Decoder.string(&d) do
+          {:ok, text} -> {:ok, {:text, text}}
+          {:error, e} -> {:error, e}
+        end
+
+      :list ->
+        case Decoder.begin_list(&d) do
+          {:error, e} -> {:error, e}
+          {:ok, _} -> items(&d, [], 0)
+        end
+
+      :map ->
+        let fields: Result(%{String => Json.Value}, DecodeError) = Decode.decode(&d)
+
+        case fields do
+          {:ok, found} -> {:ok, {:object, found}}
+          {:error, e} -> {:error, e}
+        end
+
+      _ ->
+        let e = Decoder.error_for(d, {:expected, "a JSON value", nil})
+
+        {:error, e}
+    end
+  end
+
+  fn items(inout d: dec, sink acc: [Json.Value], i: Int) :: Result(Json.Value, DecodeError) when dec: Decoder do
+    case Decoder.next_element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:ok, {:array, List.reverse(acc)}}
+
+      {:ok, true} ->
+        let got: Result(Json.Value, DecodeError) = Decode.decode(&d)
+
+        case got do
+          {:ok, v} -> items(&d, [v | acc], i + 1)
+          {:error, e} -> {:error, DecodeError.under(e, {:index, i})}
+        end
+    end
+  end
+end

@@ -1,0 +1,204 @@
+from compiler.types import { Type }
+from compiler.check import { Body, Typed }
+from compiler.llvm import { Code, Flow, Frame, Oversized, Pad, SpareBlock, Value, Variable }
+
+mod FunctionCode do
+  pub struct
+    returned: String,
+    attributes: String,
+    params: [Value],
+    body: String,
+    check: StackCheck? = nil
+
+  pub fn text(context: Context, inout code: Code, b: Body) :: String do
+    let symbol = b.fun.symbol
+    let made = written(context, &code, b)
+
+    case Map.get(context.tails.jumping, symbol) do
+      nil ->
+        direct(context, &code, b, made)
+
+      slots ->
+        let wide = %FunctionCode{made | params: Wrapper.wide_params(context, b, slots)}
+        let inner = definition(context, &code, b, wide, {"internal ", TailGroups.body_symbol(symbol)})
+
+        inner <> Wrapper.jumping(context, b, made, slots)
+    end
+  end
+
+  fn direct(context: Context, inout code: Code, b: Body, made: FunctionCode) :: String do
+    let symbol = b.fun.symbol
+
+    case Map.get(context.contracts, symbol) do
+      nil ->
+        definition(context, &code, b, made, {linkage(symbol), symbol})
+
+      contract ->
+        Address.memcpy_declared(&code)
+        let inner = definition(context, &code, b, made, {"internal ", ThreadedResult.symbol(symbol)})
+
+        inner <> Wrapper.returning(context, b, made.params, contract)
+    end
+  end
+
+  pub fn linkage(symbol: String) :: String do
+    if (String.starts_with?(symbol, "zy_f_") or String.starts_with?(symbol, "zy_d_")), do: "internal ", else: ""
+  end
+
+  pub fn result_place(context: Context, b: Body) :: [Value] do
+    if (ReturnPlace.by_address?(context, b.fun)), do: [Value.pointer("%out")], else: []
+  end
+
+  pub fn finished(context: Context, inout code: Code, b: Body, value: Value) :: :ok do
+    if (value.ref == "%out") do
+      Code.finish(&code, "ret void")
+    else
+      given_back(context, &code, b, value)
+    end
+  end
+
+  fn given_back(context: Context, inout code: Code, b: Body, value: Value) :: :ok do
+    let made = Conversion.converted(context, &code, value, Typed.type_of(b.code), b.fun.ret)
+
+    if (ReturnPlace.by_address?(context, b.fun)) do
+      let place = %Place{at: "%out", holds: b.fun.ret, kind: Context.held(context, b.fun.ret)}
+
+      Address.put(context, &code, made, place)
+    end
+    let void = ReturnPlace.returned(context, b.fun) == "void"
+
+    Code.finish(&code, if (void), do: "ret void", else: "ret #{Value.show(made)}")
+  end
+
+  pub fn inout_ids(b: Body) :: [Int] do
+    case b.fun.decl do
+      nil ->
+        []
+
+      d ->
+        List.flat_map(List.zip(b.params, d.params), fn pair ->
+          let {id, {:param, _, _, takes, _}} = pair
+
+          if (takes == :inout), do: [id], else: []
+        end)
+    end
+  end
+
+  fn written(context: Context, inout code: Code, b: Body) :: FunctionCode do
+    let changed = inout_ids(b)
+    let homes = ParameterHomes.of_loop(context, b)
+    let inside = %Context{
+      context | symbol: b.fun.symbol,
+      placed: FunctionPlace.known?(context, b.fun),
+      params: b.params,
+      ret: b.fun.ret,
+      homes: homes
+    }
+    let params = List.map(List.zip(b.params, b.fun.params), fn pair ->
+      let {id, t} = pair
+
+      parameter(context, id, t, changed)
+    end)
+
+    FunctionPlace.entered(context, &code, b.fun)
+    code.frame = Frame.padded(PadNames.pad(context, b.code, changed, List.zip(b.params, b.fun.params)))
+    arrived(context, &code, b, changed)
+    Flow.meet(&code, inside.top)
+    KeptBlocks.between_turns(&code, if (ParameterHomes.loops?(b.code)), do: [b.code], else: [])
+    code.frame.pad = Pad.entered(code.frame.pad)
+    let body = TailPlaces.marked(inside, b)
+
+    finished(inside, &code, b, Expression.value(inside, &code, body, destination(context, b)))
+    SpareBlock.marks_filled(&code)
+    let personality = LandingPad.closed(inside, &code)
+    let given = PadNames.given(context, b.code, changed, List.zip(b.params, b.fun.params))
+    let {text, check} = StackCheck.body(context, &code, b.fun.symbol, false, given)
+
+    %FunctionCode{
+      returned: ReturnPlace.returned(context, b.fun),
+      attributes: attributes(context, b, text, personality),
+      params: result_place(context, b) ++ params,
+      body: Oversized.text(text),
+      check: check
+    }
+  end
+
+  fn definition(context: Context, inout code: Code, b: Body, made: FunctionCode, name: {String, String}) :: String do
+    let {linkage, symbol} = name
+    let parts = {linkage, made.returned, {symbol, ""}, Value.show(made.params), made.attributes, made.body}
+
+    StackCheck.definition(context, &code, FunctionPlace.note(context, b.fun), parts, made.check)
+  end
+
+  fn parameter(context: Context, id: Int, t: Type.T, changed: [Int]) :: Value do
+    %Value{kind: if (List.member?(changed, id)), do: "ptr", else: Context.kind(context, t), ref: "%p#{id}"}
+  end
+
+  fn arrived(context: Context, inout code: Code, b: Body, changed: [Int]) :: :ok do
+    let wide = Map.has?(context.tails.jumping, b.fun.symbol)
+    let params = List.zip(b.params, b.fun.params)
+
+    for (pair in params) do
+      let {id, t} = pair
+      let name = "%p#{id}"
+
+      cond do
+        List.member?(changed, id) ->
+          let variable = %Variable{kind: Context.kind(context, t), place: name}
+
+          Code.remember(&code, id, variable)
+          if (Context.by_address?(context, t)) do
+            Code.entry_set(&code, Variable.home(variable), "load ptr, ptr #{name}")
+          end
+          :ok
+
+        wide ->
+          let given = %Value{kind: Context.held(context, t), ref: name}
+
+          Variables.store(&code, id, Address.pinned(context, &code, given, t))
+
+        true ->
+          Variables.store(&code, id, %Value{kind: Context.kind(context, t), ref: name})
+      end
+    end
+    for (pair in params) do
+      let {id, t} = pair
+
+      Code.bound_as(&code, id, t)
+    end
+    :ok
+  end
+
+  pub fn destination(context: Context, b: Body) :: Destination? do
+    if (ReturnPlace.by_address?(context, b.fun) and Typed.type_of(b.code) == b.fun.ret) do
+      %Destination{at: "%out", holds: b.fun.ret, contract: Map.get(context.contracts, b.fun.symbol)}
+    else
+      nil
+    end
+  end
+
+  fn attributes(context: Context, b: Body, body: String, personality: String) :: String do
+    let inlining = cond do
+      Oversized.function?(body) -> Oversized.attributes(body)
+      Map.has?(context.thread_modules, b.fun.module) -> " noinline"
+      marked?(b.code, :cold) -> " cold noinline"
+      marked?(b.code, :hot) -> " alwaysinline"
+      true -> ""
+    end
+    let handler = if (boundary?(b.fun.symbol)), do: " personality ptr @zy_boundary_personality", else: personality
+
+    "#{inlining}#{Code.probed()}#{handler}"
+  end
+
+  fn boundary?(symbol: String) :: Bool do
+    linkage(symbol) == "" and not String.starts_with?(symbol, "zy.") and symbol != "zy_unwind_resume"
+  end
+
+  fn marked?(e: Typed.E, mark: Typed.Native) :: Bool do
+    case e do
+      {_, _, {:native, found, _}} -> found == mark
+      {_, _, {:block, items}} -> List.any?(items, fn item -> marked?(item, mark) end)
+      _ -> false
+    end
+  end
+end

@@ -1,0 +1,144 @@
+from compiler.layout import { Shape }
+from compiler.check import { Body, Tree, Typed }
+from compiler.ownership import { ParameterMode }
+
+mod ParameterHomes do
+  pub type Home = {Int, Int}
+  type Link = {Int, Int}
+
+  pub fn seeds(context: Context, b: Body) :: [Home] do
+    let modes = Context.modes_of(context, b.fun.symbol)
+
+    List.flat_map(List.with_index(List.zip(b.params, b.fun.params)), fn param ->
+      let {{id, t}, index} = param
+      let sunk = ParameterMode.at(modes, index) == :sunk
+
+      if (sunk and Shape.by_address?(context.program, t)), do: [{id, index}], else: []
+    end)
+  end
+
+  pub fn of(context: Context, b: Body) :: [Home] do
+    let seeds = seeds(context, b)
+
+    if (seeds == []) do
+      []
+    else
+      let assigned = assigned(b.code, [])
+      let kept = List.filter(seeds, fn home -> not List.member?(assigned, Pair.first(home)) end)
+      let links = links(context, b.code, [])
+
+      closed(kept, List.filter(links, fn link -> not List.member?(assigned, Pair.second(link)) end))
+    end
+  end
+
+  pub fn of_loop(context: Context, b: Body) :: [Home], do: if (loops?(b.code)), do: of(context, b), else: []
+
+  pub fn parameter(homes: [Home], id: Int) :: Int? do
+    case List.find(homes, fn home -> Pair.first(home) == id end) do
+      nil -> nil
+      {_, index} -> index
+    end
+  end
+
+  pub fn holds?(homes: [Home], e: Typed.E, index: Int) :: Bool do
+    case e do
+      {_, _, {:take_var, id}} -> parameter(homes, id) == index
+      {_, _, {:var, id}} -> parameter(homes, id) == index
+      _ -> false
+    end
+  end
+
+  pub fn assigned(e: Typed.E, sink acc: [Int]) :: [Int] do
+    let {_, _, x} = e
+
+    case x do
+      {:assign, id, inner} -> assigned(inner, [id | acc])
+      _ -> Tree.fold_children(x, acc, fn child, found -> assigned(child, found) end)
+    end
+  end
+
+  fn closed(homes: [Home], links: [Link]) :: [Home] do
+    let more = List.reduce(links, homes, fn link, found -> linked(found, link) end)
+
+    if (List.length(more) == List.length(homes)), do: homes, else: closed(more, links)
+  end
+
+  fn linked(homes: [Home], link: Link) :: [Home] do
+    let {source, id} = link
+
+    case parameter(homes, source) do
+      nil -> homes
+      index -> if (parameter(homes, id) == nil), do: [{id, index} | homes], else: homes
+    end
+  end
+
+  pub fn loops?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:again, _} -> true
+      {:lambda, _, _, _} -> false
+      {:lambda_lent, _, _, _} -> false
+      _ -> Tree.fold_children(x, false, fn child, found -> found or loops?(child) end)
+    end
+  end
+
+  fn links(context: Context, e: Typed.E, acc: [Link]) :: [Link] do
+    let {_, _, x} = e
+
+    case x do
+      {:let, id, {_, _, {:take_var, source}}} -> [{source, id} | acc]
+
+      {:let, id, {_, t, {:update, {_, bt, {:take_var, source}}, _, slots}}} ->
+        let here = if (t == bt), do: [{source, id} | acc], else: acc
+
+        List.reduce(Tree.values(slots), here, fn value, found -> links(context, value, found) end)
+
+      {:let, id, {_, t, {:call, symbol, args}}} ->
+        let inner = List.reduce(args, acc, fn arg, found -> links(context, arg, found) end)
+
+        passed(args, ThreadedCall.whole_parameter(context, Typed.new(t, {:call, symbol, args})), id) ++ inner
+
+      {:block, items} -> block_links(context, items, acc)
+
+      {:lambda, _, _, _} -> acc
+
+      {:lambda_lent, _, _, _} -> acc
+
+      _ -> Tree.fold_children(x, acc, fn child, found -> links(context, child, found) end)
+    end
+  end
+
+  fn block_links(context: Context, items: [Typed.E], acc: [Link]) :: [Link] do
+    case items do
+      [] ->
+        acc
+
+      [item | rest] ->
+        let here = links(context, item, acc)
+        let site = case item do
+          {_, _, {:match, pat, value}} -> if (rest == []), do: nil, else: ThreadedCall.of(context, pat, value)
+          _ -> ThreadedCall.held(context, item, rest)
+        end
+        let more = case site do
+          nil -> here
+          found -> passed(found.args, found.parameter, found.id) ++ here
+        end
+
+        block_links(context, rest, more)
+    end
+  end
+
+  fn passed(args: [Typed.E], parameter: Int?, id: Int) :: [Link] do
+    case parameter do
+      nil ->
+        []
+
+      index ->
+        case List.at(args, index) do
+          {_, _, {:take_var, source}} -> [{source, id}]
+          _ -> []
+        end
+    end
+  end
+end

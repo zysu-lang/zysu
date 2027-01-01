@@ -1,0 +1,171 @@
+from std.internal.runtime import { Memory, Runtime }
+
+mod OsProcess do
+  pub fn host() :: {String, String} do
+    let bytes = Memory.allocate(2048)
+    let _ = Syscalls.uname(bytes)
+    let system_name = Runtime.from_c(bytes)
+    let machine = Runtime.from_c(bytes + 260)
+
+    Memory.release(bytes, 2048)
+    {system_name, machine}
+  end
+
+  pub fn cwd() :: String? do
+    case LinuxKernel.working_directory() do
+      {:ok, bytes} ->
+        let text: String = bytes
+
+        text
+
+      {:error, _} ->
+        nil
+    end
+  end
+
+  pub fn env(name: String) :: String? do
+    let raw = Runtime.c_text(name)
+    let found = Environment.get(raw)
+
+    Runtime.c_done(raw, name)
+    let at: Int = found
+
+    if (at == 0), do: nil, else: Runtime.from_c(found)
+  end
+
+  pub fn set_env(name: String, value: String) :: Int do
+    let raw_name = Runtime.c_text(name)
+    let raw_value = Runtime.c_text(value)
+    let result = Environment.set(raw_name, raw_value)
+
+    Runtime.c_done(raw_value, value)
+    Runtime.c_done(raw_name, name)
+    result
+  end
+
+  pub fn exit(code: Int) :: :ok do
+    Syscalls.exit(code)
+  end
+
+  pub fn pid() :: Int, do: Syscalls.pid()
+
+  pub fn run(command: String) :: Int do
+    let {code, _} = spawned(command, false)
+
+    code
+  end
+
+  pub fn capture(command: String) :: {Int, String}, do: spawned(command, true)
+
+  fn spawned(command: String, captured: Bool) :: {Int, String} do
+    let raw = Runtime.c_text(command)
+    let arguments = Memory.allocate(32)
+    let words: Pointer(Pointer(UInt8)) = arguments
+
+    words[0] = "/bin/sh".bytes
+    words[1] = "-c".bytes
+    words[2] = raw
+    words[3] = nil
+    let ends = Memory.allocate(8)
+    let pipe: Pointer(Int32) = ends
+    let ends_address: Int = ends
+    let piped = if (captured), do: Syscalls.invoke_kernel(:pipe2, ends_address, 524288, 0, 0, 0), else: 0
+    let found = if (piped < 0) do
+      {127, ""}
+    else
+      let child = Syscalls.invoke_kernel(:fork, 0, 0, 0, 0, 0)
+
+      cond do
+        child == 0 -> {executed(arguments, pipe, captured), ""}
+        child < 0 -> {127, closed_pipe(pipe, captured)}
+        true -> waited(child, pipe, captured)
+      end
+    end
+
+    Memory.release(ends, 8)
+    Memory.release(arguments, 32)
+    Runtime.c_done(raw, command)
+    found
+  end
+
+  fn executed(arguments: Pointer(UInt8), pipe: Pointer(Int32), captured: Bool) :: Int do
+    if (captured) do
+      let writer: Int = pipe[1]
+
+      Syscalls.invoke_kernel(:dup2, writer, 1, 0, 0, 0)
+    end
+    let words: Pointer(Pointer(UInt8)) = arguments
+    let program: Int = words[0]
+    let argument_list: Int = arguments
+    let entries: Int = Environment.current()
+
+    Syscalls.invoke_kernel(:execve, program, argument_list, entries, 0, 0)
+    Syscalls.invoke_kernel(:exit, 127, 0, 0, 0, 0)
+    127
+  end
+
+  fn closed_pipe(pipe: Pointer(Int32), captured: Bool) :: String do
+    if (captured) do
+      let reader: Int = pipe[0]
+      let writer: Int = pipe[1]
+
+      Syscalls.invoke_kernel(:close, reader, 0, 0, 0, 0)
+      Syscalls.invoke_kernel(:close, writer, 0, 0, 0, 0)
+    end
+    ""
+  end
+
+  fn waited(child: Int, pipe: Pointer(Int32), captured: Bool) :: {Int, String} do
+    let text = if (captured) do
+      let reader: Int = pipe[0]
+      let writer: Int = pipe[1]
+
+      Syscalls.invoke_kernel(:close, writer, 0, 0, 0, 0)
+      let read = drained(reader, Memory.allocate(4096), 0, 4096)
+
+      Syscalls.invoke_kernel(:close, reader, 0, 0, 0, 0)
+      read
+    else
+      ""
+    end
+
+    {reaped(child), text}
+  end
+
+  fn drained(reader: Int, buffer: Pointer(UInt8), count: Int, capacity: Int) :: String do
+    if (count == capacity) do
+      drained(reader, Memory.resized(buffer, count, capacity * 2), count, capacity * 2)
+    else
+      let got = Syscalls.read(reader, buffer + count, capacity - count)
+
+      cond do
+        got == -4 -> drained(reader, buffer, count, capacity)
+        got <= 0 -> %String{bytes: buffer, size: count, capacity: capacity}
+        true -> drained(reader, buffer, count + got, capacity)
+      end
+    end
+  end
+
+  fn reaped(child: Int) :: Int do
+    let place = Memory.allocate(8)
+    let status: Pointer(Int32) = place
+
+    status[0] = 0
+    let address: Int = place
+    let result = waited_for(child, address)
+    let raw: Int = status[0]
+
+    Memory.release(place, 8)
+    cond do
+      result < 0 -> 127
+      (raw &&& 127) != 0 -> 127
+      true -> (raw >>> 8) &&& 255
+    end
+  end
+
+  fn waited_for(child: Int, address: Int) :: Int do
+    let result = Syscalls.invoke_kernel(:wait4, child, address, 0, 0, 0)
+
+    if (result == -4), do: waited_for(child, address), else: result
+  end
+end

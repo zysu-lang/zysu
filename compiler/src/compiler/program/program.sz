@@ -1,0 +1,174 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.check import { CompiledBody }
+
+mod Program do
+  pub type ByType(t) = %{String => %{String => [{[Type.T], t}]}}
+
+  pub struct
+    mods: %{String => Mod},
+    names: [String],
+    recursive: %{String => Bool},
+    shapes: ByType(KnownShape),
+    std_symbols: %{String => %{String => String}},
+    instances: ByType(Type.T),
+    address_limit: Int,
+    library: %{String => String},
+    prelude: %{String => String},
+    impls: %{String => [Impl]},
+    homes: %{String => String},
+    functions: %{String => Fun},
+    consts: %{String => Const},
+    outside: [String] = [],
+    texts: %{String => String},
+    # Functions already prepared to run at compile time, by symbol.
+    ready: %{String => CompiledBody.Ready},
+    reading: [String] = [],
+    # Always nil. It makes this record recursive, so it is one shared block. Otherwise each copy in the checker would
+    # touch the counter of every map, and the processors would wait for each other.
+    itself: Program? = nil
+
+  pub fn empty() :: Program do
+    %Program{
+      mods: Map.new(),
+      names: [],
+      recursive: Map.new(),
+      shapes: Map.new(),
+      std_symbols: Map.new(),
+      instances: Map.new(),
+      address_limit: 0,
+      library: Map.new(),
+      prelude: Map.new(),
+      impls: Map.new(),
+      homes: Map.new(),
+      functions: Map.new(),
+      consts: Map.new(),
+      texts: Map.new(),
+      ready: Map.new()
+    }
+  end
+
+  pub fn impls_of(p: Program, protocol_name: String) :: [Impl] do
+    case Map.get(p.impls, protocol_name) do
+      nil -> []
+      found -> found
+    end
+  end
+
+  pub fn put(sink p: Program, m: Mod) :: Program do
+    if (Map.has?(p.mods, m.name)) do
+      %Program{p | mods: Map.put(p.mods, m.name, m)}
+    else
+      let first_of_library = StandardLibrary.in_std?(m.package) and not Map.has?(p.library, m.short)
+      let added = %Program{p | names: p.names ++ [m.name], mods: Map.put(p.mods, m.name, m)}
+
+      if (first_of_library) do
+        %Program{added | library: Map.put(added.library, m.short, m.name)}
+      else
+        added
+      end
+    end
+  end
+
+  pub fn indexed(sink p: Program) :: Program do
+    let functions = List.flat_map(modules(p, p.names), fn m -> m.funs end)
+    let consts = List.flat_map(modules(p, p.names), fn m -> m.consts end)
+
+    %Program{
+      p | functions: Map.from_pairs(List.map(functions, fn f -> {f.symbol, f} end)),
+      consts: Map.from_pairs(List.map(consts, fn c -> {c.symbol, c} end))
+    }
+  end
+
+  # Whether both packages belong to the same project or library.
+  pub fn together?(p: Program, one: String, other: String) :: Bool do
+    let {first, second} = {head(one), head(other)}
+
+    first == second or (own?(p, first) and own?(p, second))
+  end
+
+  pub fn own?(p: Program, package: String) :: Bool do
+    let first = head(package)
+
+    first != "std" and not List.member?(p.outside, first)
+  end
+
+  fn head(package: String) :: String do
+    case String.split_once(package, ".") do
+      nil -> package
+      {first, _} -> first
+    end
+  end
+
+  pub fn get(p: Program, name: String) :: Mod?, do: Map.get(p.mods, name)
+
+  pub fn modules(p: Program, names: [String]) :: [Mod] do
+    List.flat_map(names, fn name ->
+      case get(p, name) do
+        nil -> []
+        m -> [m]
+      end
+    end)
+  end
+
+  # Imports first, then modules of the same package, then a full name.
+  pub fn find(p: Program, source: Mod, name: String) :: Mod? do
+    case Map.get(source.aliases, name) do
+      nil ->
+        case neighbour(p, source, name) do
+          nil -> in_full(p, name)
+          found -> found
+        end
+
+      full -> get(p, full)
+    end
+  end
+
+  # A module name for generated code, valid in every file. No program can write the `@`.
+  pub fn reference(full: String) :: String, do: "@" <> full
+
+  fn in_full(p: Program, name: String) :: Mod? do
+    case String.strip_prefix(name, "@") do
+      nil -> if (Text.last_dot(name) == nil), do: nil, else: get(p, name)
+      full -> get(p, full)
+    end
+  end
+
+  pub fn neighbour(p: Program, source: Mod, short: String) :: Mod? do
+    case get(p, Mod.full(source.package, short)) do
+      nil -> nil
+      found -> if (found.package == source.package), do: found, else: nil
+    end
+  end
+
+  pub fn record_module(p: Program, source: Mod, name: String) :: Mod? do
+    case get(p, source.scope <> "." <> name) do
+      nil -> inner_record(p, source, name)
+      found -> found
+    end
+  end
+
+  fn inner_record(p: Program, source: Mod, name: String) :: Mod? do
+    case Text.last_dot(name) do
+      nil -> find(p, source, name)
+
+      dot ->
+        case find(p, source, String.slice(name, 0, dot)) do
+          nil -> find(p, source, name)
+          owner -> get(p, Mod.full(owner.name, Mod.short_of(name)))
+        end
+    end
+  end
+
+  pub fn protocol_named(p: Program, source: Mod, written: String) :: Mod? do
+    let found = case find(p, source, written) do
+      nil -> get(p, Mod.full(source.package, written))
+      other -> other
+    end
+
+    case found do
+      nil -> nil
+      m -> if (Mod.protocol?(m)), do: m, else: nil
+    end
+  end
+end

@@ -1,0 +1,312 @@
+from compiler.syntax import { Lines }
+
+# Turns the line comments of a function into LLVM debug info, which survives inlining. LLVM requires a location on every
+# call of a function that has debug info.
+
+mod DebugLines do
+  struct
+    id: Int,
+    scope: String,
+    suffix: String,
+    kept: Int = 0,
+    made: String = "",
+    others: [String] = []
+
+  type Row = {Int, Int}
+
+  pub fn at_note() :: String, do: "; zysu.at "
+
+  pub fn anonymous_note() :: String, do: "; zysu.fn "
+
+  # Once in each part; function numbers follow. Without `debugInfoForProfiling`, LLVM on ELF drops functions that
+  # inlined nothing.
+  pub fn head() :: [String] do
+    [
+      "!llvm.dbg.cu = !{!0}",
+      "!llvm.module.flags = !{!2, !3}",
+      "!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: \"zysu\", isOptimized: true, " <>
+        "runtimeVersion: 0, emissionKind: LineTablesOnly, debugInfoForProfiling: true, nameTableKind: None)",
+      "!1 = !DIFile(filename: \"zysu\", directory: \"\")",
+      "!2 = !{i32 2, !\"Debug Info Version\", i32 3}",
+      "!3 = !{i32 7, !\"Dwarf Version\", i32 4}",
+      "!4 = !DISubroutineType(types: !{null})"
+    ]
+  end
+
+  pub fn placed(symbol: String, notes: [String], text: String) :: String do
+    let name = name(symbol, notes)
+
+    if (name == "" and (moves_values?(symbol) or not leads_out?(text, 0))) do
+      kept_apart(text)
+    else
+      let id = number(name <> "|" <> opening(symbol), text)
+      let brace = Lines.line_end(text, 0) - 2
+      var state = %DebugLines{
+        id: id,
+        scope: "!#{id}",
+        suffix: place(if (name == ""), do: 0, else: 1, "!#{id}"),
+        kept: brace,
+        made: "#{String.slice(text, 0, brace)} !dbg !#{id}"
+      }
+
+      rows(text, brace + 3, &state)
+      let left = String.slice(text, state.kept, String.byte_size(text) - state.kept)
+
+      String.join([state.made <> left, subprogram(id, name) | List.reverse(state.others)], "\n")
+    end
+  end
+
+  # Helpers for releasing, copying and sharing never call the program.
+  fn moves_values?(symbol: String) :: Bool do
+    let shared = ["zy.drop.", "zy.share.", "zy.copy."]
+    let of_closure = [".drop", ".lentdrop", ".copy", ".share"]
+
+    String.starts_with?(symbol, "zy.") and (
+      List.any?(shared, fn start -> String.starts_with?(symbol, start) end) or
+      List.any?(of_closure, fn last -> String.ends_with?(symbol, last) end)
+    )
+  end
+
+  # If two functions get the same number, the first keeps it.
+  pub fn numbered(texts: [String]) :: [String], do: numbered(texts, Map.new(), [])
+
+  fn numbered(texts: [String], sink taken: %{String => Bool}, sink done: [String]) :: [String] do
+    case texts do
+      [] ->
+        List.reverse(done)
+
+      [text | rest] ->
+        let own = numbers(text)
+
+        if (List.any?(own, fn id -> Map.has?(taken, id) end)) do
+          let {fresh, all} = List.reduce(own, {text, taken}, fn id, acc ->
+            let {changed, known} = acc
+            let free = free_number(id, known)
+
+            {renumbered(changed, id, free), Map.put(known, free, true)}
+          end)
+
+          numbered(rest, all, [fresh | done])
+        else
+          let all = List.reduce(own, taken, fn id, known -> Map.put(known, id, true) end)
+
+          numbered(rest, all, [text | done])
+        end
+    end
+  end
+
+  fn numbers(text: String) :: [String] do
+    case String.last_index_of(text, "\n}\n") do
+      nil -> []
+
+      at ->
+        List.flat_map(String.lines(String.slice(text, at + 3, String.byte_size(text) - at - 3)), fn row ->
+          case String.split_once(row, " = distinct !DISubprogram") do
+            nil -> []
+            {id, _} -> [id]
+          end
+        end)
+    end
+  end
+
+  fn free_number(id: String, taken: %{String => Bool}) :: String do
+    if (Map.has?(taken, id)), do: free_number(following(id), taken), else: id
+  end
+
+  fn following(id: String) :: String do
+    case String.to_int(String.slice(id, 1, String.byte_size(id) - 1)) do
+      nil -> id <> "0"
+      found -> "!#{found + 1}"
+    end
+  end
+
+  fn renumbered(text: String, old: String, fresh: String) :: String do
+    if (old == fresh) do
+      text
+    else
+      text
+      |> String.replace("scope: #{old})", "scope: #{fresh})")
+      |> String.replace("scope: #{old},", "scope: #{fresh},")
+      |> String.replace("!dbg #{old} {", "!dbg #{fresh} {")
+      |> String.replace("\n#{old} = distinct", "\n#{fresh} = distinct")
+    end
+  end
+
+  # Fused groups have no name; each member has its own.
+  fn name(symbol: String, notes: [String]) :: String do
+    let written = List.flat_map(notes, fn note -> noted(note) end)
+
+    case written do
+      [only] when not String.ends_with?(symbol, ".group") -> only
+      _ -> ""
+    end
+  end
+
+  fn noted(note: String) :: [String] do
+    case String.strip_prefix(note, anonymous_note()) do
+      nil -> if (String.starts_with?(note, at_note())), do: [symbol_of(note)], else: []
+      owner -> ["fn #{owner}"]
+    end
+  end
+
+  fn symbol_of(note: String) :: String do
+    let start = String.byte_size(at_note())
+
+    String.slice(note, start, until(note, start, String.byte_size(note), 9) - start)
+  end
+
+  # Helper names depend on the program, so they are left out to keep the numbers stable.
+  fn opening(symbol: String) :: String, do: if (String.starts_with?(symbol, "zy.")), do: "", else: symbol
+
+  fn number(name: String, text: String) :: Int do
+    let seed = Hash.number("#{name}|#{String.count(text, "\n")}")
+
+    16 + (seed &&& 1073741823)
+  end
+
+  fn subprogram(id: Int, name: String) :: String do
+    "!#{id} = distinct !DISubprogram(name: \"#{name}\", file: !1, type: !4, spFlags: DISPFlagDefinition, unit: !0)"
+  end
+
+  fn place(line: Int, scope: String) :: String, do: ", !dbg !DILocation(line: #{line}, scope: #{scope})"
+
+  fn rows(text: String, at: Int, inout state: DebugLines) :: :ok do
+    if (at >= String.byte_size(text)) do
+      :ok
+    else
+      let stop = Lines.line_end(text, at)
+      let start = call_start(text, at)
+
+      cond do
+        start > 0 -> called(text, {at, stop}, start, &state)
+        String.matches_at?(text, at, "  ;@") -> said(String.slice(text, at + 4, stop - at - 4), &state)
+        true -> :ok
+      end
+      rows(text, stop + 1, &state)
+    end
+  end
+
+  fn said(comment: String, inout state: DebugLines) :: :ok do
+    case String.strip_prefix(comment, "in ") do
+      nil ->
+        state.suffix = place(line_in(comment), state.scope)
+        :ok
+
+      member ->
+        let id = number(member, member)
+        let own = subprogram(id, member)
+
+        state.scope = "!#{id}, inlinedAt: !DILocation(line: 0, scope: !#{state.id})"
+        state.suffix = place(1, state.scope)
+        if (not List.member?(state.others, own)) do
+          state.others = [own | state.others]
+        end
+        :ok
+    end
+  end
+
+  fn line_in(comment: String) :: Int do
+    case String.to_int(comment) do
+      nil -> 0
+      line -> line
+    end
+  end
+
+  fn called(text: String, row: Row, start: Int, inout state: DebugLines) :: :ok do
+    let {at, stop} = row
+
+    if (not without_place?(callee(text, start, stop))) do
+      state.made = String.appended(state.made, String.slice(text, state.kept, at - state.kept))
+      state.made = String.appended(state.made, kept_apart(String.slice(text, at, stop - at)))
+      state.made = String.appended(state.made, state.suffix)
+      state.kept = stop
+    end
+    :ok
+  end
+
+  # LLVM merges calls that fail for the same reason, which would lose their lines.
+  fn kept_apart(text: String) :: String do
+    if (String.contains?(text, "() cold")), do: String.replace(text, "() cold", "() cold nomerge"), else: text
+  end
+
+  fn call_start(text: String, at: Int) :: Int do
+    if (not String.matches_at?(text, at, "  ")) do
+      0
+    else
+      let start = if (byte(text, at + 2) == 37), do: value_start(text, at + 3), else: at + 2
+      let first = byte(text, start)
+      let calls = (first == 99 and String.matches_at?(text, start, "call ")) or
+        (first == 105 and String.matches_at?(text, start, "invoke ")) or
+        (first == 109 and String.matches_at?(text, start, "musttail call ")) or
+        (first == 110 and String.matches_at?(text, start, "notail call "))
+
+      if (calls), do: start, else: 0
+    end
+  end
+
+  fn value_start(text: String, at: Int) :: Int do
+    let found = byte(text, at)
+
+    cond do
+      found == 32 -> at + 3
+      found == 10 or found < 0 -> at
+      true -> value_start(text, at + 1)
+    end
+  end
+
+  fn byte(text: String, at: Int) :: Int, do: if (at < String.byte_size(text)), do: String.byte_at(text, at), else: -1
+
+  # The callee: text up to the first parenthesis outside quotes, since quoted names may contain parentheses.
+  fn callee(text: String, at: Int, stop: Int) :: String do
+    let open = until(text, at, stop, 40)
+    let quote = until(text, at, open, 34)
+
+    if (quote == open) do
+      word_before(text, open, open)
+    else
+      let closed = until(text, quote + 1, stop, 34) + 1
+
+      if (byte(text, closed) == 40) do
+        word_before(text, quote, closed)
+      else
+        callee(text, closed, stop)
+      end
+    end
+  end
+
+  fn until(text: String, at: Int, stop: Int, wanted: Int) :: Int do
+    if (at >= stop or String.byte_at(text, at) == wanted), do: at, else: until(text, at + 1, stop, wanted)
+  end
+
+  fn word_before(text: String, at: Int, stop: Int) :: String do
+    if (at == 0 or String.byte_at(text, at - 1) == 32) do
+      String.slice(text, at, stop - at)
+    else
+      word_before(text, at - 1, stop)
+    end
+  end
+
+  fn without_place?(callee: String) :: Bool do
+    String.starts_with?(callee, "@llvm.") or
+      String.starts_with?(callee, "@\"zy_f_std_internal_runtime_Memory.release.") or
+      not (String.starts_with?(callee, "@") or String.starts_with?(callee, "%"))
+  end
+
+  # Whether it calls program code; only then its calls need locations.
+  fn leads_out?(text: String, at: Int) :: Bool do
+    let stop = Lines.line_end(text, at)
+    let start = call_start(text, at)
+
+    cond do
+      start > 0 and outside?(callee(text, start, stop)) -> true
+      stop + 1 < String.byte_size(text) -> leads_out?(text, stop + 1)
+      true -> false
+    end
+  end
+
+  fn outside?(callee: String) :: Bool do
+    let own = String.starts_with?(callee, "@\"zy") and not String.starts_with?(callee, "@\"zy_f_std_internal_")
+
+    own or String.starts_with?(callee, "%") or String.starts_with?(callee, "@zy.main.task")
+  end
+end

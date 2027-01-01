@@ -1,0 +1,87 @@
+from compiler.work import { Parallel }
+from compiler.program import { Program }
+from compiler.types import { TypeParts }
+
+# Prepares, once, all the bodies that `compile fn`s reach. They are requested thousands of times later.
+mod ReadyBodies do
+  struct
+    graph: CallGraph,
+    found: %{String => CompiledBody.Ready}
+
+  pub fn known(sink program: Program) :: Program do
+    let start = List.flat_map(Map.values(program.functions), fn f ->
+      let compiled = case f.decl do
+        nil -> false
+        d -> d.compile and d.body != nil
+      end
+
+      if (compiled and not f.generic), do: [f.symbol], else: []
+    end)
+    let ready = found(program, start, %ReadyBodies{graph: CallGraph.empty(), found: Map.new()}, most_rounds())
+
+    %Program{program | ready: ready}
+  end
+
+  # Endless generic functions are cut off here. What is beyond the limits is prepared on demand, and reports its own
+  # error.
+  fn most_rounds() :: Int, do: 64
+
+  fn most_at_a_time() :: Int, do: 512
+
+  fn found(program: Program, asked: [String], sink all: ReadyBodies, rounds: Int) :: %{String => CompiledBody.Ready} do
+    let fresh = List.filter(List.uniq(asked), fn symbol ->
+      not Map.has?(all.found, symbol) and CallGraph.primitive(program, all.graph, symbol) == nil and
+        not growing?(all.graph, symbol)
+    end)
+
+    if (fresh == [] or rounds == 0) do
+      all.found
+    else
+      let made = Parallel.map(List.take(fresh, most_at_a_time()), 16, fn symbol ->
+        {symbol, CompiledBody.fresh(program, all.graph, symbol)}
+      end)
+      let next = List.flat_map(made, fn pair ->
+        let {_, ready} = pair
+
+        case ready do
+          {:ok, body} when body.refusal == nil -> functions(body.steps)
+          _ -> []
+        end
+      end)
+
+      found(program, next ++ List.drop(fresh, most_at_a_time()), List.reduce(made, all, &added/2), rounds - 1)
+    end
+  end
+
+  fn growing?(graph: CallGraph, symbol: String) :: Bool do
+    case Map.get(graph.needs, symbol) do
+      {:instance, _, env} -> List.any?(env, fn bound ->
+        let {_, t} = bound
+
+        TypeParts.large?(t)
+      end)
+
+      _ -> false
+    end
+  end
+
+  fn functions(steps: [CompiledBody.Step]) :: [String] do
+    List.flat_map(steps, fn step ->
+      case step do
+        {:function, symbol} -> [symbol]
+        _ -> []
+      end
+    end)
+  end
+
+  fn added(made: {String, CompiledBody.Ready}, sink all: ReadyBodies) :: ReadyBodies do
+    let {symbol, ready} = made
+    let %ReadyBodies{graph: graph, found: found} = all
+    let grown = case ready do
+      {:ok, body} -> CallGraph.with_needs(graph, body.needs)
+      _ -> graph
+    end
+
+    %ReadyBodies{graph: grown, found: Map.put(found, symbol, ready)}
+  end
+end

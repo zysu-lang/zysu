@@ -1,0 +1,791 @@
+from std.internal.os import { Sockets }
+from std.internal.runtime import { Descriptor, Descriptors, FdTable, Memory, ProcessIo, Runtime }
+
+mod Udp do
+  var gso_refused: Bool = false
+
+  pub fn bind(address: Ip.Address, port: Int, shared: Bool = false) :: Result(UdpSocket, NetError) do
+    case address do
+      {:v4, a, b, c, d} ->
+        let fd = FdTable.placed(Sockets.udp())
+
+        if (fd < 0) do
+          {:error, NetError.of(fd)}
+        else
+          let _ = if (port == 0), do: 0, else: Sockets.reuse(fd)
+          let spread = if (shared), do: Sockets.reuse_port(fd), else: 0
+
+          bound_with(fd, if (spread < 0), do: spread, else: Sockets.bind_v4(fd, a, b, c, d, port))
+        end
+
+      {:v6, bytes, scope} ->
+        let fd = FdTable.placed(Sockets.udp6())
+
+        if (fd < 0) do
+          {:error, NetError.of(fd)}
+        else
+          let _ = Sockets.v6_only(fd)
+          let spread = if (shared), do: Sockets.reuse_port(fd), else: 0
+
+          bound_with(fd, if (spread < 0), do: spread, else: Sockets.bind_v6(fd, bytes.bytes, port, scope))
+        end
+    end
+  end
+
+  fn bound_with(fd: Int, bound: Int) :: Result(UdpSocket, NetError) do
+    cond do
+      bound < 0 ->
+        let _ = Sockets.close(fd)
+
+        {:error, NetError.of(bound)}
+
+      true -> {:ok, %UdpSocket{handle: Descriptors.made(fd), port: Sockets.local_port(fd)}}
+    end
+  end
+
+  pub fn buffers(socket: UdpSocket, incoming: Int, outgoing: Int) :: Result(UdpSocket, NetError) do
+    let set = Sockets.buffer_sizes(UdpSocket.fd(socket), incoming, outgoing)
+
+    if (set < 0), do: {:error, NetError.of(set)}, else: {:ok, socket}
+  end
+
+  pub fn dont_fragment(socket: UdpSocket, on: Bool) :: Result(UdpSocket, NetError) do
+    let fd = UdpSocket.fd(socket)
+
+    optioned(socket, Sockets.dont_fragment(fd, Sockets.family(fd) == 6, on))
+  end
+
+  pub fn meta(socket: UdpSocket, on: Bool) :: Result(UdpSocket, NetError) do
+    let fd = UdpSocket.fd(socket)
+
+    optioned(socket, Sockets.receive_meta(fd, Sockets.family(fd) == 6, on))
+  end
+
+  pub fn gro(socket: UdpSocket, on: Bool) :: Result(UdpSocket, NetError) do
+    optioned(socket, Sockets.gro(UdpSocket.fd(socket), on))
+  end
+
+  fn optioned(socket: UdpSocket, done: Int) :: Result(UdpSocket, NetError) do
+    if (done < 0), do: {:error, NetError.of(done)}, else: {:ok, socket}
+  end
+
+  pub fn close(socket: UdpSocket) :: :ok do
+    let _ = Descriptors.closed(socket.handle)
+
+    :ok
+  end
+
+  pub fn connect_to(socket: UdpSocket, address: Ip.Address, port: Int) :: Result(UdpSocket, NetError) do
+    let {record, size} = case address do
+      {:v4, a, b, c, d} -> {Sockets.address_of(a, b, c, d, port), 16}
+      {:v6, bytes, scope} -> {Sockets.address6_of(bytes.bytes, port, scope), Sockets.address6_size()}
+    end
+
+    if (empty(record)) do
+      {:error, :no_memory}
+    else
+      let done = Sockets.connect_now(UdpSocket.fd(socket), record, size)
+      let _ = Sockets.release_address(record)
+
+      if (done < 0), do: {:error, NetError.of(done)}, else: {:ok, socket}
+    end
+  end
+
+  pub fn write(socket: UdpSocket, address: Ip.Address, port: Int, text: String) :: Result(Int, NetError) do
+    datagram_sent(socket, address, port, text.bytes, text.size)
+  end
+
+  pub fn write_to(socket: UdpSocket, address: Ip.Address, port: Int, bytes: Binary) :: Result(Int, NetError) do
+    datagram_sent(socket, address, port, bytes.bytes, bytes.size)
+  end
+
+  fn datagram_sent(
+    socket: UdpSocket,
+    address: Ip.Address,
+    port: Int,
+    data: Pointer(UInt8),
+    size: Int
+  ) :: Result(Int, NetError) do
+    case address do
+      {:v4, a, b, c, d} ->
+        let message = Sockets.datagram(a, b, c, d, port, data, size)
+
+        if (empty(message)) do
+          {:error, :no_memory}
+        else
+          let sent = message_sent(socket, message)
+          let _ = Sockets.release_message(message)
+
+          if (sent < 0), do: {:error, NetError.of(sent)}, else: {:ok, sent}
+        end
+
+      {:v6, raw, scope} ->
+        let message = Sockets.datagram6(raw.bytes, port, scope, data, size)
+
+        if (empty(message)) do
+          {:error, :no_memory}
+        else
+          let sent = message_sent(socket, message)
+          let _ = Sockets.release_message6(message)
+
+          if (sent < 0), do: {:error, NetError.of(sent)}, else: {:ok, sent}
+        end
+    end
+  end
+
+  fn message_sent(socket: UdpSocket, message: Pointer(UInt8)) :: Int do
+    let entry = Descriptors.entered(socket.handle)
+    let got = ProcessIo.io_send_message(Descriptors.number(entry), message)
+
+    Descriptors.left(entry, got)
+  end
+
+  fn many_sent(socket: UdpSocket, headers: Pointer(UInt8), n: Int) :: Int do
+    let entry = Descriptors.entered(socket.handle)
+    let got = ProcessIo.io_send_many(Descriptors.number(entry), headers, n)
+
+    Descriptors.left(entry, got)
+  end
+
+  pub fn write_bytes(socket: UdpSocket, bytes: Binary) :: Result(Int, NetError) do
+    let entry = Descriptors.entered(socket.handle)
+    let got = ProcessIo.io_send(Descriptors.number(entry), bytes.bytes, bytes.size)
+    let sent = Descriptors.left(entry, got)
+
+    if (sent < 0), do: {:error, NetError.of(sent)}, else: {:ok, sent}
+  end
+
+  pub fn read(socket: UdpSocket, max: Int) :: Result(Binary, NetError) do
+    let buffer = unfilled(max)
+    let entry = Descriptors.entered(socket.handle)
+    let got = ProcessIo.io_recv(Descriptors.number(entry), buffer.bytes, max)
+    let count = Descriptors.left(entry, got)
+
+    if (count < 0), do: {:error, NetError.of(count)}, else: {:ok, received(buffer, count)}
+  end
+
+  pub fn read_within(socket: UdpSocket, max: Int, ms: Int) :: Result(Binary, NetError) do
+    let buffer = unfilled(max)
+    let entry = Descriptors.entered(socket.handle)
+    let fd = Descriptors.number(entry)
+    let into = buffer.bytes
+    let got = ProcessIo.io_within(fd, ms, fn d -> ProcessIo.io_recv_until(fd, into, max, d) end)
+    let count = Descriptors.left(entry, got)
+
+    if (count < 0), do: {:error, NetError.of(count)}, else: {:ok, received(buffer, count)}
+  end
+
+  pub fn read_from(socket: UdpSocket, max: Int) :: Result({Binary, UdpSource}, NetError) do
+    let buffer = unfilled(max)
+    let message = Sockets.receive_message(buffer.bytes, max)
+
+    if (empty(message)) do
+      {:error, :no_memory}
+    else
+      let entry = Descriptors.entered(socket.handle)
+      let got = ProcessIo.io_recv_message(Descriptors.number(entry), message)
+      let count = Descriptors.left(entry, got)
+
+      if (count < 0) do
+        Sockets.release_message(message)
+        {:error, NetError.of(count)}
+      else
+        let name = message + 72
+        let high: Int = name[2]
+        let low: Int = name[3]
+        let a: Int = name[4]
+        let b: Int = name[5]
+        let c: Int = name[6]
+        let d: Int = name[7]
+        let source = %UdpSource{a: a, b: b, c: c, d: d, port: high * 256 + low}
+
+        Sockets.release_message(message)
+        {:ok, {received(buffer, count), source}}
+      end
+    end
+  end
+
+  pub fn read_source(socket: UdpSocket, max: Int) :: Result({Binary, Ip.Address, Int}, NetError) do
+    let room = if (max < 0), do: 0, else: max
+    let buffer = unfilled(room + 8 + Sockets.message6_bytes())
+    let entry = Descriptors.entered(socket.handle)
+    let {got, source, port} = source_received(Descriptors.number(entry), buffer, room)
+    let count = Descriptors.left(entry, got)
+
+    if (count < 0), do: {:error, NetError.of(count)}, else: {:ok, {Binary.slice(buffer, 0, count), source, port}}
+  end
+
+  fn source_received(fd: Int, buffer: Binary, max: Int) :: {Int, Ip.Address, Int} do
+    let message = Sockets.message6_at(buffer.bytes + (max + 8) / 8 * 8, buffer.bytes, max)
+    let count = ProcessIo.io_recv_message(fd, message)
+
+    if (count < 0) do
+      {count, {:v4, 0, 0, 0, 0}, 0}
+    else
+      let name = message + 72
+      let high: Int = name[2]
+      let low: Int = name[3]
+      let source = if (Sockets.name_family(name) == 6) do
+        {:v6, binary_from(name + 8, 16), scope_from(name + 24)}
+      else
+        v4_from(name + 4)
+      end
+
+      {count, source, high * 256 + low}
+    end
+  end
+
+  pub fn read_source_within(socket: UdpSocket, max: Int, ms: Int) :: Result({Binary, Ip.Address, Int}, NetError) do
+    let bound = if (ms < 1), do: 1, else: ms
+    let entry = Descriptors.entered(socket.handle)
+    let fd = Descriptors.number(entry)
+    let set = Sockets.timeouts(fd, bound, 0)
+
+    if (set < 0) do
+      {:error, NetError.of(Descriptors.left(entry, set))}
+    else
+      source_within(entry, fd, max, bound)
+    end
+  end
+
+  fn source_within(
+    shared entry: Descriptor,
+    fd: Int,
+    max: Int,
+    bound: Int
+  ) :: Result({Binary, Ip.Address, Int}, NetError) do
+    let buffer = unfilled(max)
+    let message = Sockets.receive_message6(buffer.bytes, max)
+
+    if (empty(message)) do
+      {:error, :no_memory}
+    else
+      let got = Sockets.receive_waiting(fd, message, bound)
+      let count = Descriptors.left(entry, got)
+
+      if (count < 0) do
+        Sockets.release_message6(message)
+        {:error, NetError.of(count)}
+      else
+        let name = message + 72
+        let high: Int = name[2]
+        let low: Int = name[3]
+        let source = if (Sockets.name_family(name) == 6) do
+          {:v6, binary_from(name + 8, 16), scope_from(name + 24)}
+        else
+          v4_from(name + 4)
+        end
+
+        Sockets.release_message6(message)
+        {:ok, {received(buffer, count), source, high * 256 + low}}
+      end
+    end
+  end
+
+  pub fn multicast_from(socket: UdpSocket, local: Ip.Address, index: Int) :: Result(UdpSocket, NetError) do
+    let done = case local do
+      {:v4, a, b, c, d} -> Sockets.multicast_if4(UdpSocket.fd(socket), a, b, c, d)
+      {:v6, _, _} -> Sockets.multicast_if6(UdpSocket.fd(socket), index)
+    end
+
+    if (done < 0), do: {:error, NetError.of(done)}, else: {:ok, socket}
+  end
+
+  pub fn multicast_options(socket: UdpSocket, v6: Bool, hops: Int, loop: Bool) :: Result(UdpSocket, NetError) do
+    let fd = UdpSocket.fd(socket)
+    let first = if (v6), do: Sockets.multicast_hops6(fd, hops), else: Sockets.multicast_hops4(fd, hops)
+    let second = if (first < 0) do
+      first
+    else
+      if (v6), do: Sockets.multicast_loop6(fd, loop), else: Sockets.multicast_loop4(fd, loop)
+    end
+
+    if (second < 0), do: {:error, NetError.of(second)}, else: {:ok, socket}
+  end
+
+  pub fn join(socket: UdpSocket, group: Ip.Address, local: Ip.Address, index: Int) :: Result(UdpSocket, NetError) do
+    let done = case group do
+      {:v4, a, b, c, d} ->
+        let g = Binary.from_string(
+          String.from_byte(a) <> String.from_byte(b) <> String.from_byte(c) <> String.from_byte(d)
+        )
+        let l = case local do
+          {:v4, w, x, y, z} ->
+            Binary.from_string(String.from_byte(w) <> String.from_byte(x) <> String.from_byte(y) <> String.from_byte(z))
+
+          _ -> Binary.new(4)
+        end
+
+        Sockets.join4(UdpSocket.fd(socket), g.bytes, l.bytes)
+
+      {:v6, raw, _} -> Sockets.join6(UdpSocket.fd(socket), raw.bytes, index)
+    end
+
+    if (done < 0), do: {:error, NetError.of(done)}, else: {:ok, socket}
+  end
+
+  pub fn read_meta(socket: UdpSocket, max: Int, timeout: Int? = nil) :: Result({Binary, UdpMeta}, NetError) do
+    let room = if (max < 0), do: 0, else: max
+    let header = (room + 8) / 8 * 8
+    let buffer = unfilled(header + Sockets.meta_bytes() + 64)
+    let entry = Descriptors.entered(socket.handle)
+    let fd = Descriptors.number(entry)
+    let got = case timeout do
+      nil -> meta_received(fd, buffer, room, header, 0)
+      ms -> ProcessIo.io_within(fd, ms, fn d -> meta_received(fd, buffer, room, header, d) end)
+    end
+    let count = Descriptors.left(entry, got)
+
+    if (count < 0) do
+      {:error, NetError.of(count)}
+    else
+      let made = message_meta(buffer.bytes + header, buffer.bytes + header + Sockets.meta_bytes())
+
+      {:ok, {Binary.slice(buffer, 0, count), made}}
+    end
+  end
+
+  fn meta_received(fd: Int, buffer: Binary, room: Int, header: Int, limit: Int) :: Int do
+    let message = Sockets.meta_at(buffer.bytes + header, buffer.bytes, room)
+
+    ProcessIo.io_recv_message_until(fd, message, limit)
+  end
+
+  fn message_meta(message: Pointer(UInt8), scratch: Pointer(UInt8)) :: UdpMeta do
+    let out: Pointer(Int) = scratch
+
+    Sockets.meta_read(message, out)
+    meta_made(message + 72, out, scratch)
+  end
+
+  fn meta_made(name: Pointer(UInt8), out: Pointer(Int), scratch: Pointer(UInt8)) :: UdpMeta do
+    let high: Int = name[2]
+    let low: Int = name[3]
+    let source = if (Sockets.name_family(name) == 6) do
+      {:v6, binary_from(name + 8, 16), scope_from(name + 24)}
+    else
+      v4_from(name + 4)
+    end
+    let place: Pointer(UInt8) = scratch + 32
+    let local = case out[0] do
+      4 -> v4_from(place)
+      6 -> {:v6, binary_from(place, 16), out[1]}
+      _ -> nil
+    end
+
+    %UdpMeta{
+      source: source,
+      port: high * 256 + low,
+      local: local,
+      interface: out[1],
+      ecn: out[2] &&& 3,
+      segment: out[3]
+    }
+  end
+
+  pub fn write_meta(
+    socket: UdpSocket,
+    bytes: Binary,
+    to: Ip.Address,
+    port: Int,
+    source: Ip.Address? = nil,
+    ecn: Int = 0
+  ) :: Result(Int, NetError) do
+    let block = Binary.new(Sockets.meta_bytes() + 32)
+    let message = block.bytes
+    let v6 = case to do
+      {:v6, _, _} -> true
+      _ -> false
+    end
+    let {family, origin, interface} = case source do
+      nil -> {0, Binary.new(16), 0}
+
+      {:v4, a, b, c, d} ->
+        {
+          4,
+          Binary.from_string(String.from_byte(a) <> String.from_byte(b) <> String.from_byte(c) <> String.from_byte(d)),
+          0
+        }
+
+      {:v6, raw, scope} -> {6, raw, scope}
+    end
+
+    Sockets.meta_send_at(message, bytes.bytes, bytes.size, v6, family, origin.bytes, interface, ecn &&& 3)
+    let _ = case to do
+      {:v4, a, b, c, d} -> Sockets.named4(message, a, b, c, d, port)
+      {:v6, raw, scope} -> Sockets.named6(message, raw.bytes, port, scope)
+    end
+    let sent = message_sent(socket, block.bytes)
+
+    if (sent < 0), do: {:error, NetError.of(sent)}, else: {:ok, sent}
+  end
+
+  pub fn batch(slots: Int, max: Int) :: UdpBatch do
+    let n = if (slots < 1), do: 1, else: slots
+    let room = if (max < 1), do: 1, else: max
+
+    %UdpBatch{
+      block: Binary.new(n * 64 + n * Sockets.slot_body_bytes(room)),
+      slots: n,
+      max: room,
+      count: 0,
+      ring: Descriptors.made(-1)
+    }
+  end
+
+  pub fn slots(batch: UdpBatch) :: Int, do: batch.slots
+
+  pub fn count(batch: UdpBatch) :: Int, do: batch.count
+
+  fn header_of(batch: UdpBatch, i: Int) :: Pointer(UInt8), do: batch.block.bytes + i * 64
+
+  fn body_of(batch: UdpBatch, i: Int) :: Pointer(UInt8) do
+    batch.block.bytes + batch.slots * 64 + i * Sockets.slot_body_bytes(batch.max)
+  end
+
+  fn filled_body(batch: UdpBatch, i: Int) :: Pointer(UInt8) do
+    Sockets.slot_body(header_of(batch, i), body_of(batch, i))
+  end
+
+  fn checked(batch: UdpBatch, i: Int) :: :ok do
+    if (i < 0 or i >= batch.slots), do: Runtime.out_of_bounds(), else: :ok
+  end
+
+  pub fn put(
+    inout batch: UdpBatch,
+    i: Int,
+    bytes: Binary,
+    to: Ip.Address,
+    port: Int,
+    source: Ip.Address? = nil,
+    ecn: Int = 0
+  ) :: :ok do
+    checked(batch, i)
+    if (bytes.size > batch.max) do
+      Runtime.out_of_bounds()
+    end
+    placed(header_of(batch, i), body_of(batch, i), bytes.bytes, bytes.size, to, port, source, ecn, 0)
+    Sockets.slot_resized(header_of(batch, i), bytes.size)
+  end
+
+  fn placed(
+    header: Pointer(UInt8),
+    body: Pointer(UInt8),
+    data: Pointer(UInt8),
+    size: Int,
+    to: Ip.Address,
+    port: Int,
+    source: Ip.Address?,
+    ecn: Int,
+    segment: Int
+  ) :: :ok do
+    Sockets.slot_set(header, body, size, 0)
+    Memory.copy_bytes(body + 144, data, size)
+    let v6 = case to do
+      {:v6, _, _} -> true
+      _ -> false
+    end
+    let {family, origin, interface} = origin_of(source)
+
+    Sockets.controls_placed(header, body + 48, v6, family, origin.bytes, interface, ecn &&& 3, segment)
+    case to do
+      {:v4, a, b, c, d} -> Sockets.named4_at(header, body + 16, a, b, c, d, port)
+      {:v6, raw, scope} -> Sockets.named6_at(header, body + 16, raw.bytes, port, scope)
+    end
+  end
+
+  fn origin_of(source: Ip.Address?) :: {Int, Binary, Int} do
+    case source do
+      nil -> {0, Binary.new(16), 0}
+
+      {:v4, a, b, c, d} ->
+        {
+          4,
+          Binary.from_string(String.from_byte(a) <> String.from_byte(b) <> String.from_byte(c) <> String.from_byte(d)),
+          0
+        }
+
+      {:v6, raw, scope} -> {6, raw, scope}
+    end
+  end
+
+  pub fn write_batch(socket: UdpSocket, inout batch: UdpBatch, count: Int) :: Result(Int, NetError) do
+    let n = if (count > batch.slots), do: batch.slots, else: count
+
+    if (n <= 0) do
+      {:ok, 0}
+    else
+      let sent = many_sent(socket, batch.block.bytes, n)
+
+      if (sent < 0), do: {:error, NetError.of(sent)}, else: {:ok, sent}
+    end
+  end
+
+  pub fn read_batch(socket: UdpSocket, inout batch: UdpBatch, timeout: Int? = nil) :: Result(Int, NetError) do
+    let entry = Descriptors.entered(socket.handle)
+    let fd = Descriptors.number(entry)
+    let headers = batch.block.bytes
+    let n = batch.slots
+    let cell = batch.ring.cell
+    let max = batch.max
+    let taken = case timeout do
+      nil -> received_into(fd, cell, headers, n, max, 0)
+      ms -> ProcessIo.io_within(fd, ms, fn d -> received_into(fd, cell, headers, n, max, d) end)
+    end
+    let got = Descriptors.left(entry, taken)
+
+    if (got < 0) do
+      batch = %UdpBatch{batch | count: 0}
+      {:error, NetError.of(got)}
+    else
+      batch = %UdpBatch{batch | count: got}
+      {:ok, got}
+    end
+  end
+
+  fn received_into(fd: Int, cell: Pointer(Int), headers: Pointer(UInt8), n: Int, max: Int, limit: Int) :: Int do
+    case ProcessIo.io_recv_ringed(fd, cell, n, max, headers, limit) do
+      nil ->
+        prepared(headers, n, max, 0)
+        ProcessIo.io_recv_many_until(fd, headers, n, limit)
+
+      got -> got
+    end
+  end
+
+  fn prepared(headers: Pointer(UInt8), n: Int, max: Int, i: Int) :: :ok do
+    if (i < n) do
+      Sockets.slot_set(headers + i * 64, headers + n * 64 + i * Sockets.slot_body_bytes(max), max, 96)
+      prepared(headers, n, max, i + 1)
+    end
+    :ok
+  end
+
+  pub fn datagram(batch: UdpBatch, i: Int) :: Binary do
+    checked(batch, i)
+    let size = Sockets.slot_length(header_of(batch, i))
+    let view: Binary = %String{bytes: filled_body(batch, i) + 144, size: size, capacity: 0}
+
+    Memory.lent(batch, view)
+  end
+
+  pub fn edit(sink batch: UdpBatch, i: Int, change: (Binary) -> {r, Binary}) :: {r, UdpBatch} do
+    checked(batch, i)
+    let header = header_of(batch, i)
+    let place = filled_body(batch, i) + 144
+    let view: Binary = %String{bytes: place, size: Sockets.slot_length(header), capacity: 0 - batch.max - 1}
+    let {result, data} = change(view)
+
+    if (data.bytes != place) do
+      if (data.size > batch.max) do
+        Runtime.out_of_bounds()
+      end
+      Memory.copy_bytes(place, data.bytes, data.size)
+    end
+    Sockets.slot_resized(header, data.size)
+    {result, batch}
+  end
+
+  pub fn meta_of(batch: UdpBatch, i: Int) :: UdpMeta do
+    checked(batch, i)
+    let scratch = Binary.new(64)
+    let header = header_of(batch, i)
+    let body = filled_body(batch, i)
+    let out: Pointer(Int) = scratch.bytes
+
+    Sockets.meta_read_at(header, body + 48, out)
+    meta_made(body + 16, out, scratch.bytes)
+  end
+
+  pub fn write_segmented(
+    socket: UdpSocket,
+    bytes: Binary,
+    segment: Int,
+    to: Ip.Address,
+    port: Int,
+    source: Ip.Address? = nil,
+    ecn: Int = 0
+  ) :: Result(Int, NetError) do
+    let size = bytes.size
+    let step = if (segment < 1), do: 1, else: segment
+
+    if (size <= step) do
+      write_meta(socket, bytes, to, port, source: source, ecn: ecn)
+    else
+      if (Sockets.segments?() and not gso_refused) do
+        gso_from(socket, bytes, step, to, port, source, ecn, 0, 0)
+      else
+        pieces_sent(socket, bytes, step, to, port, source, ecn)
+      end
+    end
+  end
+
+  fn gso_from(
+    socket: UdpSocket,
+    bytes: Binary,
+    step: Int,
+    to: Ip.Address,
+    port: Int,
+    source: Ip.Address?,
+    ecn: Int,
+    start: Int,
+    total: Int
+  ) :: Result(Int, NetError) do
+    let left = bytes.size - start
+
+    if (left <= 0) do
+      {:ok, total}
+    else
+      let most = (if (65507 / step > 64), do: 64, else: 65507 / step) * step
+      let length = if (left > most), do: most, else: left
+      let block = Binary.new(64 + Sockets.slot_body_bytes(0))
+      let header = block.bytes
+      let body = block.bytes + 64
+
+      Sockets.slot_set(header, body, 0, 0)
+      let vector: Pointer(Int) = body
+      let data_at: Int = bytes.bytes + start
+
+      vector[0] = data_at
+      vector[1] = length
+      let v6 = case to do
+        {:v6, _, _} -> true
+        _ -> false
+      end
+      let {family, origin, interface} = origin_of(source)
+
+      Sockets.controls_placed(
+        header,
+        body + 48,
+        v6,
+        family,
+        origin.bytes,
+        interface,
+        ecn &&& 3,
+        if (length > step), do: step, else: 0
+      )
+      let _ = case to do
+        {:v4, a, b, c, d} -> Sockets.named4_at(header, body + 16, a, b, c, d, port)
+        {:v6, raw, scope} -> Sockets.named6_at(header, body + 16, raw.bytes, port, scope)
+      end
+      let sent = message_sent(socket, block.bytes)
+
+      cond do
+        (sent == -5 or sent == -22) and total == 0 and start == 0 ->
+          gso_refused = true
+          pieces_sent(socket, bytes, step, to, port, source, ecn)
+
+        sent < 0 -> if (total > 0), do: {:ok, total}, else: {:error, NetError.of(sent)}
+
+        true -> gso_from(socket, bytes, step, to, port, source, ecn, start + length, total + sent)
+      end
+    end
+  end
+
+  fn pieces_sent(
+    socket: UdpSocket,
+    bytes: Binary,
+    step: Int,
+    to: Ip.Address,
+    port: Int,
+    source: Ip.Address?,
+    ecn: Int
+  ) :: Result(Int, NetError) do
+    let n = (bytes.size + step - 1) / step
+    let b = batch(n, step)
+
+    filled_pieces(b, bytes, step, to, port, source, ecn, 0, n)
+    sent_from(socket, b, 0, n, 0)
+  end
+
+  fn filled_pieces(
+    b: UdpBatch,
+    bytes: Binary,
+    step: Int,
+    to: Ip.Address,
+    port: Int,
+    source: Ip.Address?,
+    ecn: Int,
+    i: Int,
+    n: Int
+  ) :: :ok do
+    if (i < n) do
+      let start = i * step
+      let length = if (start + step > bytes.size), do: bytes.size - start, else: step
+
+      placed(header_of(b, i), body_of(b, i), bytes.bytes + start, length, to, port, source, ecn, 0)
+      filled_pieces(b, bytes, step, to, port, source, ecn, i + 1, n)
+    end
+    :ok
+  end
+
+  fn sent_from(socket: UdpSocket, b: UdpBatch, first: Int, n: Int, total: Int) :: Result(Int, NetError) do
+    if (first >= n) do
+      {:ok, total}
+    else
+      let sent = many_sent(socket, b.block.bytes + first * 64, n - first)
+
+      if (sent < 0) do
+        if (total > 0), do: {:ok, total}, else: {:error, NetError.of(sent)}
+      else
+        sent_from(socket, b, first + sent, n, total + lengths(b, first, first + sent, 0))
+      end
+    end
+  end
+
+  fn lengths(b: UdpBatch, i: Int, end_at: Int, acc: Int) :: Int do
+    if (i >= end_at), do: acc, else: lengths(b, i + 1, end_at, acc + Sockets.slot_length(header_of(b, i)))
+  end
+
+  fn unfilled(max: Int) :: Binary do
+    let room = if (max < 0), do: 1, else: max + 1
+    let made: Binary = %String{bytes: Memory.allocate(room), size: room - 1, capacity: room}
+
+    made
+  end
+
+  fn received(sink buffer: Binary, count: Int) :: Binary do
+    if (count * 4 < buffer.size) do
+      Binary.slice(buffer, 0, count)
+    else
+      let bytes = buffer.bytes
+
+      bytes[count] = 0
+      let kept: Binary = %String{bytes: bytes, size: count, capacity: buffer.capacity}
+
+      Memory.forget(buffer)
+      kept
+    end
+  end
+
+  fn empty(given: Pointer(UInt8)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+
+  fn v4_from(at: Pointer(UInt8)) :: Ip.Address do
+    let a: Int = at[0]
+    let b: Int = at[1]
+    let c: Int = at[2]
+    let d: Int = at[3]
+
+    {:v4, a, b, c, d}
+  end
+
+  fn binary_from(at: Pointer(UInt8), count: Int) :: Binary do
+    let made = Binary.new(count)
+
+    Memory.copy_bytes(made.bytes, at, count)
+    made
+  end
+
+  fn scope_from(at: Pointer(UInt8)) :: Int do
+    let a: Int = at[0]
+    let b: Int = at[1]
+    let c: Int = at[2]
+    let d: Int = at[3]
+
+    a + b * 256 + c * 65536 + d * 16777216
+  end
+end

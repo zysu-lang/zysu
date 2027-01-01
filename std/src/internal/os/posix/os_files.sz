@@ -1,0 +1,202 @@
+from std.internal.runtime import { Memory, Runtime }
+
+mod OsFiles do
+  extern "C" do
+    fn file_open(path: Pointer(UInt8), flags: Int32) :: Int32 as "open"
+    fn file_create(path: Pointer(UInt8), mode: Int32) :: Int32 as "creat"
+    fn file_read(file: Int32, bytes: Pointer(UInt8), count: Int) :: Int as "read"
+    fn file_write(file: Int32, bytes: Pointer(UInt8), count: Int) :: Int as "write"
+    fn file_close(file: Int32) :: Int32 as "close"
+    fn file_seek(file: Int32, offset: Int, origin: Int32) :: Int as "lseek"
+    fn folder_open(path: Pointer(UInt8)) :: Pointer(UInt8) as "opendir"
+    fn folder_of(file: Int32) :: Pointer(UInt8) as "fdopendir"
+    fn folder_next(folder: Pointer(UInt8)) :: Pointer(UInt8) as "readdir"
+    fn folder_close(folder: Pointer(UInt8)) :: Int32 as "closedir"
+    fn reachable(path: Pointer(UInt8), mode: Int32) :: Int32 as "access"
+    fn folder_make(path: Pointer(UInt8), mode: Int32) :: Int32 as "mkdir"
+    fn erased(path: Pointer(UInt8)) :: Int32 as "remove"
+    fn renamed(source: Pointer(UInt8), target: Pointer(UInt8)) :: Int32 as "rename"
+    fn stream_open(path: Pointer(UInt8), mode: Pointer(UInt8)) :: Pointer(UInt8) as "fopen"
+    fn stream_write(bytes: Pointer(UInt8), size: Int, count: Int, stream: Pointer(UInt8)) :: Int as "fwrite"
+    fn stream_seek(stream: Pointer(UInt8), offset: Int, origin: Int32) :: Int32 as "fseek"
+    fn stream_tell(stream: Pointer(UInt8)) :: Int as "ftell"
+    fn stream_close(stream: Pointer(UInt8)) :: Int32 as "fclose"
+  end
+
+  pub fn read_all(path: String) :: {:ok, String} | {:error, Int} do
+    let file = c_path(path, fn raw -> file_open(raw, 0) end)
+
+    if (file < 0) do
+      {:error, System.error_number()}
+    else
+      let ends = file_seek(file, 0, 2)
+      let room = whole_room(ends, file_seek(file, 0, 0))
+      let found = gathered(file, Memory.allocate(room), 0, room)
+
+      file_close(file)
+      found
+    end
+  end
+
+  pub fn write_all(path: String, text: String) :: Int do
+    let file = c_path(path, fn raw -> file_create(raw, 420) end)
+
+    if (file < 0) do
+      System.error_number()
+    else
+      let sent = sent_all(file, text.bytes, text.size)
+      let closed = status(file_close(file))
+
+      if (sent != 0), do: sent, else: closed
+    end
+  end
+
+  pub fn append_all(path: String, text: String) :: Int do
+    let stream = c_path(path, fn raw -> stream_open(raw, "ab".bytes) end)
+    let at: Int = stream
+
+    if (at == 0) do
+      System.error_number()
+    else
+      let sent = if (stream_write(text.bytes, 1, text.size, stream) == text.size), do: 0, else: System.error_number()
+      let closed = status(stream_close(stream))
+
+      if (sent != 0), do: sent, else: closed
+    end
+  end
+
+  pub fn size(path: String) :: {:ok, Int} | {:error, Int} do
+    let stream = c_path(path, fn raw -> stream_open(raw, "rb".bytes) end)
+    let at: Int = stream
+
+    if (at == 0) do
+      {:error, System.error_number()}
+    else
+      stream_seek(stream, 0, 2)
+      let found = stream_tell(stream)
+      let code = if (found < 0), do: System.error_number(), else: 0
+
+      stream_close(stream)
+      if (found < 0), do: {:error, code}, else: {:ok, found}
+    end
+  end
+
+  pub fn kind(path: String) :: :missing | :directory | :file do
+    let folder = c_path(path, fn raw -> folder_open(raw) end)
+    let at: Int = folder
+
+    cond do
+      at != 0 ->
+        folder_close(folder)
+        :directory
+
+      c_path(path, fn raw -> reachable(raw, 0) end) == 0 ->
+        :file
+
+      true ->
+        :missing
+    end
+  end
+
+  pub fn make_dir(path: String) :: Int, do: status(c_path(path, fn raw -> folder_make(raw, 493) end))
+
+  pub fn remove(path: String) :: Int, do: status(c_path(path, fn raw -> erased(raw) end))
+
+  pub fn rename(source: String, target: String) :: Int do
+    status(c_path(source, fn from_raw -> c_path(target, fn to_raw -> renamed(from_raw, to_raw) end) end))
+  end
+
+  pub fn list(path: String) :: {:ok, [String]} | {:error, Int} do
+    listed(c_path(path, fn raw -> folder_open(raw) end))
+  end
+
+  # Closes `file`, an open folder.
+  pub fn list_of(file: Int) :: {:ok, [String]} | {:error, Int} do
+    let answer = listed(folder_of(Int32.wrap(file)))
+
+    case answer do
+      {:ok, names} ->
+        {:ok, names}
+
+      {:error, code} ->
+        let _ = file_close(Int32.wrap(file))
+
+        {:error, code}
+    end
+  end
+
+  fn listed(folder: Pointer(UInt8)) :: {:ok, [String]} | {:error, Int} do
+    let at: Int = folder
+
+    if (at == 0) do
+      {:error, System.error_number()}
+    else
+      let names = entries(folder, [])
+
+      folder_close(folder)
+      {:ok, names}
+    end
+  end
+
+  pub fn error_text(code: Int) :: String, do: System.error_text_of(code)
+
+  fn status(result: Int32) :: Int, do: if (result == 0), do: 0, else: System.error_number()
+
+  fn gathered(file: Int32, buffer: Pointer(UInt8), count: Int, capacity: Int) :: {:ok, String} | {:error, Int} do
+    if (count == capacity) do
+      gathered(file, Memory.resized(buffer, count, capacity * 2), count, capacity * 2)
+    else
+      let got = file_read(file, buffer + count, capacity - count)
+
+      cond do
+        got < 0 -> failed_read(buffer, capacity)
+        got == 0 -> {:ok, %String{bytes: buffer, size: count, capacity: capacity}}
+        true -> gathered(file, buffer, count + got, capacity)
+      end
+    end
+  end
+
+  fn whole_room(ends: Int, back: Int) :: Int, do: if (ends < 1 or back != 0), do: 65536, else: ends + 1
+
+  fn failed_read(buffer: Pointer(UInt8), capacity: Int) :: {:ok, String} | {:error, Int} do
+    let code = System.error_number()
+
+    Memory.release(buffer, capacity)
+    {:error, code}
+  end
+
+  fn sent_all(file: Int32, at: Pointer(UInt8), left: Int) :: Int do
+    if (left <= 0) do
+      0
+    else
+      let sent = file_write(file, at, left)
+
+      cond do
+        sent < 0 -> System.error_number()
+        sent == 0 -> 5
+        true -> sent_all(file, at + sent, left - sent)
+      end
+    end
+  end
+
+  fn entries(folder: Pointer(UInt8), acc: [String]) :: [String] do
+    let entry = folder_next(folder)
+    let at: Int = entry
+
+    if (at == 0) do
+      acc
+    else
+      let kept = Runtime.from_c(entry + System.entry_name_offset())
+
+      if (kept == "." or kept == ".."), do: entries(folder, acc), else: entries(folder, [kept | acc])
+    end
+  end
+
+  fn c_path(path: String, act: (Pointer(UInt8)) -> t) :: t do
+    let raw = Runtime.c_text(path)
+    let found = act(raw)
+
+    Runtime.c_done(raw, path)
+    found
+  end
+end

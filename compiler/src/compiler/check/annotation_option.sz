@@ -1,0 +1,132 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Named, Program, Try, Types }
+
+mod AnnotationOption do
+  # The annotation, and the module where its option values are resolved. `others` have the same key.
+  pub struct
+    program: Program,
+    module: Mod,
+    annotation: Mod,
+    others: [Mod] = []
+
+  pub fn fields(place: AnnotationOption, options: [Ast.Option]) :: Try.T([Ast.Field]) do
+    case options do
+      [{at, "", value} | rest] ->
+        case AnnotationWord.first(place.annotation) do
+          nil -> {:error, at, Msg.of(:annotation_first_missing, [key(place.annotation)])}
+          name -> each(place, [{at, name, value} | rest], [])
+        end
+
+      _ -> each(place, options, [])
+    end
+  end
+
+  fn each(place: AnnotationOption, options: [Ast.Option], sink done: [Ast.Field]) :: Try.T([Ast.Field]) do
+    let annotation = place.annotation
+
+    case options do
+      [] -> {:ok, List.reverse(done)}
+
+      [{at, name, value} | rest] ->
+        if (Named.has?(done, name)) do
+          {:error, at, Msg.of(:annotation_option_twice, [name, key(annotation)])}
+        else
+          case Named.find(Declaration.fields(annotation), name) do
+            nil -> {:error, at, elsewhere(annotation, place.others, name)}
+
+            t ->
+              with {:ok, field} <- field(place, {at, name, value}, t) do
+                each(place, rest, [field | done])
+              end
+          end
+        end
+    end
+  end
+
+  fn key(annotation: Mod) :: String, do: Text.or_empty(Annotation.key(annotation))
+
+  fn field(place: AnnotationOption, option: Ast.Option, t: Type.T) :: Try.T(Ast.Field) do
+    let {at, name, value} = option
+    let {program, annotation} = {place.program, place.annotation}
+
+    case value do
+      nil ->
+        if (Types.canonical(program, t) == :bool) do
+          {:ok, {name, {:bool, at, true}}}
+        else
+          let shown = [key(annotation), name, Type.show(t), example(program, t)]
+
+          {:error, at, Msg.of(:annotation_bare_option, shown)}
+        end
+
+      written ->
+        let found = if (SelfOption.inside?(t)) do
+          SelfOption.resolved(program, place.module, written, t)
+        else
+          OptionReference.resolved(program, place.module, written, t)
+        end
+
+        with {:ok, e} <- found do
+          if (constant?(e)) do
+            {:ok, {name, e}}
+          else
+            {:error, Ast.at(e), Msg.of(:annotation_constant, [name, key(annotation)])}
+          end
+        end
+    end
+  end
+
+  fn elsewhere(annotation: Mod, others: [Mod], name: String) :: Msg.T do
+    case List.find(others, fn other -> Named.has?(Declaration.fields(other), name) end) do
+      nil -> Msg.of(:annotation_no_field, [annotation.short, name])
+
+      other ->
+        let shown = [annotation.short, name, key(annotation), Annotation.places_text(other)]
+
+        Msg.of(:annotation_option_elsewhere, shown)
+    end
+  end
+
+  fn example(program: Program, t: Type.T) :: String do
+    case Types.canonical(program, t) do
+      :string -> "\"...\""
+      :int -> "1"
+      :float -> "1.0"
+      {:atom, name} -> ":" <> name
+      {:union, [first | _]} -> example(program, first)
+      {:named, _, _, _} when Types.head(program, t) == :union -> example(program, Types.resolve(program, t))
+      {:opt, inner} -> example(program, inner)
+      {:list, _} -> "[...]"
+      _ -> OptionReference.example(program, t)
+    end
+  end
+
+  pub fn constant?(e: Ast.Expr) :: Bool do
+    case e do
+      {:int, _, _, _} -> true
+      {:float, _, _} -> true
+      {:atom, _, _} -> true
+      {:bool, _, _} -> true
+      {:nothing, _} -> true
+      {:text, _, _} -> true
+      {:string, _, parts} -> List.all?(parts, fn part -> text?(part) end)
+      {:unary, _, :neg, {:int, _, _, _}} -> true
+      {:unary, _, :neg, {:float, _, _}} -> true
+      {:list, _, items, nil} -> List.all?(items, fn item -> constant?(item) end)
+      {:tuple, _, items} -> List.all?(items, fn item -> constant?(item) end)
+      {:capture, _, _, _, count} -> count != ""
+      {:record, _, name, nil, _} -> OptionReference.constant?(name)
+      _ -> false
+    end
+  end
+
+  fn text?(part: Ast.Expr) :: Bool do
+    case part do
+      {:text, _, _} -> true
+      _ -> false
+    end
+  end
+end

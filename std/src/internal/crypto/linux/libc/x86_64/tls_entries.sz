@@ -1,0 +1,46 @@
+mod TlsEntries do
+  pub asm(@x86_64.att) fn alpn_select() :: Pointer(UInt8) do
+    leaq zy_tls_alpn_select(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn verify_peer() :: Pointer(UInt8) do
+    leaq zy_tls_verify_peer(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn verify_strength() :: Pointer(UInt8) do
+    leaq zy_tls_verify_strength(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn cert_select() :: Pointer(UInt8) do
+    leaq zy_tls_cert_select(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn new_session() :: Pointer(UInt8) do
+    leaq zy_tls_new_session(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn ticket_overhead() :: Pointer(UInt8) do
+    leaq zy_tls_ticket_overhead(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn ticket_seal() :: Pointer(UInt8) do
+    leaq zy_tls_ticket_seal(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn ticket_open() :: Pointer(UInt8) do
+    leaq zy_tls_ticket_open(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn block_free() :: Pointer(UInt8) do
+    leaq zy_tls_block_free(%rip), %rax
+    ret
+  end
+end

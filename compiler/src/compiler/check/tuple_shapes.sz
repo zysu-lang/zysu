@@ -1,0 +1,76 @@
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Layout, Program, Types }
+
+mod TupleShapes do
+  pub type Shape = [Type.T]
+
+  pub fn plain_tuple?(program: Program, t: Type.T) :: Bool do
+    case Types.resolve(program, t) do
+      {:tuple, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn fitting(program: Program, t: Type.T, form: PatternFit.Form) :: [Shape] do
+    List.filter(tuples(program, t, 0), fn shape -> PatternFit.takes?(program, form, {:tuple, shape}) end)
+  end
+
+  fn tuples(program: Program, t: Type.T, depth: Int) :: [Shape] do
+    case Types.resolve(program, t) do
+      {:union, alternatives} ->
+        if (TypeParts.too_deep?(depth)) do
+          []
+        else
+          List.flat_map(alternatives, fn alternative -> tuples(program, alternative, depth + 1) end)
+        end
+
+      {:opt, inner} -> tuples(program, inner, depth + 1)
+
+      {:tuple, types} -> [types]
+
+      _ -> []
+    end
+  end
+
+  pub fn column(program: Program, found: [Shape], index: Int) :: Type.T? do
+    let types = List.flat_map(found, fn shape -> List.take(List.drop(shape, index), 1) end)
+
+    case types do
+      [] -> nil
+      [first | rest] -> joined(program, first, rest)
+    end
+  end
+
+  fn joined(program: Program, t: Type.T, others: [Type.T]) :: Type.T? do
+    case others do
+      [] -> t
+
+      [other | rest] ->
+        case Types.join(program, t, other) do
+          nil -> nil
+          both -> joined(program, both, rest)
+        end
+    end
+  end
+
+  pub fn agreed(program: Program, shapes: [Shape], patterns: [Typed.Pat]) :: [Layout.Place]? do
+    let layouts = List.map(shapes, fn shape ->
+      let {places, _} = Layout.tuple(program, shape)
+
+      places
+    end)
+
+    case layouts do
+      [] -> nil
+      [first | rest] -> if (List.all?(rest, fn other -> same?(first, other, patterns) end)), do: first, else: nil
+    end
+  end
+
+  fn same?(a: [Layout.Place], b: [Layout.Place], patterns: [Typed.Pat]) :: Bool do
+    List.all?(List.zip(List.zip(a, b), patterns), fn item ->
+      let {{x, y}, pattern} = item
+
+      x == y or pattern == {:any}
+    end)
+  end
+end

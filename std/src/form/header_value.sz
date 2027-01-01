@@ -1,0 +1,88 @@
+# A header with options: form-data; name="photo"; filename="a.jpg".
+mod HeaderValue do
+  pub type Options = [{String, String}]
+
+  # Names are in lower case. A repeated option is :bad, because two programs could read it differently.
+  pub fn read(text: String) :: {:ok, {String, Options}} | :bad do
+    let stop = until(text, 0, ";")
+    let word = String.lower(String.trim(String.slice(text, 0, stop)))
+
+    case options(text, stop, []) do
+      {:ok, found} -> {:ok, {word, found}}
+      :bad -> :bad
+    end
+  end
+
+  pub fn option(options: Options, name: String) :: String? do
+    case options do
+      [] -> nil
+      [{key, value} | rest] -> if (key == name), do: value, else: option(rest, name)
+    end
+  end
+
+  fn until(text: String, at: Int, letter: String) :: Int do
+    if (at >= String.byte_size(text) or String.matches_at?(text, at, letter)), do: at, else: until(text, at + 1, letter)
+  end
+
+  fn passed(text: String, at: Int) :: Int do
+    if (String.matches_at?(text, at, " ") or String.matches_at?(text, at, "\t")), do: passed(text, at + 1), else: at
+  end
+
+  fn options(text: String, at: Int, sink found: Options) :: {:ok, Options} | :bad do
+    let start = passed(text, at + 1)
+
+    if (start >= String.byte_size(text)) do
+      {:ok, List.reverse(found)}
+    else
+      let equal = until(text, start, "=")
+      let name = String.lower(String.trim(String.slice(text, start, equal - start)))
+
+      if (equal == String.byte_size(text) or name == "" or option(found, name) != nil) do
+        :bad
+      else
+        one(text, passed(text, equal + 1), name, found)
+      end
+    end
+  end
+
+  fn one(text: String, at: Int, name: String, sink found: Options) :: {:ok, Options} | :bad do
+    if (String.matches_at?(text, at, "\"")) do
+      case quoted(text, at + 1, "") do
+        :bad ->
+          :bad
+
+        {:ok, {value, stop}} ->
+          let next = passed(text, stop)
+
+          if (next < String.byte_size(text) and not String.matches_at?(text, next, ";")) do
+            :bad
+          else
+            options(text, next, [{name, value} | found])
+          end
+      end
+    else
+      let stop = until(text, at, ";")
+
+      options(text, stop, [{name, String.trim(String.slice(text, at, stop - at))} | found])
+    end
+  end
+
+  # A backslash only escapes a quote or a backslash: old browsers send C:\photos\a.jpg unescaped.
+  fn quoted(text: String, at: Int, sink made: String) :: {:ok, {String, Int}} | :bad do
+    let stop = plain_end(text, at)
+    let all = String.appended(made, String.slice(text, at, stop - at))
+
+    cond do
+      stop >= String.byte_size(text) -> :bad
+
+      String.matches_at?(text, stop, "\"") -> {:ok, {all, stop + 1}}
+
+      String.matches_at?(text, stop + 1, "\"") or String.matches_at?(text, stop + 1, "\\") ->
+        quoted(text, stop + 2, String.appended(all, String.slice(text, stop + 1, 1)))
+
+      true -> quoted(text, stop + 1, String.appended(all, "\\"))
+    end
+  end
+
+  fn plain_end(text: String, at: Int) :: Int, do: Int.min(until(text, at, "\""), until(text, at, "\\"))
+end

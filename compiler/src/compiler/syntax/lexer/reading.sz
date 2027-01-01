@@ -1,0 +1,35 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Token }
+
+mod Reading do
+  pub type Mode = :code | :text
+
+  # For each open string: where it starts, and the open braces of its interpolation.
+  pub type Strings = [{Int, Int}]
+
+  pub struct
+    at: Int,
+    mode: Mode,
+    strings: Strings,
+    found: Array(Token.T)
+
+  pub fn new() :: Reading, do: %Reading{at: 0, mode: :code, strings: [], found: Array.new()}
+
+  pub fn push(sink reading: Reading, token: Token.T, next: Int) :: Reading do
+    %Reading{reading | at: next, found: Array.push(reading.found, token)}
+  end
+
+  pub fn deeper(sink reading: Reading, by: Int) :: Reading do
+    case reading.strings do
+      [] -> reading
+      [{start, depth} | rest] -> %Reading{reading | strings: [{start, depth + by} | rest]}
+    end
+  end
+
+  pub fn finished(sink reading: Reading) :: Lexer.Checked(Array(Token.T)) do
+    case reading.strings do
+      [] -> {:ok, Array.push(reading.found, {:eof, reading.at})}
+      [{start, _} | _] -> {:error, start, Msg.of(:unclosed_interpolation, [])}
+    end
+  end
+end

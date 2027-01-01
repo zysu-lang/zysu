@@ -1,0 +1,123 @@
+mod Solver do
+  pub type Preferred = %{String => Version}
+  pub type Outcome = {:ok, [{String, Version}]} | {:conflict, [Conflict.Fact]} | {:error, String} | :too_hard
+  type Asked = {:ok, Solver} | {:error, String}
+
+  pub struct
+    state: Deduction,
+    preferred: Preferred,
+    lists: %{String => [Version]},
+    asked: %{String => Bool},
+    left: Int
+
+  pub fn solve(
+    roots: [{String, Need}],
+    catalog: c,
+    preferred: Preferred,
+    limit: Int = 100000
+  ) :: Outcome when c: Catalog do
+    let state = List.fold(roots, Deduction.blank(), fn root, acc ->
+      let {asker, need} = root
+
+      Deduction.ruled(acc, Rule.needed(asker, need))
+    end)
+    let libraries = List.map(roots, fn root ->
+      let {_, need} = root
+
+      need.library
+    end)
+    let solver = %Solver{state: state, preferred: preferred, lists: Map.new(), asked: Map.new(), left: limit}
+
+    advanced(solver, List.uniq(libraries), catalog)
+  end
+
+  fn advanced(sink solver: Solver, changed: [String], catalog: c) :: Outcome when c: Catalog do
+    let next = %Solver{solver | state: Deduction.followed(solver.state, changed)}
+
+    case next.state.broken do
+      nil -> continued(next, Choices.waiting(next.state.choices), catalog)
+      rule -> {:conflict, Conflict.facts(next.state.rules, rule, next.lists)}
+    end
+  end
+
+  fn continued(sink solver: Solver, waiting: [String], catalog: c) :: Outcome when c: Catalog do
+    with {:ok, ready} <- listed(solver, waiting, catalog) do
+      decided(ready, waiting, catalog)
+    end
+  end
+
+  fn listed(sink solver: Solver, libraries: [String], catalog: c) :: Asked when c: Catalog do
+    case List.drop_while(libraries, fn library -> Map.has?(solver.lists, library) end) do
+      [] ->
+        {:ok, solver}
+
+      [library | rest] ->
+        with {:ok, versions} <- Catalog.versions(catalog, library) do
+          let newest_first = List.sort(versions, fn a, b -> Version.before?(b, a) end)
+
+          listed(%Solver{solver | lists: Map.put(solver.lists, library, newest_first)}, rest, catalog)
+        end
+    end
+  end
+
+  fn decided(sink solver: Solver, waiting: [String], catalog: c) :: Outcome when c: Catalog do
+    case List.min_by(waiting, fn library -> List.length(fitting(solver, library)) end) do
+      nil -> {:ok, Choices.versions(solver.state.choices)}
+      _ when solver.left == 0 -> :too_hard
+      library -> tried(%Solver{solver | left: solver.left - 1}, library, catalog)
+    end
+  end
+
+  fn fitting(solver: Solver, library: String) :: [Version] do
+    let span = Choices.known(solver.state.choices, library).span
+
+    List.filter(Map.get_or(solver.lists, library, []), fn version -> Span.has?(span, version) end)
+  end
+
+  fn tried(sink solver: Solver, library: String, catalog: c) :: Outcome when c: Catalog do
+    case best(fitting(solver, library), Map.get(solver.preferred, library)) do
+      nil ->
+        let none = Rule.no_version(Choices.known(solver.state.choices, library))
+
+        advanced(ruled(solver, [none]), [library], catalog)
+
+      version ->
+        let known = Array.length(solver.state.rules)
+
+        with {:ok, next} <- asked(solver, library, version, catalog) do
+          let barred = Deduction.barred?(next.state, library, known)
+
+          advanced(if (barred), do: next, else: chosen(next, library, version), [library], catalog)
+        end
+    end
+  end
+
+  fn best(versions: [Version], preferred: Version?) :: Version? do
+    case List.find(versions, fn version -> version == preferred end) do
+      nil -> List.first(versions)
+      version -> version
+    end
+  end
+
+  fn asked(sink solver: Solver, library: String, version: Version, catalog: c) :: Asked when c: Catalog do
+    let place = "#{library} #{Version.show(version)}"
+
+    if (Map.has?(solver.asked, place)) do
+      {:ok, solver}
+    else
+      with {:ok, needs} <- Catalog.needs(catalog, library, version) do
+        let next = ruled(solver, List.map(needs, fn need -> Rule.needed(library, version, need) end))
+
+        {:ok, %Solver{next | asked: Map.put(next.asked, place, true)}}
+      end
+    end
+  end
+
+  fn ruled(sink solver: Solver, rules: [Rule]) :: Solver do
+    %Solver{solver | state: List.fold(rules, solver.state, fn rule, state -> Deduction.ruled(state, rule) end)}
+  end
+
+  fn chosen(sink solver: Solver, library: String, version: Version) :: Solver do
+    %Solver{solver | state: Deduction.chosen(solver.state, library, version)}
+  end
+end

@@ -1,0 +1,107 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Token }
+
+mod Expression do
+  type Power = {Ast.Op, Int, Int}
+
+  pub fn parse(tokens: Tokens) :: Parsed(Ast.Expr) do
+    if (Assertion.starts?(tokens)), do: Assertion.parse(tokens), else: binary(tokens, 0)
+  end
+
+  pub fn list(tokens: Tokens) :: Parsed([Ast.Expr]), do: Parsed.separated(tokens, &parse/1)
+
+  pub fn value(tokens: Tokens) :: Parsed(Ast.Expr) do
+    if (ProcessWord.bare?(tokens)), do: ProcessWord.operation(tokens), else: parse(tokens)
+  end
+
+  pub fn raised(base: Ast.Expr, tokens: Tokens) :: Parsed(Ast.Expr), do: climb(base, tokens, 26)
+
+  fn binary(tokens: Tokens, lowest: Int) :: Parsed(Ast.Expr) do
+    with {:ok, left, rest} <- Unary.parse(tokens) do
+      climb(left, rest, lowest)
+    end
+  end
+
+  fn climb(left: Ast.Expr, tokens: Tokens, lowest: Int) :: Parsed(Ast.Expr) do
+    case operator(tokens) do
+      {op, left_power, right_power} when left_power >= lowest and Chain.associative?(op) ->
+        with {:ok, links, rest} <- chained({op, left_power, right_power}, tokens, [{0, left}]) do
+          climb(Chain.tree(op, links), rest, lowest)
+        end
+
+      {op, left_power, right_power} when left_power >= lowest ->
+        with {:ok, right, rest} <- binary(Tokens.drop(tokens), right_power), :ok <- pipe_target(op, right) do
+          climb({:binary, Tokens.here(tokens), op, left, right}, rest, lowest)
+        end
+
+      _ ->
+        {:ok, left, tokens}
+    end
+  end
+
+  # The operands of a chain of one operator. The last one also takes what binds as tightly as its right side.
+  fn chained(power: Power, tokens: Tokens, found: [Chain.Link]) :: Parsed([Chain.Link]) do
+    let {op, left_power, right_power} = power
+
+    with {:ok, operand, rest} <- binary(Tokens.drop(tokens), left_power + 1) do
+      let at = Tokens.here(tokens)
+
+      case operator(rest) do
+        {next, _, _} when next == op -> chained(power, rest, [{at, operand} | found])
+
+        _ ->
+          with {:ok, last, rest} <- climb(operand, rest, right_power) do
+            {:ok, List.reverse([{at, last} | found]), rest}
+          end
+      end
+    end
+  end
+
+  fn pipe_target(op: Ast.Op, right: Ast.Expr) :: Parsed.Done do
+    case {op, right} do
+      {:pipe, {:call, _, _, _}} -> :ok
+      {:pipe, {:remote, _, _, _, _}} -> :ok
+      {:pipe, _} -> {:error, Ast.at(right), Msg.of(:pipe_needs_call, [])}
+      _ -> :ok
+    end
+  end
+
+  fn operator(tokens: Tokens) :: Power? do
+    case tokens do
+      [{:kw, _, :or} | _] -> {:or, 1, 2}
+      [{:kw, _, :and} | _] -> {:and, 3, 4}
+      [{:sym, _, symbol} | _] -> power(symbol)
+      _ -> nil
+    end
+  end
+
+  fn power(symbol: Token.Symbol) :: Power? do
+    case symbol do
+      :eq -> {:eq, 5, 6}
+      :ne -> {:ne, 5, 6}
+      :lt -> {:lt, 7, 8}
+      :le -> {:le, 7, 8}
+      :gt -> {:gt, 7, 8}
+      :ge -> {:ge, 7, 8}
+      :pipe -> {:pipe, 9, 10}
+      :range -> {:range, 10, 11}
+      :range_open -> {:range_open, 10, 11}
+      :concat -> {:concat, 12, 11}
+      :scat -> {:scat, 12, 11}
+      :bor -> {:bor, 13, 14}
+      :bxor -> {:bxor, 15, 16}
+      :band -> {:band, 17, 18}
+      :shl -> {:shl, 19, 20}
+      :shr -> {:shr, 19, 20}
+      :plus -> {:add, 21, 22}
+      :minus -> {:sub, 21, 22}
+      :plus_wrap -> {:wadd, 21, 22}
+      :minus_wrap -> {:wsub, 21, 22}
+      :star -> {:mul, 23, 24}
+      :slash -> {:div, 23, 24}
+      :star_wrap -> {:wmul, 23, 24}
+      :power -> {:pow, 26, 25}
+      _ -> nil
+    end
+  end
+end

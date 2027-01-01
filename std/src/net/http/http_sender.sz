@@ -1,0 +1,172 @@
+from std.net import { IoDeadline }
+from std.os import { Mailbox, Processes }
+
+# Writes to a connection that must still be read. What the socket takes at once needs no process; the rest goes to one
+# that only writes. So two peers that both write a lot never deadlock.
+mod HttpSender do
+  pub struct
+    to: Pid(Work),
+    heard: Mailbox(Heard)
+
+  pub type Work = {:send, Binary} | :stop
+
+  pub type Heard = :moved | :done | :failed
+
+  pub type Offered = :left | {:rest, Binary} | {:error, HttpIo.Error}
+
+  pub fn offered(transport: HttpTransport, bytes: Binary) :: Offered do
+    let layer = transport.layer
+
+    with {:ok, records} <- layer(:seal, bytes), {:ok, rest} <- offered_records(transport, records) do
+      if (rest.size == 0), do: :left, else: {:rest, rest}
+    end
+  end
+
+  fn offered_records(transport: HttpTransport, records: Binary) :: HttpIo.Read do
+    let layer = transport.layer
+
+    if (records.size == 0), do: {:ok, records}, else: layer(:offer, records)
+  end
+
+  pub fn after(bytes: Binary, count: Int) :: Binary do
+    if (count == bytes.size), do: Binary.from_string(""), else: Binary.slice(bytes, count, bytes.size - count)
+  end
+
+  # For a process that lives by its messages: `tell` runs once, with whether the rest left within `write_ms`.
+  pub fn later(transport: HttpTransport, rest: Binary, write_ms: Int, tell: (Bool) -> :ok) :: :ok do
+    let caller = self()
+    let _ = spawn fn ->
+      let layer = transport.layer
+
+      Processes.on_exit(caller, killing(self()))
+      let {wrote, _} = IoDeadline.write_guarded(transport.fd, write_ms, fn -> layer(:send, rest) end)
+
+      tell(sent?(wrote))
+    end
+
+    :ok
+  end
+
+  fn killing(one: Pid(m)) :: () -> :ok, do: fn -> Processes.kill(one) end
+
+  fn sent?(wrote: HttpIo.Read) :: Bool do
+    case wrote do
+      {:ok, _} -> true
+      {:error, _} -> false
+    end
+  end
+
+  # For a caller that waits on the socket and reads no messages. The process writes in order, and ends with its caller.
+  pub fn started(transport: HttpTransport) :: HttpSender do
+    let caller = self()
+    let heard: Mailbox(Heard) = Mailbox.open()
+    let told = Mailbox.pid(heard)
+    let to: Pid(Work) = spawn fn ->
+      Processes.on_exit(caller, killing(self()))
+      working(transport, told)
+    end
+
+    %HttpSender{to: to, heard: heard}
+  end
+
+  fn working(transport: HttpTransport, told: Pid(Heard)) :: :ok receives Work do
+    receive do
+      :stop -> Processes.post(told, :done)
+
+      {:send, records} ->
+        if (all_sent?(transport, records, 0, told)), do: working(transport, told), else: Processes.post(told, :failed)
+    end
+  end
+
+  fn piece_bytes() :: Int, do: 262144
+
+  fn all_sent?(transport: HttpTransport, records: Binary, at: Int, told: Pid(Heard)) :: Bool do
+    let left = records.size - at
+    let size = Int.min(left, piece_bytes())
+    let layer = transport.layer
+
+    if (left == 0) do
+      true
+    else
+      let piece = if (size == records.size), do: records, else: Binary.slice(records, at, size)
+
+      if (sent?(layer(:send, piece))) do
+        Processes.post(told, :moved)
+        all_sent?(transport, records, at + size, told)
+      else
+        false
+      end
+    end
+  end
+
+  pub fn give(sender: HttpSender, records: Binary) :: :ok, do: Processes.post(sender.to, {:send, records})
+
+  pub fn last(sender: HttpSender) :: :ok, do: Processes.post(sender.to, :stop)
+
+  pub fn moved?(sender: HttpSender) :: Bool, do: moved?(sender, false)
+
+  fn moved?(sender: HttpSender, any: Bool) :: Bool do
+    case Mailbox.take(sender.heard, 0) do
+      {:value, :moved} ->
+        moved?(sender, true)
+
+      {:value, how} ->
+        Processes.post(Mailbox.pid(sender.heard), how)
+        any
+
+      :empty -> any
+    end
+  end
+
+  # After `last`: whether everything left. `ms` limits the silence between pieces.
+  pub fn done?(sender: HttpSender, ms: Int) :: Bool do
+    case Mailbox.take(sender.heard, ms) do
+      {:value, :moved} -> done?(sender, ms)
+      {:value, :done} -> true
+      _ -> false
+    end
+  end
+
+  # Never writes what TLS wants to answer: it would land inside a record. The deadline restarts while the body moves.
+  pub fn read(sender: HttpSender, transport: HttpTransport, ms: Int, max: Int) :: HttpIo.Read do
+    case arrived(transport, max) do
+      {:error, :timeout} ->
+        if (moved?(sender)) do
+          let {got, _} = IoDeadline.read_guarded(transport.fd, ms, fn -> read(sender, transport, ms, max) end)
+
+          got
+        else
+          {:error, :timeout}
+        end
+
+      other -> other
+    end
+  end
+
+  fn arrived(transport: HttpTransport, max: Int) :: HttpIo.Read do
+    let recv = transport.recv
+    let layer = transport.layer
+
+    case if (transport.secure), do: layer(:open, Binary.new(0)), else: {:ok, Binary.new(0)} do
+      {:ok, held} when held.size > 0 -> {:ok, held}
+
+      {:ok, _} ->
+        case recv(if (transport.secure), do: 65536, else: max) do
+          {:ok, data} -> opened(transport, data, max)
+          {:error, :closed} when transport.secure -> {:error, :truncated}
+          {:error, why} -> {:error, why}
+        end
+
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  fn opened(transport: HttpTransport, data: Binary, max: Int) :: HttpIo.Read do
+    let layer = transport.layer
+
+    case layer(:open, data) do
+      {:ok, text} when text.size == 0 -> arrived(transport, max)
+      other -> other
+    end
+  end
+end

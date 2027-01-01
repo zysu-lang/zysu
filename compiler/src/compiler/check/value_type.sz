@@ -1,0 +1,69 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+# Whether a compile-time value has a type. Union alternatives are told by content, or by `:chosen` when that is not
+# enough.
+mod ValueType do
+  pub fn fits?(program: Program, value: Value.T, t: Type.T) :: Bool do
+    case {Types.resolve(program, t), value} do
+      {{:opt, inner}, _} -> value == Value.or_nil(nil) or fits?(program, value, inner)
+
+      {{:union, types}, _} -> List.any?(types, fn one -> fits?(program, value, one) end)
+
+      {found, {:chosen, own, _}} -> own == t or Types.resolve(program, own) == found
+
+      {{:atom, name}, {:atom, found}} -> name == found
+
+      {{:tuple, types}, {:tuple, slots}} ->
+        List.length(types) == List.length(slots) and
+          List.all?(List.zip(slots, types), fn pair ->
+            let {{_, part}, one} = pair
+
+            fits?(program, part, one)
+          end)
+
+      {{:record, name, _}, {:record, found, _}} -> name == found
+
+      {{:list, item}, {:list, found}} -> List.all?(found, fn one -> fits?(program, one, item) end)
+
+      {{:map, item}, {:map, found}} -> List.all?(Map.values(found), fn one -> fits?(program, one, item) end)
+
+      {found, _} -> plain?(found, value)
+    end
+  end
+
+  fn plain?(t: Type.T, value: Value.T) :: Bool do
+    case value do
+      {:int, _} -> number?(t)
+      {:float, _} -> t == :float
+      {:bool, _} -> t == :bool
+      {:text, _} -> t == :string or t == :binary
+      {:list, _} -> array?(t)
+      {:closure, _, _, _} -> function?(t)
+      {:fun, _} -> function?(t)
+      _ -> t == :nothing and value == Value.or_nil(nil)
+    end
+  end
+
+  fn number?(t: Type.T) :: Bool do
+    case t do
+      :int -> true
+      {:sized, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn array?(t: Type.T) :: Bool do
+    case t do
+      {:array, _} -> true
+      _ -> false
+    end
+  end
+
+  fn function?(t: Type.T) :: Bool do
+    case t do
+      {:fn, _, _} -> true
+      _ -> false
+    end
+  end
+end

@@ -1,0 +1,42 @@
+from std.internal.os import { OsWait }
+
+mod ProcessCore do
+  pub fn swap(word: Pointer(Int), value: Int) :: Int, do: atomic_exchange(word, value)
+
+  pub fn load(word: Pointer(Int)) :: Int, do: atomic_load(word)
+
+  pub fn load_acquire(word: Pointer(Int)) :: Int, do: atomic_load_acquire(word)
+
+  pub fn store_release(word: Pointer(Int), value: Int) :: :ok, do: atomic_store_release(word, value)
+
+  pub fn load_relaxed(word: Pointer(Int)) :: Int, do: atomic_load_relaxed(word)
+
+  pub fn store_relaxed(word: Pointer(Int), value: Int) :: :ok, do: atomic_store_relaxed(word, value)
+
+  pub fn pointer_of(word: Int) :: Pointer(UInt8), do: address_pointer(word)
+
+  pub fn word_at(address: Int) :: Pointer(Int) do
+    let word: Pointer(Int) = address_pointer(address)
+
+    word
+  end
+
+  pub fn compare(word: Pointer(Int), seen: Int, value: Int) :: Int, do: atomic_compare_exchange(word, seen, value)
+
+  pub fn load32(word: Pointer(Int)) :: UInt32 do
+    let low: Pointer(UInt32) = word
+
+    atomic_load_u32(low)
+  end
+
+  pub fn rest(word: Pointer(Int), seen: UInt32) :: Int, do: OsWait.wait_word(word, seen)
+
+  pub fn wake_all(word: Pointer(Int)) :: Int, do: OsWait.wake_word(word, 2147483647)
+
+  pub fn wake_one(word: Pointer(Int)) :: Int, do: OsWait.wake_word(word, 1)
+
+  pub fn halt() :: Never do
+    Intrinsics.trap()
+    Runtime.stop(0)
+  end
+end

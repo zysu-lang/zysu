@@ -1,0 +1,63 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program }
+
+mod ImplBinding do
+  pub fn bound(p: Program, m: Mod) :: Collect.Marked do
+    case m.role do
+      {:impl, at, written, target, held} ->
+        case Program.protocol_named(p, m, written) do
+          nil -> {%Mod{m | items: []}, Msg.faults(at, Msg.of(:missing_protocol, [written, m.name]))}
+          required -> against(required, %Mod{m | role: {:impl, at, required.name, target, held}}, at)
+        end
+
+      _ -> {m, []}
+    end
+  end
+
+  fn against(required: Mod, m: Mod, at: Int) :: Collect.Marked do
+    let decls = Ast.functions(m.items)
+    let faults = extra(required, decls) ++ compile_mismatches(required, decls)
+    let missing = List.filter(Ast.functions(required.items), fn wanted ->
+      not List.any?(decls, fn d -> Contract.same_function?(d, wanted) end)
+    end)
+    let names = List.map(missing, fn d -> "#{d.name}/#{List.length(d.params)}" end)
+
+    if (missing == []) do
+      {%Mod{m | items: List.map(m.items, fn item -> seen_by_contract(required, item) end)}, faults}
+    else
+      {%Mod{m | items: []}, faults ++ Msg.faults(at, Msg.of(:impl_missing_fn, [m.name, String.join(names, ", ")]))}
+    end
+  end
+
+  fn seen_by_contract(required: Mod, item: Ast.Item) :: Ast.Item do
+    case item do
+      {:function, d} -> {:function, %Decl{d | private: Contract.in_protocol(required, d) == nil}}
+      _ -> item
+    end
+  end
+
+  fn extra(required: Mod, decls: [Decl]) :: [Msg.Fault] do
+    List.flat_map(decls, fn d ->
+      if (d.private or Contract.in_protocol(required, d) != nil) do
+        []
+      else
+        Msg.faults(d.at, Msg.of(:impl_extra_pub, [Mod.short_of(required.name), d.name]))
+      end
+    end)
+  end
+
+  fn compile_mismatches(required: Mod, decls: [Decl]) :: [Msg.Fault] do
+    List.flat_map(decls, fn d ->
+      case Contract.in_protocol(required, d) do
+        nil -> []
+
+        wanted ->
+          let form = if (wanted.compile), do: "compile fn", else: "fn"
+          let message = Msg.of(:impl_compile_mismatch, [Mod.short_of(required.name), d.name, form])
+
+          if (wanted.compile == d.compile), do: [], else: Msg.faults(d.at, message)
+      end
+    end)
+  end
+end

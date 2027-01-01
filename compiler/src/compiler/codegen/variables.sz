@@ -1,0 +1,140 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Pad, Value, Variable }
+
+mod Variables do
+  pub fn load(inout code: Code, id: Int) :: Value do
+    case Code.lookup(code, id) do
+      nil -> Value.unit()
+      variable -> Code.loaded(&code, variable.kind, variable.place)
+    end
+  end
+
+  pub fn shaped(context: Context, inout code: Code, id: Int, t: Type.T) :: Value do
+    let value = load(&code, id)
+
+    case Code.bound_type(code, id) do
+      nil -> by_shape(context, &code, value, t)
+      source when source == t -> by_shape(context, &code, value, t)
+      source -> Conversion.converted(context, &code, value, source, t)
+    end
+  end
+
+  pub fn taken(context: Context, inout code: Code, id: Int, t: Type.T) :: Value do
+    let raw = load(&code, id)
+    let value = shaped(context, &code, id, t)
+
+    if (Value.pointer?(raw) and not Value.pointer?(value) and Context.kind(context, t) != "ptr") do
+      let boxed = OptionalConversion.inner(context, Code.bound_type(code, id, t))
+
+      Boxing.emptied(context, &code, raw.ref, boxed)
+    end
+    value
+  end
+
+  pub fn source(code: Code, id: Int, inner: Typed.E) :: Typed.E do
+    if (lent?(code, id)), do: LentBase.of(inner, id), else: inner
+  end
+
+  pub fn assign(context: Context, inout code: Code, id: Int, source: Typed.E, value: Value) :: :ok do
+    let t = Typed.type_of(source)
+
+    if (not Value.unit?(value)) do
+      Handover.cleared(context, &code, [source])
+      if (not updated_in_place?(context, code, id, source)) do
+        replace(context, &code, id, value, t)
+      end
+      Code.bound_as(&code, id, t)
+    end
+    :ok
+  end
+
+  pub fn replace(context: Context, inout code: Code, id: Int, value: Value, t: Type.T) :: :ok do
+    case Code.lookup(code, id) do
+      nil ->
+        store(&code, id, value)
+
+      variable ->
+        if (Value.pointer?(value) and lent_whole?(context, variable, t)) do
+          let home = Variable.home(variable)
+
+          Address.copied(&code, home, value.ref, Context.held(context, t))
+          Code.store(&code, Value.pointer(home), variable.place)
+        else
+          store(&code, id, value)
+        end
+    end
+  end
+
+  pub fn store(inout code: Code, id: Int, value: Value) :: :ok do
+    let variable = Code.bind(&code, id, value.kind)
+
+    if (Pad.covers?(code.frame.pad, id)) do
+      Code.fill(&code, variable, value)
+      code.frame.pad = Pad.alive(code.frame.pad, id)
+      :ok
+    else
+      Code.store(&code, value, variable.place)
+    end
+  end
+
+  pub fn store(inout code: Code, id: Int, value: Value, t: Type.T) :: :ok do
+    store(&code, id, value)
+    Code.bound_as(&code, id, t)
+  end
+
+  pub fn drop(context: Context, inout code: Code, id: Int, t: Type.T) :: :ok do
+    if (Code.lookup(code, id) != nil) do
+      let value = load(&code, id)
+
+      Drop.drop(context, &code, value, Code.bound_type(code, id, t))
+      Handover.gone(&code, id)
+    end
+    :ok
+  end
+
+  fn by_shape(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    let want = Context.kind(context, t)
+
+    cond do
+      value.kind == want or Value.unit?(value) -> copy value
+      Value.pointer?(value) -> Address.inline(&code, value, want)
+      true -> Conversion.by_kind(&code, value, want)
+    end
+  end
+
+  fn updated_in_place?(context: Context, code: Code, id: Int, inner: Typed.E) :: Bool do
+    case inner do
+      {_, t, {:update, base, _, _}} ->
+        let {_, bt, named} = base
+
+        bt == t and (named == {:var, id} or named == {:take_var, id}) and lent_whole?(context, code, id, t)
+
+      {_, t, {:block, items}} ->
+        case List.last(items) do
+          nil -> false
+          last -> Typed.type_of(last) == t and updated_in_place?(context, code, id, last)
+        end
+
+      _ -> false
+    end
+  end
+
+  fn lent?(code: Code, id: Int) :: Bool do
+    case Code.lookup(code, id) do
+      nil -> false
+      variable -> Variable.lent?(variable)
+    end
+  end
+
+  fn lent_whole?(context: Context, code: Code, id: Int, t: Type.T) :: Bool do
+    case Code.lookup(code, id) do
+      nil -> false
+      variable -> lent_whole?(context, variable, t)
+    end
+  end
+
+  fn lent_whole?(context: Context, variable: Variable, t: Type.T) :: Bool do
+    variable.kind == "ptr" and Variable.lent?(variable) and Context.by_address?(context, t)
+  end
+end

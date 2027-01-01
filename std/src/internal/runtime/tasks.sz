@@ -1,0 +1,171 @@
+from std.internal.os import { CpuTls, OsThreads }
+
+mod Tasks do
+  pub type Task = () -> :ok
+
+  pub fn run(shared task: Task) :: :ok do
+    let bytes = slot_bytes(1)
+    let raw = Memory.allocate(bytes)
+    let slots: Pointer(Task) = raw
+
+    slots[0] = task
+    run_slots(raw, slots, 1, bytes)
+  end
+
+  pub fn run(shared tasks: [Task]) :: :ok do
+    let count = List.length(tasks)
+
+    if (count > 0) do
+      let bytes = slot_bytes(count)
+      let raw = Memory.allocate(bytes)
+      let slots: Pointer(Task) = raw
+
+      filled(slots, tasks, 0)
+      run_slots(raw, slots, count, bytes)
+    end
+    :ok
+  end
+
+  pub fn run(shared tasks: Array(Task)) :: :ok do
+    let count = Array.length(tasks)
+
+    if (count > 0) do
+      let bytes = slot_bytes(count)
+      let raw = Memory.allocate(bytes)
+      let slots: Pointer(Task) = raw
+
+      for (i in 0..(count - 1)) do
+        slots[i] = Array.at(tasks, i)
+      end
+      run_slots(raw, slots, count, bytes)
+    end
+    :ok
+  end
+
+  fn slot_bytes(count: Int) :: Int do
+    let empty: Pointer(Task) = nil
+
+    count * empty.stride
+  end
+
+  fn run_slots(raw: Pointer(UInt8), slots: Pointer(Task), count: Int, bytes: Int) :: :ok do
+    let finished = run_tasks(slots, count)
+
+    disposed(slots, count)
+    Memory.release(raw, bytes)
+    if (not finished) do
+      Runtime.out_of_memory()
+    end
+    :ok
+  end
+
+  pub fn yield() :: :ok do
+    let task = CpuTls.task_current()
+    let address: Int = task
+
+    if (address != 0) do
+      CpuTls.task_set(nil)
+      SchedulerCore.suspend(task)
+      CpuTls.task_set(task)
+    end
+    :ok
+  end
+
+  fn invoke(task: Pointer(Int), slot: Pointer(Task)) :: :ok as "zy_zysu_invoke" do
+    CpuTls.task_set(task)
+    let run = slot[0]
+
+    run()
+    CpuTls.task_set(nil)
+    :ok
+  end
+
+  fn run_tasks(slots: Pointer(Task), count: Int) :: Bool do
+    let scheduler = SchedulerCore.create()
+    let address: Int = scheduler
+
+    if (address == 0) do
+      false
+    else
+      if (submit(scheduler, slots, count) and execute(scheduler)) do
+        if (not SchedulerCore.destroy(scheduler)) do
+          Intrinsics.trap()
+        end
+        true
+      else
+        SchedulerCore.discard_unstarted(scheduler)
+        SchedulerCore.destroy(scheduler)
+        false
+      end
+    end
+  end
+
+  fn submit(scheduler: Pointer(Int), slots: Pointer(Task), remaining: Int) :: Bool do
+    if (remaining == 0) do
+      true
+    else
+      let slot: Pointer(UInt8) = slots
+
+      if (SchedulerCore.spawn_task(scheduler, slot)) do
+        submit(scheduler, slots + 1, remaining - 1)
+      else
+        false
+      end
+    end
+  end
+
+  fn execute(scheduler: Pointer(Int)) :: Bool do
+    let previous = CpuTls.task_current()
+    let current: Int = previous
+
+    if (current != 0) do
+      let progress = SchedulerCore.nested_io(scheduler, previous)
+
+      run_nested(scheduler, previous, progress)
+    else
+      let worker = OsThreads.start(scheduler)
+      let address: Int = worker
+
+      if (address == 0) do
+        false
+      else
+        OsThreads.join(worker)
+        true
+      end
+    end
+  end
+
+  fn run_nested(scheduler: Pointer(Int), previous: Pointer(Int), progress: Pointer(Int)) :: Bool do
+    let observed = atomic_load(progress)
+    let result = SchedulerCore.run_ready(scheduler)
+
+    if (result == 0) do
+      CpuTls.task_set(previous)
+      true
+    else
+      CpuTls.task_set(nil)
+      SchedulerCore.park_io(previous, progress, observed)
+      CpuTls.task_set(previous)
+      run_nested(scheduler, previous, progress)
+    end
+  end
+
+  fn filled(slots: Pointer(Task), tasks: [Task], i: Int) :: :ok do
+    case tasks do
+      [] -> :ok
+
+      [task | rest] ->
+        slots[i] = task
+        filled(slots, rest, i + 1)
+    end
+  end
+
+  fn disposed(slots: Pointer(Task), remaining: Int) :: :ok do
+    if (remaining == 0) do
+      :ok
+    else
+      Memory.discard(slots, remaining - 1)
+      disposed(slots, remaining - 1)
+    end
+  end
+end

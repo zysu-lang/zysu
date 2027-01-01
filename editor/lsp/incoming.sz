@@ -1,0 +1,261 @@
+from std.text import { Json }
+from std.codec import { Decode }
+from std.text.Json import { Value }
+
+pub struct TextDocumentIdentifier do
+  uri: String
+  derive Decode
+end
+
+pub struct TextDocumentItem do
+  uri: String
+  text: String
+  derive Decode
+end
+
+pub struct ContentChange do
+  text: String
+  derive Decode
+end
+
+pub struct DidOpenParams do
+  textDocument: TextDocumentItem
+  derive Decode
+end
+
+pub struct DidChangeParams do
+  textDocument: TextDocumentIdentifier
+  contentChanges: [ContentChange]
+  derive Decode
+end
+
+pub struct DidSaveParams do
+  textDocument: TextDocumentIdentifier
+  text: String? = nil
+  derive Decode
+end
+
+pub struct DidCloseParams do
+  textDocument: TextDocumentIdentifier
+  derive Decode
+end
+
+pub struct PositionParams do
+  textDocument: TextDocumentIdentifier
+  position: Position
+  derive Decode
+end
+
+pub struct PositionOnlyParams do
+  position: Position
+  derive Decode
+end
+
+pub struct ReferencesContext do
+  includeDeclaration: Bool = false
+  derive Decode
+end
+
+pub struct ReferencesParams do
+  textDocument: TextDocumentIdentifier
+  position: Position
+  context: ReferencesContext? = nil
+  derive Decode
+end
+
+pub struct InlayHintParams do
+  textDocument: TextDocumentIdentifier
+  range: Protocol.Range? = nil
+  derive Decode
+end
+
+pub struct CodeActionParams do
+  textDocument: TextDocumentIdentifier
+  range: Protocol.Range? = nil
+  derive Decode
+end
+
+pub struct TextDocumentParams do
+  textDocument: TextDocumentIdentifier
+  derive Decode
+end
+
+pub struct FormattingParams do
+  textDocument: TextDocumentIdentifier
+  derive Decode
+end
+
+pub struct OutlineParams do
+  textDocument: TextDocumentIdentifier
+  derive Decode
+end
+
+pub struct IdMessage do
+  id: Value
+  derive Decode
+end
+
+pub struct WatchedFiles do
+  dynamicRegistration: Bool = false
+  derive Decode
+end
+
+pub struct WorkspaceCapabilities do
+  didChangeWatchedFiles: WatchedFiles? = nil
+  derive Decode
+end
+
+pub struct ClientCapabilities do
+  workspace: WorkspaceCapabilities? = nil
+  derive Decode
+end
+
+mod InitializeParams do
+  pub struct capabilities: ClientCapabilities? = nil
+  derive Decode
+
+  pub fn watches?(params: InitializeParams) :: Bool do
+    case params.capabilities do
+      %ClientCapabilities{workspace: %WorkspaceCapabilities{didChangeWatchedFiles: files}} when files != nil ->
+        files.dynamicRegistration
+
+      _ -> false
+    end
+  end
+end
+
+pub struct InitializeMessage do
+  id: Value
+  params: InitializeParams
+  derive Decode
+end
+
+pub struct WatchedMessage do
+  jsonrpc: String = ""
+  derive Decode
+end
+
+pub struct PositionMessage do
+  id: Value
+  params: PositionParams
+  derive Decode
+end
+
+pub struct ReferencesMessage do
+  id: Value
+  params: ReferencesParams
+  derive Decode
+end
+
+pub struct InlayHintMessage do
+  id: Value
+  params: InlayHintParams
+  derive Decode
+end
+
+pub struct CodeActionMessage do
+  id: Value
+  params: CodeActionParams
+  derive Decode
+end
+
+pub struct FormattingMessage do
+  id: Value
+  params: FormattingParams
+  derive Decode
+end
+
+pub struct OutlineMessage do
+  id: Value
+  params: OutlineParams
+  derive Decode
+end
+
+pub struct TextDocumentMessage do
+  id: Value
+  params: TextDocumentParams
+  derive Decode
+end
+
+pub struct DidOpenMessage do
+  params: DidOpenParams
+  derive Decode
+end
+
+pub struct DidChangeMessage do
+  params: DidChangeParams
+  derive Decode
+end
+
+pub struct DidSaveMessage do
+  params: DidSaveParams
+  derive Decode
+end
+
+pub struct DidCloseMessage do
+  params: DidCloseParams
+  derive Decode
+end
+
+pub struct Stray do
+  id: Value? = nil
+  derive Decode
+end
+
+mod Messages do
+  @json(tag: "method")
+  pub type Incoming = @json(name: "initialize") | {:initialize, InitializeMessage}
+    @json(name: "shutdown") | {:shutdown, IdMessage} | :initialized | :exit
+    @json(name: "textDocument/semanticTokens/full") | {:semanticTokens, TextDocumentMessage}
+    @json(name: "textDocument/inlayHint") | {:inlayHint, InlayHintMessage}
+    @json(name: "textDocument/definition") | {:definition, PositionMessage}
+    @json(name: "textDocument/hover") | {:hover, PositionMessage}
+    @json(name: "textDocument/completion") | {:completion, PositionMessage}
+    @json(name: "textDocument/codeAction") | {:codeAction, CodeActionMessage}
+    @json(name: "textDocument/references") | {:references, ReferencesMessage}
+    @json(name: "textDocument/formatting") | {:formatting, FormattingMessage}
+    @json(name: "textDocument/documentSymbol") | {:documentSymbol, OutlineMessage}
+    @json(name: "textDocument/didOpen") | {:didOpen, DidOpenMessage}
+    @json(name: "textDocument/didChange") | {:didChange, DidChangeMessage}
+    @json(name: "textDocument/didSave") | {:didSave, DidSaveMessage}
+    @json(name: "textDocument/didClose") | {:didClose, DidCloseMessage}
+    @json(name: "workspace/didChangeWatchedFiles") | {:didChangeWatchedFiles, WatchedMessage}
+  derive Decode
+
+  pub type Event = :ignore | {:incoming, Incoming} | {:unknown, Value}
+
+  # An unknown method with an id gets an error as answer. Text that is not a message is ignored.
+  pub fn read(text: String) :: Event do
+    case Json.decode(Incoming, text) do
+      {:ok, message} ->
+        {:incoming, message}
+
+      {:error, fault} ->
+        case fault.reason do
+          {:unknown_variant, _, _} -> unknown(text)
+          _ -> :ignore
+        end
+    end
+  end
+
+  fn unknown(text: String) :: Event do
+    case Json.decode(Stray, text) do
+      {:ok, stray} ->
+        case stray.id do
+          nil -> :ignore
+          id -> if (wire_id?(id)), do: {:unknown, id}, else: :ignore
+        end
+
+      {:error, _} ->
+        :ignore
+    end
+  end
+
+  fn wire_id?(id: Value) :: Bool do
+    case id do
+      {:int, _} -> true
+      {:text, _} -> true
+      _ -> false
+    end
+  end
+end

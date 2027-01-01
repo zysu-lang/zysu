@@ -1,0 +1,24 @@
+from std.internal.runtime import { Memory }
+
+mod OsClock do
+  extern "C" do
+    fn clock_time(clock: Int32, place: Pointer(Int)) :: Int32 as "clock_gettime"
+  end
+
+  pub fn wall_ns() :: Int, do: read_clock(0)
+
+  pub fn monotonic_ns() :: Int, do: read_clock(System.monotonic_clock())
+
+  pub fn cpu_ns() :: Int, do: read_clock(System.process_clock())
+
+  fn read_clock(clock: Int32) :: Int do
+    let raw = Memory.allocate(16)
+    let place: Pointer(Int) = raw
+
+    clock_time(clock, place)
+    let found = place[0] * 1000000000 + place[1]
+
+    Memory.release(raw, 16)
+    found
+  end
+end

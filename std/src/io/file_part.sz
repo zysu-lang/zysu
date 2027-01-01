@@ -1,0 +1,34 @@
+# A part of an open file. Reading it does not move the position of the file.
+mod FilePart do
+  pub struct
+    file: File.File,
+    at: Int,
+    left: Int
+
+  pub fn left(part: FilePart) :: Int, do: part.left
+end
+
+impl ByteSource, for: FilePart do
+  fn read_into(inout s, inout buffer, at, room) do
+    let count = Int.min(room, s.left)
+
+    cond do
+      at < 0 or room < 1 or at + room > buffer.size ->
+        {:error, {:failed, "no room to read into"}}
+
+      count < 1 ->
+        {:ok, 0}
+
+      true ->
+        case File.read_into_at(s.file, buffer.bytes + at, count, s.at) do
+          {:ok, n} ->
+            s.at = s.at + n
+            s.left = s.left - n
+            {:ok, n}
+
+          {:error, e} ->
+            {:error, {:failed, IoError.show(e)}}
+        end
+    end
+  end
+end

@@ -1,0 +1,167 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Fun, Types }
+from compiler.check import { Body, BoundNames, Tree, Typed }
+
+mod Lifted do
+  pub fn function(sink state: Special, e: Typed.E, source: Body) :: {Scene.Known?, Special} do
+    case {Types.resolve(state.p, Typed.type_of(e)), e} do
+      {{:fn, params, ret}, {_, _, {:lambda, ids, captured, code}}} ->
+        let owner = source.fun
+        let types = List.flat_map(captured, fn id -> types_of(code, id) end)
+        let fixed = List.any?(captured, fn id -> assigned?(code, id) end)
+
+        if (fixed or List.length(types) < List.length(captured)) do
+          {nil, state}
+        else
+          let n = SpecialCalls.count(state.serial, owner.symbol)
+          let name = "#{owner.symbol}.l#{n}"
+          let short = "#{owner.name}.l#{n}"
+          let all = types ++ params
+          let decl = %Decl{
+            at: Decl.place(owner.decl),
+            name: short,
+            params: plain_parameters(List.length(all)),
+            ret: nil,
+            inbox: nil,
+            constraints: [],
+            body: nil,
+            private: true,
+            link: nil,
+            defaults: [],
+            compile: false,
+            types: []
+          }
+          let fun = %Fun{
+            owner | name: short,
+            params: all,
+            ret: ret,
+            symbol: name,
+            private: true,
+            generic: false,
+            decl: decl,
+            foreign: false,
+            unsupported: nil,
+            inbox: nil
+          }
+          let b = %Body{placed_from(source, ids) | fun: fun, params: captured ++ ids, code: code, notes: []}
+
+          {{name, names(captured, types)}, added(state, b, owner.symbol, n + 1)}
+        end
+
+      _ ->
+        {nil, state}
+    end
+  end
+
+  # A lambda reads its captures when it is created. Passed as arguments they would be read later, maybe after a change.
+  pub fn changed_by?(lambda: Typed.E, later: [Typed.E]) :: Bool do
+    case lambda do
+      {_, _, {:lambda, _, captured, _}} ->
+        List.any?(captured, fn id -> List.any?(later, fn e -> assigned?(e, id) end) end)
+
+      _ -> false
+    end
+  end
+
+  pub fn instance(sink state: Special, b: Body, slot: Int, function: Scene.Known, made: String) :: Special do
+    let {name, given} = function
+    let first = BoundNames.highest_in(b) + 1
+    let last = first + List.length(given)
+    let ids = List.range(first, last)
+    let types = List.map(given, fn item -> Typed.type_of(item) end)
+    let extra = names(ids, types)
+    let marks = Invariant.marks_of(state.flags, b.fun.symbol)
+    let flags = List.remove_at(marks, slot) ++ List.map(given, fn _ -> false end)
+    let decl = case b.fun.decl do
+      nil -> nil
+      d -> %Decl{d | params: List.remove_at(d.params, slot) ++ plain_parameters(List.length(given)), link: nil}
+    end
+    let fun = %Fun{b.fun | symbol: made, params: List.remove_at(b.fun.params, slot) ++ types, private: true, decl: decl}
+    let known = List.map(List.take(List.drop(b.params, slot), 1), fn id -> {id, {name, extra}} end)
+    let scene = %Scene{known: known, dropped: slot, extra: extra, owner: %Body{b | fun: fun}}
+    let saved = state.next
+    let marked = %Special{state | flags: Map.put(state.flags, made, flags), next: last}
+    let {code, next} = SpecialCalls.rewritten(%Special{marked | done: Map.put(marked.done, made, true)}, b.code, scene)
+    let params = List.remove_at(b.params, slot) ++ ids
+    let body = %Body{b | fun: fun, params: params, code: code, notes: []}
+    let listed = %Special{next | order: [made | next.order], next: saved}
+
+    %Special{listed | table: Map.put(listed.table, made, body)}
+  end
+
+  pub fn names(ids: [Int], types: [Type.T]) :: [Typed.E] do
+    List.zip_with(ids, types, fn id, t -> Tree.name(t, id) end)
+  end
+
+  pub fn name_ids(e: Typed.E) :: [Int] do
+    case e do
+      {_, _, {:var, id}} -> [id]
+      _ -> []
+    end
+  end
+
+  # The lambda keeps the source places of the function that had it.
+  fn placed_from(b: Body, params: [Int]) :: Body do
+    let start = List.find(b.places, fn place ->
+      let {id, _} = place
+
+      List.member?(params, id)
+    end)
+
+    case start do
+      nil -> b
+
+      {_, first} ->
+        let calls = List.filter(b.calls, fn site ->
+          let {at, _} = site
+
+          at >= first
+        end)
+        let places = List.filter(b.places, fn place ->
+          let {_, at} = place
+
+          at >= first
+        end)
+
+        %Body{b | calls: calls, places: places}
+    end
+  end
+
+  fn added(sink state: Special, b: Body, owner: String, serial: Int) :: Special do
+    let listed = %Special{state | order: [b.fun.symbol | state.order]}
+    let marked = %Special{listed | done: Map.put(listed.done, b.fun.symbol, true)}
+    let numbered = %Special{marked | serial: Map.put(marked.serial, owner, serial)}
+
+    %Special{numbered | table: Map.put(numbered.table, b.fun.symbol, b)}
+  end
+
+  fn plain_parameters(count: Int) :: [Ast.Param] do
+    List.map(List.range(0, count), fn i -> plain_parameter(i) end)
+  end
+
+  fn plain_parameter(i: Int) :: Ast.Param, do: {:param, 0, "v#{i}", :borrow, nil}
+
+  fn types_of(e: Typed.E, id: Int) :: [Type.T] do
+    let {_, t, x} = e
+    let none: [Type.T] = []
+
+    case x do
+      {:var, found} -> if (found == id), do: [t], else: []
+      {:lambda, _, _, code} -> types_of(code, id)
+      _ -> Tree.fold_children(x, none, fn child, found -> if (found == []), do: types_of(child, id), else: found end)
+    end
+  end
+
+  fn assigned?(e: Typed.E, id: Int) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:assign, found, _} -> found == id
+      {:call_io, _, _, outs} -> List.member?(outs, id)
+      {:lambda, _, _, code} -> assigned?(code, id)
+      _ -> false
+    end
+
+    here or Tree.fold_children(x, false, fn child, found -> found or assigned?(child, id) end)
+  end
+end

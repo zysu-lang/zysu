@@ -1,0 +1,68 @@
+from std.os import { Mailbox }
+from std.net.tls import { TlsConfig }
+from std.net.http2 import { H2Client }
+from std.net.dns import { DnsResolver }
+from std.net.http3 import { H3Client, Http3 }
+
+mod HttpClient do
+  pub struct
+    idle: [HttpPooled],
+    sessions: [{String, Binary}],
+    follow: Int,
+    connect_ms: Int,
+    request_ms: Int,
+    idle_ms: Int,
+    max_idle: Int,
+    tls: TlsConfig?,
+    owns_tls: Bool,
+    resolver: (String) -> [Int],
+    agent: String,
+    expect_continue: Bool,
+    body_bytes: Int,
+    dns: DnsResolver?,
+    last_url: String,
+    last_parsed: HttpUrl?,
+    h2: [H2Client],
+    http2: Bool,
+    h2c: Bool,
+    h2_streams: Int,
+    http3: Bool,
+    h3: [H3Client],
+    alt: [{String, Int, Int}],
+    quic_tls: TlsConfig?,
+    owns_quic_tls: Bool,
+    h3_wait_ms: Int,
+    dialing: [{String, Mailbox(Http3.Dialed), Pid(Bool)}]
+end
+
+mod HttpPooled do
+  pub struct
+    origin: String,
+    transport: HttpTransport,
+    used: Int
+end
+
+mod HttpTransport do
+  # For a connection that reads and writes at once. `:open` decrypts bytes from `recv`. `:seal` encrypts, and puts first
+  # what TLS itself has to send. `:send` writes sealed bytes, in the order they were sealed, and is the only one that
+  # waits. `:offer` writes what fits now and returns the rest. Without TLS the bytes do not change.
+  pub type Layer = :open | :seal | :send | :offer
+
+  pub struct
+    read: (Int) -> HttpIo.Read,
+    write: (Binary) -> HttpIo.Wrote,
+    close: () -> :ok,
+    fd: Int,
+    secure: Bool,
+    session: () -> Binary?,
+    recv: (Int) -> HttpIo.Read,
+    layer: (HttpTransport.Layer, Binary) -> HttpIo.Read,
+    # Rare operations share one function to keep this record small: it is copied several times per request.
+    turn: (HttpTransport.Turn) -> :ok,
+    alpn: String
+
+  # `:shut_read` wakes the reader. `:shut_write` ends the output. `:readable` waits for data without holding a buffer;
+  # call it only after reading everything. When one process reads the socket and another one has TLS, it splits in two:
+  # `:arrived` waits on the socket alone, and `:rested` frees the TLS buffers.
+  pub type Turn = :shut_read | :shut_write | :readable | :arrived | :rested
+end

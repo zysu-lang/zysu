@@ -1,0 +1,88 @@
+from compiler.llvm import { Code, Flow }
+from compiler.layout import { Alternatives }
+from compiler.ownership import { Ids, Subject }
+from compiler.check import { BoundNames, Typed }
+
+mod CaseExpression do
+  pub type Found = {:whole, Operand} | {:parts, [Operand.Part]}
+
+  pub fn arms(context: Context, inout code: Code, subject: Typed.E, arms: [Typed.Arm], join: Join) :: :ok do
+    let split = Subject.split(subject, arms)
+
+    if (split == []) do
+      let whole = Operand.of(context, &code, subject)
+
+      Join.branched(&code)
+      matched_whole(context, &code, whole, arms, join)
+    else
+      let parts = Operands.placed(context, &code, split)
+
+      Join.branched(&code)
+      in_order(context, &code, {:parts, parts}, arms, join)
+    end
+    Flow.uncovered(&code, Context.failure(context, "no_match"))
+  end
+
+  pub fn entered(context: Context, inout code: Code, arm: Typed.Arm, found: Found, off: String) :: :ok do
+    let {pat, guard, _} = arm
+    let all = code.frame.pad.ids
+    let mine = List.filter(BoundNames.of(pat), fn id -> Ids.has?(all, id) end)
+
+    code.frame.pad.ids = Ids.minus(all, Ids.from_list(mine))
+    matched(context, &code, pat, found, off)
+    guarded(context, &code, guard, off)
+    code.frame.pad.ids = all
+    for (id in mine) do
+      let value = Variables.load(&code, id)
+
+      Code.forget(&code, id)
+      Variables.store(&code, id, value)
+    end
+    :ok
+  end
+
+  fn matched_whole(context: Context, inout code: Code, subject: Operand, arms: [Typed.Arm], join: Join) :: :ok do
+    let enum = Alternatives.enum?(context.program, subject.holds)
+    let tags = if (enum), do: CaseSwitch.tags(context, arms, subject.holds), else: []
+
+    if (List.count(tags, fn tag -> tag != nil end) >= CaseSwitch.fewest_tags()) do
+      CaseSwitch.arms(context, &code, subject, List.zip(arms, tags), join)
+    else
+      in_order(context, &code, {:whole, subject}, arms, join)
+    end
+  end
+
+  fn in_order(context: Context, inout code: Code, found: Found, arms: [Typed.Arm], join: Join) :: :ok do
+    for (arm in arms) do
+      let {_, _, body} = arm
+      let off = Code.label(&code)
+
+      entered(context, &code, arm, found, off)
+      Join.arm(context, &code, join, body)
+      Code.start(&code, off)
+    end
+    :ok
+  end
+
+  fn matched(context: Context, inout code: Code, pat: Typed.Pat, found: Found, off: String) :: :ok do
+    case found do
+      {:whole, subject} ->
+        PatternMatch.matched(context, &code, pat, subject, off)
+
+      {:parts, parts} ->
+        for (pair in parts) do
+          let {place, part} = pair
+
+          PatternMatch.matched(context, &code, Subject.pattern_at(pat, place), part, off)
+        end
+        :ok
+    end
+  end
+
+  fn guarded(context: Context, inout code: Code, guard: Typed.E?, off: String) :: :ok do
+    case guard do
+      nil -> :ok
+      test -> Flow.required(&code, Expression.value(context, &code, test).ref, off)
+    end
+  end
+end

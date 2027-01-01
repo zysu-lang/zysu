@@ -1,0 +1,60 @@
+from compiler.types import { Type }
+from compiler.layout import { Shape }
+from compiler.ownership import { ParameterMode }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+mod Context do
+  pub struct
+    program: Program,
+    functions: %{String => Fun},
+    modes: %{String => [ParameterMode.T]},
+    lends: %{String => Int},
+    settings: Settings,
+    spawning: Bool,
+    text_equal: String,
+    thread_modules: %{String => Bool},
+    checked: %{String => Bool},
+    tails: TailGroups,
+    contracts: %{String => Contract},
+    sources: FunctionPlace.Sources,
+    symbol: String = "",
+    placed: Bool = false,
+    blocks: BlockGraph,
+    params: [Int] = [],
+    ret: Type.T = :unit,
+    top: String = "top",
+    homes: [ParameterHomes.Home] = []
+
+  pub fn kind(context: Context, t: Type.T) :: String, do: Shape.of(context.program, t)
+
+  pub fn held(context: Context, t: Type.T) :: String, do: Shape.held(context.program, t)
+
+  pub fn open(context: Context, t: Type.T) :: String, do: Shape.open(context.program, t)
+
+  pub fn inner(context: Context, t: Type.T) :: String, do: Shape.inner(context.program, t)
+
+  pub fn items(context: Context, t: Type.T) :: [Type.T], do: Shape.items(context.program, t)
+
+  pub fn by_address?(context: Context, t: Type.T) :: Bool, do: Shape.by_address?(context.program, t)
+
+  pub fn boxed?(context: Context, value_kind: String, t: Type.T) :: Bool do
+    value_kind == "ptr" and open(context, t) != "ptr" and not by_address?(context, t)
+  end
+
+  pub fn library(context: Context, unit: String, name: String) :: String do
+    StandardLibrary.std_symbol(context.program, unit, name)
+  end
+
+  pub fn allocator(context: Context) :: String, do: library(context, "Memory", "allocate")
+
+  pub fn release(context: Context) :: String, do: library(context, "Memory", "release")
+
+  pub fn failure(context: Context, name: String) :: String, do: library(context, "Runtime", name)
+
+  pub fn modes_of(context: Context, symbol: String) :: [ParameterMode.T] do
+    case Map.get(context.modes, symbol) do
+      nil -> []
+      found -> found
+    end
+  end
+end

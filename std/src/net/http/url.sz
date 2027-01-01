@@ -1,0 +1,9 @@
+mod HttpUrl do
+  pub struct
+    scheme: String,
+    host: String,
+    port: Int,
+    target: String,
+    origin: String,
+    authority: String
+end

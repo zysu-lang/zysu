@@ -1,0 +1,517 @@
+from std.internal.os.Syscalls import { FileMode }
+from std.internal.runtime import { Blocking, Memory, Output, Runtime }
+
+mod LinuxKernel do
+  pub type Error = {:os_error, Int} | :invalid_path | :invalid_argument
+  pub type Result(t) = {:ok, t} | {:error, Error}
+  pub type ProcessId = {:process_id, Int}
+  pub type ThreadId = {:thread_id, Int}
+  pub type Clock = :wall | :monotonic
+  pub type TimePoint = {:time_point, Int, Int}
+  pub type Duration = {:duration, Int, Int}
+  pub type FileKind = :regular | :directory | :symlink | :socket | :pipe | :device | :other
+  pub type FileInfo = {:file_info, Int, FileKind}
+  pub type Ipv4Endpoint = {:ipv4, UInt8, UInt8, UInt8, UInt8, UInt16}
+  pub type Signal = :check | :interrupt | :terminate
+  pub type InputState = :readable | :closed | :timed_out
+  pub type Timeout = :immediate | :forever | {:milliseconds, Int32}
+  pub type Output = :stdout | :stderr
+
+  pub fn process_id() :: ProcessId, do: {:process_id, Syscalls.pid()}
+
+  pub fn parent_process_id() :: ProcessId, do: {:process_id, Syscalls.invoke_kernel(:ppid, 0, 0, 0, 0, 0)}
+
+  pub fn thread_id() :: ThreadId, do: {:thread_id, Syscalls.tid()}
+
+  pub fn signal(process: ProcessId, message: Signal) :: Result(:ok) do
+    let {:process_id, id} = process
+
+    if (id <= 0) do
+      {:error, :invalid_argument}
+    else
+      let code = case message do
+        :check -> 0
+        :interrupt -> 2
+        :terminate -> 15
+      end
+
+      void_result(Syscalls.invoke_kernel(:signal, id, code, 0, 0, 0))
+    end
+  end
+
+  fn void_result(result: Int) :: Result(:ok) do
+    if (result < 0), do: {:error, {:os_error, -result}}, else: {:ok, :ok}
+  end
+
+  fn close_file(file: Int, result: Result(t)) :: Result(t) do
+    let closed = Syscalls.invoke_kernel(:close, file, 0, 0, 0, 0)
+
+    case result do
+      {:error, _} -> result
+      {:ok, _} -> if (closed < 0), do: {:error, {:os_error, -closed}}, else: result
+    end
+  end
+
+  fn path_bytes?(bytes: Pointer(UInt8), remaining: Int) :: Bool do
+    cond do
+      remaining == 0 -> true
+      bytes[0] == 0 -> false
+      true -> path_bytes?(bytes + 1, remaining - 1)
+    end
+  end
+
+  fn with_path(path: String, act: (Int) -> Result(t)) :: Result(t) do
+    if (path.size == 0 or not path_bytes?(path.bytes, path.size)) do
+      {:error, :invalid_path}
+    else
+      let raw = Runtime.c_text(path)
+      let address: Int = raw
+      let result = act(address)
+
+      Runtime.c_done(raw, path)
+      result
+    end
+  end
+
+  fn with_file(path: String, mode: FileMode, act: (Int) -> Result(t)) :: Result(t) do
+    with_path(path, fn address ->
+      let file = Syscalls.open_file(address, mode, 0)
+
+      if (file < 0), do: {:error, {:os_error, -file}}, else: close_file(file, act(file))
+    end)
+  end
+
+  fn owned_bytes(buffer: Pointer(UInt8), size: Int, capacity: Int) :: Binary do
+    buffer[size] = 0
+    let bytes: Binary = %String{bytes: buffer, size: size, capacity: capacity}
+
+    bytes
+  end
+
+  fn limited(file: Int, buffer: Pointer(UInt8), used: Int, limit: Int) :: Result(Binary) do
+    if (used == limit) do
+      {:ok, owned_bytes(buffer, used, limit + 1)}
+    else
+      let count = Syscalls.read(file, buffer + used, limit - used)
+
+      cond do
+        count == -4 -> limited(file, buffer, used, limit)
+
+        count < 0 ->
+          Memory.release(buffer, limit + 1)
+          {:error, {:os_error, -count}}
+
+        count == 0 -> {:ok, owned_bytes(buffer, used, limit + 1)}
+
+        true -> limited(file, buffer, used + count, limit)
+      end
+    end
+  end
+
+  fn write_all(file: Int, buffer: Pointer(UInt8), remaining: Int) :: Result(:ok) do
+    if (remaining == 0) do
+      {:ok, :ok}
+    else
+      let count = Syscalls.write(file, buffer, remaining)
+
+      cond do
+        count == -4 -> write_all(file, buffer, remaining)
+        count < 0 -> {:error, {:os_error, -count}}
+        count == 0 -> {:error, {:os_error, 5}}
+        true -> write_all(file, buffer + count, remaining - count)
+      end
+    end
+  end
+
+  pub fn make_directory(path: String) :: Result(:ok) do
+    Blocking.perform(fn -> blocking_make_directory(path) end)
+  end
+
+  fn blocking_make_directory(path: String) :: Result(:ok) do
+    with_path(path, fn address -> void_result(Syscalls.invoke_kernel(:mkdir_at, -100, address, 493, 0, 0)) end)
+  end
+
+  pub fn remove_file(path: String) :: Result(:ok) do
+    Blocking.perform(fn -> blocking_remove_file(path) end)
+  end
+
+  fn blocking_remove_file(path: String) :: Result(:ok) do
+    with_path(path, fn address -> void_result(Syscalls.invoke_kernel(:unlink_at, -100, address, 0, 0, 0)) end)
+  end
+
+  pub fn remove_directory(path: String) :: Result(:ok) do
+    Blocking.perform(fn -> blocking_remove_directory(path) end)
+  end
+
+  fn blocking_remove_directory(path: String) :: Result(:ok) do
+    with_path(path, fn address -> void_result(Syscalls.invoke_kernel(:unlink_at, -100, address, 512, 0, 0)) end)
+  end
+
+  pub fn rename_path(source: String, destination: String) :: Result(:ok) do
+    Blocking.perform(fn -> blocking_rename_path(source, destination) end)
+  end
+
+  fn blocking_rename_path(source: String, destination: String) :: Result(:ok) do
+    with_path(source, fn first ->
+      with_path(destination, fn second ->
+        void_result(Syscalls.invoke_kernel(:rename_at, -100, first, -100, second, 0))
+      end)
+    end)
+  end
+
+  pub fn file_info(path: String) :: Result(FileInfo) do
+    Blocking.perform(fn -> blocking_file_info(path) end)
+  end
+
+  fn blocking_file_info(path: String) :: Result(FileInfo) do
+    with_path(path, fn address -> stat(address) end)
+  end
+
+  fn stat(path: Int) :: Result(FileInfo) do
+    let buffer = Memory.allocate(256)
+    let address: Int = buffer
+    let result = Syscalls.invoke_kernel(:statx, -100, path, 0, 513, address)
+
+    if (result < 0) do
+      Memory.release(buffer, 256)
+      {:error, {:os_error, -result}}
+    else
+      let mask: Pointer(UInt32) = buffer
+      let mode: Pointer(UInt16) = buffer + 28
+      let size: Pointer(Int) = buffer + 40
+      let kind = file_kind(mode[0])
+      let length = size[0]
+      let present = (mask[0] &&& 513) == 513
+
+      Memory.release(buffer, 256)
+      if (present), do: {:ok, {:file_info, length, kind}}, else: {:error, {:os_error, 95}}
+    end
+  end
+
+  fn file_kind(mode: UInt16) :: FileKind do
+    case mode &&& 61440 do
+      4096 -> :pipe
+      8192 -> :device
+      16384 -> :directory
+      24576 -> :device
+      32768 -> :regular
+      40960 -> :symlink
+      49152 -> :socket
+      _ -> :other
+    end
+  end
+
+  pub fn list_directory(path: String) :: Result([Binary]) do
+    Blocking.perform(fn -> blocking_list_directory(path) end)
+  end
+
+  fn blocking_list_directory(path: String) :: Result([Binary]) do
+    with_file(path, :directory, fn file -> names_of(file) end)
+  end
+
+  pub fn names_of(file: Int) :: Result([Binary]) do
+    let buffer = Memory.allocate(4096)
+    let result = directory_batches(file, buffer, [])
+
+    Memory.release(buffer, 4096)
+    result
+  end
+
+  fn directory_batches(file: Int, buffer: Pointer(UInt8), names: [Binary]) :: Result([Binary]) do
+    let address: Int = buffer
+    let count = Syscalls.invoke_kernel(:directory_entries, file, address, 4096, 0, 0)
+
+    cond do
+      count == -4 -> directory_batches(file, buffer, names)
+
+      count < 0 -> {:error, {:os_error, -count}}
+
+      count == 0 -> {:ok, List.reverse(names)}
+
+      true ->
+        case directory_names(buffer, count, names) do
+          {:ok, added} -> directory_batches(file, buffer, added)
+          {:error, error} -> {:error, error}
+        end
+    end
+  end
+
+  fn directory_names(record: Pointer(UInt8), available: Int, names: [Binary]) :: Result([Binary]) do
+    cond do
+      available == 0 -> {:ok, names}
+
+      available < 20 -> {:error, {:os_error, 5}}
+
+      true ->
+        let length: Pointer(UInt16) = record + 16
+        let stride: Int = length[0]
+
+        if (stride < 20 or stride > available or (stride &&& 7) != 0) do
+          {:error, {:os_error, 5}}
+        else
+          let name = record + 19
+          let size = name_length(name, stride - 19, 0)
+
+          cond do
+            size < 1 -> {:error, {:os_error, 5}}
+
+            dot_entry?(name, size) -> directory_names(record + stride, available - stride, names)
+
+            true ->
+              let copy = Memory.allocate(size + 1)
+
+              Memory.copy_bytes(copy, name, size)
+              directory_names(record + stride, available - stride, [owned_bytes(copy, size, size + 1) | names])
+          end
+        end
+    end
+  end
+
+  fn name_length(name: Pointer(UInt8), capacity: Int, index: Int) :: Int do
+    cond do
+      index == capacity -> -1
+      name[index] == 0 -> index
+      true -> name_length(name, capacity, index + 1)
+    end
+  end
+
+  fn dot_entry?(name: Pointer(UInt8), size: Int) :: Bool do
+    name[0] == 46 and (size == 1 or (size == 2 and name[1] == 46))
+  end
+
+  pub fn wait_input(timeout: Timeout) :: Result(InputState) do
+    Blocking.perform(fn -> blocking_wait_input(timeout) end)
+  end
+
+  fn blocking_wait_input(timeout: Timeout) :: Result(InputState) do
+    let milliseconds = case timeout do
+      :immediate -> 0
+
+      :forever -> -1
+
+      {:milliseconds, amount} ->
+        let interval: Int = amount
+
+        if (interval < 0), do: -2, else: interval
+    end
+
+    if (milliseconds < -1) do
+      {:error, :invalid_argument}
+    else
+      let storage = Memory.zeroed(8)
+      let interest: Pointer(UInt16) = storage + 4
+      let events: Pointer(UInt16) = storage + 6
+
+      interest[0] = 1
+      let address: Int = storage
+      let result = Syscalls.invoke_kernel(:poll, address, 1, milliseconds, 0, 0)
+      let ready = events[0]
+
+      Memory.release(storage, 8)
+      cond do
+        result < 0 -> {:error, {:os_error, -result}}
+        result == 0 -> {:ok, :timed_out}
+        (ready &&& 32) != 0 -> {:error, {:os_error, 9}}
+        (ready &&& 8) != 0 -> {:error, {:os_error, 5}}
+        (ready &&& 1) != 0 -> {:ok, :readable}
+        (ready &&& 16) != 0 -> {:ok, :closed}
+        true -> {:error, {:os_error, 5}}
+      end
+    end
+  end
+
+  pub fn read_input(limit: Int) :: Result(Binary) do
+    Blocking.perform(fn -> blocking_read_input(limit) end)
+  end
+
+  fn blocking_read_input(limit: Int) :: Result(Binary) do
+    if (limit < 0 or limit == 9223372036854775807) do
+      {:error, :invalid_argument}
+    else
+      limited(0, Memory.allocate(limit + 1), 0, limit)
+    end
+  end
+
+  pub fn write_output(output: Output, bytes: Binary) :: Result(:ok) do
+    Blocking.perform(fn -> blocking_write_output(output, bytes) end)
+  end
+
+  fn blocking_write_output(output: Output, bytes: Binary) :: Result(:ok) do
+    let file = if (output == :stdout), do: 1, else: 2
+
+    write_all(file, bytes.bytes, bytes.size)
+  end
+
+  pub fn tcp_exchange(endpoint: Ipv4Endpoint, request: Binary, max_reply: Int) :: Result(Binary) do
+    Blocking.perform(fn -> blocking_tcp_exchange(endpoint, request, max_reply) end)
+  end
+
+  fn blocking_tcp_exchange(endpoint: Ipv4Endpoint, request: Binary, max_reply: Int) :: Result(Binary) do
+    let {:ipv4, _, _, _, _, port} = endpoint
+
+    if (port == 0 or max_reply < 0 or max_reply == 9223372036854775807) do
+      {:error, :invalid_argument}
+    else
+      let socket = Syscalls.invoke_kernel(:socket, 2, 524289, 0, 0, 0)
+
+      if (socket < 0) do
+        {:error, {:os_error, -socket}}
+      else
+        close_file(socket, exchange(socket, endpoint, request, max_reply))
+      end
+    end
+  end
+
+  fn exchange(socket: Int, endpoint: Ipv4Endpoint, request: Binary, limit: Int) :: Result(Binary) do
+    let connected = connect_ipv4(socket, endpoint)
+
+    if (connected < 0) do
+      {:error, {:os_error, -connected}}
+    else
+      with {:ok, :ok} <- transmit(socket, request.bytes, request.size),
+           {:ok, :ok} <- void_result(Syscalls.invoke_kernel(:shutdown, socket, 1, 0, 0, 0)) do
+        limited(socket, Memory.allocate(limit + 1), 0, limit)
+      end
+    end
+  end
+
+  fn connect_ipv4(socket: Int, endpoint: Ipv4Endpoint) :: Int do
+    let {:ipv4, a, b, c, d, port} = endpoint
+    let storage = Memory.zeroed(16)
+    let value: Int = port
+    let high: UInt8 = value >>> 8
+    let low: UInt8 = value &&& 255
+
+    storage[0] = 2
+    storage[2] = high
+    storage[3] = low
+    storage[4] = a
+    storage[5] = b
+    storage[6] = c
+    storage[7] = d
+    let address: Int = storage
+    let result = Syscalls.invoke_kernel(:connect, socket, address, 16, 0, 0)
+
+    Memory.release(storage, 16)
+    result
+  end
+
+  fn transmit(socket: Int, buffer: Pointer(UInt8), remaining: Int) :: Result(:ok) do
+    if (remaining == 0) do
+      {:ok, :ok}
+    else
+      let address: Int = buffer
+      let count = Syscalls.invoke_kernel(:send_to, socket, address, remaining, 16384, 0)
+
+      cond do
+        count == -4 -> transmit(socket, buffer, remaining)
+        count < 0 -> {:error, {:os_error, -count}}
+        count == 0 -> {:error, {:os_error, 5}}
+        true -> transmit(socket, buffer + count, remaining - count)
+      end
+    end
+  end
+
+  pub fn working_directory() :: Result(Binary), do: Blocking.perform(fn -> cwd(256) end)
+
+  fn cwd(capacity: Int) :: Result(Binary) do
+    let buffer = Memory.allocate(capacity)
+    let address: Int = buffer
+    let result = Syscalls.invoke_kernel(:cwd, address, capacity, 0, 0, 0)
+
+    if (result > 0) do
+      {:ok, owned_bytes(buffer, result - 1, capacity)}
+    else
+      Memory.release(buffer, capacity)
+      if (result == -34), do: cwd(capacity * 2), else: {:error, {:os_error, -result}}
+    end
+  end
+
+  pub fn clock(which: Clock) :: Result(TimePoint) do
+    let storage = Memory.allocate(16)
+    let address: Int = storage
+    let time: Pointer(Int) = storage
+    let id = if (which == :wall), do: 0, else: 1
+    let result = Syscalls.invoke_kernel(:clock, id, address, 0, 0, 0)
+
+    if (result < 0) do
+      Memory.release(storage, 16)
+      {:error, {:os_error, -result}}
+    else
+      let seconds = time[0]
+      let nanoseconds = time[1]
+
+      Memory.release(storage, 16)
+      {:ok, {:time_point, seconds, nanoseconds}}
+    end
+  end
+
+  pub fn sleep(duration: Duration) :: Result(:ok) do
+    Blocking.perform(fn -> blocking_sleep(duration) end)
+  end
+
+  fn blocking_sleep(duration: Duration) :: Result(:ok) do
+    let {:duration, seconds, nanos} = duration
+
+    if (seconds < 0 or nanos < 0 or nanos >= 1000000000) do
+      {:error, :invalid_argument}
+    else
+      let storage = Memory.allocate(16)
+      let time: Pointer(Int) = storage
+
+      time[0] = seconds
+      time[1] = nanos
+      let address: Int = time
+      let result = remaining_sleep(address)
+
+      Memory.release(storage, 16)
+      void_result(result)
+    end
+  end
+
+  fn remaining_sleep(address: Int) :: Int do
+    let result = Syscalls.invoke_kernel(:sleep, address, address, 0, 0, 0)
+
+    if (result == -4), do: remaining_sleep(address), else: result
+  end
+
+  pub fn random_bytes(count: Int) :: Result(Binary) do
+    Blocking.perform(fn -> blocking_random_bytes(count) end)
+  end
+
+  fn blocking_random_bytes(count: Int) :: Result(Binary) do
+    cond do
+      count < 0 or count == 9223372036854775807 -> {:error, :invalid_argument}
+
+      count == 0 -> {:ok, Binary.new(0)}
+
+      true ->
+        let capacity = count + 1
+        let buffer = Memory.allocate(capacity)
+        let result = fill_random(buffer, count)
+
+        if (result < 0) do
+          Memory.release(buffer, capacity)
+          {:error, {:os_error, -result}}
+        else
+          {:ok, owned_bytes(buffer, count, capacity)}
+        end
+    end
+  end
+
+  fn fill_random(buffer: Pointer(UInt8), remaining: Int) :: Int do
+    if (remaining == 0) do
+      0
+    else
+      let address: Int = buffer
+      let filled = Syscalls.invoke_kernel(:random, address, remaining, 0, 0, 0)
+
+      cond do
+        filled == -4 -> fill_random(buffer, remaining)
+        filled < 0 -> filled
+        filled == 0 -> -5
+        true -> fill_random(buffer + filled, remaining - filled)
+      end
+    end
+  end
+end

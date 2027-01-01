@@ -1,0 +1,7 @@
+# How values of a type are sent, known from the type alone.
+mod Kind do
+  # `content` is the content-type: nil without a body, "*/*" when only the value knows. `status` nil means 200.
+  pub struct
+    content: String? = nil,
+    status: Int? = nil
+end

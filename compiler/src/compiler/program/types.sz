@@ -1,0 +1,202 @@
+from compiler.types import { Type }
+
+mod Types do
+  pub type Head =
+    | :int | :float | :bool | :string | :binary | :nothing | :unit | :never | :range | :sized | :atom | :tuple | :list
+    | :array | :map | :pointer | :pid | :reply | :record | :fn | :var | :opt | :union | :named
+
+  # Where to stop when expanding a type alias.
+  type Until = :shape | :last_name | :tagged
+
+  fn most_names() :: Int, do: 64
+
+  pub fn resolve(p: Program, t: Type.T) :: Type.T, do: followed(p, t, :shape, 0)
+
+  pub fn canonical(p: Program, t: Type.T) :: Type.T, do: followed(p, t, :last_name, 0)
+
+  pub fn unaliased(p: Program, t: Type.T) :: Type.T, do: followed(p, t, :tagged, 0)
+
+  fn followed(p: Program, t: Type.T, until: Until, names: Int) :: Type.T do
+    case t do
+      {:named, module, name, args} ->
+        case definition(p, module, name) do
+          nil -> t
+
+          d ->
+            if (names > most_names() or stops?(until, d.body)) do
+              t
+            else
+              followed(p, Instances.body(p, module, name, d, args), until, names + 1)
+            end
+        end
+
+      {:opt, {:named, module, name, args}} when until == :shape ->
+        case followed(p, {:named, module, name, args}, until, names) do
+          {:opt, inner} -> {:opt, inner}
+          _ -> t
+        end
+
+      _ ->
+        t
+    end
+  end
+
+  fn stops?(until: Until, body: Type.T) :: Bool do
+    case {until, body} do
+      {:shape, _} -> false
+      {:last_name, {:named, _, _, _}} -> false
+      {:last_name, _} -> true
+      {:tagged, {:union, _}} -> true
+      {:tagged, {:atom, _}} -> true
+      {:tagged, {:tuple, [{:atom, _} | _]}} -> true
+      _ -> false
+    end
+  end
+
+  pub fn definition(p: Program, module: String, name: String) :: TypeDef? do
+    case Program.get(p, module) do
+      nil -> nil
+      m -> Map.get(m.types, name)
+    end
+  end
+
+  pub fn head(p: Program, t: Type.T) :: Head, do: head(p, t, 0)
+
+  fn head(p: Program, t: Type.T, names: Int) :: Head do
+    case t do
+      {:named, module, name, args} -> named_head(p, definition(p, module, name), args, names)
+      :int -> :int
+      :float -> :float
+      :bool -> :bool
+      :string -> :string
+      :binary -> :binary
+      :nothing -> :nothing
+      :unit -> :unit
+      :never -> :never
+      :range -> :range
+      {:sized, _, _} -> :sized
+      {:atom, _} -> :atom
+      {:tuple, _} -> :tuple
+      {:list, _} -> :list
+      {:array, _} -> :array
+      {:map, _} -> :map
+      {:pointer, _} -> :pointer
+      {:pid, _} -> :pid
+      {:reply, _} -> :reply
+      {:record, _, _} -> :record
+      {:fn, _, _} -> :fn
+      {:var, _} -> :var
+      {:opt, _} -> :opt
+      {:union, _} -> :union
+    end
+  end
+
+  # Substitutes only the arguments that decide the head.
+  fn named_head(p: Program, definition: TypeDef?, args: [Type.T], names: Int) :: Head do
+    case definition do
+      nil -> :named
+
+      d ->
+        case d.body do
+          _ when names > most_names() -> :named
+          {:var, name} -> head(p, Substitution.argument_or(name, d.vars, args, d.body), names + 1)
+          {:named, _, _, _} -> head(p, Substitution.replace(d.body, d.vars, args), names + 1)
+          body -> head(p, body, names + 1)
+        end
+    end
+  end
+
+  pub fn raw?(p: Program, t: Type.T) :: Bool do
+    let found = head(p, t)
+
+    found == :int or found == :float or found == :sized
+  end
+
+  pub fn float?(p: Program, t: Type.T) :: Bool, do: head(p, t) == :float
+
+  pub fn sized?(p: Program, t: Type.T) :: Bool, do: head(p, t) == :sized
+
+  pub fn boxed?(p: Program, t: Type.T) :: Bool do
+    case resolve(p, t) do
+      {:opt, inner} -> raw?(p, inner)
+      _ -> false
+    end
+  end
+
+  pub fn word?(p: Program, t: Type.T) :: Bool do
+    case resolve(p, t) do
+      :int -> true
+      {:sized, _, _} -> true
+      :bool -> true
+      :nothing -> true
+      {:atom, _} -> true
+      {:opt, inner} -> not raw?(p, inner) and word?(p, inner)
+      {:union, alts} -> List.all?(alts, fn alt -> head(p, alt) == :atom end)
+      _ -> false
+    end
+  end
+
+  pub fn slice_item(p: Program, t: Type.T) :: Type.T? do
+    case canonical(p, t) do
+      {:named, module, "Slice", [item]} -> if (module == StandardLibrary.std_full(p, "Slice")), do: item, else: nil
+      _ -> nil
+    end
+  end
+
+  pub fn record_types(p: Program, name: String, args: [Type.T]) :: [Type.T] do
+    case Program.get(p, name) do
+      nil -> []
+      m -> if (m.vars == []), do: m.field_types, else: Substitution.replace_all(m.field_types, m.vars, args)
+    end
+  end
+
+  pub fn instance_fields(m: Mod, declared: [Mod.Field], args: [Type.T]) :: [Mod.Field] do
+    if (m.vars == []) do
+      declared
+    else
+      List.map(declared, fn field ->
+        let {name, t} = field
+
+        {name, Substitution.replace(t, m.vars, args)}
+      end)
+    end
+  end
+
+  pub fn join(p: Program, a: Type.T, b: Type.T) :: Type.T? do
+    cond do
+      a == :unit or b == :unit -> :unit
+      Assignable.assignable?(p, a, b) -> b
+      Assignable.assignable?(p, b, a) -> a
+      nil_in?(p, a) or nil_in?(p, b) -> optional(join(p, without_nil(p, a), without_nil(p, b)))
+      in_union?(p, a) and in_union?(p, b) -> Type.either(a, b)
+      true -> nil
+    end
+  end
+
+  fn optional(joined: Type.T?) :: Type.T? do
+    case joined do
+      nil -> nil
+      found -> {:opt, found}
+    end
+  end
+
+  pub fn nil_in?(p: Program, t: Type.T) :: Bool do
+    let found = head(p, t)
+
+    found == :nothing or found == :opt
+  end
+
+  pub fn without_nil(p: Program, t: Type.T) :: Type.T do
+    case resolve(p, t) do
+      :nothing -> :never
+      {:opt, inner} -> inner
+      _ -> t
+    end
+  end
+
+  fn in_union?(p: Program, t: Type.T) :: Bool do
+    let found = head(p, t)
+
+    found == :atom or found == :tuple or found == :union
+  end
+end

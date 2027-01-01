@@ -1,0 +1,76 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program, Types }
+from compiler.program.collect import { TypeReference }
+
+mod ProviderLibrary do
+  pub struct
+    module: Mod,
+    request: Type.T,
+    response: Type.T,
+    opened: Type.T
+
+  # Nil if one is missing; the annotation declaration reports it.
+  pub fn of(p: Program, annotation: Mod) :: ProviderLibrary? do
+    case Program.get(p, annotation.scope) do
+      nil -> nil
+
+      owner ->
+        let uses = List.flat_map(Ast.functions(owner.items), fn d -> used(p, owner, annotation, d) end)
+        let kept = List.flat_map(Ast.functions(owner.items), fn d -> opened(p, owner, annotation, d) end)
+
+        case {uses, kept} do
+          {[{request, response} | _], [opened | _]} ->
+            %ProviderLibrary{module: owner, request: request, response: response, opened: opened}
+
+          _ -> nil
+        end
+    end
+  end
+
+  fn used(p: Program, owner: Mod, annotation: Mod, d: Decl) :: [{Type.T, Type.T}] do
+    case {d.name, d.params} do
+      {
+        "uses",
+        [{:param, _, _, _, request}, _, {:param, _, _, _, note}, _, _]
+      } when takes?(p, owner, annotation, note) ->
+        case known(p, owner, request) ++ known(p, owner, d.ret) do
+          [taken, given] -> [{taken, given}]
+          _ -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  fn opened(p: Program, owner: Mod, annotation: Mod, d: Decl) :: [Type.T] do
+    case {d.name, d.params} do
+      {"kept", [{:param, _, _, _, note}, _, _, _]} when takes?(p, owner, annotation, note) -> known(p, owner, d.ret)
+      _ -> []
+    end
+  end
+
+  pub fn answers?(library: ProviderLibrary, p: Program, t: Type.T) :: Bool do
+    Types.canonical(p, t) == Types.canonical(p, library.response)
+  end
+
+  pub fn takes?(p: Program, owner: Mod, annotation: Mod, note: Ast.Type?) :: Bool do
+    case List.map(known(p, owner, note), fn t -> Types.resolve(p, t) end) do
+      [{:record, name, _}] -> name == annotation.name
+      [{:var, _}] -> true
+      _ -> false
+    end
+  end
+
+  pub fn known(p: Program, owner: Mod, written: Ast.Type?) :: [Type.T] do
+    case written do
+      nil -> []
+
+      found ->
+        case TypeReference.open(p, owner, found) do
+          {:ok, t} -> [t]
+          _ -> []
+        end
+    end
+  end
+end

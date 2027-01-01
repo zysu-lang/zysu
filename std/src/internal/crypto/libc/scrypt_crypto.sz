@@ -1,0 +1,36 @@
+mod ScryptCrypto do
+  extern "C", library: "boringssl" do
+    fn pbe_scrypt(
+      password: Pointer(UInt8),
+      password_size: Int,
+      salt: Pointer(UInt8),
+      salt_size: Int,
+      cost: Int,
+      block: Int,
+      lanes: Int,
+      most_memory: Int,
+      out: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "EVP_PBE_scrypt"
+  end
+
+  # `numbers` are N, r and p. The memory limit is what they need, and two more blocks that BoringSSL uses.
+  pub fn key(numbers: {Int, Int, Int}, password: Binary, salt: Binary, size: Int) :: Binary? do
+    let {cost, block, lanes} = numbers
+    let out = Binary.new(size)
+    let ok: Int = pbe_scrypt(
+      password.bytes,
+      password.size,
+      salt.bytes,
+      salt.size,
+      cost,
+      block,
+      lanes,
+      128 * block * (cost + lanes + 2),
+      out.bytes,
+      size
+    )
+
+    if (ok == 1), do: out, else: nil
+  end
+end

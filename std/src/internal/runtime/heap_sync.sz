@@ -1,0 +1,107 @@
+from std.internal.os import { CpuTls, OsThreads, OsWait }
+
+mod HeapSync do
+  var mutex: Int = 0
+  var maps: Int = 0
+  var trace_owner: Int = 0
+  var trace_depth: Int = 0
+  var threaded: Int = 0
+
+  pub fn threads_started() :: :ok do
+    let _ = atomic_store_relaxed(static_word_address(threaded), 1)
+
+    :ok
+  end
+
+  fn threaded?() :: Bool, do: atomic_load_relaxed(static_word_address(threaded)) != 0
+
+  fn lock_heap() :: :ok do
+    if (threads_possible() and threaded?()) do
+      word_locked(static_word_address(mutex))
+    end
+    :ok
+  end
+
+  pub fn word_locked(word: Pointer(Int)) :: :ok do
+    cold()
+    if (atomic_compare_exchange(word, 0, 1) != 0) do
+      while (atomic_exchange(word, 2) != 0) do
+        OsWait.wait_word(word, 2)
+      end
+    end
+    :ok
+  end
+
+  fn unlock_heap() :: :ok do
+    if (threads_possible() and threaded?()) do
+      word_unlocked(static_word_address(mutex))
+    end
+    :ok
+  end
+
+  pub fn word_unlocked(word: Pointer(Int)) :: :ok do
+    cold()
+    if (atomic_exchange(word, 0) == 2) do
+      OsWait.wake_word(word, 1)
+    end
+    :ok
+  end
+
+  # Held while mapping more than will be kept. A refused mapping is tried again under it, when nobody holds the excess.
+  pub fn maps_locked() :: :ok, do: word_locked(static_word_address(maps))
+
+  pub fn maps_unlocked(answer: t) :: t do
+    word_unlocked(static_word_address(maps))
+    answer
+  end
+
+  pub fn enter(debugging: Bool) :: :ok do
+    if (debugging), do: traced_enter(), else: lock_heap()
+  end
+
+  fn traced_enter() :: :ok do
+    cold()
+    let thread = OsThreads.id()
+    let owner = static_word_address(trace_owner)
+
+    if (atomic_load(owner) == thread) do
+      trace_depth = trace_depth + 1
+    else
+      lock_heap()
+      trace_depth = 1
+      atomic_exchange(owner, thread)
+      :ok
+    end
+  end
+
+  pub fn leave(debugging: Bool) :: :ok do
+    if (debugging), do: traced_leave(), else: unlock_heap()
+  end
+
+  fn traced_leave() :: :ok do
+    cold()
+    trace_depth = trace_depth - 1
+    if (trace_depth == 0) do
+      atomic_exchange(static_word_address(trace_owner), 0)
+      unlock_heap()
+    end
+    :ok
+  end
+
+  pub fn current() :: Pointer(Pointer(UInt8)), do: CpuTls.heap_current()
+
+  pub fn set_current(heap: Pointer(Pointer(UInt8))) :: :ok do
+    CpuTls.heap_set(heap)
+    :ok
+  end
+
+  pub fn page_taken() :: :ok, do: Counters.page_mapped()
+
+  pub fn page_dropped() :: :ok, do: Counters.page_unmapped()
+
+  pub fn count(head: Pointer(Int)) :: Int do
+    if (threads_possible()), do: atomic_load(head), else: head[0]
+  end
+
+  pub fn initial_count() :: Int, do: 1
+end

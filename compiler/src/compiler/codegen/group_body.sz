@@ -1,0 +1,101 @@
+from compiler.llvm import { Code, Frame, GroupFunction }
+
+# The function of a group. Writing the code of one block may need others, so it repeats until nothing is missing.
+
+mod GroupBody do
+  struct
+    worker: Worker,
+    top: String,
+    cases: [String] = [],
+    members: [GroupFunction] = []
+
+  pub fn text(context: Context, inout code: Code, group: GroupFunction, members: [GroupFunction]) :: {String, Int} do
+    let worker = %Worker{action: group.action, group: group.group, pending: "%pending"}
+
+    code.frame = Frame.new()
+    let top = Code.label(&code)
+
+    Code.jump(&code, top)
+    let body = with_all(context, &code, %GroupBody{worker: worker, top: top}, members)
+
+    Code.start(&code, top)
+    let entry = case group.action do
+      :drop -> DropQueue.next(&code)
+      :share -> PendingList.next(context, &code)
+    end
+    let lost = Code.label(&code)
+    let tag = Code.set(&code, "lshr i64 #{entry}, 48")
+
+    Code.finish(&code, "switch i64 #{tag}, label %#{lost} [#{String.concat(List.reverse(body.cases))} ]")
+    Code.start(&code, lost)
+    Code.finish(&code, "unreachable")
+    let header = "define internal void @\"#{GroupFunction.name(group)}\"(ptr %pending) {\nentry:\n  %at = alloca ptr\n"
+
+    {"#{header}#{Frame.text(code.frame)}}\n\n", List.length(body.members)}
+  end
+
+  pub fn push(context: Context, inout code: Code, action: GroupFunction.Action) :: String do
+    code.frame = Frame.new()
+    case action do
+      :drop -> DropQueue.push(&code)
+      :share -> PendingList.push(context, &code)
+    end
+    Code.finish(&code, "ret void")
+    # The code for :share is large and rarely called.
+    let inlining = if (action == :share), do: " noinline", else: ""
+    let given = "ptr %block, ptr %at, i64 %tag, ptr %pending"
+    let header = "define internal void @\"#{GroupFunction.push(action)}\"(#{given})#{inlining}"
+
+    "#{header} {\nentry:\n#{Frame.text(code.frame)}}\n\n"
+  end
+
+  fn with_all(context: Context, inout code: Code, sink body: GroupBody, members: [GroupFunction]) :: GroupBody do
+    case members do
+      [] ->
+        let more = asked(code, body)
+
+        if (more == []), do: body, else: with_all(context, &code, body, more)
+
+      [member | rest] ->
+        let cases = cases(context, &code, body, member)
+        let next = %GroupBody{body | cases: cases ++ body.cases, members: [member | body.members]}
+
+        with_all(context, &code, next, rest)
+    end
+  end
+
+  fn asked(code: Code, body: GroupBody) :: [GroupFunction] do
+    List.filter(Map.values(code.made.blocks), fn member ->
+      member.action == body.worker.action and member.group == body.worker.group and
+        not List.any?(body.members, fn known -> known.number == member.number end)
+    end)
+  end
+
+  fn cases(context: Context, inout code: Code, body: GroupBody, member: GroupFunction) :: [String] do
+    let here = Code.label(&code)
+
+    Code.start(&code, here)
+    let at = Code.load(&code, "ptr", "%at")
+    let again = case member.action do
+      :drop -> DropQueue.visited(context, &code, body.worker, member.block, at)
+
+      :share ->
+        PendingList.visited(context, &code, body.worker, member.block, at)
+        false
+    end
+
+    Code.jump(&code, body.top)
+    let first = " i64 #{member.number * 2}, label %#{here}"
+
+    if (again), do: [released(context, &code, body, member), first], else: [first]
+  end
+
+  fn released(context: Context, inout code: Code, body: GroupBody, member: GroupFunction) :: String do
+    let here = Code.label(&code)
+
+    Code.start(&code, here)
+    DropQueue.released(context, &code, member.block, Code.load(&code, "ptr", "%at"))
+    Code.jump(&code, body.top)
+    " i64 #{member.number * 2 + 1}, label %#{here}"
+  end
+end

@@ -1,0 +1,86 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable }
+from compiler.syntax.show import { OperatorText }
+
+mod Spawn do
+  pub fn spawn_expr(context: Context, scope: Scope, at: Int, kind: Ast.Word, items: [Ast.Expr]) :: Scope.Value do
+    let {plain, fields} = NamedArguments.split(items)
+
+    case plain do
+      [body] ->
+        let starting = %Context{context | starts: written?(body), address: context.want}
+
+        with {:ok, function, next} <- Expression.node(starting, %Scope{scope | started: nil}, body, nil) do
+          case Context.resolve(context, function) do
+            {:fn, [], ret} ->
+              if (Assignable.assignable?(context.program, ret, {:atom, "ok"})) do
+                with {:ok, room, last} <- stack(context, next, at, kind, fields) do
+                  spawned(context, last, at, kind, {function, room})
+                end
+              else
+                {:error, at, Msg.of(:spawn_returns_ok, [Type.show(ret)])}
+              end
+
+            other -> {:error, at, Msg.of(:spawn_not_function, [Type.show(other)])}
+          end
+        end
+
+      _ -> {:error, at, Msg.of(:spawn_arguments, [])}
+    end
+  end
+
+  fn stack(context: Context, scope: Scope, at: Int, kind: Ast.Word, fields: [Ast.Field]) :: Scope.Out([Typed.E]) do
+    case fields do
+      [] -> {:ok, [], scope}
+
+      [{"stack", {:int, where, negative, digits}}] when negative or digits == "0" ->
+        {:error, where, Msg.of(:spawn_stack, [])}
+
+      [{"stack", e}] ->
+        with {:ok, size, next} <- Expression.fitting(context, scope, e, :int, :where_parameter) do
+          {:ok, [size], next}
+        end
+
+      [{name, _} | _] -> {:error, at, Msg.of(:named_unknown, [OperatorText.show(kind), name, "stack"])}
+    end
+  end
+
+  fn spawned(context: Context, scope: Scope, at: Int, kind: Ast.Word, started: {Typed.E, [Typed.E]}) :: Scope.Value do
+    let {function, room} = started
+    let message = case scope.started do
+      nil -> :never
+      found -> found
+    end
+    let pid = {:pid, message}
+
+    case kind do
+      :spawn ->
+        let {made, next} = ProcessLibrary.called(context, scope, "launch_task", pid, [function] ++ room)
+
+        {:ok, made, next}
+
+      :spawn_link ->
+        let {me, s1} = ProcessLibrary.own_pid(context, scope)
+        let {made, next} = ProcessLibrary.called(context, s1, "launch_linked", pid, [function, me] ++ room)
+
+        {:ok, made, next}
+
+      _ ->
+        with {:ok, {me, notice}, s1} <- Monitoring.watcher(context, scope, at, "DOWN") do
+          let {made, next} = ProcessLibrary.called(context, s1, "launch_monitored", pid, [function, me, notice] ++ room)
+
+          {:ok, made, next}
+        end
+    end
+  end
+
+  fn written?(body: Ast.Expr) :: Bool do
+    case body do
+      {:lambda, _, _, _} -> true
+      {:capture, _, _, _, _} -> true
+      _ -> false
+    end
+  end
+end

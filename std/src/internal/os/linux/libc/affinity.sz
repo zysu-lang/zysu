@@ -1,0 +1,21 @@
+mod Affinity do
+  extern "C" do
+    fn sched_getaffinity(pid: Int32, size: Int, mask: Pointer(UInt8)) :: Int32
+    fn sched_setaffinity(pid: Int32, size: Int, mask: Pointer(UInt8)) :: Int32
+    fn sched_getcpu() :: Int32
+  end
+
+  pub fn read(pid: Int, mask: Pointer(UInt8), size: Int) :: Bool do
+    let who: Int32 = pid
+
+    sched_getaffinity(who, size, mask) == 0
+  end
+
+  pub fn write(mask: Pointer(UInt8), size: Int) :: Bool, do: sched_setaffinity(0, size, mask) == 0
+
+  pub fn current() :: Int do
+    let found: Int = sched_getcpu()
+
+    found
+  end
+end

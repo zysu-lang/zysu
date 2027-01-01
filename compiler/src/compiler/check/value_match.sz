@@ -1,0 +1,121 @@
+from compiler.program import { Program }
+
+mod ValueMatch do
+  pub fn arm_matched(
+    program: Program,
+    pattern: Typed.Pat,
+    value: Value.T,
+    bindings: Value.Bindings
+  ) :: Value.Bindings? do
+    case pattern do
+      {:alternative, t} -> if (ValueType.fits?(program, value, t)), do: bindings, else: nil
+      _ -> matched(program, pattern, value, bindings)
+    end
+  end
+
+  pub fn matched(program: Program, pattern: Typed.Pat, value: Value.T, bindings: Value.Bindings) :: Value.Bindings? do
+    case {pattern, value} do
+      {{:any}, _} -> bindings
+
+      {{:bind, id, t}, _} -> Value.bound(bindings, id, ValueCast.taken(program, value, t))
+
+      {{:word, constant}, _} -> equal(constant, value, bindings)
+
+      {{:text_is, constant}, _} -> equal(constant, value, bindings)
+
+      {{:text_starts, start, rest}, {:text, text}} ->
+        case String.strip_prefix(text, start) do
+          nil -> nil
+          left -> matched(program, rest, {:text, left}, bindings)
+        end
+
+      {{:tuple, _, _, items}, {:tuple, found}} ->
+        if (List.length(found) == List.length(items)), do: placed(program, items, value, bindings), else: nil
+
+      # Must match the same alternatives as at run time.
+      {{:tuple, _, _, items}, {:chosen, own, _}} ->
+        let opened = PatternFit.takes?(program, PatternFit.checked(pattern), own)
+
+        if (opened), do: placed(program, items, value, bindings), else: nil
+
+      {{:record, _, _, items}, {:record, _, _}} -> placed(program, items, value, bindings)
+
+      {{:list, items, rest}, {:list, found}} -> listed(program, {items, rest}, found, bindings)
+
+      _ -> nil
+    end
+  end
+
+  fn equal(constant: Typed.E, value: Value.T, bindings: Value.Bindings) :: Value.Bindings? do
+    let {_, _, x} = constant
+
+    if (Value.same?(Value.or_nil(Value.literal(x)), value)), do: bindings, else: nil
+  end
+
+  fn placed(program: Program, items: [Typed.PatPlaced], value: Value.T, bindings: Value.Bindings) :: Value.Bindings? do
+    case items do
+      [] -> bindings
+
+      [{place, pattern} | rest] ->
+        case matched(program, pattern, Value.slot(value, place), bindings) do
+          nil -> nil
+          bound -> placed(program, rest, value, bound)
+        end
+    end
+  end
+
+  fn listed(
+    program: Program,
+    pattern: {[Typed.Pat], Typed.Pat?},
+    found: [Value.T],
+    bindings: Value.Bindings
+  ) :: Value.Bindings? do
+    case {pattern, found} do
+      {{[], rest}, _} -> ended(program, rest, found, bindings)
+
+      {_, []} -> nil
+
+      {{[first | more], rest}, [value | others]} ->
+        case matched(program, first, value, bindings) do
+          nil -> nil
+          bound -> listed(program, {more, rest}, others, bound)
+        end
+    end
+  end
+
+  fn ended(program: Program, rest: Typed.Pat?, found: [Value.T], bindings: Value.Bindings) :: Value.Bindings? do
+    case rest do
+      nil -> if (found == []), do: bindings, else: nil
+      pattern -> matched(program, pattern, {:list, found}, bindings)
+    end
+  end
+
+  pub fn copied(pattern: Typed.Pat, value: Value.T) :: Int do
+    case {pattern, value} do
+      {{:text_starts, _, _}, {:text, text}} -> String.byte_size(text)
+
+      {{:tuple, _, _, items}, _} ->
+        List.fold(items, 0, fn item, sum ->
+          let {place, inner} = item
+
+          sum + copied(inner, Value.slot(value, place))
+        end)
+
+      {{:record, _, _, items}, _} ->
+        List.fold(items, 0, fn item, sum ->
+          let {place, inner} = item
+
+          sum + copied(inner, Value.slot(value, place))
+        end)
+
+      {{:list, items, _}, {:list, found}} ->
+        List.fold(List.zip(items, found), 0, fn item, sum ->
+          let {inner, one} = item
+
+          sum + copied(inner, one)
+        end)
+
+      _ -> 0
+    end
+  end
+end

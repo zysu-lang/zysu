@@ -1,0 +1,36 @@
+from std.io import { Console }
+from builder.system import { Shell }
+from compiler.pipeline import { Compile }
+from builder.project import { Options, Project }
+from builder.packages import { Install, LibraryStore, Lock, Updates }
+
+mod Update do
+  pub fn run(args: [String]) :: Shell.Done do
+    with {:ok, o} <- Command.library_options(args), :ok <- Command.in_project("update"), {:ok, mode} <- mode(o) do
+      Command.changed(o, true, fn store -> updated(store, o, mode) end)
+    end
+  end
+
+  fn mode(o: Options) :: Compile.Result(Install.Mode) do
+    if (o.files == []) do
+      {:ok, :raise_all}
+    else
+      with {:ok, name} <- Command.one_argument(o, "update") do
+        {:ok, {:raise, name}}
+      end
+    end
+  end
+
+  fn updated(store: LibraryStore, o: Options, mode: Install.Mode) :: Compile.Result(:ok) do
+    with {:ok, project} <- Project.read(),
+         {:ok, _} <- Install.within(project, store, o, mode),
+         {:ok, entries} <- Lock.read() do
+      if (not o.quiet) do
+        let raised = List.filter(entries, fn entry -> mode == :raise_all or mode == {:raise, entry.name} end)
+
+        List.each(Updates.lines(store, raised), fn line -> Console.error(line) end)
+      end
+      {:ok, :ok}
+    end
+  end
+end

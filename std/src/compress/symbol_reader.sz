@@ -1,0 +1,196 @@
+# Decodes the symbols of one block: `swift` while there is room to spare, and `careful` near the ends.
+mod SymbolReader do
+  # No distance may reach before `first`, where the output of this stream starts.
+  pub struct
+    bytes: Pointer(UInt32),
+    distances: Pointer(UInt32),
+    input: Pointer(UInt8),
+    size: Int,
+    output: Pointer(UInt8),
+    first: Int
+
+  pub type Why = :input | :output | :ended | :bad_code | :bad_distance
+
+  # Bytes that may be written past `stop`: 3 literals, a match of 258, and what the copy writes past its end.
+  pub fn slack() :: Int, do: 288
+
+  pub fn read(r: SymbolReader, bits: BitInput, at: Int, stop: Int) :: {Why, BitInput, Int} do
+    if (r.size - bits.at < 64) do
+      careful(r, bits, at, stop)
+    else
+      let {why, left, here} = swift(r, bits, at, stop)
+
+      if (why == :output and here < stop), do: careful(r, left, here, stop), else: {why, left, here}
+    end
+  end
+
+  # Reads up to 24 bytes and writes up to `slack`. 56 bits are enough for two literals and a length, and 28 for a
+  # distance.
+  fn swift(r: SymbolReader, start: BitInput, from_at: Int, stop: Int) :: {Why, BitInput, Int} do
+    let bytes = r.bytes
+    let distances = r.distances
+    let input = r.input
+    let output = r.output
+    let first = r.first
+    let last = r.size - 32
+    var bits = filled(UInt64.wrap(start.bits), input + start.at, start.held)
+    var place = start.at + ((63 - start.held) >>> 3)
+    var held = start.held ||| 56
+    var at = from_at
+    var entry: Int = bytes[low(bits, 2047)]
+    var why: Why = :output
+
+    while (why == :output and place <= last and at < stop) do
+      if (entry >= 2147483648) do
+        output[at] = UInt8.wrap(entry >>> 16)
+        at = at + 1
+        bits = bits >>> (entry &&& 63)
+        held = held - (entry &&& 63)
+        entry = UInt32.to_int(bytes[low(bits, 2047)])
+        if (entry >= 2147483648) do
+          output[at] = UInt8.wrap(entry >>> 16)
+          at = at + 1
+          bits = bits >>> (entry &&& 63)
+          held = held - (entry &&& 63)
+          entry = UInt32.to_int(bytes[low(bits, 2047)])
+        end
+      end
+      if ((entry &&& 16384) != 0) do
+        bits = bits >>> 11
+        held = held - 11
+        entry = UInt32.to_int(bytes[(entry >>> 16) + low(bits, (1 <<< ((entry >>> 8) &&& 15)) - 1)])
+      end
+      let before = bits
+
+      bits = bits >>> (entry &&& 63)
+      held = held - (entry &&& 63)
+      cond do
+        entry >= 2147483648 ->
+          output[at] = UInt8.wrap(entry >>> 16)
+          at = at + 1
+          :ok
+
+        (entry &&& 32768) != 0 ->
+          why = if ((entry &&& 8192) != 0), do: :ended, else: :bad_code
+          :ok
+
+        true ->
+          let count = (entry >>> 16) + CodeTable.extra(before, entry)
+
+          if (held < 28) do
+            bits = filled(bits, input + place, held)
+            place = place + ((63 - held) >>> 3)
+            held = held ||| 56
+          end
+          entry = UInt32.to_int(distances[low(bits, 255)])
+          if ((entry &&& 16384) != 0) do
+            bits = bits >>> 8
+            held = held - 8
+            entry = UInt32.to_int(distances[(entry >>> 16) + low(bits, (1 <<< ((entry >>> 8) &&& 15)) - 1)])
+          end
+          let distance = (entry >>> 16) + CodeTable.extra(bits, entry)
+
+          bits = bits >>> (entry &&& 63)
+          held = held - (entry &&& 63)
+          why = checked(entry, distance, at - first)
+          if (why == :output) do
+            Bytes.repeated(output + at, distance, count)
+            at = at + count
+          end
+          :ok
+      end
+      if (why == :output) do
+        bits = filled(bits, input + place, held)
+        place = place + ((63 - held) >>> 3)
+        held = held ||| 56
+        entry = UInt32.to_int(bytes[low(bits, 2047)])
+      end
+    end
+    {why, BitInput.of(bits, held, place), at}
+  end
+
+  fn checked(entry: Int, distance: Int, most: Int) :: Why do
+    cond do
+      (entry &&& 32768) != 0 -> :bad_code
+      distance > most -> :bad_distance
+      true -> :output
+    end
+  end
+
+  # Loads 8 bytes above the held bits; the bytes that do not fit are read again later.
+  fn filled(bits: UInt64, at: Pointer(UInt8), held: Int) :: UInt64 do
+    bits ||| (UInt64.wrap(Bytes.word64(at)) <<< (held &&& 63))
+  end
+
+  fn low(bits: UInt64, mask: Int) :: Int do
+    let value: Int = bits
+
+    value &&& mask
+  end
+
+  fn careful(r: SymbolReader, start: BitInput, from_at: Int, stop: Int) :: {Why, BitInput, Int} do
+    var bits = start
+    var at = from_at
+    var why: Why = :output
+
+    while (why == :output and at < stop) do
+      bits = BitInput.filled(bits, r.input, r.size)
+      let entry = looked(r.bytes, bits, 11)
+      let taken = entry &&& 255
+
+      cond do
+        taken > bits.held or (taken == 0 and bits.held < 15) ->
+          why = :input
+          :ok
+
+        (entry &&& 32768) != 0 ->
+          bits = BitInput.without(bits, taken)
+          why = if ((entry &&& 8192) != 0), do: :ended, else: :bad_code
+          :ok
+
+        entry >= 2147483648 ->
+          r.output[at] = UInt8.wrap(entry >>> 16)
+          at = at + 1
+          bits = BitInput.without(bits, taken)
+          :ok
+
+        true ->
+          let rest = BitInput.without(bits, taken)
+          let coded = looked(r.distances, rest, 8)
+          let distance = (coded >>> 16) + CodeTable.extra(UInt64.wrap(rest.bits), coded)
+
+          cond do
+            (coded &&& 255) > rest.held or ((coded &&& 255) == 0 and rest.held < 15) ->
+              why = :input
+              :ok
+
+            checked(coded, distance, at - r.first) != :output ->
+              why = checked(coded, distance, at - r.first)
+              :ok
+
+            true ->
+              let count = (entry >>> 16) + CodeTable.extra(UInt64.wrap(bits.bits), entry)
+
+              Bytes.repeated(r.output + at, distance, count)
+              at = at + count
+              bits = BitInput.without(rest, coded &&& 255)
+              :ok
+          end
+      end
+    end
+    {why, bits, at}
+  end
+
+  # Bits that are still missing read as zero; the entry then asks for more bits than there are.
+  fn looked(table: Pointer(UInt32), bits: BitInput, first: Int) :: Int do
+    let entry: Int = table[BitInput.low(bits, first)]
+
+    if ((entry &&& 16384) == 0) do
+      entry
+    else
+      let rest = BitInput.low(%BitInput{bits | bits: bits.bits >>> first}, (entry >>> 8) &&& 15)
+
+      UInt32.to_int(table[(entry >>> 16) + rest]) + first * 257
+    end
+  end
+end

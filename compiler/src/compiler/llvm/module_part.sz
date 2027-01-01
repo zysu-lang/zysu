@@ -1,0 +1,59 @@
+from compiler.llvm import { GroupFunction, Helper }
+
+mod ModulePart do
+  pub struct
+    texts: [String] = [],
+    globals: [String] = [],
+    copy_sites: [String] = [],
+    missing_atoms: [String] = [],
+    missing_blocks: [{String, String}] = [],
+    declared: %{String => String},
+    boxes: %{String => String},
+    helpers: %{String => Helper},
+    blocks: %{String => GroupFunction}
+
+  pub fn new() :: ModulePart do
+    %ModulePart{declared: Map.new(), boxes: Map.new(), helpers: Map.new(), blocks: Map.new()}
+  end
+
+  pub fn complete?(made: ModulePart) :: Bool, do: made.missing_atoms == [] and made.missing_blocks == []
+
+  # For a repeated name, the first part wins.
+  pub fn joined(sink first: ModulePart, others: [ModulePart]) :: ModulePart do
+    List.reduce(others, first, fn part, all -> followed(all, part) end)
+  end
+
+  fn followed(sink all: ModulePart, part: ModulePart) :: ModulePart do
+    let %ModulePart{
+      texts: texts,
+      globals: globals,
+      copy_sites: sites,
+      missing_atoms: atoms,
+      missing_blocks: numbers,
+      declared: declared,
+      boxes: boxes,
+      helpers: helpers,
+      blocks: blocks
+    } = all
+
+    %ModulePart{
+      texts: part.texts ++ texts,
+      globals: part.globals ++ globals,
+      copy_sites: part.copy_sites ++ sites,
+      missing_atoms: part.missing_atoms ++ atoms,
+      missing_blocks: part.missing_blocks ++ numbers,
+      declared: added(declared, part.declared),
+      boxes: added(boxes, part.boxes),
+      helpers: added(helpers, part.helpers),
+      blocks: added(blocks, part.blocks)
+    }
+  end
+
+  fn added(sink all: %{String => t}, more: %{String => t}) :: %{String => t} do
+    List.reduce(Map.pairs(more), all, fn pair, table ->
+      let {key, value} = pair
+
+      if (Map.has?(table, key)), do: table, else: Map.put(table, key, value)
+    end)
+  end
+end

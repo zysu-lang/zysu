@@ -1,0 +1,66 @@
+from compiler.types import { Type }
+from compiler.program import { Layout, Types }
+from compiler.check import { PatternFit, Typed }
+from compiler.layout import { Alternatives, LayoutChange }
+
+mod PatternAlternative do
+  pub fn at(context: Context, t: Type.T, parts: [Typed.PatPlaced], index: Int) :: Typed.Pat? do
+    case List.find(parts, fn pair ->
+      let {place, _} = pair
+
+      Fields.index_of(context, t, place) == index
+    end) do
+      nil -> nil
+      {_, pat} -> pat
+    end
+  end
+
+  pub fn shapes(context: Context, t: Type.T, parts: [Typed.PatPlaced], count: Int) :: [PatternShape] do
+    let found = candidates(context, t, parts, count)
+    let alts = if (found == []), do: [t], else: found
+
+    List.map(alts, fn alt -> %PatternShape{alternative: alt, parts: parts} end)
+  end
+
+  pub fn tag(context: Context, pat: Typed.Pat, t: Type.T) :: Int? do
+    case pat do
+      {:tuple, _, count, parts} ->
+        case shapes(context, t, parts, count) do
+          [one] -> LayoutChange.alternative(context.program, t, one.alternative)
+          _ -> nil
+        end
+
+      {:record, _, holds, _} -> LayoutChange.alternative(context.program, t, holds)
+
+      {:alternative, holds} -> LayoutChange.alternative(context.program, t, holds)
+
+      {:word, {_, holds, _}} when Types.head(context.program, holds) == :atom ->
+        LayoutChange.alternative(context.program, t, holds)
+
+      _ -> nil
+    end
+  end
+
+  fn candidates(context: Context, t: Type.T, parts: [Typed.PatPlaced], count: Int) :: [Type.T] do
+    if (Alternatives.enum?(context.program, t)) do
+      let form = PatternFit.checked({:tuple, true, count, parts})
+
+      List.filter(Alternatives.of(context.program, t), fn alt ->
+        PatternFit.takes?(context.program, form, alt) and placed?(context, alt, parts)
+      end)
+    else
+      []
+    end
+  end
+
+  # An alternative covered by an earlier arm was not checked, and may have its parts at other offsets.
+  fn placed?(context: Context, alt: Type.T, parts: [Typed.PatPlaced]) :: Bool do
+    let {places, _} = Layout.tuple(context.program, Context.items(context, alt))
+
+    List.all?(List.zip(places, parts), fn pair ->
+      let {found, {place, pat}} = pair
+
+      found == place or pat == {:any}
+    end)
+  end
+end

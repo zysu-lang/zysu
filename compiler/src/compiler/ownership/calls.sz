@@ -1,0 +1,117 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.check import { Tree, Typed }
+from compiler.layout import { LayoutChange }
+
+mod Calls do
+  pub fn call_node(context: Context, scope: Scope, e: Typed.E, use: Use) :: Walk.Out do
+    let {symbol, args} = called(e)
+
+    case Borrow.memory_operation(context, symbol) do
+      nil ->
+        let fitted = Typed.new(Typed.type_of(e), {:call, symbol, fitted_arguments(context, symbol, args)})
+        let out = Walk.rebuilt(context, scope, fitted, use.later, Role.of_call(context, symbol))
+
+        lending_copy(context, scope, e, use, out)
+
+      operation ->
+        let roles = memory_roles(operation, use.role)
+        let {made, walked, gone, temps} = Operands.all(context, scope, args, use.later, roles)
+        let {node, next} = memory_node(context, walked, Typed.type_of(e), operation, made)
+        let out = {node, next, gone, temps}
+
+        if (operation == :lent), do: out, else: lending_copy(context, scope, e, use, out)
+    end
+  end
+
+  pub fn place_call_node(context: Context, scope: Scope, e: Typed.E, use: Use) :: Walk.Out do
+    let {_, _, x} = e
+
+    lending_copy(context, scope, e, use, Walk.rebuilt(context, scope, e, use.later, Role.of_children(context, x)))
+  end
+
+  pub fn done(t: Type.T) :: Typed.E, do: Typed.new(t, {:atom, "ok"})
+
+  fn called(e: Typed.E) :: {String, [Typed.E]} do
+    case e do
+      {_, _, {:call, symbol, args}} -> {symbol, args}
+      {_, _, {:call_io, symbol, args, _}} -> {symbol, args}
+      _ -> {"", []}
+    end
+  end
+
+  fn lending_copy(context: Context, scope: Scope, e: Typed.E, use: Use, out: Walk.Out) :: Walk.Out do
+    let {symbol, _} = called(e)
+    let lends = Borrow.lent_index(context, symbol) != nil
+    let kept = use.role == :keep and Borrow.borrowed?(context, scope, e)
+
+    if (lends and not kept), do: Walk.copied(context, :take, out), else: out
+  end
+
+  fn memory_roles(operation: Borrow.Operation, role: Role.T) :: Role.Each do
+    case operation do
+      :lent -> {:listed, [:keep, role]}
+      :forget -> {:all, :take}
+      _ -> {:all, :keep}
+    end
+  end
+
+  fn memory_node(
+    context: Context,
+    scope: Scope,
+    t: Type.T,
+    operation: Borrow.Operation,
+    made: [Typed.E]
+  ) :: {Typed.E, Scope} do
+    let first = Tree.nth(made, 0)
+    let second = Tree.nth(made, 1)
+
+    case operation do
+      :lent ->
+        {second, scope}
+
+      :view ->
+        {Typed.new(t, {:text_make, second, Tree.nth(made, 2), Typed.new(:int, {:int, false, "0"})}), scope}
+
+      :take ->
+        {Typed.new(t, {:load, first, second}), scope}
+
+      :discard ->
+        let item = pointer_item(context, Typed.type_of(first))
+        let {holder, next} = Scope.holder(scope, item)
+        let taken = Tree.bound(holder, Typed.new(item, {:load, first, second}))
+
+        {Tree.block(t, [taken, Typed.new(:unit, {:drop, holder, item}), done(t)]), next}
+
+      :forget ->
+        let {holder, next} = Scope.fresh(scope)
+
+        {Tree.block(t, [Tree.bound(holder, first), done(t)]), next}
+    end
+  end
+
+  pub fn fitted_arguments(context: Context, symbol: String, args: [Typed.E]) :: [Typed.E] do
+    case Map.get(context.functions, symbol) do
+      nil -> args
+      f -> fitted(context, args, f.params)
+    end
+  end
+
+  fn fitted(context: Context, args: [Typed.E], params: [Type.T]) :: [Typed.E] do
+    case {args, params} do
+      {[arg | rest], [param | more]} ->
+        let fresh = LayoutChange.fresh?(context.program, Typed.type_of(arg), param)
+
+        [if (fresh), do: Typed.new(param, {:cast, arg}), else: arg | fitted(context, rest, more)]
+
+      _ -> args
+    end
+  end
+
+  fn pointer_item(context: Context, t: Type.T) :: Type.T do
+    case Types.resolve(context.program, t) do
+      {:pointer, item} -> item
+      _ -> :int
+    end
+  end
+end

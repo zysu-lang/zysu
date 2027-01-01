@@ -1,0 +1,10 @@
+# `modified_ns` counts from 1970 in UTC. `permissions` has the mode bits of chmod, as a number: 0600 is 384.
+mod FileInfo do
+  pub type Kind = :file | :directory | :other
+
+  pub struct
+    kind: Kind,
+    size: Int,
+    modified_ns: Int,
+    permissions: Int = 0
+end

@@ -1,0 +1,214 @@
+from compiler.syntax import { Ast }
+import std.collections.Slice as slices
+from compiler.syntax.lexer import { Lexer }
+from compiler.program import { Mod, Program, WrittenPackage }
+from compiler.check import { Annotation, AnnotationWord, Declaration, LibraryModules, PackageOption }
+
+# Lists of modules in annotations, as `routers: [commands]`: what a package there contains, and what can be completed.
+mod OptionModules do
+  pub type Docs = %{String => String}
+  pub type Brought = {String, [Mod]}
+  type Noted = {String, Ast.Note}
+
+  pub fn brought(p: Program, source: Mod, items: [Ast.Item], word: Symbols.Word) :: Brought? do
+    let {kind, owner, name, at, _} = word
+    let path = if (owner == ""), do: name, else: owner <> "." <> name
+
+    case {kind, around(items, at)} do
+      {:name, {module, note}} ->
+        let {:note, _, qualifier, key, _} = note
+
+        case {place(p, source, module, {qualifier, key}), WrittenPackage.meant(source.loads, path)} do
+          {found, [package]} when found != nil and PackageOption.having(found, package) != [] ->
+            {package, Program.modules(p, PackageOption.brought(found, PackageOption.placed(found, note), package))}
+
+          _ -> nil
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn around(items: [Ast.Item], at: Int) :: Noted? do
+    case List.find(items, fn item -> module_after?(item, at) end) do
+      {:module, _, name, _, notes} ->
+        let before = List.filter(notes, fn note ->
+          let {:note, start, _, _, _} = note
+
+          start < at
+        end)
+
+        case List.last(before) do
+          nil -> nil
+          note -> {name, note}
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn module_after?(item: Ast.Item, at: Int) :: Bool do
+    case item do
+      {:module, start, _, _, _} -> start > at
+      _ -> false
+    end
+  end
+
+  fn place(p: Program, source: Mod, module: String, use: Annotations.Use) :: PackageOption? do
+    let owner = case Program.get(p, Mod.full(source.package, module)) do
+      nil -> source
+      found -> found
+    end
+
+    case Annotations.declared(p, owner, use) do
+      [annotation | _] ->
+        %PackageOption{
+          program: p,
+          module: owner,
+          annotation: annotation,
+          known: LibraryModules.of(p, Annotation.all(p), annotation.scope)
+        }
+
+      [] -> nil
+    end
+  end
+
+  pub fn completion(docs: Docs, uri: String, src: String, at: Int) :: [Imports.Entry] do
+    # Adds a name at the cursor so that `[commands.]` parses.
+    let named = with_text(src, at, "zy")
+
+    case Document.parse(named) do
+      {:ok, items, toks} ->
+        # A package's subpackages are only loaded when a list names it, so name them all.
+        let whole = with_text(src, at, String.join(["zy" | packages(items)], ", "))
+
+        case {listed(toks, at), around(items, at), Workspace.view(Map.put(copy docs, uri, whole), uri, items, at)} do
+          {{use, option, owner}, {module, _}, {p, source, _}} -> fitting(place(p, source, module, use), option, owner)
+          _ -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  fn fitting(place: PackageOption?, option: String, owner: String) :: [Imports.Entry] do
+    if (place != nil and modules?(place.annotation, option)), do: offered(place, owner), else: []
+  end
+
+  fn with_text(src: String, at: Int, text: String) :: String do
+    String.slice(src, 0, at) <> text <> String.slice(src, at, String.byte_size(src) - at)
+  end
+
+  fn packages(loads: [Ast.Item]) :: [String] do
+    List.flat_map(loads, fn load ->
+      case load do
+        {:load, _, package, nil, nil} -> [Mod.short_of(package)]
+        {:load, _, _, nil, renamed} when renamed != nil -> [renamed]
+        _ -> []
+      end
+    end)
+  end
+
+  fn listed(toks: Lexer.Tokens, at: Int) :: {Annotations.Use, String, String}? do
+    let i = Place.token_index(toks, at + 1, 0, slices.length(toks)) - 1
+
+    case {Annotations.around(toks, i), option(toks, i)} do
+      {use, name} when use != nil and name != nil -> {use, name, owner(toks, i, "")}
+      _ -> nil
+    end
+  end
+
+  # Only names, dots and commas may be between the option and the cursor. The first option may have no name.
+  fn option(toks: Lexer.Tokens, i: Int) :: String? do
+    if (i < 2) do
+      nil
+    else
+      case {slices.at(toks, i - 1), slices.at(toks, i)} do
+        {{:key, _, name}, {:sym, _, :lbracket}} -> name
+        {{:sym, _, :lparen}, {:sym, _, :lbracket}} -> ""
+        {_, {:name, _, _}} -> option(toks, i - 1)
+        {_, {:module, _, _}} -> option(toks, i - 1)
+        {_, {:sym, _, :dot}} -> option(toks, i - 1)
+        {_, {:sym, _, :comma}} -> option(toks, i - 1)
+        {_, {:nl, _}} -> option(toks, i - 1)
+        _ -> nil
+      end
+    end
+  end
+
+  fn owner(toks: Lexer.Tokens, i: Int, found: String) :: String do
+    case if (i > 1), do: {slices.at(toks, i - 2), slices.at(toks, i - 1)}, else: nil do
+      {{:name, _, part}, {:sym, _, :dot}} -> owner(toks, i - 2, if (found == ""), do: part, else: part <> "." <> found)
+      _ -> found
+    end
+  end
+
+  # This program has only the imports resolved, so the type is matched as written.
+  fn modules?(annotation: Mod, option: String) :: Bool do
+    let name = case AnnotationWord.first(annotation) do
+      first when option == "" and first != nil -> first
+      _ -> option
+    end
+
+    List.any?(Declaration.struct_fields(annotation), fn field ->
+      let {found, t} = field
+
+      found == name and list?(t)
+    end)
+  end
+
+  fn list?(t: Ast.Type) :: Bool do
+    case t do
+      {:t_opt, _, inner} -> list?(inner)
+      {:t_named, _, _, [{:t_named, _, name, []}]} -> Mod.short_of(name) == "Module"
+      _ -> false
+    end
+  end
+
+  fn offered(place: PackageOption, owner: String) :: [Imports.Entry] do
+    let found = if (owner == ""), do: seen(place), else: inside(place, owner)
+
+    List.sort(List.uniq(found), fn a, b ->
+      let {x, _} = a
+      let {y, _} = b
+
+      String.before?(x, y)
+    end)
+  end
+
+  # LSP kinds: 9 is a module, 19 a folder.
+  fn seen(place: PackageOption) :: [Imports.Entry] do
+    let m = place.module
+    let packages = List.filter(packages(m.loads), fn name ->
+      List.any?(WrittenPackage.meant(m.loads, name), fn package -> PackageOption.having(place, package) != [] end)
+    end)
+    let picked = List.filter(Map.pairs(m.aliases), fn pair ->
+      let {local, full} = pair
+
+      not String.contains?(local, ".") and LibraryModules.has?(place.known, full)
+    end)
+    let beside = List.filter(Program.modules(place.program, place.program.names), fn other ->
+      other.package == m.package and other.name != m.name and LibraryModules.has?(place.known, other.name)
+    end)
+
+    List.map(packages, fn name -> {name, 19} end) ++ List.map(picked, fn pair ->
+      let {local, _} = pair
+
+      {local, 9}
+    end) ++ List.map(beside, fn other -> {other.short, 9} end)
+  end
+
+  fn inside(place: PackageOption, owner: String) :: [Imports.Entry] do
+    List.flat_map(WrittenPackage.meant(place.module.loads, owner), fn package ->
+      List.map(PackageOption.having(place, package), fn name ->
+        let start = String.byte_size(package) + 1
+        let rest = String.slice(name, start, String.byte_size(name) - start)
+
+        case String.split_once(rest, ".") do
+          nil -> {rest, 9}
+          {first, _} -> {first, 19}
+        end
+      end)
+    end)
+  end
+end

@@ -1,0 +1,30 @@
+from compiler.llvm import { Constants }
+
+mod NameTables do
+  pub fn atoms(names: [String]) :: String do
+    let count = List.length(names)
+    let entries = String.join(List.map(names, fn name -> "ptr #{atom(name)}" end), ", ")
+    let texts = List.map(names, fn name -> atom_text(name) end)
+
+    "#{String.concat(texts)}@zy.atom_count = constant i64 #{count}\n" <>
+      "@zy.atom_names = constant [#{count} x ptr] [#{entries}]\n"
+  end
+
+  pub fn copy_sites(sites: [String]) :: String do
+    let texts = List.map_with_index(sites, fn site, index ->
+      "@zy.copy.site.#{index} = private constant #{Constants.quoted(site)}\n"
+    end)
+    let entries = String.join(List.map_with_index(sites, fn _, index -> "ptr @zy.copy.site.#{index}" end), ", ")
+
+    "#{String.concat(texts)}@zy.copy.names = private constant [#{List.length(sites)} x ptr] [#{entries}]\n"
+  end
+
+  fn atom(name: String) :: String, do: "@\"zy.atom.#{Constants.escaped(name)}\""
+
+  fn atom_text(name: String) :: String do
+    let size = String.byte_size(name)
+    let layout = "{ i64, [#{size + 1} x i8] }"
+
+    "#{atom(name)} = private unnamed_addr constant #{layout} { i64 #{size}, #{Constants.quoted(name)} }\n"
+  end
+end

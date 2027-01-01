@@ -1,0 +1,41 @@
+from std.compile.annotations import { FieldInfo, VariantInfo, PayloadShape }
+
+# `field`, `element`, `map_key` and `begin_variant` come before a value. On false the value is skipped, but its `end_`
+# is still called. An encoder that failed answers false.
+protocol Encoder do
+  annotations struct_note, type_note, field_note, variant_note
+  compile fn field_key(record: struct_note, field: FieldInfo, note: field_note) :: String
+  compile fn variant_key(union: type_note, variant: VariantInfo, note: variant_note) :: String
+  fn null(inout e: self) :: :ok
+  fn bool(inout e: self, value: Bool) :: :ok
+  fn int(inout e: self, value: Int) :: :ok
+  fn uint64(inout e: self, value: UInt64) :: :ok
+  fn number_text(inout e: self, text: String) :: :ok
+  fn float(inout e: self, value: Float) :: :ok
+  fn string(inout e: self, value: String) :: :ok
+  fn binary(inout e: self, value: Binary) :: :ok
+
+  # `common` is false for what not every program knows: infinity, NaN and the years BC. A strict format fails on it.
+  fn scalar(inout e: self, kind: Codec.Scalar, text: String, common: Bool) :: :ok
+  fn begin_list(inout e: self, count: Int) :: :ok
+  fn element(inout e: self, index: Int) :: Bool
+  fn end_list(inout e: self, count: Int) :: :ok
+  fn begin_map(inout e: self, count: Int) :: :ok
+  fn map_key(inout e: self, key: String, index: Int) :: Bool
+  fn end_map(inout e: self, count: Int) :: :ok
+  fn begin_record(inout e: self, name: String, fields: Int, note: struct_note) :: :ok
+  fn field(inout e: self, key: String, index: Int, absent: Bool, record: struct_note, note: field_note) :: Bool
+  fn end_record(inout e: self, note: struct_note) :: :ok
+  fn begin_variant(
+    inout e: self,
+    key: String,
+    index: Int,
+    shape: PayloadShape,
+    payloads: Int,
+    note: type_note,
+    variant: variant_note
+  ) :: Bool
+  fn end_variant(inout e: self, shape: PayloadShape, note: type_note) :: :ok
+  fn enum(inout e: self, key: String, index: Int, note: type_note, variant: variant_note) :: :ok
+  fn fail(inout e: self, message: String) :: :ok
+end

@@ -1,0 +1,187 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program }
+from compiler.check import { AnnotationUse, AnnotationWord, FunctionAnswer }
+
+# The two functions generated for an entry (`runs: true`): one runs it, reading the parameters and returning the answer;
+# the other describes it to the library. All are separate functions because LLVM is quadratic in function size.
+mod EntryCode do
+  pub struct
+    program: Program,
+    module: Mod,
+    library: EntryLibrary,
+    decl: Decl,
+    at: Int,
+    note: AnnotationUse,
+    name: String,
+    sources: [ParameterSource],
+    told: ToldParameter? = nil
+
+  # `shared` are the program values used by any entry of the module: all descriptions take the same ones.
+  pub fn functions(e: EntryCode, graph: ProviderGraph, shared: [Provider]) :: [Decl] do
+    let kept = ProviderGraph.held(graph, e.sources)
+    let asked = asked(e, graph)
+
+    [run(e, kept, asked, graph.answers), item(e, e.name, kept, shared, opening(e, graph, asked))]
+  end
+
+  fn asked(e: EntryCode, graph: ProviderGraph) :: [Provider] do
+    List.filter(ProviderGraph.needed(graph, Provider.asked(e.sources)), fn one -> one.lasts == :run end)
+  end
+
+  pub fn asks_for?(e: EntryCode, graph: ProviderGraph, keys: [String]) :: Bool do
+    List.any?(asked(e, graph), fn one -> List.member?(keys, one.key) end)
+  end
+
+  pub fn refuses?(e: EntryCode) :: Bool do
+    case FunctionAnswer.of(e.program, e.module, e.decl) do
+      {:result, _, bad} -> not EntryLibrary.answers?(e.library, e.program, bad)
+      _ -> false
+    end
+  end
+
+  pub fn answered?(e: EntryCode, graph: ProviderGraph) :: Bool do
+    refuses?(e) or List.any?(asked(e, graph), fn one -> Provider.refuses?(one, e.program) end)
+  end
+
+  # The entry for a program that replaces some providers. The original run is kept if it uses none of them.
+  pub fn again(e: EntryCode, graph: ProviderGraph, shared: [Provider], suffix: String, changes: Bool) :: [Decl] do
+    let other = %EntryCode{e | name: e.name <> suffix}
+    let kept = ProviderGraph.held(graph, e.sources)
+    let asked = asked(e, graph)
+    let made = item(other, if (changes), do: other.name, else: e.name, kept, shared, opening(e, graph, asked))
+
+    if (changes), do: [run(other, kept, asked, graph.answers), made], else: [made]
+  end
+
+  # What the library receives at start-up: the info, and the types if it wants them. Values kept for the whole program
+  # are left out: they exist before any run, and if they fail the program does not start.
+  fn opening(e: EntryCode, graph: ProviderGraph, asked: [Provider]) :: {[Ast.Expr], [Ast.Expr]} do
+    let info = FunctionInfo.whole(e.program, graph, {e.module, e.decl, e.at}, e.sources)
+
+    if (e.library.types), do: {[info], [EntryTypes.argument(e, info, asked, graph)]}, else: {[info], []}
+  end
+
+  pub fn item_name(e: EntryCode, suffix: String) :: String, do: e.name <> suffix <> "@item"
+
+  fn run(e: EntryCode, kept: [Provider], asked: [Provider], answers: [ReasonAnswer]) :: Decl do
+    let {early, late} = ParameterCode.turns(e.sources)
+    let code = %ParameterCode{program: e.program, library: e.library.module.name, stops: :answer}
+    let after_asked = ParameterCode.read(code, late, answered(e, answers))
+    let request = {:param, e.at, "request", :borrow, KnownType.written(e.at, e.library.request)}
+
+    %Decl{
+      at: e.at,
+      name: e.name,
+      params: [request | List.map(kept, fn one -> ProviderCode.param(one, e.at) end)],
+      ret: KnownType.written(e.at, e.library.response),
+      body: WrittenCode.block(e.at, ParameterCode.read(code, early, ProviderCode.all_asked(asked, e.at, after_asked))),
+      private: true
+    }
+  end
+
+  fn item(e: EntryCode, run: String, kept: [Provider], shared: [Provider], heard: {[Ast.Expr], [Ast.Expr]}) :: Decl do
+    let {info, types} = heard
+
+    %Decl{
+      at: e.at,
+      name: item_name(e, ""),
+      params: List.map(shared, fn one -> ProviderCode.param(one, e.at) end),
+      ret: KnownType.written(e.at, e.library.item),
+      body: WrittenCode.block(e.at, called(e, "entry", info ++ [note(e), reference(e.at, run, kept)] ++ types)),
+      private: true
+    }
+  end
+
+  fn reference(at: Int, run: String, kept: [Provider]) :: Ast.Expr do
+    let values = List.map(kept, fn one -> ProviderCode.value(one, at) end)
+
+    if (kept == []) do
+      {:capture, at, "", run, "1"}
+    else
+      let made = {:call, at, {:name, at, run}, [{:name, at, "request"} | values]}
+
+      {:lambda, at, [{:param, at, "request", :borrow, nil}], made}
+    end
+  end
+
+  fn called(e: EntryCode, function: String, args: [Ast.Expr]) :: Ast.Expr do
+    {:remote, e.at, Program.reference(e.library.module.name), function, args}
+  end
+
+  fn note(e: EntryCode) :: Ast.Expr, do: KnownType.noted(e.note, e.at)
+
+  fn answered(e: EntryCode, answers: [ReasonAnswer]) :: Ast.Expr do
+    let own = ParameterCode.called(e.decl, e.at, e.sources)
+
+    case AnnotationWord.starts(e.note.annotation) do
+      nil -> answer(e, answers, own)
+
+      function ->
+        let {given, tell} = case e.told do
+          nil -> {[], []}
+          told -> {[ToldParameter.param(told)], [ToldParameter.teller(told)]}
+        end
+        let started = called(e, function, [{:name, e.at, "request"}, note(e), start(e, own, given) | tell])
+        let answer = answer(e, answers, {:name, e.at, "finished"})
+
+        {
+          :case,
+          e.at,
+          started,
+          [
+            WrittenCode.clause(e.at, WrittenCode.tagged(e.at, "error", "stopped"), {:name, e.at, "stopped"}),
+            WrittenCode.clause(e.at, WrittenCode.tagged(e.at, "ok", "finished"), answer)
+          ]
+        }
+    end
+  end
+
+  # `fn done -> spawn fn -> done(own) end end`. Only the entry itself runs in the new process. Provider values are made
+  # before, because a function value does not show which messages it receives. `given` is the extra parameter of a
+  # process entry, before `done`.
+  fn start(e: EntryCode, own: Ast.Expr, given: [Ast.Param]) :: Ast.Expr do
+    let body = {:lambda, e.at, [], {:call, e.at, {:name, e.at, "done"}, [own]}}
+    let taken = case e.decl.ret do
+      nil -> nil
+      returned -> {:t_fn, e.at, [{false, returned}], {:t_atom, e.at, "ok"}}
+    end
+
+    {
+      :lambda,
+      e.at,
+      given ++ [{:param, e.at, "done", :borrow, taken}],
+      {:remote, e.at, Program.reference("std.os.Processes"), "spawn", [body]}
+    }
+  end
+
+  fn answer(e: EntryCode, answers: [ReasonAnswer], own: Ast.Expr) :: Ast.Expr do
+    let value = {:name, e.at, "value"}
+
+    case FunctionAnswer.of(e.program, e.module, e.decl) do
+      {:value, t} -> given_back(e, t, "answered", [note(e), own], own)
+
+      {:result, good, bad} ->
+        let answer = EntryLibrary.answers?(e.library, e.program, bad)
+        let refused = if (answer), do: value, else: ReasonAnswer.refused(answers, e.library.module.name, e.at, value)
+        let good_pattern = if (good == nil), do: {:p_atom, e.at, "ok"}, else: WrittenCode.tagged(e.at, "ok", "value")
+        let good_value = if (good == nil), do: {:atom, e.at, "ok"}, else: value
+        let given = FunctionAnswer.value({:result, good, bad})
+        let done = given_back(e, given, "answered", [note(e), good_value], good_value)
+
+        {
+          :case,
+          e.at,
+          own,
+          [
+            WrittenCode.clause(e.at, good_pattern, done),
+            WrittenCode.clause(e.at, WrittenCode.tagged(e.at, "error", "value"), refused)
+          ]
+        }
+    end
+  end
+
+  fn given_back(e: EntryCode, t: Type.T, function: String, args: [Ast.Expr], value: Ast.Expr) :: Ast.Expr do
+    if (EntryLibrary.answers?(e.library, e.program, t)), do: value, else: called(e, function, args)
+  end
+end

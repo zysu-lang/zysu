@@ -1,0 +1,60 @@
+from compiler.syntax import { Ast }
+
+mod Chain do
+  # An operand of `a <> b <> c`, with the place of the operator before it.
+  pub type Link = {Int, Ast.Expr}
+
+  # Operators that can be regrouped without changing the result or the order of evaluation.
+  pub fn associative?(op: Ast.Op) :: Bool, do: op == :scat or op == :concat or op == :and or op == :or
+
+  # Builds a balanced tree: every phase recurses on its depth.
+  pub fn tree(op: Ast.Op, links: [Link]) :: Ast.Expr do
+    let count = List.length(links)
+
+    if (count > most_links()) do
+      let {left, right} = List.split_at(links, count / 2)
+
+      {:binary, place(right), op, tree(op, left), tree(op, right)}
+    else
+      if (op == :scat or op == :concat), do: to_the_right(op, List.reverse(links)), else: to_the_left(op, links)
+    end
+  end
+
+  fn most_links() :: Int, do: 64
+
+  fn place(links: [Link]) :: Int do
+    case links do
+      [{at, _} | _] -> at
+      [] -> 0
+    end
+  end
+
+  fn to_the_left(op: Ast.Op, links: [Link]) :: Ast.Expr do
+    case links do
+      [{_, first} | rest] ->
+        List.reduce(rest, first, fn link, made ->
+          let {at, e} = link
+
+          {:binary, at, op, made, e}
+        end)
+
+      [] -> {:nothing, 0}
+    end
+  end
+
+  fn to_the_right(op: Ast.Op, last_first: [Link]) :: Ast.Expr do
+    case last_first do
+      [{at, last} | rest] ->
+        let {_, made} = List.reduce(rest, {at, last}, fn link, after_it ->
+          let {before, e} = link
+          let {place, right} = after_it
+
+          {before, {:binary, place, op, e, right}}
+        end)
+
+        made
+
+      [] -> {:nothing, 0}
+    end
+  end
+end

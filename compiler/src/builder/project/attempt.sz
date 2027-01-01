@@ -1,0 +1,36 @@
+from builder.system import { Shell }
+from compiler.pipeline import { Compile }
+
+mod Attempt do
+  pub fn map(items: [a], change: (a) -> Compile.Result(b)) :: Compile.Result([b]), do: mapped(items, change, [])
+
+  pub fn flat_map(items: [a], change: (a) -> Compile.Result([b])) :: Compile.Result([b]) do
+    with {:ok, lists} <- mapped(items, change, []) do
+      {:ok, List.flatten(lists)}
+    end
+  end
+
+  pub fn each(items: [a], act: (a) -> Shell.Done) :: Shell.Done do
+    case items do
+      [] ->
+        :ok
+
+      [item | rest] ->
+        with :ok <- act(item) do
+          each(rest, act)
+        end
+    end
+  end
+
+  fn mapped(items: [a], change: (a) -> Compile.Result(b), sink done: [b]) :: Compile.Result([b]) do
+    case items do
+      [] ->
+        {:ok, List.reverse(done)}
+
+      [item | rest] ->
+        with {:ok, one} <- change(item) do
+          mapped(rest, change, [one | done])
+        end
+    end
+  end
+end

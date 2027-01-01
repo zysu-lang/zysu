@@ -1,0 +1,47 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable }
+
+mod CurrentProcess do
+  pub fn self_expr(context: Context, scope: Scope) :: Scope.Value do
+    let {{at, t, x}, next} = ProcessLibrary.own_pid(context, scope)
+    let made = if (context.gathers), do: {at, {:pid, Assignable.own_message()}, x}, else: {at, t, x}
+
+    {:ok, Conversion.settled(context, made, context.want), next}
+  end
+
+  pub fn exit_expr(context: Context, scope: Scope, at: Int, reason: Ast.Expr) :: Scope.Value do
+    with {:ok, value, s1} <- Expression.node(context, scope, reason, nil) do
+      case Context.resolve(context, value) do
+        {:atom, name} ->
+          let code = Typed.new(:int, {:cast, value})
+          let {made, next} = ProcessLibrary.called(context, s1, "exited", :never, [code, Typed.text(name)])
+
+          {:ok, made, next}
+
+        _ -> {:error, at, Msg.of(:exit_needs_atom, [Type.show(Typed.type_of(value))])}
+      end
+    end
+  end
+
+  # As `exit`, and also prints the reason, the detail and the place.
+  pub fn raise_expr(context: Context, scope: Scope, at: Int, reason: Ast.Expr, detail: Ast.Expr?) :: Scope.Value do
+    let written = if (detail == nil), do: {:string, at, [{:text, at, ""}]}, else: detail
+
+    with {:ok, value, s1} <- Expression.node(context, scope, reason, nil),
+         {:ok, text, s2} <- Expression.fitting(context, s1, written, :string, :where_parameter) do
+      case Context.resolve(context, value) do
+        {:atom, name} ->
+          let code = Typed.new(:int, {:cast, value})
+          let named = Typed.text(name)
+          let {made, next} = ProcessLibrary.called(context, s2, "raised", :never, [code, named, text])
+          let {_, t, x} = made
+
+          {:ok, {at, t, x}, next}
+
+        _ -> {:error, at, Msg.of(:raise_needs_atom, [Type.show(Typed.type_of(value))])}
+      end
+    end
+  end
+end

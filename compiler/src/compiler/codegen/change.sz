@@ -1,0 +1,8 @@
+from compiler.types import { Type }
+
+mod Change do
+  pub struct
+    source: Type.T,
+    target: Type.T,
+    kind: String
+end

@@ -1,0 +1,55 @@
+from std.io import { Console }
+from compiler.messages import { Msg }
+from builder.project import { Options }
+from compiler.pipeline import { Compile }
+from builder.system import { Shell, Target }
+from builder.toolchain import { Clang, Sanitizer, Toolchain }
+
+mod Artifact do
+  pub fn made(o: Options, loaded: Compile.Loaded, inputs: Inputs? = nil) :: Shell.Done do
+    let settled = %Options{o | home: Frontend.home(o)}
+
+    with {:ok, target} <- Target.chosen(o.target, o.cpu),
+         :ok <- (if (o.emit == "ll"), do: :ok, else: buildable(o, target)),
+         {:ok, done} <- Frontend.compiled(%Frontend{Frontend.of(settled, target, loaded) | inputs: inputs}) do
+      written(settled, target, done, inputs)
+    end
+  end
+
+  fn buildable(o: Options, target: Target) :: Shell.Done do
+    with :ok <- Target.buildable(target), :ok <- Toolchain.accepted(target) do
+      if (o.emit != "bin" or Toolchain.embeds?(target)), do: :ok, else: Clang.linkable(target, o.clang)
+    end
+  end
+
+  fn written(o: Options, target: Target, done: Written, inputs: Inputs?) :: Shell.Done do
+    case {o.emit, o.out} do
+      {"ll", _} -> ir(o, target, done.text)
+      {form, "-"} -> {:error, Msg.text(:emit_stdout_ll, [form])}
+      {"obj", _} -> native(o, target, :object, done, nil)
+      _ -> native(o, target, :program, done, inputs)
+    end
+  end
+
+  fn ir(o: Options, target: Target, ll: String) :: Shell.Done do
+    case o.out do
+      nil -> Shell.written("#{Plan.cache(o, target)}/#{Plan.name(o)}.ll", ll)
+
+      "-" -> Console.write(ll)
+
+      path ->
+        with :ok <- Shell.made_folder(path) do
+          Shell.placed(path, fn draft -> Shell.written(draft, ll) end)
+        end
+    end
+  end
+
+  fn native(o: Options, target: Target, form: Plan.Form, done: Written, inputs: Inputs?) :: Shell.Done do
+    with {:ok, sanitizer} <- Sanitizer.chosen(target) do
+      let plan = %Plan{Plan.of(o, target, form, sanitizer) | inputs: inputs, warnings: done.warnings}
+      let marked = Sanitizer.marked(done.text, sanitizer)
+
+      if (Toolchain.embeds?(target)), do: Embedded.made(plan, marked), else: External.made(plan, marked)
+    end
+  end
+end

@@ -1,0 +1,86 @@
+# CRC-32 by folding (Gopal et al., Intel, 2009), 64 bytes at a time.
+mod CrcFold do
+  # Only if `CrcAbility.found?`. `state` is the CRC before its final inversion. `count`: a multiple of 16, not zero.
+  pub asm(@aarch64.gnu) fn folded(state: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    .arch_extension crc
+    .arch_extension aes
+    fmov s4, w0
+    movz x3, #0x97d0
+    movk x3, #0x7519, lsl #16
+    movk x3, #0x1, lsl #32
+    movz x4, #0x009e
+    movk x4, #0xccaa, lsl #16
+    fmov d6, x3
+    mov v6.d[1], x4
+    cmp x2, #64
+    b.lt 3f
+    ldp q0, q1, [x1], #32
+    ldp q2, q3, [x1], #32
+    eor v0.16b, v0.16b, v4.16b
+    sub x2, x2, #64
+    movz x3, #0x2bd4
+    movk x3, #0x5444, lsl #16
+    movk x3, #0x1, lsl #32
+    movz x4, #0x1596
+    movk x4, #0xc6e4, lsl #16
+    movk x4, #0x1, lsl #32
+    fmov d5, x3
+    mov v5.d[1], x4
+    1:
+    cmp x2, #64
+    b.lt 2f
+    ldp q20, q21, [x1], #32
+    ldp q22, q23, [x1], #32
+    pmull v16.1q, v0.1d, v5.1d
+    pmull2 v0.1q, v0.2d, v5.2d
+    eor v0.16b, v0.16b, v20.16b
+    eor v0.16b, v0.16b, v16.16b
+    pmull v17.1q, v1.1d, v5.1d
+    pmull2 v1.1q, v1.2d, v5.2d
+    eor v1.16b, v1.16b, v21.16b
+    eor v1.16b, v1.16b, v17.16b
+    pmull v18.1q, v2.1d, v5.1d
+    pmull2 v2.1q, v2.2d, v5.2d
+    eor v2.16b, v2.16b, v22.16b
+    eor v2.16b, v2.16b, v18.16b
+    pmull v19.1q, v3.1d, v5.1d
+    pmull2 v3.1q, v3.2d, v5.2d
+    eor v3.16b, v3.16b, v23.16b
+    eor v3.16b, v3.16b, v19.16b
+    sub x2, x2, #64
+    b 1b
+    2:
+    pmull v16.1q, v0.1d, v6.1d
+    pmull2 v0.1q, v0.2d, v6.2d
+    eor v1.16b, v1.16b, v16.16b
+    eor v1.16b, v1.16b, v0.16b
+    pmull v16.1q, v1.1d, v6.1d
+    pmull2 v1.1q, v1.2d, v6.2d
+    eor v2.16b, v2.16b, v16.16b
+    eor v2.16b, v2.16b, v1.16b
+    pmull v16.1q, v2.1d, v6.1d
+    pmull2 v2.1q, v2.2d, v6.2d
+    eor v0.16b, v3.16b, v16.16b
+    eor v0.16b, v0.16b, v2.16b
+    b 4f
+    3:
+    ldr q0, [x1], #16
+    eor v0.16b, v0.16b, v4.16b
+    sub x2, x2, #16
+    4:
+    cbz x2, 5f
+    ldr q1, [x1], #16
+    pmull v16.1q, v0.1d, v6.1d
+    pmull2 v0.1q, v0.2d, v6.2d
+    eor v0.16b, v0.16b, v1.16b
+    eor v0.16b, v0.16b, v16.16b
+    sub x2, x2, #16
+    b 4b
+    5:
+    fmov x3, d0
+    mov x4, v0.d[1]
+    crc32x w0, wzr, x3
+    crc32x w0, w0, x4
+    ret
+  end
+end

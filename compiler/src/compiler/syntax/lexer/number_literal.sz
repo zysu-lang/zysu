@@ -1,0 +1,55 @@
+from compiler.messages import { Msg }
+
+mod NumberLiteral do
+  pub fn whole(lexer: Lexer, base: Int, stop: Int, sink reading: Reading) :: Lexer.Checked(Reading) do
+    let at = reading.at
+    let first = if (base == 10), do: at, else: at + 2
+
+    with :ok <- ended(lexer, at, stop) do
+      case value(lexer, first, stop, UInt64.wrap(base), UInt64.wrap(0)) do
+        nil -> {:error, at, Msg.of(:integer_too_big, [])}
+        found -> {:ok, Reading.push(reading, {:int, at, "#{found}"}, stop)}
+      end
+    end
+  end
+
+  pub fn float(lexer: Lexer, stop: Int, sink reading: Reading) :: Lexer.Checked(Reading) do
+    let at = reading.at
+
+    with :ok <- ended(lexer, at, stop) do
+      {:ok, Reading.push(reading, {:float, at, Lexer.part(lexer, at, stop)}, stop)}
+    end
+  end
+
+  fn ended(lexer: Lexer, at: Int, stop: Int) :: :ok | {:error, Int, Msg.T} do
+    if (Character.word?(Lexer.class_at(lexer, stop, lexer.size))) do
+      {:error, at, Msg.of(:malformed_number, [])}
+    else
+      :ok
+    end
+  end
+
+  # Nil above the largest UInt64. Whether it fits its own type is checked later.
+  fn value(lexer: Lexer, at: Int, stop: Int, base: UInt64, before: UInt64) :: UInt64? do
+    if (at == stop) do
+      before
+    else
+      let byte = String.byte_at(lexer.text, at)
+      let digit = UInt64.wrap(digit_value(byte))
+
+      cond do
+        byte == 95 -> value(lexer, at + 1, stop, base, before)
+        before > (UInt64.wrap(-1) - digit) / base -> nil
+        true -> value(lexer, at + 1, stop, base, before * base + digit)
+      end
+    end
+  end
+
+  pub fn digit_value(byte: Int) :: Int do
+    cond do
+      byte >= 97 -> byte - 87
+      byte >= 65 -> byte - 55
+      true -> byte - 48
+    end
+  end
+end

@@ -1,0 +1,3 @@
+third_party/** linguist-vendored
+editor/tree-sitter/src/** linguist-generated
+*.sz linguist-language=Elixir

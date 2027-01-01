@@ -1,0 +1,266 @@
+from std.os.Processes import { ExitReason }
+from std.internal.runtime import { Caught, Memory, Runtime }
+
+# Runs a work that may fail or take too long without ending the process that waits for it. The work has its own pid,
+# messages and links, but uses the stack of the process outside. To run both at the same time use `spawn`.
+mod Isolated do
+  # `:late` is a work that was still running at its limit.
+  pub type Outcome(t) = {:done, t} | {:ended, ExitReason} | :late
+
+  pub struct Door(k) do
+    block: Pointer(Int)
+    kept: Pointer(k)
+    inner: Int
+    outer: Int
+  end
+
+  # What `case f() do ... exception :reason, detail -> ...` uses to run `f()`.
+  pub type Ended(t) = {:zy_done, t} | {:zy_broke, Raised.Reason, String, Again}
+
+  # The reason, its name, and the text still to be printed.
+  pub type Again = {ExitReason, String, String}
+
+  # An order to end is not a failure, and goes through.
+  pub fn caught(work: () -> t) :: Ended(t), do: ended_by(work, -1)
+
+  # With a limit in ms. A work that never waits is only found late when it ends.
+  pub fn caught(work: () -> t, ms: Int) :: Ended(t), do: ended_by(work, Int.max(ms, 0))
+
+  fn ended_by(work: () -> t, ms: Int) :: Ended(t) do
+    let {outcome, _, note} = begun(ms, :ok, fn _ -> listened(work) end, nil)
+    let {name, detail} = said(note)
+    let told = untold(note)
+
+    Runtime.note_gone(note)
+    case outcome do
+      {:done, value} -> {:zy_done, value}
+
+      {:ended, why} ->
+        case Raised.of(why, name) do
+          nil -> Processes.ended_with(why, Runtime.told_on(told))
+          _ when name == "" and code?(why) -> Processes.ended_with(why, Runtime.told_on(told))
+          reason -> {:zy_broke, reason, detail, {why, name, told}}
+        end
+
+      :late ->
+        # It broke after the limit, and the limit wins.
+        Runtime.told_late(told)
+        {:zy_broke, :timeout, "", {:timeout, "", ""}}
+    end
+  end
+
+  fn listened(work: () -> t) :: t do
+    Processes.listened()
+    work()
+  end
+
+  fn said(note: Pointer(String)) :: {String, String} do
+    let at: Int = note
+
+    if (at == 0), do: {"", ""}, else: {note[0], note[1]}
+  end
+
+  fn untold(note: Pointer(String)) :: String do
+    let at: Int = note
+
+    if (at == 0), do: "", else: note[2]
+  end
+
+  fn code?(why: ExitReason) :: Bool do
+    case why do
+      {:exit, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn goes_on(sink again: Again, sink detail: String) :: Never do
+    case again do
+      {{:exit, code}, name, told} ->
+        Processes.exited(code, name, detail, Runtime.told_on(told))
+
+      {:timeout, _, _} ->
+        raise(:timeout)
+
+      {why, _, told} ->
+        Processes.ended_with(why, Runtime.told_on(told))
+    end
+  end
+
+  # `ms` is negative for no limit. Time inside `outside` does not count. `kept` comes back as `outside` last left it.
+  #
+  # A work that never waits cannot hear the order to end. So, a little after the limit, a new process takes over the pid
+  # and the `kept` of the process outside, runs `late` and ends: nothing after this call is executed. Without `late`,
+  # and in the process of `main`, the call waits for the work.
+  pub fn run(ms: Int, sink kept: k, work: (Door(k)) -> t, late: (k) -> :ok) :: {Outcome(t), k} do
+    without_note(begun(ms, kept, work, late))
+  end
+
+  pub fn told(ms: Int, sink kept: k, work: (Door(k)) -> t, late: (k) -> :ok) :: {Outcome(t), k, {String, String}} do
+    let {outcome, back, note} = begun(ms, kept, work, late)
+    let words = said(note)
+
+    Runtime.note_gone(note)
+    {outcome, back, words}
+  end
+
+  fn without_note(sink ended: {Outcome(t), k, Pointer(String)}) :: {Outcome(t), k} do
+    let {outcome, kept, note} = ended
+
+    Runtime.note_gone(note)
+    {outcome, kept}
+  end
+
+  pub fn run(ms: Int, sink kept: k, work: (Door(k)) -> t) :: {Outcome(t), k} do
+    without_note(begun(ms, kept, work, nil))
+  end
+
+  fn ended_too(
+    block: Pointer(Int),
+    place: Pointer(k),
+    answer: Pointer(t),
+    failure: Int,
+    note: Pointer(String)
+  ) :: Never do
+    Runtime.note_told(note)
+    Runtime.note_gone(note)
+    if (failure == 0) do
+      Memory.discard(answer, 0)
+    end
+    if (Processes.apart_unneeded(block)) do
+      left(block, place)
+    end
+    Processes.apart_failed_on(failure)
+  end
+
+  fn outcome_of(ended: Int, answer: Pointer(t)) :: Outcome(t) do
+    cond do
+      ended == Processes.apart_done() -> {:done, Memory.take(answer, 0)}
+      ended == Processes.apart_too_late() -> :late
+      true -> {:ended, Processes.apart_reason(ended)}
+    end
+  end
+
+  fn begun(ms: Int, sink kept: k, work: (Door(k)) -> t, late: ((k) -> :ok)?) :: {Outcome(t), k, Pointer(String)} do
+    let kept_layout: Pointer(k) = nil
+    let answer_layout: Pointer(t) = nil
+    let work_layout: Pointer(Caught.Work) = nil
+    let rescue_at = Processes.apart_words() * 8
+    let work_at = rescue_at + rounded(work_layout.stride)
+    let kept_at = work_at + rounded(work_layout.stride)
+    let answer_at = kept_at + rounded(kept_layout.stride)
+    let size = answer_at + rounded(answer_layout.stride)
+    let raw = Memory.allocate(size)
+    let block: Pointer(Int) = raw
+    let works: Pointer(Caught.Work) = raw + work_at
+    let place: Pointer(k) = raw + kept_at
+    let answer: Pointer(t) = raw + answer_at
+    let rescue: Processes.Rescue = fn -> gone_on(block, place, late) end
+
+    # Another process may reach these while the work still runs.
+    Memory.share(kept)
+    Memory.share(rescue)
+    place[0] = kept
+    Processes.apart_rescue(block)[0] = rescue
+    block[9] = if (late == nil), do: 0, else: 1
+    block[10] = 1
+    block[11] = size
+    Processes.apart_begun(block, ms)
+    let door = %Door{block: block, kept: place, inner: block[0], outer: block[1]}
+
+    works[0] = fn ->
+      answer[0] = work(door)
+      :ok
+    end
+    let {failure, note} = Caught.noted(works)
+    let ended = Processes.apart_ended(block, failure)
+
+    Memory.discard(works, 0)
+    if (ended == Processes.apart_over()), do: ended_too(block, place, answer, failure, note)
+    let outcome = outcome_of(ended, answer)
+
+    if (failure == 0 and ended != Processes.apart_done()) do
+      Memory.discard(answer, 0)
+    end
+    let back = Memory.take(place, 0)
+
+    Processes.apart_block_gone(block)
+    {outcome, back, note}
+  end
+
+  fn rounded(bytes: Int) :: Int, do: (bytes + 15) &&& ~~~15
+
+  fn left(block: Pointer(Int), place: Pointer(k)) :: :ok do
+    if (block[10] == 1) do
+      Memory.discard(place, 0)
+    end
+    Processes.apart_block_gone(block)
+  end
+
+  fn gone_on(block: Pointer(Int), place: Pointer(k), late: ((k) -> :ok)?) :: :ok do
+    block[10] = 0
+    let kept = Memory.take(place, 0)
+
+    case late do
+      nil -> :ok
+      _ when block[9] == 2 -> :ok
+      goes_on -> goes_on(kept)
+    end
+  end
+
+  # Runs `body` as the process outside, on what it keeps. Meanwhile the limit stops, a kill of the work does not stop
+  # `body`, and a failure ends the process outside. Other processes may use the door too, one at a time.
+  pub fn outside(door: Door(k), body: (k) -> {r, k}) :: r do
+    let home = Processes.apart_outside(door.block, door.inner, door.outer)
+
+    if (home == Processes.apart_home(door.inner)), do: own(door, body, home), else: lent(door, body, home)
+  end
+
+  # In the task of the work: a failure is stopped by `run`, further down the stack.
+  fn own(door: Door(k), body: (k) -> {r, k}, home: Int) :: r do
+    let answered = exchanged(door, body)
+
+    Processes.apart_entered(door.block, door.outer, home, 0)
+    answered
+  end
+
+  fn exchanged(door: Door(k), body: (k) -> {r, k}) :: r do
+    let block = door.block
+    let place = door.kept
+
+    block[10] = 0
+    let {answered, kept} = body(Memory.take(place, 0))
+
+    Memory.share(kept)
+    place[0] = kept
+    block[10] = 1
+    answered
+  end
+
+  # In the task of another process: on a failure it must give this process its state back before it ends.
+  fn lent(door: Door(k), body: (k) -> {r, k}, home: Int) :: r do
+    let layout: Pointer(r) = nil
+    let work_layout: Pointer(Caught.Work) = nil
+    let answer_at = rounded(work_layout.stride)
+    let size = answer_at + rounded(layout.stride)
+    let raw = Memory.allocate(size)
+    let works: Pointer(Caught.Work) = raw
+    let answer: Pointer(r) = raw + answer_at
+
+    works[0] = fn ->
+      answer[0] = exchanged(door, body)
+      :ok
+    end
+    let failure = Caught.run(works)
+
+    Processes.apart_entered(door.block, door.outer, home, failure)
+    Memory.discard(works, 0)
+    if (failure != 0) do
+      Memory.release(raw, size)
+      Processes.ended_with(:killed)
+    end
+    let answered = Memory.take(answer, 0)
+
+    Memory.release(raw, size)
+    answered
+  end
+end

@@ -1,0 +1,112 @@
+from compiler.messages import { Msg }
+from compiler.program import { Types }
+from compiler.syntax import { Ast, OtherLanguage }
+from compiler.program.collect import { FunctionSymbol }
+
+mod NamedValue do
+  pub fn named(context: Context, scope: Scope, at: Int, name: String) :: Scope.Value do
+    cond do
+      Scope.find(scope, name) != nil -> local(context, scope, at, name)
+
+      GlobalVariable.exists?(context, name) ->
+        with {:ok, t} <- GlobalVariable.type_of(context, at, name) do
+          {:ok, Typed.new(t, {:global, FunctionSymbol.global_symbol(context.module.name, name)}), scope}
+        end
+
+      true ->
+        case ConstantRead.named(context, name) do
+          nil when ProcessCall.found(context, Candidate.all(context, context.module, false, name)) != nil ->
+            {:error, at, Msg.of(:function_without_call, [name])}
+
+          nil -> local(context, scope, at, name)
+
+          c -> ConstantRead.value(context, scope, {:name, at, name}, c)
+        end
+    end
+  end
+
+  pub fn local(context: Context, scope: Scope, at: Int, name: String) :: Scope.Value do
+    with {:ok, _, asked} <- said(scope, name), {:ok, value, next} <- found(asked, at, name) do
+      let {_, t, x} = value
+      let known = Presence.known?(scope, {:name, at, name})
+      let found = if (known), do: Types.without_nil(context.program, t), else: t
+      let read = case x do
+        {:var, _} -> Typed.new(found, x)
+
+        # A const is replaced by its whole value, so it is converted to the part that is not nil.
+        _ -> Conversion.coerce(context, value, found)
+      end
+
+      {:ok, read, if (NewName.ours?(name)), do: next, else: Scope.hint(next, {:use, at, name, found})}
+    end
+  end
+
+  # Reading a value with an undetermined type is an error: otherwise it would count as unreachable.
+  fn said(scope: Scope, name: String) :: Scope.Out(Bool) do
+    case Scope.find(scope, name) do
+      nil -> {:ok, true, scope}
+
+      {_, id, t} ->
+        case Scope.source_of(scope, id) do
+          nil -> {:ok, true, scope}
+          source when t == :never -> unknown(source, name)
+          source -> {:ok, false, %Scope{scope | unsaid: [source | scope.unsaid]}}
+        end
+    end
+  end
+
+  pub fn unknown(source: Scope.Unsaid, name: String) :: Scope.Out(t) do
+    let {at, function, shown} = source
+
+    {:error, at, Msg.of(:answer_type_unknown, [name, function, shown])}
+  end
+
+  fn found(scope: Scope, at: Int, name: String) :: Scope.Value do
+    let code = case Scope.find(scope, name) do
+      nil -> nil
+      {_, id, _} -> Scope.written(scope, id)
+    end
+
+    if (code == nil), do: declared(scope, at, name), else: {:ok, code, scope}
+  end
+
+  pub fn declared(scope: Scope, at: Int, name: String) :: Scope.Value do
+    case Scope.find(scope, name) do
+      nil -> {:error, at, missing(name)}
+
+      {_, id, t} ->
+        if (Scope.vague?(scope, id)) do
+          Msg.silent(at)
+        else
+          case Scope.consumer(scope, id) do
+            nil -> {:ok, Typed.variable(id, t), Scope.read(scope, id, at)}
+            by -> {:error, at, taken(name, by)}
+          end
+        end
+    end
+  end
+
+  fn taken(name: String, by: Scope.Taker) :: Msg.T do
+    case by do
+      {:function, function} -> Msg.of(:used_after_consumed, [name, function, function, name])
+      {:word, word} -> Msg.of(:used_after_sent, [name, word, name])
+      {:only_one, taker} -> Msg.of(:used_after_answer, [name, taker])
+    end
+  end
+
+  fn missing(name: String) :: Msg.T do
+    case OtherLanguage.word(name) do
+      nil -> if (name == "return"), do: Msg.of(:no_return, []), else: Msg.of(:name_missing, [name])
+      ours -> Msg.of(:no_word, [name, ours])
+    end
+  end
+
+  pub fn global_store(context: Context, scope: Scope, at: Int, name: String, right: Ast.Expr) :: Scope.Value do
+    with {:ok, t} <- GlobalVariable.type_of(context, at, name),
+         {:ok, value, next} <- Expression.fitting(context, scope, right, t, :where_variable) do
+      let symbol = FunctionSymbol.global_symbol(context.module.name, name)
+
+      {:ok, Typed.new({:atom, "ok"}, {:global_set, symbol, Conversion.coerce(context, value, t)}), next}
+    end
+  end
+end

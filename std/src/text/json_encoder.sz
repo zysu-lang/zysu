@@ -1,0 +1,349 @@
+from std.codec import { Encoder }
+from std.internal.runtime import { Memory }
+
+mod JsonEncoder do
+  pub struct
+    out: Binary,
+    size: Int,
+    comma: Bool,
+    # An alternative that holds a record is open, its value not written yet: see `JsonDecoder`.
+    merge: Bool,
+    depth: Int,
+    failure: String?,
+    apart: [Int]
+
+  pub fn new() :: JsonEncoder do
+    let first: Binary = %String{bytes: Memory.allocate(4097), size: 4096, capacity: 4097}
+
+    %JsonEncoder{out: first, size: 0, comma: false, merge: false, depth: 0, failure: nil, apart: []}
+  end
+
+  pub fn finish(sink e: JsonEncoder) :: Result(String, String) do
+    case e.failure do
+      nil ->
+        let room = e.out.capacity
+        let wanted = e.size + 1
+        let bytes = if (room - wanted > wanted / 8 + 64) do
+          Memory.resized(e.out.bytes, room, wanted)
+        else
+          e.out.bytes
+        end
+        let capacity = if (room - wanted > wanted / 8 + 64), do: wanted, else: room
+
+        bytes[e.size] = 0
+        let made: String = %String{bytes: bytes, size: e.size, capacity: capacity}
+
+        Memory.forget(e)
+        {:ok, made}
+
+      why -> {:error, why}
+    end
+  end
+
+  pub fn finish_binary(sink e: JsonEncoder) :: Result(Binary, String) do
+    case finish(e) do
+      {:ok, text} ->
+        let made: Binary = text
+
+        {:ok, made}
+
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  pub fn following(bytes: Binary) :: JsonEncoder do
+    var e = new()
+    let count = bytes.size
+    let at = room(&e, count)
+
+    Memory.copy_apart(at, bytes.bytes, count)
+    e.size = count
+    e
+  end
+
+  pub fn room(inout e: JsonEncoder, count: Int) :: Pointer(UInt8) do
+    if (e.size + count >= e.out.size) do
+      grow(&e, count)
+    end
+    e.out.bytes + e.size
+  end
+
+  fn grow(inout e: JsonEncoder, count: Int) :: :ok do
+    let wanted = e.size + count + 1
+    let doubled = e.out.size * 2
+    let room = if (doubled > wanted), do: doubled, else: wanted + 4096
+
+    e.out = enlarged(e.out, room)
+    :ok
+  end
+
+  fn enlarged(sink old: Binary, room: Int) :: Binary do
+    let bytes = Memory.resized(old.bytes, old.capacity, room + 1)
+    let made: Binary = %String{bytes: bytes, size: room, capacity: room + 1}
+
+    Memory.forget(old)
+    made
+  end
+
+  pub fn put(inout e: JsonEncoder, text: String) :: :ok do
+    let count = text.size
+    let at = room(&e, count)
+
+    Memory.copy_apart(at, text.bytes, count)
+    e.size = e.size + count
+    :ok
+  end
+
+  pub fn byte(inout e: JsonEncoder, b: UInt8) :: :ok do
+    let at = room(&e, 1)
+
+    at[0] = b
+    e.size = e.size + 1
+    :ok
+  end
+
+  fn set_apart(inout e: JsonEncoder) :: :ok do
+    e.merge = false
+    e.comma = false
+    e.apart = [e.depth | e.apart]
+    put(&e, ",\"value\":")
+  end
+
+  pub fn unboxed(inout e: JsonEncoder) :: :ok do
+    case e.apart do
+      _ when e.merge ->
+        e.merge = false
+        closed(&e, 125)
+
+      [depth | outer] when depth == e.depth ->
+        e.apart = outer
+        closed(&e, 125)
+
+      _ -> :ok
+    end
+  end
+
+  pub fn number(inout e: JsonEncoder, value: Int) :: :ok do
+    if (e.merge), do: set_apart(&e)
+    e.comma = true
+    let negative = value < 0
+    let below = if (negative), do: value, else: 0 - value
+    let count = width(below, 1) + (if (negative), do: 1, else: 0)
+    let at = room(&e, count)
+
+    if (negative) do
+      at[0] = 45
+    end
+    var left = below
+    var i = count - 1
+    var going = true
+
+    while (going) do
+      let next = left / 10
+      let digit: UInt8 = 48 + (next * 10 - left)
+
+      at[i] = digit
+      left = next
+      i = i - 1
+      going = left != 0
+    end
+    e.size = e.size + count
+    :ok
+  end
+
+  fn width(below: Int, count: Int) :: Int, do: if (below > -10), do: count, else: width(below / 10, count + 1)
+
+  pub fn opened(inout e: JsonEncoder, text: String) :: :ok do
+    if (e.merge), do: set_apart(&e)
+    if (e.depth >= 256) do
+      failed(&e, "JSON nesting limit exceeded")
+    else
+      e.depth = e.depth + 1
+      e.comma = false
+      put(&e, text)
+    end
+  end
+
+  pub fn closed(inout e: JsonEncoder, b: UInt8) :: :ok do
+    e.depth = e.depth - 1
+    e.comma = true
+    byte(&e, b)
+  end
+
+  pub fn value(inout e: JsonEncoder, text: String) :: :ok do
+    if (e.merge), do: set_apart(&e)
+    e.comma = true
+    put(&e, text)
+  end
+
+  # False after a failure, so the caller skips the whole value.
+  pub fn separated(inout e: JsonEncoder) :: Bool do
+    if (e.comma) do
+      byte(&e, 44)
+    end
+    e.failure == nil
+  end
+
+  pub fn failed(inout e: JsonEncoder, message: String) :: :ok do
+    if (e.failure == nil) do
+      e.failure = message
+    end
+    :ok
+  end
+
+  pub fn text(inout e: JsonEncoder, value: String) :: :ok do
+    if (e.merge), do: set_apart(&e)
+    e.comma = true
+    let count = value.size
+    let at = room(&e, count + 2)
+    let source = value.bytes
+
+    at[0] = 34
+    if (JsonScan.plain(source, count) == count) do
+      Memory.copy_apart(at + 1, source, count)
+      at[count + 1] = 34
+      e.size = e.size + count + 2
+      :ok
+    else
+      case Json.quote("", value) do
+        {:ok, done} -> put(&e, done)
+        {:error, why} -> failed(&e, why)
+      end
+    end
+  end
+end
+
+impl Encoder, for: JsonEncoder do
+  annotations struct_note: Json.StructOptions, type_note: Json.UnionOptions,
+              field_note: Json.FieldOptions, variant_note: Json.VariantOptions
+
+  compile fn field_key(record, field, note), do: Json.quoted_key(Json.wire_name(record, field, note)) <> ":"
+
+  compile fn variant_key(union, variant, note) do
+    let name = Json.quoted_key(Json.variant_name(union, variant, note))
+    let tag = case union.tag do
+      nil -> "\"type\""
+      found -> Json.quoted_key(found)
+    end
+
+    case variant.shape do
+      :bare -> if (union.tag == nil), do: name, else: "{" <> tag <> ":" <> name <> "}"
+      :record -> "{" <> tag <> ":" <> name
+      :one -> "{" <> tag <> ":" <> name <> ",\"value\":"
+      :many -> "{" <> tag <> ":" <> name <> ",\"values\":["
+    end
+  end
+
+  fn null(inout e), do: JsonEncoder.value(&e, "null")
+
+  fn bool(inout e, value), do: JsonEncoder.value(&e, if (value), do: "true", else: "false")
+
+  fn int(inout e, value), do: JsonEncoder.number(&e, value)
+
+  fn uint64(inout e, value), do: JsonEncoder.value(&e, UInt64.show(value))
+
+  fn number_text(inout e, text) do
+    if (String.byte_size(text) > 0 and Json.number_end(text, 0) == String.byte_size(text)) do
+      JsonEncoder.value(&e, text)
+    else
+      JsonEncoder.failed(&e, "invalid JSON number")
+    end
+  end
+
+  fn float(inout e, value) do
+    if (Float.finite?(value)) do
+      JsonEncoder.value(&e, Float.show(value))
+    else
+      JsonEncoder.failed(&e, "a NaN or an infinity cannot be written as JSON")
+    end
+  end
+
+  fn string(inout e, value), do: JsonEncoder.text(&e, value)
+
+  fn binary(inout e, value), do: JsonEncoder.text(&e, Base64.encode(value))
+
+  fn scalar(inout e, kind, text, common) do
+    if (common) do
+      JsonEncoder.text(&e, text)
+    else
+      JsonEncoder.failed(&e, "#{text} is a #{kind} that JSON does not have")
+    end
+  end
+
+  fn begin_list(inout e, count), do: JsonEncoder.opened(&e, "[")
+
+  fn element(inout e, index), do: JsonEncoder.separated(&e)
+
+  fn end_list(inout e, count), do: JsonEncoder.closed(&e, 93)
+
+  fn begin_map(inout e, count), do: JsonEncoder.opened(&e, "{")
+
+  fn map_key(inout e, key, index) do
+    let written = JsonEncoder.separated(&e)
+
+    JsonEncoder.text(&e, key)
+    e.comma = false
+    JsonEncoder.byte(&e, 58)
+    written
+  end
+
+  fn end_map(inout e, count), do: JsonEncoder.closed(&e, 125)
+
+  fn begin_record(inout e, name, fields, note) do
+    if (e.merge) do
+      e.merge = false
+      :ok
+    else
+      JsonEncoder.opened(&e, "{")
+    end
+  end
+
+  fn field(inout e, key, index, absent, record, note) do
+    if (note.skip or (absent and note.omit_nil)) do
+      false
+    else
+      let written = JsonEncoder.separated(&e)
+
+      e.comma = false
+      JsonEncoder.put(&e, key)
+      written
+    end
+  end
+
+  fn end_record(inout e, note), do: JsonEncoder.closed(&e, 125)
+
+  fn begin_variant(inout e, key, index, shape, payloads, note, variant) do
+    case shape do
+      :bare -> JsonEncoder.value(&e, key)
+
+      :record ->
+        JsonEncoder.opened(&e, key)
+        e.comma = true
+        e.merge = true
+        :ok
+
+      :one -> JsonEncoder.opened(&e, key)
+
+      :many -> JsonEncoder.opened(&e, key)
+    end
+    e.failure == nil
+  end
+
+  fn end_variant(inout e, shape, note) do
+    case shape do
+      :bare -> :ok
+
+      :record -> JsonEncoder.unboxed(&e)
+
+      :one -> JsonEncoder.closed(&e, 125)
+
+      :many ->
+        JsonEncoder.byte(&e, 93)
+        JsonEncoder.closed(&e, 125)
+    end
+  end
+
+  fn enum(inout e, key, index, note, variant), do: JsonEncoder.value(&e, key)
+
+  fn fail(inout e, message), do: JsonEncoder.failed(&e, message)
+end

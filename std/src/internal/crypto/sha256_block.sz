@@ -1,0 +1,236 @@
+from std.internal.runtime import { Intrinsics, Memory }
+
+# SHA-256 compression (FIPS 180-4, 6.2). `room`: 64 message words, wiped as they may be secret, and the constants.
+mod Sha256Block do
+  pub type Words = {UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32}
+
+  pub fn initial() :: Words do
+    {1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225}
+  end
+
+  pub fn with_room(work: (Pointer(UInt32)) -> t) :: t do
+    let block = Memory.allocate(512)
+    let room: Pointer(UInt32) = block
+
+    placed(room, constants(), 64)
+    let made = work(room)
+
+    Intrinsics.fill_volatile(block, 0, 256)
+    Memory.release(block, 512)
+    made
+  end
+
+  pub fn blocks(state: Words, bytes: Pointer(UInt8), count: Int, room: Pointer(UInt32)) :: Words do
+    if (count == 0) do
+      state
+    else
+      loaded(room, bytes, 0)
+      blocks(block(state, room), bytes + 64, count - 1, room)
+    end
+  end
+
+  # One more block: `digest` and the padding of a 96-byte message, as in the outer hash of HMAC.
+  pub fn after_digest(state: Words, digest: Words, room: Pointer(UInt32)) :: Words do
+    let {a, b, c, d, e, f, g, h} = digest
+
+    room[0] = a
+    room[1] = b
+    room[2] = c
+    room[3] = d
+    room[4] = e
+    room[5] = f
+    room[6] = g
+    room[7] = h
+    room[8] = 2147483648
+    emptied(room, 9)
+    room[15] = 768
+    block(state, room)
+  end
+
+  fn emptied(room: Pointer(UInt32), at: Int) :: :ok do
+    if (at < 15) do
+      room[at] = 0
+      emptied(room, at + 1)
+    else
+      :ok
+    end
+  end
+
+  pub fn mixed(first: Words, second: Words) :: Words do
+    let {a, b, c, d, e, f, g, h} = first
+    let {i, j, k, l, m, n, o, p} = second
+
+    {a ^^^ i, b ^^^ j, c ^^^ k, d ^^^ l, e ^^^ m, f ^^^ n, g ^^^ o, h ^^^ p}
+  end
+
+  pub fn to_binary(words: Words) :: Binary do
+    let {a, b, c, d, e, f, g, h} = words
+    let made = Binary.new(32)
+
+    stored(made.bytes, [a, b, c, d, e, f, g, h])
+    made
+  end
+
+  pub fn from_binary(digest: Binary) :: Words do
+    let at = digest.bytes
+
+    {word(at), word(at + 4), word(at + 8), word(at + 12), word(at + 16), word(at + 20), word(at + 24), word(at + 28)}
+  end
+
+  pub fn stored(at: Pointer(UInt8), words: [UInt32]) :: :ok do
+    case words do
+      [] ->
+        :ok
+
+      [first | rest] ->
+        let word: Int = first
+
+        at[0] = UInt8.wrap(word >>> 24)
+        at[1] = UInt8.wrap(word >>> 16)
+        at[2] = UInt8.wrap(word >>> 8)
+        at[3] = UInt8.wrap(word)
+        stored(at + 4, rest)
+    end
+  end
+
+  fn placed(room: Pointer(UInt32), words: [UInt32], at: Int) :: :ok do
+    case words do
+      [] ->
+        :ok
+
+      [word | rest] ->
+        room[at] = word
+        placed(room, rest, at + 1)
+    end
+  end
+
+  pub fn word(at: Pointer(UInt8)) :: UInt32 do
+    let a: UInt32 = at[0]
+    let b: UInt32 = at[1]
+    let c: UInt32 = at[2]
+    let d: UInt32 = at[3]
+
+    (a <<< 24) ||| (b <<< 16) ||| (c <<< 8) ||| d
+  end
+
+  fn loaded(room: Pointer(UInt32), bytes: Pointer(UInt8), at: Int) :: :ok do
+    if (at == 16) do
+      :ok
+    else
+      room[at] = word(bytes + at * 4)
+      loaded(room, bytes, at + 1)
+    end
+  end
+
+  fn block(state: Words, room: Pointer(UInt32)) :: Words do
+    extended(room, 16)
+    added(state, rounds(state, room, 0))
+  end
+
+  fn extended(room: Pointer(UInt32), at: Int) :: :ok do
+    if (at == 64) do
+      :ok
+    else
+      let early = room[at - 15]
+      let late = room[at - 2]
+      let first = rotated(early, 7) ^^^ rotated(early, 18) ^^^ (early >>> 3)
+      let second = rotated(late, 17) ^^^ rotated(late, 19) ^^^ (late >>> 10)
+
+      room[at] = room[at - 16] +% first +% room[at - 7] +% second
+      extended(room, at + 1)
+    end
+  end
+
+  fn rounds(state: Words, room: Pointer(UInt32), at: Int) :: Words do
+    if (at == 64) do
+      state
+    else
+      let {a, b, c, d, e, f, g, h} = state
+      let turned = rotated(e, 6) ^^^ rotated(e, 11) ^^^ rotated(e, 25)
+      let chosen = g ^^^ (e &&& (f ^^^ g))
+      let first = h +% turned +% chosen +% room[at + 64] +% room[at]
+      let most = (a &&& b) ||| (c &&& (a ||| b))
+      let second = (rotated(a, 2) ^^^ rotated(a, 13) ^^^ rotated(a, 22)) +% most
+
+      rounds({first +% second, a, b, c, d +% first, e, f, g}, room, at + 1)
+    end
+  end
+
+  fn rotated(word: UInt32, count: Int) :: UInt32, do: (word >>> count) ||| (word <<< (32 - count))
+
+  fn added(first: Words, second: Words) :: Words do
+    let {a, b, c, d, e, f, g, h} = first
+    let {i, j, k, l, m, n, o, p} = second
+
+    {a +% i, b +% j, c +% k, d +% l, e +% m, f +% n, g +% o, h +% p}
+  end
+
+  fn constants() :: [UInt32] do
+    [
+      1116352408,
+      1899447441,
+      3049323471,
+      3921009573,
+      961987163,
+      1508970993,
+      2453635748,
+      2870763221,
+      3624381080,
+      310598401,
+      607225278,
+      1426881987,
+      1925078388,
+      2162078206,
+      2614888103,
+      3248222580,
+      3835390401,
+      4022224774,
+      264347078,
+      604807628,
+      770255983,
+      1249150122,
+      1555081692,
+      1996064986,
+      2554220882,
+      2821834349,
+      2952996808,
+      3210313671,
+      3336571891,
+      3584528711,
+      113926993,
+      338241895,
+      666307205,
+      773529912,
+      1294757372,
+      1396182291,
+      1695183700,
+      1986661051,
+      2177026350,
+      2456956037,
+      2730485921,
+      2820302411,
+      3259730800,
+      3345764771,
+      3516065817,
+      3600352804,
+      4094571909,
+      275423344,
+      430227734,
+      506948616,
+      659060556,
+      883997877,
+      958139571,
+      1322822218,
+      1537002063,
+      1747873779,
+      1955562222,
+      2024104815,
+      2227730452,
+      2361852424,
+      2428436474,
+      2756734187,
+      3204031479,
+      3329325298
+    ]
+  end
+end

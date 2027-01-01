@@ -1,0 +1,281 @@
+from compiler.messages import { Msg }
+from compiler.program import { Const, Fun, Program, Try }
+
+mod CallGraph do
+  type Entry = {CompiledBody.Step, [CompiledBody.Step]}
+  pub type Found = {:ok, CallGraph} | {:error, [String], Msg.T}
+
+  type Stop = {[CompiledBody.Step], CallGraph, [String], Msg.T}
+  type Search = {:ok, CallGraph} | {:stop, Stop}
+
+  # `instances` are generic functions with their types, which are not in the program.
+  pub struct
+    bodies: %{String => Body},
+    consts: %{String => Typed.E},
+    instances: %{String => Fun},
+    needs: %{String => Need.T}
+
+  pub fn reach(program: Program, start: Fun) :: Found do
+    told(program, walk(program, [entry({:function, start.symbol}, [])], empty()))
+  end
+
+  pub fn endless(program: Program, start: Fun) :: [Problem.T] do
+    case walk(program, [entry({:function, start.symbol}, [])], empty()) do
+      {:stop, {way, graph, _, {:instance_endless, parts, notes}}} ->
+        let steps = List.reverse(way)
+        let known = List.take_while(steps, fn step -> need(graph, step) == nil end)
+        let next = List.at(steps, List.length(known))
+
+        case {List.last(known), next} do
+          {{:function, caller}, {:function, called}} ->
+            called_at(program, graph, {caller, called}, {:instance_endless, parts, notes})
+
+          _ -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  fn need(graph: CallGraph, step: CompiledBody.Step) :: Need.T? do
+    case step do
+      {:function, symbol} -> Map.get(graph.needs, symbol)
+      _ -> nil
+    end
+  end
+
+  fn called_at(program: Program, graph: CallGraph, call: {String, String}, why: Msg.T) :: [Problem.T] do
+    let {caller, called} = call
+    let f = function(program, graph, caller)
+    let body = Map.get(graph.bodies, caller)
+    let m = if (f == nil), do: nil, else: Program.get(program, f.module)
+
+    case {m, body} do
+      {home, found} when home != nil and found != nil ->
+        let at = CompiledBody.place_of(found.code, called)
+
+        Problem.of(home.file, if (at == nil), do: 0, else: at, why)
+
+      _ ->
+        []
+    end
+  end
+
+  fn told(program: Program, search: Search) :: Found do
+    case search do
+      {:ok, graph} -> {:ok, graph}
+
+      {:stop, {way, graph, blamed, why}} ->
+        let {key, _, _} = why
+        let steps = List.reverse(way)
+
+        let named = List.map(steps, fn step -> label(program, graph, step) end)
+        let names = if (key == :instance_endless), do: List.uniq(named), else: named
+
+        {:error, names ++ blamed, why}
+    end
+  end
+
+  fn grown(graph: CallGraph, way: [CompiledBody.Step], why: Msg.T) :: Msg.T do
+    let needs = List.flat_map(List.reverse(way), fn step ->
+      case need(graph, step) do
+        nil -> []
+        found -> [found]
+      end
+    end)
+
+    case {why, List.last(needs)} do
+      {{:instance_endless, [name | _], _}, last} when last != nil ->
+        let types = GrowingTypes.shown(last, needs)
+
+        if (types == ""), do: why, else: Msg.of(:instance_endless, [name, types])
+
+      _ -> why
+    end
+  end
+
+  pub fn reach(program: Program, start: Const, known: %{String => Typed.E}) :: Found do
+    told(program, walk(program, [entry({:const, start.symbol}, [])], %CallGraph{empty() | consts: known}))
+  end
+
+  pub fn of_value(program: Program, code: Typed.E, needs: [Need.T]) :: Found do
+    let known = with_needs(empty(), needs)
+
+    told(program, walk(program, List.map(CompiledBody.needed(code, []), fn step -> entry(step, []) end), known))
+  end
+
+  fn entry(step: CompiledBody.Step, way: [CompiledBody.Step]) :: Entry, do: {step, [step | way]}
+
+  pub fn empty() :: CallGraph do
+    %CallGraph{bodies: Map.new(), consts: Map.new(), instances: Map.new(), needs: Map.new()}
+  end
+
+  pub fn function(program: Program, graph: CallGraph, symbol: String) :: Fun? do
+    case Map.get(graph.instances, symbol) do
+      nil -> Map.get(program.functions, symbol)
+      f -> f
+    end
+  end
+
+  pub fn shown(program: Program, f: Fun) :: String, do: in_module(program, f.module, f.name)
+
+  pub fn shown(program: Program, c: Const) :: String, do: in_module(program, c.module, c.name)
+
+  fn in_module(program: Program, module: String, name: String) :: String do
+    case Program.get(program, module) do
+      nil -> name
+      m -> m.short <> "." <> name
+    end
+  end
+
+  pub fn primitive(program: Program, graph: CallGraph, symbol: String) :: Primitive? do
+    case function(program, graph, symbol) do
+      nil -> nil
+      f -> Primitive.of(f)
+    end
+  end
+
+  fn walk(program: Program, todo: [Entry], sink graph: CallGraph) :: Search do
+    case todo do
+      [] -> {:ok, graph}
+
+      [{{:const, symbol}, chain} | rest] ->
+        # A const that depends on itself: whoever asked for its value reports the cycle.
+        if (Map.has?(graph.consts, symbol) or List.member?(program.reading, symbol)) do
+          walk(program, rest, graph)
+        else
+          of_const(program, symbol, chain, rest, graph)
+        end
+
+      [{{:function, symbol}, chain} | rest] ->
+        if (Map.has?(graph.bodies, symbol) or primitive(program, graph, symbol) != nil) do
+          walk(program, rest, graph)
+        else
+          case CompiledBody.ready(program, graph, symbol) do
+            {:error, reason} -> {:stop, {chain, graph, [], grown(graph, chain, reason)}}
+            {:ok, found} -> of_function(program, {symbol, found}, chain, rest, graph)
+          end
+        end
+    end
+  end
+
+  fn of_function(
+    program: Program,
+    made: {String, CompiledBody},
+    chain: [CompiledBody.Step],
+    rest: [Entry],
+    sink graph: CallGraph
+  ) :: Search do
+    let {symbol, found} = made
+
+    case found.refusal do
+      nil ->
+        let known = with_needs(%CallGraph{graph | bodies: Map.put(graph.bodies, symbol, found.body)}, found.needs)
+
+        walk(program, List.map(found.steps, fn step -> entry(step, chain) end) ++ rest, known)
+
+      {reason, code} ->
+        {:stop, {chain, graph, blamed(program, code), reason}}
+    end
+  end
+
+  fn of_const(
+    program: Program,
+    symbol: String,
+    chain: [CompiledBody.Step],
+    rest: [Entry],
+    sink graph: CallGraph
+  ) :: Search do
+    case const_value(program, symbol) do
+      {:error, _, message} -> {:stop, {chain, graph, [], message}}
+
+      {:ok, {code, done}} ->
+        let known = %CallGraph{graph | consts: Map.put(graph.consts, symbol, ValueCast.prepared(program, code))}
+
+        visit(program, chain, {code, done.needs}, rest, known)
+    end
+  end
+
+  fn const_value(program: Program, symbol: String) :: Try.T({Typed.E, Scope}) do
+    let c = Map.get(program.consts, symbol)
+    let m = if (c == nil), do: nil, else: Program.get(program, c.module)
+
+    case {c, m} do
+      {found, home} when found != nil and home != nil ->
+        Check.const_value(%Program{program | reading: [symbol | program.reading]}, home, found.decl, true)
+
+      _ -> {:error, 0, Msg.of(:compile_reason_body, [])}
+    end
+  end
+
+  fn visit(
+    program: Program,
+    chain: [CompiledBody.Step],
+    made: {Typed.E, [Need.T]},
+    rest: [Entry],
+    sink graph: CallGraph
+  ) :: Search do
+    let {code, needs} = made
+
+    case CompiledBody.forbidden(code) do
+      nil ->
+        let steps = List.map(CompiledBody.needed(code, []), fn step -> entry(step, chain) end)
+
+        walk(program, steps ++ rest, with_needs(graph, needs))
+
+      reason ->
+        {:stop, {chain, graph, blamed(program, code), reason}}
+    end
+  end
+
+  pub fn with_needs(sink graph: CallGraph, needs: [Need.T]) :: CallGraph do
+    case needs do
+      [] -> graph
+
+      [need | rest] ->
+        let known = %CallGraph{graph | needs: Map.put(graph.needs, Need.symbol(need), need)}
+
+        case need do
+          {:instance, f, _} ->
+            with_needs(%CallGraph{known | instances: Map.put(known.instances, f.symbol, f)}, rest)
+
+          _ -> with_needs(known, rest)
+        end
+    end
+  end
+
+  pub fn label(program: Program, graph: CallGraph, step: CompiledBody.Step) :: String do
+    case step do
+      {:function, symbol} ->
+        case function(program, graph, symbol) do
+          nil -> derived(graph, symbol)
+          f -> shown(program, f)
+        end
+
+      {:const, symbol} ->
+        case Map.get(program.consts, symbol) do
+          nil -> symbol
+          c -> shown(program, c)
+        end
+    end
+  end
+
+  fn derived(graph: CallGraph, symbol: String) :: String do
+    case Map.get(graph.needs, symbol) do
+      nil -> symbol
+      need -> Need.shown(need)
+    end
+  end
+
+  fn blamed(program: Program, code: Typed.E) :: [String] do
+    case CompiledBody.c_name(code) do
+      nil -> []
+
+      name ->
+        case List.find(Map.values(program.functions), fn f -> f.foreign and f.name == name end) do
+          nil -> [name]
+          f -> [shown(program, f)]
+        end
+    end
+  end
+end

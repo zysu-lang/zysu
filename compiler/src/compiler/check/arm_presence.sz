@@ -1,0 +1,94 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Types }
+
+# Nil knowledge from earlier arms: a name cannot be nil if all values with nil there were already matched. After `{nil,
+# _}` and `{_, nil}`, the names of `{x, y}` are not nil.
+mod ArmPresence do
+  pub type Before = {Type.T, [Ast.Pat]}
+
+  pub fn known(context: Context, scope: Scope, pattern: Ast.Pat, before: Before) :: Scope do
+    let {t, patterns} = before
+
+    if (patterns == [] or whole?(pattern)) do
+      scope
+    else
+      List.fold(names(pattern), scope, fn found, known ->
+        let {at, name} = found
+        let with_nil = replaced(pattern, at)
+
+        if (optional?(context, scope, name) and not Coverage.reached?(context.program, t, patterns, with_nil)) do
+          Presence.knowing_name(known, {:name, at, name})
+        else
+          known
+        end
+      end)
+    end
+  end
+
+  fn whole?(pattern: Ast.Pat) :: Bool do
+    case pattern do
+      {:p_name, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn optional?(context: Context, scope: Scope, name: String) :: Bool do
+    case Scope.find(scope, name) do
+      nil -> false
+      {_, _, t} -> Types.head(context.program, t) == :opt
+    end
+  end
+
+  fn names(pattern: Ast.Pat) :: [{Int, String}] do
+    case pattern do
+      {:p_name, _, "_"} -> []
+      {:p_name, at, name} -> [{at, name}]
+      _ -> List.flat_map(inside(pattern), &names/1)
+    end
+  end
+
+  fn inside(pattern: Ast.Pat) :: [Ast.Pat] do
+    case pattern do
+      {:p_tuple, _, items} -> items
+
+      {:p_list, _, items, nil} -> items
+
+      {:p_list, _, items, rest} when rest != nil -> items ++ [rest]
+
+      {:p_record, _, _, fields} ->
+        let {_, patterns} = List.unzip(fields)
+
+        patterns
+
+      _ -> []
+    end
+  end
+
+  fn replaced(pattern: Ast.Pat, name: Int) :: Ast.Pat do
+    case pattern do
+      {:p_name, at, _} when at == name -> {:p_nothing, at}
+
+      {:p_tuple, at, items} -> {:p_tuple, at, List.map(items, fn item -> replaced(item, name) end)}
+
+      {:p_list, at, items, rest} ->
+        let last = case rest do
+          nil -> nil
+          found -> replaced(found, name)
+        end
+
+        {:p_list, at, List.map(items, fn item -> replaced(item, name) end), last}
+
+      {:p_record, at, owner, fields} ->
+        let changed = List.map(fields, fn field ->
+          let {key, item} = field
+
+          {key, replaced(item, name)}
+        end)
+
+        {:p_record, at, owner, changed}
+
+      other -> other
+    end
+  end
+end

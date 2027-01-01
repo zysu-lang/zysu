@@ -1,0 +1,30 @@
+# The limits at start, not what is left: `ulimit -v`, and `ulimit -d` for private writable memory.
+mod AddressLimit do
+  pub fn none() :: Int, do: 9223372036854775807
+
+  fn all_addresses() :: Int, do: 9
+
+  fn data_addresses() :: Int, do: 2
+
+  pub fn bytes() :: Int do
+    let page = OsMemory.map_once(OsMemory.page_size())
+    let at: Int = page
+
+    if (at == -1), do: none(), else: read(page, at)
+  end
+
+  fn read(page: Pointer(UInt8), at: Int) :: Int do
+    let all = limit(at, all_addresses())
+    let data = limit(at, data_addresses())
+    let _ = OsMemory.unmap(page, OsMemory.page_size())
+
+    if (all < data), do: all, else: data
+  end
+
+  fn limit(at: Int, resource: Int) :: Int do
+    let place: Pointer(Int) = address_pointer(at)
+    let known = Syscalls.invoke_kernel(:limits, 0, resource, 0, at, 0) == 0
+
+    if (known and place[0] >= 0), do: place[0], else: none()
+  end
+end

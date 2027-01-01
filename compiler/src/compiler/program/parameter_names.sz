@@ -1,0 +1,53 @@
+from compiler.syntax import { Ast, CommentLines, Lines }
+
+mod ParameterNames do
+  pub type Explained = {String, String}
+
+  # `Socket(heard, said); heard: what the page says`
+  pub fn shown(name: String, params: [Explained]) :: String do
+    let {names, _} = List.unzip(params)
+    let written = if (names == []), do: name, else: "#{name}(#{String.join(names, ", ")})"
+
+    written <> explained(params)
+  end
+
+  # `; heard: what the page says; said: what it hears`, only for those with a comment.
+  pub fn explained(params: [Explained]) :: String do
+    String.join(List.map(params, fn param ->
+      let {name, comment} = param
+
+      if (comment == ""), do: "", else: "; #{name}: #{CommentLines.first_sentence(comment)}"
+    end), "")
+  end
+
+  pub fn of_type(p: Program, m: Mod, name: String) :: [Explained] do
+    let {at, variables} = case declaration(m, name) do
+      {:type, at, _, _, variables, _, _} -> {at, variables}
+      {:struct, at, _, _, _, _} -> {at, m.vars}
+      _ -> {0, m.vars}
+    end
+    let text = case Map.get(p.texts, m.file) do
+      nil -> ""
+      found -> found
+    end
+    let stop = Lines.line_end(text, at)
+    let apart = stop > 0 and String.ends_with?(String.slice(text, 0, stop), "(")
+
+    List.map(variables, fn variable -> {variable, if (apart), do: comment(text, stop + 1, variable), else: ""} end)
+  end
+
+  fn declaration(m: Mod, name: String) :: Ast.Item? do
+    if (name == ""), do: List.find(m.items, &Ast.struct?/1), else: Ast.type_named(m.items, name)
+  end
+
+  fn comment(text: String, start: Int, name: String) :: String do
+    let stop = Lines.line_end(text, start)
+    let line = String.trim(String.slice(text, start, stop - start))
+
+    cond do
+      line == name or line == name <> "," -> CommentLines.above(text, start)
+      stop == String.byte_size(text) or String.starts_with?(line, ")") -> ""
+      true -> comment(text, stop + 1, name)
+    end
+  end
+end

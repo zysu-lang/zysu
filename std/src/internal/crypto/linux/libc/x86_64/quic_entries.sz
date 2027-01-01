@@ -1,0 +1,26 @@
+mod QuicEntries do
+  pub asm(@x86_64.att) fn set_read_secret() :: Pointer(UInt8) do
+    leaq zy_quic_set_read_secret(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn set_write_secret() :: Pointer(UInt8) do
+    leaq zy_quic_set_write_secret(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn add_handshake_data() :: Pointer(UInt8) do
+    leaq zy_quic_add_handshake_data(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn flush_flight() :: Pointer(UInt8) do
+    leaq zy_quic_flush_flight(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn send_alert() :: Pointer(UInt8) do
+    leaq zy_quic_send_alert(%rip), %rax
+    ret
+  end
+end

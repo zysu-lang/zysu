@@ -1,0 +1,7 @@
+# `offset` is ahead of UTC, in microseconds. The short name is as -03 or CEST.
+mod ZoneKind do
+  pub struct
+    offset: Int,
+    summer: Bool,
+    short: String
+end

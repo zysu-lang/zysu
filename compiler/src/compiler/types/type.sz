@@ -1,0 +1,151 @@
+from compiler.messages import { Msg }
+
+mod Type do
+  pub type T =
+    | :int
+    | :float
+    | :bool
+    | :string
+    | :binary
+    | :nothing
+    | :unit
+    | :never
+    | :range
+    | {:sized, Int, Bool}
+    | {:atom, String}
+    | {:tuple, [T]}
+    | {:list, T}
+    | {:array, T}
+    | {:map, T}
+    | {:pointer, T}
+    | {:pid, T}
+    | {:reply, T}
+    | {:record, String, [T]}
+    | {:fn, [T], T}
+    | {:var, String}
+    | {:opt, T}
+    | {:union, [T]}
+    | {:named, String, String, [T]}
+
+  # Flattened: nesting one level for each arm of a long `case` would exceed `too_deep?`.
+  pub fn either(a: T, b: T) :: T do
+    let first = alternatives(a)
+    let more = List.filter(alternatives(b), fn t -> not List.member?(first, t) end)
+
+    {:union, first ++ more}
+  end
+
+  fn alternatives(t: T) :: [T] do
+    case t do
+      {:union, written} -> written
+      _ -> [t]
+    end
+  end
+
+  pub fn show(t: T) :: String do
+    case t do
+      :int -> "Int"
+      :float -> "Float"
+      :bool -> "Bool"
+      :string -> "String"
+      :binary -> "Binary"
+      :range -> "Range"
+      :nothing -> "nil"
+      :unit -> Msg.text(:type_unit, [])
+      :never -> Msg.text(:type_never, [])
+      {:sized, bits, signed} -> (if (signed), do: "Int", else: "UInt") <> "#{bits}"
+      {:atom, name} -> ":" <> name
+      {:tuple, items} -> "{" <> shown(items, ", ") <> "}"
+      {:list, item} -> "[" <> show(item) <> "]"
+      {:array, item} -> "Array(" <> show(item) <> ")"
+      {:map, item} -> "%{String => " <> show(item) <> "}"
+      {:pointer, item} -> "Pointer(" <> show(item) <> ")"
+      {:pid, :nothing} -> "AnyPid"
+      {:pid, item} -> "Pid(" <> show(item) <> ")"
+      {:reply, item} -> "Reply(" <> show(item) <> ")"
+      {:record, name, []} -> name
+      {:record, name, args} -> name <> "(" <> shown(args, ", ") <> ")"
+      {:fn, params, ret} -> "(" <> shown(params, ", ") <> ") -> " <> show(ret)
+      {:var, name} -> name
+      {:opt, inner} -> if (open_ended?(inner)), do: "(" <> show(inner) <> ")?", else: show(inner) <> "?"
+      {:union, alts} -> shown(alts, " | ")
+      {:named, _, name, []} -> name
+      {:named, _, name, args} -> name <> "(" <> shown(args, ", ") <> ")"
+    end
+  end
+
+  # Types where a `?` at the end would read as part of their last type.
+  fn open_ended?(t: T) :: Bool do
+    case t do
+      {:fn, _, _} -> true
+      {:union, _} -> true
+      _ -> false
+    end
+  end
+
+  # `t??` is `t?`: there is only one nil.
+  pub fn optional(t: T) :: T do
+    case t do
+      {:opt, _} -> t
+      :nothing -> t
+      _ -> {:opt, t}
+    end
+  end
+
+  pub fn label(name: String, args: [T]) :: String do
+    if (args == []), do: name, else: keys_into(name <> "(", args, ",") <> ")"
+  end
+
+  pub fn shown(items: [T], sep: String) :: String, do: String.join(List.map(items, &show/1), sep)
+
+  pub fn key(t: T) :: String, do: key_into("", t)
+
+  fn key_into(sink acc: String, t: T) :: String do
+    case t do
+      {:sized, bits, signed} -> "#{String.appended(acc, if (signed), do: "Int", else: "UInt")}#{bits}"
+      {:atom, name} -> String.appended(String.appended(acc, ":"), name)
+      {:tuple, items} -> String.appended(keys_into(String.appended(acc, "{"), items, ","), "}")
+      {:list, item} -> applied_into(acc, "List", [item])
+      {:array, item} -> applied_into(acc, "Array", [item])
+      {:map, item} -> applied_into(acc, "Map", [item])
+      {:pointer, item} -> applied_into(acc, "Pointer", [item])
+      {:pid, item} -> applied_into(acc, "Pid", [item])
+      {:reply, item} -> applied_into(acc, "Reply", [item])
+      {:record, name, []} -> String.appended(String.appended(acc, "%"), name)
+      {:record, name, args} -> applied_into(String.appended(acc, "%"), name, args)
+      {:fn, params, ret} -> key_into(String.appended(applied_into(acc, "", params), "->"), ret)
+      {:var, name} -> String.appended(String.appended(acc, "$"), name)
+      {:opt, inner} when open_ended?(inner) -> String.appended(applied_into(acc, "", [inner]), "?")
+      {:opt, inner} -> String.appended(key_into(acc, inner), "?")
+      {:union, alts} -> keys_into(acc, alts, "|")
+      {:named, module, name, args} -> applied_into(String.appended(String.appended(acc, module), "."), name, args)
+      _ -> String.appended(acc, show(t))
+    end
+  end
+
+  fn applied_into(sink acc: String, name: String, args: [T]) :: String do
+    String.appended(keys_into(String.appended(String.appended(acc, name), "("), args, ","), ")")
+  end
+
+  fn keys_into(sink acc: String, items: [T], sep: String) :: String do
+    case items do
+      [] -> acc
+      [only] -> key_into(acc, only)
+      [first | rest] -> keys_into(String.appended(key_into(acc, first), sep), rest, sep)
+    end
+  end
+
+  pub fn sized(name: String) :: T? do
+    cond do
+      name == "Int8" -> {:sized, 8, true}
+      name == "Int16" -> {:sized, 16, true}
+      name == "Int32" -> {:sized, 32, true}
+      name == "Int64" -> {:sized, 64, true}
+      name == "UInt8" -> {:sized, 8, false}
+      name == "UInt16" -> {:sized, 16, false}
+      name == "UInt32" -> {:sized, 32, false}
+      name == "UInt64" -> {:sized, 64, false}
+      true -> nil
+    end
+  end
+end

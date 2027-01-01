@@ -1,0 +1,61 @@
+from std.internal.runtime import { Intrinsics }
+
+# Symbol counts of a block, and the symbol of each length and distance (RFC 1951, 3.2.5).
+mod BlockCounts do
+  pub struct
+    bytes: Pointer(UInt32),
+    distances: Pointer(UInt32)
+
+  pub fn emptied(c: BlockCounts) :: :ok do
+    emptied(c.bytes, 286)
+    emptied(c.distances, 30)
+    c.bytes[256] = 1
+    :ok
+  end
+
+  pub fn emptied(counts: Pointer(UInt32), count: Int) :: :ok do
+    let start: Pointer(UInt8) = counts
+
+    Intrinsics.fill(start, 0, count * 4)
+  end
+
+  pub fn one(counts: Pointer(UInt32), symbol: Int) :: :ok do
+    counts[symbol] = counts[symbol] + 1
+    :ok
+  end
+
+  pub fn length_symbol(length: Int) :: Int do
+    let value = length - 3
+
+    cond do
+      value == 255 -> 285
+
+      value < 8 -> 257 + value
+
+      true ->
+        let bits = length_bits(length)
+
+        257 + bits * 4 + (value >>> bits)
+    end
+  end
+
+  pub fn length_bits(length: Int) :: Int do
+    let value = length - 3
+
+    if (value < 8 or value == 255), do: 0, else: highest(value) - 2
+  end
+
+  pub fn distance_symbol(distance: Int) :: Int do
+    let value = distance - 1
+
+    if (value < 4), do: value, else: (highest(value) - 1) * 2 + (value >>> (highest(value) - 1))
+  end
+
+  pub fn distance_bits(distance: Int) :: Int do
+    let value = distance - 1
+
+    if (value < 4), do: 0, else: highest(value) - 1
+  end
+
+  fn highest(value: Int) :: Int, do: 63 - Intrinsics.leading_zeros(value)
+end

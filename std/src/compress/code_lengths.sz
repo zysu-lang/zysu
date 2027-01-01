@@ -1,0 +1,260 @@
+# Code lengths of a block (RFC 1951, 3.2.2) from the symbol counts.
+mod CodeLengths do
+  pub fn room() :: Int, do: 286 * 2 + 256
+
+  # 0 for an unused symbol, and never above `limit`. At least two codes, because some decoders reject a single one.
+  pub fn made(counts: Pointer(UInt32), count: Int, limit: Int, lengths: Pointer(UInt8), room: Pointer(UInt32)) :: :ok do
+    let used = listed(counts, count, lengths, room)
+
+    if (used < 2) do
+      alone(lengths, used, room)
+    else
+      let depths = room + 286
+
+      ordered(room, room + 286, used, room + 572, 9)
+      ordered(room + 286, room, used, room + 572, 17)
+      depths_found(room, depths, used)
+      limited(depths, used, limit, room + 572)
+      given(room, used, room + 572, lengths)
+    end
+  end
+
+  fn listed(counts: Pointer(UInt32), count: Int, lengths: Pointer(UInt8), room: Pointer(UInt32)) :: Int do
+    var at = 0
+    var used = 0
+
+    while (at < count) do
+      let times: Int = counts[at]
+
+      lengths[at] = 0
+      if (times > 0) do
+        room[used] = UInt32.wrap((times <<< 9) ||| at)
+        used = used + 1
+      end
+      at = at + 1
+    end
+    used
+  end
+
+  fn alone(lengths: Pointer(UInt8), used: Int, room: Pointer(UInt32)) :: :ok do
+    let first: Int = if (used == 1), do: UInt32.to_int(room[0]) &&& 511, else: 0
+
+    lengths[first] = 1
+    lengths[if (first == 0), do: 1, else: 0] = 1
+    :ok
+  end
+
+  # One pass of a radix sort over 8 bits. Two passes are enough: a count has at most 15 bits.
+  fn ordered(source: Pointer(UInt32), target: Pointer(UInt32), used: Int, places: Pointer(UInt32), shift: Int) :: :ok do
+    var at = 0
+    var next = 0
+
+    while (at < 256) do
+      places[at] = 0
+      at = at + 1
+    end
+    at = 0
+    while (at < used) do
+      let digit = (UInt32.to_int(source[at]) >>> shift) &&& 255
+
+      places[digit] = places[digit] + 1
+      at = at + 1
+    end
+    at = 0
+    while (at < 256) do
+      let here: Int = places[at]
+
+      places[at] = UInt32.wrap(next)
+      next = next + here
+      at = at + 1
+    end
+    at = 0
+    while (at < used) do
+      let digit = (UInt32.to_int(source[at]) >>> shift) &&& 255
+      let place: Int = places[digit]
+
+      target[place] = source[at]
+      places[digit] = UInt32.wrap(place + 1)
+      at = at + 1
+    end
+    :ok
+  end
+
+  # In-place Huffman tree (Moffat and Katajainen). `depths` has the counts, smallest first, and gets the depths.
+  fn depths_found(sorted: Pointer(UInt32), depths: Pointer(UInt32), used: Int) :: :ok do
+    var at = 0
+
+    while (at < used) do
+      depths[at] = sorted[at] >>> 9
+      at = at + 1
+    end
+    joined(depths, used)
+    parents_to_depths(depths, used)
+    leaves(depths, used)
+  end
+
+  # Merges the two smallest nodes each time. A merged node then holds the index of its parent.
+  fn joined(depths: Pointer(UInt32), used: Int) :: :ok do
+    var root = 0
+    var leaf = 2
+    var next = 1
+
+    depths[0] = depths[0] + depths[1]
+    while (next < used - 1) do
+      if (leaf >= used or depths[root] < depths[leaf]) do
+        depths[next] = depths[root]
+        depths[root] = UInt32.wrap(next)
+        root = root + 1
+      else
+        depths[next] = depths[leaf]
+        leaf = leaf + 1
+      end
+      if (leaf >= used or (root < next and depths[root] < depths[leaf])) do
+        depths[next] = depths[next] + depths[root]
+        depths[root] = UInt32.wrap(next)
+        root = root + 1
+      else
+        depths[next] = depths[next] + depths[leaf]
+        leaf = leaf + 1
+      end
+      next = next + 1
+    end
+    :ok
+  end
+
+  fn parents_to_depths(depths: Pointer(UInt32), used: Int) :: :ok do
+    var at = used - 3
+
+    depths[used - 2] = 0
+    while (at >= 0) do
+      depths[at] = depths[UInt32.to_int(depths[at])] + 1
+      at = at - 1
+    end
+    :ok
+  end
+
+  fn leaves(depths: Pointer(UInt32), used: Int) :: :ok do
+    var free = 1
+    var inner = 0
+    var depth = 0
+    var root = used - 2
+    var next = used - 1
+
+    while (free > 0) do
+      while (root >= 0 and UInt32.to_int(depths[root]) == depth) do
+        inner = inner + 1
+        root = root - 1
+      end
+      while (free > inner) do
+        depths[next] = UInt32.wrap(depth)
+        next = next - 1
+        free = free - 1
+      end
+      free = inner * 2
+      depth = depth + 1
+      inner = 0
+    end
+    :ok
+  end
+
+  # Counts the codes of each length, cut to `limit`. Then makes shorter codes longer until the code is complete.
+  fn limited(depths: Pointer(UInt32), used: Int, limit: Int, counts: Pointer(UInt32)) :: :ok do
+    var at = 0
+    var space = 0
+
+    while (at < 16) do
+      counts[at] = 0
+      at = at + 1
+    end
+    at = 0
+    while (at < used) do
+      let depth = Int.min(UInt32.to_int(depths[at]), limit)
+
+      counts[depth] = counts[depth] + 1
+      space = space + (1 <<< (limit - depth))
+      at = at + 1
+    end
+    while (space > (1 <<< limit)) do
+      var length = limit - 1
+
+      while (counts[length] == 0) do
+        length = length - 1
+      end
+      counts[limit] = counts[limit] - 1
+      counts[length] = counts[length] - 1
+      counts[length + 1] = counts[length + 1] + 2
+      space = space - 1
+    end
+    :ok
+  end
+
+  fn given(sorted: Pointer(UInt32), used: Int, counts: Pointer(UInt32), lengths: Pointer(UInt8)) :: :ok do
+    var length = 15
+    var at = 0
+
+    while (at < used) do
+      var left: Int = counts[length]
+
+      while (left > 0) do
+        lengths[UInt32.to_int(sorted[at]) &&& 511] = UInt8.wrap(length)
+        at = at + 1
+        left = left - 1
+      end
+      length = length - 1
+    end
+    :ok
+  end
+
+  # Each entry is length << 16 | code, with the code bits reversed, as DEFLATE sends them. `room` has 32 words.
+  pub fn codes(lengths: Pointer(UInt8), count: Int, codes: Pointer(UInt32), room: Pointer(UInt32)) :: :ok do
+    var at = 0
+    var code = 0
+
+    while (at < 16) do
+      room[at] = 0
+      at = at + 1
+    end
+    at = 0
+    while (at < count) do
+      let length: Int = lengths[at]
+
+      room[length] = room[length] + 1
+      at = at + 1
+    end
+    room[0] = 0
+    at = 1
+    while (at < 16) do
+      code = (code + UInt32.to_int(room[at - 1])) * 2
+      room[15 + at] = UInt32.wrap(code)
+      at = at + 1
+    end
+    at = 0
+    while (at < count) do
+      let length: Int = lengths[at]
+
+      if (length == 0) do
+        codes[at] = 0
+      else
+        let mine: Int = room[15 + length]
+
+        codes[at] = UInt32.wrap((length <<< 16) ||| turned(mine, length))
+        room[15 + length] = UInt32.wrap(mine + 1)
+      end
+      at = at + 1
+    end
+    :ok
+  end
+
+  fn turned(code: Int, length: Int) :: Int do
+    var left = length
+    var from_code = code
+    var made = 0
+
+    while (left > 0) do
+      made = (made <<< 1) ||| (from_code &&& 1)
+      from_code = from_code >>> 1
+      left = left - 1
+    end
+    made
+  end
+end

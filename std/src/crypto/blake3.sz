@@ -1,0 +1,152 @@
+from std.internal.crypto import { Blake3Lanes }
+from std.internal.runtime import { Intrinsics, Memory }
+
+# BLAKE3 without a key, 32 bytes. Much faster than SHA-256 for long inputs: it hashes four chunks at a time.
+mod Blake3 do
+  struct
+    room: Pointer(UInt32),
+    values: Pointer(UInt8)
+
+  pub fn digest(text: String) :: Binary, do: digest(Binary.from_string(text))
+
+  pub fn digest(bytes: Binary) :: Binary do
+    let made = Binary.new(32)
+    let count = Int.max(1, (bytes.size + 1023) / 1024)
+    let size = 1024 + count * 32
+    let block = Memory.allocate(size)
+    let room: Pointer(UInt32) = block
+    let hash = %Blake3{room: room, values: block + 1024}
+
+    if (count == 1) do
+      chunk(hash, bytes.bytes, bytes.size, 0, 8)
+    else
+      whole_chunks(hash, bytes.bytes, bytes.size / 4096, 0)
+      last_chunks(hash, bytes, bytes.size / 4096 * 4, count)
+      joined(hash, count)
+      parent(hash, 0, 12)
+    end
+    Intrinsics.copy(made.bytes, hash.values, 32)
+    # The input may be a secret.
+    Intrinsics.fill_volatile(block, 0, size)
+    Memory.release(block, size)
+    made
+  end
+
+  fn whole_chunks(hash: Blake3, bytes: Pointer(UInt8), fours: Int, index: Int) :: :ok do
+    if (index < fours) do
+      started(hash.room, index * 4, 1)
+      for (block in 0..15) do
+        ended(hash.room, 64, if (block == 0), do: 1, else: if (block == 15), do: 2, else: 0)
+        Blake3Lanes.step(hash.room, bytes + index * 4096 + block * 64, 1024)
+      end
+      kept(hash, index * 4, 4)
+      whole_chunks(hash, bytes, fours, index + 1)
+    else
+      :ok
+    end
+  end
+
+  fn last_chunks(hash: Blake3, bytes: Binary, index: Int, count: Int) :: :ok do
+    if (index < count) do
+      chunk(hash, bytes.bytes + index * 1024, Int.min(1024, bytes.size - index * 1024), index, 0)
+      last_chunks(hash, bytes, index + 1, count)
+    else
+      :ok
+    end
+  end
+
+  # A single chunk, which may be partial: all four lanes do the same work, and the first is kept.
+  fn chunk(hash: Blake3, bytes: Pointer(UInt8), size: Int, index: Int, root: Int) :: :ok do
+    started(hash.room, index, 0)
+    chunk_from(hash, bytes, {0, size}, 1, root)
+    kept(hash, if (root == 0), do: index, else: 0, 1)
+  end
+
+  fn chunk_from(hash: Blake3, bytes: Pointer(UInt8), part: {Int, Int}, flag: Int, root: Int) :: :ok do
+    let {at, size} = part
+
+    if (size - at > 64) do
+      ended(hash.room, 64, flag)
+      Blake3Lanes.step(hash.room, bytes + at, 0)
+      chunk_from(hash, bytes, {at + 64, size}, 0, root)
+    else
+      let last: Pointer(UInt8) = hash.room + 192
+
+      Intrinsics.fill(last, 0, 64)
+      Intrinsics.copy(last, bytes + at, size - at)
+      ended(hash.room, size - at, flag ||| 2 ||| root)
+      Blake3Lanes.step(hash.room, last, 0)
+    end
+  end
+
+  # Joins neighbours in pairs until two are left. One without a pair waits for the next round.
+  fn joined(hash: Blake3, count: Int) :: :ok do
+    if (count > 2) do
+      let pairs = count / 2
+
+      for (four in 0..(pairs / 4 - 1)) do
+        started(hash.room, 0, 0)
+        ended(hash.room, 64, 4)
+        Blake3Lanes.step(hash.room, hash.values + four * 256, 64)
+        kept(hash, four * 4, 4)
+      end
+      for (index in (pairs / 4 * 4)..(pairs - 1)) do
+        parent(hash, index, 4)
+      end
+      if (count > pairs * 2) do
+        Intrinsics.move(hash.values + pairs * 32, hash.values + pairs * 64, 32)
+      end
+      joined(hash, count - pairs)
+    else
+      :ok
+    end
+  end
+
+  fn parent(hash: Blake3, index: Int, flags: Int) :: :ok do
+    started(hash.room, 0, 0)
+    ended(hash.room, 64, flags)
+    Blake3Lanes.step(hash.room, hash.values + index * 64, 0)
+    kept(hash, index, 1)
+  end
+
+  fn started(room: Pointer(UInt32), index: Int, more: Int) :: :ok do
+    for (lane in 0..3) do
+      let counter = index + lane * more
+
+      room[lane] = 1779033703
+      room[4 + lane] = 3144134277
+      room[8 + lane] = 1013904242
+      room[12 + lane] = 2773480762
+      room[16 + lane] = 1359893119
+      room[20 + lane] = 2600822924
+      room[24 + lane] = 528734635
+      room[28 + lane] = 1541459225
+      room[32 + lane] = 1779033703
+      room[36 + lane] = 3144134277
+      room[40 + lane] = 1013904242
+      room[44 + lane] = 2773480762
+      room[48 + lane] = UInt32.wrap(counter)
+      room[52 + lane] = UInt32.wrap(counter >>> 32)
+    end
+    :ok
+  end
+
+  fn ended(room: Pointer(UInt32), size: Int, flags: Int) :: :ok do
+    for (lane in 0..3) do
+      room[56 + lane] = UInt32.wrap(size)
+      room[60 + lane] = UInt32.wrap(flags)
+    end
+    :ok
+  end
+
+  fn kept(hash: Blake3, index: Int, lanes: Int) :: :ok do
+    for (lane in 0..(lanes - 1)) do
+      let at: Pointer(UInt32) = hash.values + (index + lane) * 32
+
+      for (word in 0..7) do
+        at[word] = hash.room[word * 4 + lane]
+      end
+    end
+    :ok
+  end
+end

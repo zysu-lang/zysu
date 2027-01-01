@@ -1,0 +1,101 @@
+mod Cycles do
+  pub type Graph = %{String => [String]}
+
+  # Tarjan's algorithm. Nodes are indexes.
+  pub struct
+    names: Array(String),
+    following: Array([Int]),
+    index: Array(Int),
+    low: Array(Int),
+    waiting: Array(Bool),
+    stack: [Int] = [],
+    next: Int = 0,
+    found: [[String]] = []
+
+  pub fn of(graph: Graph) :: [[String]] do
+    let {names, following} = List.unzip(Map.pairs(graph))
+    let places = Map.from_pairs(List.with_index(names))
+    let count = List.length(names)
+    var walk = %Cycles{
+      names: Array.from_list(names),
+      following: Array.from_list(List.map(following, fn found -> places_of(places, found) end)),
+      index: Array.fill(count, -1),
+      low: Array.fill(count, 0),
+      waiting: Array.fill(count, false)
+    }
+
+    for (node in List.range(0, count)) do
+      if (Array.at(walk.index, node) < 0) do
+        visit(&walk, node)
+      end
+    end
+    walk.found
+  end
+
+  # Names that are not nodes are in no cycle.
+  fn places_of(places: %{String => Int}, names: [String]) :: [Int] do
+    case names do
+      [] -> []
+
+      [name | rest] ->
+        case Map.get(places, name) do
+          nil -> places_of(places, rest)
+          place -> [place | places_of(places, rest)]
+        end
+    end
+  end
+
+  fn visit(inout walk: Cycles, node: Int) :: :ok do
+    # Read before the update: a table is only changed in place when nothing else in the call reads `walk`.
+    let number = walk.next
+
+    walk.index = Array.set(walk.index, node, number)
+    walk.low = Array.set(walk.low, node, number)
+    walk.waiting = Array.set(walk.waiting, node, true)
+    walk.stack = [node | walk.stack]
+    walk.next = number + 1
+    for (following in Array.at(walk.following, node)) do
+      if (Array.at(walk.index, following) < 0) do
+        visit(&walk, following)
+        lowered(&walk, node, Array.at(walk.low, following))
+      else if (Array.at(walk.waiting, following)) do
+        lowered(&walk, node, Array.at(walk.index, following))
+      end
+      end
+    end
+    if (Array.at(walk.low, node) == Array.at(walk.index, node)) do
+      let group = closed(&walk, node, [])
+
+      if (cycle?(walk, node, group)) do
+        walk.found = [List.map(group, fn member -> Array.at(walk.names, member) end) | walk.found]
+      end
+    end
+    :ok
+  end
+
+  fn lowered(inout walk: Cycles, node: Int, reached: Int) :: :ok do
+    if (reached < Array.at(walk.low, node)) do
+      walk.low = Array.set(walk.low, node, reached)
+    end
+    :ok
+  end
+
+  fn closed(inout walk: Cycles, node: Int, sink group: [Int]) :: [Int] do
+    case walk.stack do
+      [] ->
+        group
+
+      [top | rest] ->
+        walk.stack = rest
+        walk.waiting = Array.set(walk.waiting, top, false)
+        if (top == node), do: [top | group], else: closed(&walk, node, [top | group])
+    end
+  end
+
+  fn cycle?(walk: Cycles, node: Int, group: [Int]) :: Bool do
+    case group do
+      [_] -> List.member?(Array.at(walk.following, node), node)
+      _ -> true
+    end
+  end
+end

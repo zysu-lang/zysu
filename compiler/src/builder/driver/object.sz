@@ -1,0 +1,53 @@
+from std.io import { File }
+from compiler.parts import { Part }
+from compiler.work import { Parallel }
+from builder.system import { Cache, Path }
+
+mod Object do
+  pub struct
+    key: String,
+    settings: String,
+    native: Bool,
+    text: String,
+    path: String
+
+  pub fn all(parts: [Part], store: Cache, identity: String, settings: (Bool) -> String) :: [Object] do
+    Parallel.map(parts, 16, fn part -> of(part, store, identity, settings(part.native)) end)
+  end
+
+  fn of(part: Part, store: Cache, identity: String, settings: String) :: Object do
+    let body = if (part.native), do: without_comments(part.text), else: part.text
+    let key = Store.key("#{identity}\n#{settings}\n", body)
+
+    %Object{key: key, settings: settings, native: part.native, text: part.text, path: Store.object(store, key)}
+  end
+
+  fn without_comments(text: String) :: String do
+    String.join(List.filter(String.split(text, "\n"), fn line -> not String.starts_with?(line, ";") end), "\n")
+  end
+
+  pub fn source(object: Object) :: String, do: "source_filename = \"#{object.key}\"\n" <> object.text
+
+  pub fn paths(objects: [Object]) :: [String], do: List.map(objects, fn object -> object.path end)
+
+  pub fn folders(objects: [Object]) :: [String] do
+    List.uniq(List.map(objects, fn object -> Path.parent(object.path) end))
+  end
+
+  pub fn made?(object: Object) :: Bool, do: File.exists?(object.path)
+
+  # Largest first: a large one that LLVM starts last would run alone while the other processors wait.
+  pub fn missing(objects: [Object]) :: [Object] do
+    let absent = distinct(List.filter(objects, fn object -> not made?(object) end), [], Map.new())
+
+    List.sort(absent, fn a, b -> String.byte_size(a.text) > String.byte_size(b.text) end)
+  end
+
+  fn distinct(objects: [Object], sink acc: [Object], sink seen: %{String => Bool}) :: [Object] do
+    case objects do
+      [] -> List.reverse(acc)
+      [object | rest] when Map.has?(seen, object.key) -> distinct(rest, acc, seen)
+      [object | rest] -> distinct(rest, [object | acc], Map.put(seen, object.key, true))
+    end
+  end
+end

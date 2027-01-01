@@ -1,0 +1,545 @@
+mod QuicSent do
+  pub struct
+    number: Int,
+    time: Int,
+    size: Int,
+    eliciting: Bool,
+    in_flight: Bool,
+    state: Int,
+    infos: [QuicFrame.T]
+end
+
+mod QuicSpace do
+  pub struct
+    sent: Array(QuicSent),
+    head: Int,
+    base: Int,
+    next: Int,
+    largest_acked: Int,
+    last_eliciting: Int,
+    loss_time: Int,
+    eliciting: Int,
+    acked: [QuicSent],
+    lost: [QuicSent],
+    error: Bool,
+    sample_time: Int,
+    sample_eliciting: Bool,
+    span: Int,
+    largest_lost_time: Int
+end
+
+mod QuicRecovery do
+  pub struct
+    latest_rtt: Int,
+    smoothed: Int,
+    rttvar: Int,
+    min_rtt: Int,
+    first_sample: Int,
+    max_ack_delay: Int,
+    ack_exponent: Int,
+    pto_count: Int,
+    initial: QuicSpace,
+    handshake: QuicSpace,
+    app: QuicSpace,
+    timer: Int,
+    timer_space: Int,
+    timer_loss: Bool,
+    probe: Int,
+    persistent: Bool,
+    sampled: Bool,
+    discarded: Int
+
+  pub fn packet_threshold() :: Int, do: 3
+  pub fn granularity() :: Int, do: 1000
+  pub fn initial_rtt() :: Int, do: 333000
+  pub fn persistent_threshold() :: Int, do: 3
+
+  fn space() :: QuicSpace do
+    %QuicSpace{
+      sent: Array.new(),
+      head: 0,
+      base: 0,
+      next: 0,
+      largest_acked: -1,
+      last_eliciting: 0,
+      loss_time: 0,
+      eliciting: 0,
+      acked: [],
+      lost: [],
+      error: false,
+      sample_time: 0,
+      sample_eliciting: false,
+      span: 0,
+      largest_lost_time: 0
+    }
+  end
+
+  pub fn new() :: QuicRecovery do
+    %QuicRecovery{
+      latest_rtt: 0,
+      smoothed: initial_rtt(),
+      rttvar: initial_rtt() / 2,
+      min_rtt: 0,
+      first_sample: 0,
+      max_ack_delay: 25000,
+      ack_exponent: 3,
+      pto_count: 0,
+      initial: space(),
+      handshake: space(),
+      app: space(),
+      timer: 0,
+      timer_space: 0,
+      timer_loss: false,
+      probe: -1,
+      persistent: false,
+      sampled: false,
+      discarded: 0
+    }
+  end
+
+  pub fn with_peer(sink r: QuicRecovery, max_ack_delay_ms: Int, ack_exponent: Int) :: QuicRecovery do
+    %QuicRecovery{r | max_ack_delay: max_ack_delay_ms * 1000, ack_exponent: ack_exponent}
+  end
+
+  fn pick(i: Int, a: Int, b: Int, c: Int) :: Int, do: if (i == 0), do: a, else: (if (i == 1), do: b, else: c)
+
+  fn larger(a: Int, b: Int) :: Int, do: if (a > b), do: a, else: b
+
+  pub fn next_number(r: QuicRecovery, i: Int) :: Int, do: pick(i, r.initial.next, r.handshake.next, r.app.next)
+
+  pub fn largest_acked(r: QuicRecovery, i: Int) :: Int do
+    pick(i, r.initial.largest_acked, r.handshake.largest_acked, r.app.largest_acked)
+  end
+
+  pub fn eliciting(r: QuicRecovery) :: Int, do: r.initial.eliciting + r.handshake.eliciting + r.app.eliciting
+
+  pub fn acked(r: QuicRecovery, i: Int) :: [QuicSent] do
+    if (i == 0), do: r.initial.acked, else: (if (i == 1), do: r.handshake.acked, else: r.app.acked)
+  end
+
+  pub fn lost(r: QuicRecovery, i: Int) :: [QuicSent] do
+    if (i == 0), do: r.initial.lost, else: (if (i == 1), do: r.handshake.lost, else: r.app.lost)
+  end
+
+  pub fn error?(r: QuicRecovery, i: Int) :: Bool do
+    if (i == 0), do: r.initial.error, else: (if (i == 1), do: r.handshake.error, else: r.app.error)
+  end
+
+  pub fn largest_lost_time(r: QuicRecovery, i: Int) :: Int do
+    pick(i, r.initial.largest_lost_time, r.handshake.largest_lost_time, r.app.largest_lost_time)
+  end
+
+  pub fn skipped(sink r: QuicRecovery, i: Int) :: QuicRecovery do
+    cond do
+      i == 0 -> %QuicRecovery{r | initial: space_skipped(r.initial)}
+      i == 1 -> %QuicRecovery{r | handshake: space_skipped(r.handshake)}
+      true -> %QuicRecovery{r | app: space_skipped(r.app)}
+    end
+  end
+
+  fn space_skipped(sink s: QuicSpace) :: QuicSpace do
+    let hole = %QuicSent{number: s.next, time: 0, size: 0, eliciting: false, in_flight: false, state: 3, infos: []}
+
+    %QuicSpace{s | next: s.next + 1, sent: Array.push(s.sent, hole)}
+  end
+
+  pub fn on_sent(sink r: QuicRecovery, i: Int, packet: QuicSent) :: QuicRecovery do
+    cond do
+      i == 0 -> %QuicRecovery{r | initial: space_sent(r.initial, packet)}
+      i == 1 -> %QuicRecovery{r | handshake: space_sent(r.handshake, packet)}
+      true -> %QuicRecovery{r | app: space_sent(r.app, packet)}
+    end
+  end
+
+  fn space_sent(sink s: QuicSpace, packet: QuicSent) :: QuicSpace do
+    let counts = packet.in_flight and packet.eliciting
+    let time = if (counts), do: packet.time, else: s.last_eliciting
+    let more = if (counts), do: s.eliciting + 1, else: s.eliciting
+
+    %QuicSpace{s | next: s.next + 1, last_eliciting: time, eliciting: more, sent: Array.push(s.sent, packet)}
+  end
+
+  pub fn on_ack(
+    sink r: QuicRecovery,
+    i: Int,
+    largest: Int,
+    delay: Int,
+    ranges: [{Int, Int}],
+    now: Int,
+    confirmed: Bool,
+    validated: Bool
+  ) :: QuicRecovery do
+    let marked = cond do
+      i == 0 -> %QuicRecovery{r | initial: space_acked(r.initial, largest, ranges), persistent: false, sampled: false}
+
+      i == 1 ->
+        %QuicRecovery{r | handshake: space_acked(r.handshake, largest, ranges), persistent: false, sampled: false}
+
+      true -> %QuicRecovery{r | app: space_acked(r.app, largest, ranges), persistent: false, sampled: false}
+    end
+    let sample_time = pick(i, marked.initial.sample_time, marked.handshake.sample_time, marked.app.sample_time)
+    let eliciting = if (i == 0) do
+      marked.initial.sample_eliciting
+    else
+      (if (i == 1), do: marked.handshake.sample_eliciting, else: marked.app.sample_eliciting)
+    end
+    let nothing = if (i == 0) do
+      marked.initial.acked == []
+    else
+      (if (i == 1), do: marked.handshake.acked == [], else: marked.app.acked == [])
+    end
+
+    if (error?(marked, i) or nothing) do
+      marked
+    else
+      let timed = if (sample_time > 0 and eliciting) do
+        let ack_delay = if (i == 2), do: delay <<< marked.ack_exponent, else: 0
+
+        rtt_updated(marked, now - sample_time, ack_delay, now, confirmed)
+      else
+        marked
+      end
+      let found = losses(timed, i, now)
+      let cleared = if (validated), do: %QuicRecovery{found | pto_count: 0}, else: found
+
+      cleared
+    end
+  end
+
+  fn space_acked(sink s: QuicSpace, largest: Int, ranges: [{Int, Int}]) :: QuicSpace do
+    let cleared = %QuicSpace{
+      s | acked: [],
+      lost: [],
+      error: false,
+      sample_time: 0,
+      sample_eliciting: false,
+      span: 0,
+      largest_lost_time: 0
+    }
+
+    if (largest >= cleared.next) do
+      %QuicSpace{cleared | error: true}
+    else
+      let grown = if (largest > cleared.largest_acked), do: %QuicSpace{cleared | largest_acked: largest}, else: cleared
+      let marked = ranges_marked(grown, ranges, largest)
+
+      advanced(marked)
+    end
+  end
+
+  fn ranges_marked(sink s: QuicSpace, ranges: [{Int, Int}], largest: Int) :: QuicSpace do
+    case ranges do
+      [] -> s
+
+      [{low, high} | rest] ->
+        let first = s.base + s.head
+        let top = if (high >= s.next), do: s.next - 1, else: high
+        let down_to = if (low < first), do: first, else: low
+        let marked = range_marked(s, top, down_to, largest)
+
+        if (marked.error), do: marked, else: ranges_marked(marked, rest, largest)
+    end
+  end
+
+  fn range_marked(sink s: QuicSpace, number: Int, down_to: Int, largest: Int) :: QuicSpace do
+    if (number < down_to) do
+      s
+    else
+      let index = number - s.base
+      let p = Array.at(s.sent, index)
+
+      cond do
+        p.state == 3 -> %QuicSpace{s | error: true}
+
+        p.state != 0 -> range_marked(s, number - 1, down_to, largest)
+
+        true ->
+          let counted = p.in_flight and p.eliciting
+          let left = if (counted), do: s.eliciting - 1, else: s.eliciting
+          let sample = if (number == largest), do: p.time, else: s.sample_time
+          let elicits = s.sample_eliciting or p.eliciting
+          let gone = %QuicSent{
+            number: number,
+            time: p.time,
+            size: 0,
+            eliciting: false,
+            in_flight: false,
+            state: 1,
+            infos: []
+          }
+          let next = %QuicSpace{
+            s | eliciting: left,
+            acked: [p | s.acked],
+            sample_time: sample,
+            sample_eliciting: elicits,
+            sent: Array.set(s.sent, index, gone)
+          }
+
+          range_marked(next, number - 1, down_to, largest)
+      end
+    end
+  end
+
+  fn advanced(sink s: QuicSpace) :: QuicSpace do
+    let head = head_after(s.sent, s.head, Array.length(s.sent))
+
+    if (head >= 256 and head * 2 >= Array.length(s.sent)) do
+      %QuicSpace{s | sent: Array.slice(s.sent, head, Array.length(s.sent) - head), base: s.base + head, head: 0}
+    else
+      %QuicSpace{s | head: head}
+    end
+  end
+
+  fn head_after(sent: Array(QuicSent), i: Int, size: Int) :: Int do
+    if (i >= size) do
+      i
+    else
+      let p = Array.at(sent, i)
+
+      if (p.state != 0), do: head_after(sent, i + 1, size), else: i
+    end
+  end
+
+  fn rtt_updated(sink r: QuicRecovery, latest: Int, ack_delay: Int, now: Int, confirmed: Bool) :: QuicRecovery do
+    if (r.first_sample == 0) do
+      %QuicRecovery{
+        r | latest_rtt: latest,
+        min_rtt: latest,
+        smoothed: latest,
+        rttvar: latest / 2,
+        first_sample: now,
+        sampled: true
+      }
+    else
+      let min_rtt = if (latest < r.min_rtt), do: latest, else: r.min_rtt
+      let bounded = if (confirmed and ack_delay > r.max_ack_delay), do: r.max_ack_delay, else: ack_delay
+      let adjusted = if (latest >= min_rtt + bounded), do: latest - bounded, else: latest
+      let distance = if (r.smoothed > adjusted), do: r.smoothed - adjusted, else: adjusted - r.smoothed
+
+      %QuicRecovery{
+        r | latest_rtt: latest,
+        min_rtt: min_rtt,
+        rttvar: (3 * r.rttvar + distance) / 4,
+        smoothed: (7 * r.smoothed + adjusted) / 8,
+        sampled: true
+      }
+    end
+  end
+
+  pub fn loss_delay(r: QuicRecovery) :: Int do
+    let rtt = larger(r.latest_rtt, r.smoothed)
+
+    larger(rtt * 9 / 8, granularity())
+  end
+
+  pub fn persistent_duration(r: QuicRecovery) :: Int do
+    (r.smoothed + larger(4 * r.rttvar, granularity()) + r.max_ack_delay) * persistent_threshold()
+  end
+
+  fn losses(sink r: QuicRecovery, i: Int, now: Int) :: QuicRecovery do
+    let delay = loss_delay(r)
+    let since = r.first_sample
+    let found = cond do
+      i == 0 -> %QuicRecovery{r | initial: space_losses(r.initial, now, delay, since)}
+      i == 1 -> %QuicRecovery{r | handshake: space_losses(r.handshake, now, delay, since)}
+      true -> %QuicRecovery{r | app: space_losses(r.app, now, delay, since)}
+    end
+    let span = found.app.span
+
+    if (i == 2 and since > 0 and span > persistent_duration(found)) do
+      %QuicRecovery{found | persistent: true}
+    else
+      found
+    end
+  end
+
+  fn space_losses(sink s: QuicSpace, now: Int, delay: Int, since: Int) :: QuicSpace do
+    let cleared = %QuicSpace{s | loss_time: 0, lost: [], span: 0, largest_lost_time: 0}
+
+    if (cleared.largest_acked < 0) do
+      cleared
+    else
+      let stop = cleared.largest_acked - cleared.base
+      let last = if (stop >= Array.length(cleared.sent)), do: Array.length(cleared.sent) - 1, else: stop
+      let scanned = scan(cleared, cleared.head, last, now - delay, delay, since, 0)
+
+      advanced(%QuicSpace{scanned | lost: List.reverse(scanned.lost)})
+    end
+  end
+
+  fn scan(sink s: QuicSpace, index: Int, last: Int, lost_before: Int, delay: Int, since: Int, run: Int) :: QuicSpace do
+    if (index > last) do
+      s
+    else
+      let p = Array.at(s.sent, index)
+
+      cond do
+        p.state == 1 -> scan(s, index + 1, last, lost_before, delay, since, 0)
+
+        p.state != 0 -> scan(s, index + 1, last, lost_before, delay, since, run)
+
+        p.time <= lost_before or s.largest_acked >= p.number + packet_threshold() ->
+          let counted = p.in_flight and p.eliciting
+          let left = if (counted), do: s.eliciting - 1, else: s.eliciting
+          let start = if (run == 0 and p.eliciting and p.time > since), do: p.time, else: run
+          let span = if (start > 0 and p.eliciting and p.time - start > s.span), do: p.time - start, else: s.span
+          let newest = if (p.in_flight and p.time > s.largest_lost_time), do: p.time, else: s.largest_lost_time
+          let gone = %QuicSent{
+            number: p.number,
+            time: p.time,
+            size: 0,
+            eliciting: false,
+            in_flight: false,
+            state: 2,
+            infos: []
+          }
+          let next = %QuicSpace{
+            s | eliciting: left,
+            lost: [p | s.lost],
+            span: span,
+            largest_lost_time: newest,
+            sent: Array.set(s.sent, index, gone)
+          }
+
+          scan(next, index + 1, last, lost_before, delay, since, start)
+
+        true ->
+          let at = p.time + delay
+          let earliest = if (s.loss_time == 0 or at < s.loss_time), do: at, else: s.loss_time
+
+          scan(%QuicSpace{s | loss_time: earliest}, index + 1, last, lost_before, delay, since, run)
+      end
+    end
+  end
+
+  pub fn pto_base(r: QuicRecovery) :: Int, do: r.smoothed + larger(4 * r.rttvar, granularity())
+
+  pub fn pto(r: QuicRecovery) :: Int, do: pto_base(r) + r.max_ack_delay
+
+  pub fn armed(
+    sink r: QuicRecovery,
+    now: Int,
+    validated: Bool,
+    handshake_keys: Bool,
+    confirmed: Bool,
+    blocked: Bool
+  ) :: QuicRecovery do
+    let loss_space = earliest(r.initial.loss_time, r.handshake.loss_time, r.app.loss_time)
+    let any = eliciting(r) > 0
+
+    cond do
+      loss_space >= 0 ->
+        %QuicRecovery{
+          r | timer: pick(loss_space, r.initial.loss_time, r.handshake.loss_time, r.app.loss_time),
+          timer_space: loss_space,
+          timer_loss: true
+        }
+
+      blocked -> %QuicRecovery{r | timer: 0, timer_loss: false}
+
+      not any and validated -> %QuicRecovery{r | timer: 0, timer_loss: false}
+
+      true ->
+        let duration = pto_base(r) <<< backoff(r.pto_count)
+
+        if (not any) do
+          %QuicRecovery{
+            r | timer: now + duration,
+            timer_space: (if (handshake_keys), do: 1, else: 0),
+            timer_loss: false
+          }
+        else
+          let t0 = if (r.initial.eliciting > 0), do: r.initial.last_eliciting + duration, else: 0
+          let t1 = if (r.handshake.eliciting > 0), do: r.handshake.last_eliciting + duration, else: 0
+          let t2 = if (r.app.eliciting > 0 and confirmed) do
+            r.app.last_eliciting + duration + (r.max_ack_delay <<< backoff(r.pto_count))
+          else
+            0
+          end
+          let which = earliest(t0, t1, t2)
+
+          if (which < 0) do
+            %QuicRecovery{r | timer: 0, timer_loss: false}
+          else
+            %QuicRecovery{r | timer: pick(which, t0, t1, t2), timer_space: which, timer_loss: false}
+          end
+        end
+    end
+  end
+
+  fn backoff(count: Int) :: Int, do: if (count > 20), do: 20, else: count
+
+  fn earliest(a: Int, b: Int, c: Int) :: Int do
+    let first = if (a > 0), do: 0, else: -1
+    let second = if (b > 0 and (first < 0 or b < a)), do: 1, else: first
+    let best = pick(second, a, b, 0)
+
+    if (c > 0 and (second < 0 or c < best)), do: 2, else: second
+  end
+
+  pub fn on_timeout(sink r: QuicRecovery, now: Int) :: QuicRecovery do
+    let cleared = %QuicRecovery{r | probe: -1, persistent: false}
+
+    cond do
+      cleared.timer == 0 -> cleared
+      cleared.timer_loss -> losses(%QuicRecovery{cleared | timer: 0}, cleared.timer_space, now)
+      true -> %QuicRecovery{cleared | timer: 0, probe: cleared.timer_space, pto_count: cleared.pto_count + 1}
+    end
+  end
+
+  pub fn discard(sink r: QuicRecovery, i: Int) :: QuicRecovery do
+    let bytes = if (i == 0) do
+      in_flight_of(r.initial.sent, r.initial.head, 0)
+    else
+      (
+        if (i == 1) do
+          in_flight_of(r.handshake.sent, r.handshake.head, 0)
+        else
+          in_flight_of(r.app.sent, r.app.head, 0)
+        end
+      )
+    end
+    let next = pick(i, r.initial.next, r.handshake.next, r.app.next)
+    let fresh = %QuicSpace{space() | next: next, base: next}
+
+    cond do
+      i == 0 -> %QuicRecovery{r | initial: fresh, discarded: bytes, pto_count: 0}
+      i == 1 -> %QuicRecovery{r | handshake: fresh, discarded: bytes, pto_count: 0}
+      true -> %QuicRecovery{r | app: fresh, discarded: bytes, pto_count: 0}
+    end
+  end
+
+  fn in_flight_of(sent: Array(QuicSent), i: Int, total: Int) :: Int do
+    if (i >= Array.length(sent)) do
+      total
+    else
+      let p = Array.at(sent, i)
+
+      in_flight_of(sent, i + 1, if (p.state == 0 and p.in_flight), do: total + p.size, else: total)
+    end
+  end
+
+  pub fn outstanding(r: QuicRecovery, i: Int) :: [QuicSent] do
+    if (i == 0) do
+      gathered(r.initial.sent, Array.length(r.initial.sent) - 1, r.initial.head, [])
+    else
+      (
+        if (i == 1) do
+          gathered(r.handshake.sent, Array.length(r.handshake.sent) - 1, r.handshake.head, [])
+        else
+          gathered(r.app.sent, Array.length(r.app.sent) - 1, r.app.head, [])
+        end
+      )
+    end
+  end
+
+  fn gathered(sent: Array(QuicSent), i: Int, head: Int, sink acc: [QuicSent]) :: [QuicSent] do
+    if (i < head) do
+      acc
+    else
+      let p = Array.at(sent, i)
+
+      gathered(sent, i - 1, head, if (p.state == 0), do: [p | acc], else: acc)
+    end
+  end
+end

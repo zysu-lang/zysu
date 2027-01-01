@@ -1,0 +1,120 @@
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.project import { Dependency }
+from builder.versions import { Catalog, Need, Span, Version }
+
+mod LibraryCatalog do
+  pub struct
+    store: LibraryStore,
+    locked: [Lock]
+
+  pub fn need(wanted: Dependency) :: Need do
+    let library = LibraryKey.text(LibraryKey.of(wanted))
+
+    case wanted.origin do
+      {:version, _, versions} -> %Need{library: library, accepted: span(versions), written: versions}
+      {:registry, versions} -> %Need{library: library, accepted: span(versions), written: versions}
+      {:rev, _, commit} -> %Need{library: library, accepted: Span.everything(), written: String.slice(commit, 0, 7)}
+      {:path, path} -> %Need{library: library, accepted: Span.everything(), written: path}
+    end
+  end
+
+  fn span(versions: String) :: Span do
+    case Span.of(versions) do
+      nil -> Span.nothing()
+      span -> span
+    end
+  end
+
+  pub fn pick(store: LibraryStore, library: String, version: Version) :: Compile.Result(Pick) do
+    let key = LibraryKey.read(library)
+
+    case key.place do
+      :registry -> from_registry(store, key.name, version)
+
+      {:tags, origin} -> from_tag(store, key.name, Addresses.full(store, origin), version)
+
+      {:commit, origin, commit} ->
+        let revision = %Revision{address: Addresses.full(store, origin), commit: commit}
+
+        {:ok, %Pick{name: key.name, version: Version.show(version), source: :commit, revision: revision}}
+    end
+  end
+
+  fn from_registry(store: LibraryStore, name: String, version: Version) :: Compile.Result(Pick) do
+    with {:ok, entry} <- Registry.entry(store, name), {:ok, release} <- RegistryEntry.published(entry, version) do
+      let shown = Version.show(version)
+      let revision = %Revision{address: entry.repository, commit: release.commit}
+
+      {:ok, %Pick{name: name, version: shown, source: :registry, revision: revision, hash: release.hash}}
+    end
+  end
+
+  fn from_tag(store: LibraryStore, name: String, address: String, version: Version) :: Compile.Result(Pick) do
+    with {:ok, tags} <- Git.tags(address, store.scratch) do
+      case List.find(tags, fn tag -> tag.version == version end) do
+        nil -> {:error, Msg.text(:versions_none, [name, address])}
+
+        tag ->
+          let shown = Version.show(version)
+
+          {:ok, %Pick{name: name, version: shown, source: :tag, revision: Revision.tagged(address, tag.commit, shown)}}
+      end
+    end
+  end
+end
+
+impl Catalog, for: LibraryCatalog do
+  fn versions(catalog, library) do
+    let key = LibraryKey.read(library)
+
+    case key.place do
+      :registry ->
+        with {:ok, entry} <- Registry.entry(catalog.store, key.name) do
+          {:ok, usable(catalog, entry)}
+        end
+
+      {:tags, origin} -> tagged(catalog.store, key.name, Addresses.full(catalog.store, origin))
+
+      {:commit, _, _} -> {:ok, [%Version{}]}
+    end
+  end
+
+  fn needs(catalog, library, version) do
+    case LibraryKey.read(library).place do
+      :registry ->
+        with {:ok, entry} <- Registry.entry(catalog.store, library),
+             {:ok, release} <- RegistryEntry.published(entry, version) do
+          {:ok, List.map(release.needs, &LibraryCatalog.need/1)}
+        end
+
+      _ ->
+        with {:ok, p} <- LibraryManifest.of(catalog.store, library, version) do
+          Addresses.noted(catalog.store, p.dependencies)
+          {:ok, List.map(p.dependencies, &LibraryCatalog.need/1)}
+        end
+    end
+  end
+
+  fn usable(catalog: LibraryCatalog, entry: RegistryEntry) :: [Version] do
+    entry.releases
+    |> List.filter(fn release -> release.withdrawn == "" or locked?(catalog.locked, entry.name, release.version) end)
+    |> List.map(fn release -> release.version end)
+  end
+
+  fn locked?(entries: [Lock], name: String, version: Version) :: Bool do
+    let shown = Version.show(version)
+
+    List.any?(entries, fn entry -> entry.source == :registry and entry.name == name and entry.version == shown end)
+  end
+
+  fn tagged(store: LibraryStore, name: String, address: String) :: Compile.Result([Version]) do
+    if (store.offline) do
+      {:error, Msg.text(:library_offline, [name, address])}
+    else
+      with {:ok, tags} <- Git.tags(address, store.scratch) do
+        {:ok, List.map(tags, fn tag -> tag.version end)}
+      end
+    end
+  end
+end

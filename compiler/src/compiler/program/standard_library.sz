@@ -1,0 +1,77 @@
+mod StandardLibrary do
+  pub type Symbols = %{String => %{String => String}}
+
+  pub fn in_std?(package: String) :: Bool, do: package == "std" or String.starts_with?(package, "std.")
+
+  pub fn internal?(name: String) :: Bool, do: in_std?(name) and List.member?(String.split(name, "."), "internal")
+
+  pub fn std_full(p: Program, short: String) :: String, do: Map.get_or(p.library, short, "std." <> short)
+
+  pub fn std_symbol(p: Program, unit: String, name: String) :: String do
+    if (Map.size(p.std_symbols) == 0) do
+      symbol_found(p, unit, name)
+    else
+      case Map.get(p.std_symbols, unit) do
+        nil -> unregistered(unit, name)
+        table -> Map.get_or(table, name, unregistered(unit, name))
+      end
+    end
+  end
+
+  fn unregistered(unit: String, name: String) :: String, do: "zy.unregistered." <> unit <> "." <> name
+
+  # Functions that generated code calls, so they are always compiled.
+  fn implicit() :: [{String, [String]}] do
+    [
+      {
+        "Memory",
+        ["allocate", "release", "copy_started", "copy_ended", "owned_bytes", "start", "counting", "finish_worker"]
+      },
+      {"Processes", ["run_main"]},
+      {
+        "Runtime",
+        [
+          "text_eq",
+          "concat_into",
+          "overflow",
+          "div_by_zero",
+          "out_of_bounds",
+          "no_match",
+          "stack_overflowed",
+          "finished"
+        ]
+      },
+      {"OsThreads", ["launch"]},
+      {"Descriptors", ["released", "retained"]},
+      {"TaskCell", ["released", "retained"]}
+    ]
+  end
+
+  pub fn implicit_symbols(p: Program) :: [String] do
+    List.flat_map(implicit(), fn entry ->
+      let {unit, names} = entry
+
+      List.map(names, fn name -> symbol_found(p, unit, name) end)
+    end)
+  end
+
+  pub fn std_symbols(p: Program) :: Symbols do
+    List.fold(implicit(), Map.new(), fn entry, found ->
+      let {unit, names} = entry
+
+      Map.put(found, unit, Map.from_pairs(List.map(names, fn name -> {name, symbol_found(p, unit, name)} end)))
+    end)
+  end
+
+  fn symbol_found(p: Program, unit: String, name: String) :: String do
+    let funs = case Program.get(p, std_full(p, unit)) do
+      nil -> []
+      m -> m.funs
+    end
+
+    case List.find(funs, fn f -> f.name == name end) do
+      nil -> unit <> "." <> name
+      f -> f.symbol
+    end
+  end
+end

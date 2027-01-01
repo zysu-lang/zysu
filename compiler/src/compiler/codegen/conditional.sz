@@ -1,0 +1,63 @@
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Flow, Value }
+
+mod Conditional do
+  pub fn value(context: Context, inout code: Code, e: Typed.E, destination: Destination?) :: Value do
+    let open = Join.open(context, &code, Typed.type_of(e), destination)
+
+    case e do
+      {_, _, {:if, test, yes, no}} ->
+        choice(context, &code, test, {yes, no}, open)
+
+      {_, _, {:cond, tests}} ->
+        let join = %Join{open | done: Code.label(&code)}
+
+        Join.branched(&code)
+        tested(context, &code, tests, join)
+        Join.result(&code, join, false)
+
+      {_, _, {:case, subject, arms}} ->
+        let join = %Join{open | done: Code.label(&code)}
+
+        CaseExpression.arms(context, &code, subject, arms, join)
+        Join.result(&code, join, false)
+
+      _ ->
+        Value.unit()
+    end
+  end
+
+  fn choice(context: Context, inout code: Code, test: Typed.E, bodies: {Typed.E, Typed.E?}, open: Join) :: Value do
+    let {yes, no} = bodies
+    let flag = Expression.value(context, &code, test)
+    let on = Code.label(&code)
+    let off = Code.label(&code)
+    let join = %Join{open | done: Code.label(&code)}
+
+    Join.branched(&code)
+    Code.branch(&code, flag.ref, on, off)
+    Code.start(&code, on)
+    Join.arm(context, &code, join, yes)
+    Code.start(&code, off)
+    case no do
+      nil -> Code.jump(&code, join.done)
+      body -> Join.arm(context, &code, join, body)
+    end
+    Join.result(&code, join, no == nil)
+  end
+
+  fn tested(context: Context, inout code: Code, tests: [Typed.Test], join: Join) :: :ok do
+    for (pair in tests) do
+      let {test, body} = pair
+      let flag = Expression.value(context, &code, test)
+      let on = Code.label(&code)
+      let off = Code.label(&code)
+
+      Code.branch(&code, flag.ref, on, off)
+      Code.start(&code, on)
+      Join.arm(context, &code, join, body)
+      Code.start(&code, off)
+    end
+    Flow.fail(&code, Context.failure(context, "no_match"))
+  end
+end

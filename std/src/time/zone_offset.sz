@@ -1,0 +1,7 @@
+# `seconds` is how far clocks are ahead of UTC. `short` is a name as -03 or CEST, only for display: CST is three places.
+mod ZoneOffset do
+  pub struct
+    seconds: Int,
+    summer: Bool,
+    short: String
+end

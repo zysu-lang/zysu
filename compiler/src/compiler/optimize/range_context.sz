@@ -1,0 +1,74 @@
+from compiler.program import { Program }
+from compiler.check import { Body, Typed }
+
+mod RangeContext do
+  pub type Known = {Body, [Int]}
+
+  pub struct
+    p: Program,
+    params: %{String => [Interval.T]},
+    results: %{String => Interval.T},
+    open: %{String => Bool},
+    symbol: String,
+    ids: [Int],
+    changing: [Int],
+    tracked: Bool,
+    table: [Interval.T],
+    measure: Int,
+    floor: Int,
+    top: Int
+
+  pub fn new(p: Program, open: %{String => Bool}) :: RangeContext do
+    %RangeContext{
+      p: p,
+      params: Map.new(),
+      results: Map.new(),
+      open: open,
+      symbol: "",
+      ids: [],
+      changing: [],
+      tracked: false,
+      table: [],
+      measure: -1,
+      floor: 0,
+      top: 0
+    }
+  end
+
+  pub fn within(context: RangeContext, pair: Known) :: RangeContext do
+    let {b, changing} = pair
+    let symbol = b.fun.symbol
+    let tracked = Map.has?(context.open, symbol)
+
+    %RangeContext{context | symbol: symbol, ids: b.params, changing: changing, tracked: tracked}
+  end
+
+  pub fn start(context: RangeContext) :: Facts.T do
+    case Map.get(context.params, context.symbol) do
+      nil -> []
+      bounds -> given(context, bounds)
+    end
+  end
+
+  pub fn given(context: RangeContext, bounds: [Interval.T]) :: Facts.T do
+    List.filter(List.zip(context.ids, bounds), fn fact ->
+      let {id, bound} = fact
+
+      not Interval.whole?(bound) and not List.member?(context.changing, id)
+    end)
+  end
+
+  pub fn learned(context: RangeContext, test: Typed.E, truth: Bool, facts: Facts.T) :: Facts.T do
+    let found = Facts.learned(test, truth, facts)
+
+    if (context.changing == []) do
+      found
+    else
+      List.filter(found, fn fact ->
+        let {id, _} = fact
+
+        not List.member?(context.changing, id)
+      end)
+    end
+  end
+end

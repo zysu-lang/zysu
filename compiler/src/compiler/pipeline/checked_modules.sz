@@ -1,0 +1,85 @@
+from compiler.syntax import { Decl }
+from compiler.work import { Parallel }
+from compiler.optimize import { Accumulator }
+from compiler.program import { Fun, Mod, Program }
+from compiler.check import { Body, Check, ConstantValues, FieldDefaults, Need, Unify }
+
+mod CheckedModules do
+  pub type Made = {:ok, {Body, [Need.T]}} | {:error, [Compile.Problem]}
+
+  pub struct
+    bodies: [Body] = [],
+    needs: [Need.T] = [],
+    problems: [Compile.Problem] = []
+
+  pub fn of(p: Program) :: CheckedModules do
+    let modules = Parallel.map(p.names, 24, fn name -> of_module(p, name) end)
+
+    List.reduce(modules, %CheckedModules{}, fn module, all ->
+      %CheckedModules{
+        bodies: module.bodies ++ all.bodies,
+        needs: module.needs ++ all.needs,
+        problems: all.problems ++ module.problems
+      }
+    end)
+  end
+
+  fn of_module(p: Program, name: String) :: CheckedModules do
+    var checked = %CheckedModules{}
+
+    case Program.get(p, name) do
+      nil ->
+        :ok
+
+      m ->
+        for (f in m.funs) do
+          check(&checked, p, m, f)
+        end
+        checked.problems = checked.problems ++ FieldDefaults.wrong(p, m) ++ ConstantValues.wrong(p, m)
+        :ok
+    end
+    checked
+  end
+
+  pub fn function(p: Program, m: Mod, f: Fun, d: Decl, env: Unify.Env) :: Made do
+    case Check.function(p, m, f, d, env) do
+      {:ok, made} -> {:ok, made}
+      {:error, at, message} -> {:error, Diagnostics.problems(m.file, at, message)}
+    end
+  end
+
+  fn check(inout checked: CheckedModules, p: Program, m: Mod, f: Fun) :: :ok do
+    case f.decl do
+      nil ->
+        :ok
+
+      d ->
+        cond do
+          f.unsupported != nil -> keep(&checked, f, [Check.unsupported(f)], [])
+          d.body == nil -> :ok
+          true -> add(&checked, p, f, function(p, m, f, d, []))
+        end
+    end
+  end
+
+  fn add(inout checked: CheckedModules, p: Program, f: Fun, made: Made) :: :ok do
+    case made do
+      {:error, found} ->
+        checked.problems = checked.problems ++ found
+        :ok
+
+      {:ok, {b, needs}} ->
+        let {bodies, extra} = Accumulator.split(p, b)
+
+        keep(&checked, f, bodies, needs ++ extra)
+    end
+  end
+
+  fn keep(inout checked: CheckedModules, f: Fun, bodies: [Body], needs: [Need.T]) :: :ok do
+    if (not f.generic) do
+      checked.bodies = List.reverse(bodies) ++ checked.bodies
+      checked.needs = List.reverse(needs) ++ checked.needs
+    end
+    :ok
+  end
+end

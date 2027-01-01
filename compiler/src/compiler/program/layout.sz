@@ -1,0 +1,40 @@
+from compiler.types import { Type }
+
+mod Layout do
+  # Byte offset, and width in bytes: negative for signed integers.
+  pub type Place = {Int, Int}
+
+  pub fn tuple(p: Program, types: [Type.T]) :: {[Place], Int}, do: of(p, types, 0)
+
+  pub fn record(p: Program, types: [Type.T]) :: {[Place], Int}, do: of(p, types, 8)
+
+  fn of(p: Program, types: [Type.T], start: Int) :: {[Place], Int} do
+    let {places, used} = List.fold(types, {[], start}, fn t, laid ->
+      let {before, offset} = laid
+      let code = width(p, t)
+      let size = if (code < 0), do: -code, else: code
+      let place = rounded(offset, size)
+
+      {[{place, code} | before], place + size}
+    end)
+
+    {List.reverse(places), rounded(used, 8)}
+  end
+
+  pub fn at(places: [Place], index: Int) :: Place do
+    case List.at(places, index) do
+      nil -> {8 * (index - List.length(places)), 8}
+      place -> place
+    end
+  end
+
+  fn width(p: Program, t: Type.T) :: Int do
+    case Types.resolve(p, t) do
+      {:sized, 64, _} -> 8
+      {:sized, bits, signed} -> if (signed), do: -(bits / 8), else: bits / 8
+      _ -> 8
+    end
+  end
+
+  fn rounded(n: Int, step: Int) :: Int, do: (n + step - 1) / step * step
+end

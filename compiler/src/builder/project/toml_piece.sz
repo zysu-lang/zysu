@@ -1,0 +1,139 @@
+from compiler.text import { Text }
+
+mod TomlPiece do
+  pub struct
+    path: [String],
+    key: String? = nil,
+    start: Int,
+    value: Int,
+    stop: Int
+
+  pub fn all(text: String) :: [TomlPiece], do: read(text, 0, [])
+
+  pub fn pair(pieces: [TomlPiece], path: [String], key: String) :: TomlPiece? do
+    List.find(pieces, fn piece -> piece.path == path and piece.key == key end)
+  end
+
+  pub fn table(pieces: [TomlPiece], path: [String]) :: TomlPiece? do
+    List.find(pieces, fn piece -> piece.path == path and piece.key == nil end)
+  end
+
+  pub fn named(pieces: [TomlPiece], name: [String]) :: TomlPiece? do
+    List.find(pieces, fn piece -> whole_name(piece) == name end)
+  end
+
+  pub fn last_in(pieces: [TomlPiece], table: TomlPiece) :: TomlPiece do
+    case List.last(List.filter(pieces, fn piece -> piece.path == table.path and piece.key != nil end)) do
+      nil -> table
+      pair -> pair
+    end
+  end
+
+  fn whole_name(piece: TomlPiece) :: [String] do
+    case piece.key do
+      nil -> piece.path
+      key -> piece.path ++ [key]
+    end
+  end
+
+  fn read(text: String, at: Int, path: [String]) :: [TomlPiece] do
+    case Cursor.byte(text, at) do
+      "" ->
+        []
+
+      "#" ->
+        read(text, Cursor.line_stop(text, at), path)
+
+      "[" ->
+        let {names, stop} = header(text, at + 1)
+        let table = %TomlPiece{path: names, start: at, value: stop, stop: stop}
+
+        [table | read(text, Cursor.line_stop(text, stop), names)]
+
+      byte ->
+        if (String.trim(byte) == "") do
+          read(text, at + 1, path)
+        else
+          let {key, tail} = key(text, at)
+          let value = after_spaces(text, after_spaces(text, tail) + 1)
+          let stop = value_stop(text, value, 0)
+          let pair = %TomlPiece{path: path, key: key, start: at, value: value, stop: stop}
+
+          [pair | read(text, Cursor.line_stop(text, stop), path)]
+        end
+    end
+  end
+
+  fn header(text: String, at: Int) :: {[String], Int} do
+    let {name, tail} = key(text, after_spaces(text, at))
+    let next = after_spaces(text, tail)
+
+    if (Cursor.byte(text, next) == ".") do
+      let {others, stop} = header(text, next + 1)
+
+      {[name | others], stop}
+    else
+      {[name], next + 1}
+    end
+  end
+
+  fn key(text: String, at: Int) :: {String, Int} do
+    let quote = Cursor.byte(text, at)
+
+    if (quote == "\"" or quote == "'") do
+      let stop = quote_stop(text, at + 1, quote)
+
+      {Cursor.between(text, at + 1, stop - 1), stop}
+    else
+      let stop = bare_stop(text, at)
+
+      {Cursor.between(text, at, stop), Int.max(stop, at + 1)}
+    end
+  end
+
+  fn bare_stop(text: String, at: Int) :: Int do
+    let byte = Cursor.byte(text, at)
+
+    if (byte != "" and (byte == "_" or Text.words?(byte))), do: bare_stop(text, at + 1), else: at
+  end
+
+  fn quote_stop(text: String, at: Int, quote: String) :: Int do
+    case Cursor.byte(text, at) do
+      "" -> at
+      byte when byte == quote -> at + 1
+      "\\" when quote == "\"" -> quote_stop(text, at + 2, quote)
+      _ -> quote_stop(text, at + 1, quote)
+    end
+  end
+
+  fn after_spaces(text: String, at: Int) :: Int do
+    case Cursor.byte(text, at) do
+      " " -> after_spaces(text, at + 1)
+      "\t" -> after_spaces(text, at + 1)
+      _ -> at
+    end
+  end
+
+  fn value_stop(text: String, at: Int, depth: Int) :: Int do
+    let byte = Cursor.byte(text, at)
+
+    cond do
+      byte == "" -> at
+
+      byte == "\"" or byte == "'" ->
+        let stop = quote_stop(text, at + 1, byte)
+
+        if (depth == 0), do: stop, else: value_stop(text, stop, depth)
+
+      byte == "[" -> value_stop(text, at + 1, depth + 1)
+
+      byte == "]" -> if (depth <= 1), do: at + 1, else: value_stop(text, at + 1, depth - 1)
+
+      byte == "#" and depth > 0 -> value_stop(text, Cursor.line_stop(text, at), depth)
+
+      depth == 0 and (byte == "#" or String.trim(byte) == "") -> at
+
+      true -> value_stop(text, at + 1, depth)
+    end
+  end
+end

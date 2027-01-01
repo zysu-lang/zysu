@@ -1,0 +1,1930 @@
+mod English do
+  pub fn text(key: Msg.Key) :: String do
+    case key do
+      :silent -> ""
+
+      :invalid_utf8 -> "the file is not valid UTF-8"
+
+      :module_name_underscore -> "a module name cannot contain _"
+
+      :lone_colon -> "':' alone; an atom is ':name' and a key is 'name: value'"
+
+      :no_bang -> "'!' does not exist; use 'not'"
+
+      :no_double_pipe -> "'||' does not exist; use 'or'"
+
+      :no_double_amp -> "'&&' does not exist; use 'and'"
+
+      :no_shift_left -> "'<<' does not exist; the bit shift is '<<<'"
+
+      :no_shift_right -> "'>>' does not exist; the bit shift is '>>>'"
+
+      :no_caret -> "'^' does not exist; the bitwise exclusive or is '^^^'"
+
+      :no_double_caret -> "'^^' does not exist; the bitwise exclusive or is '^^^'"
+
+      :no_tilde -> "'~' does not exist; the bitwise not is '~~~'"
+
+      :no_double_tilde -> "'~~' does not exist; the bitwise not is '~~~'"
+
+      :empty_map_type ->
+        "nothing says what this empty map holds; give its type, as in 'let m: %{String => Int} = %{}'"
+
+      :empty_map_record ->
+        "this is an empty map, and {1} is expected; a record with all its defaults is written %{2}{}"
+
+      :short_literal_mixed ->
+        "a record is written %{name: value} and a map %{key => value}; one literal cannot have the two"
+
+      :short_record_unknown ->
+        "nothing says which record this is; write its name, as in %Name{...}, or give the type, as in " <>
+          "'let x: Name = %{...}'"
+
+      :short_record_elsewhere -> "a record with fields was written, and {1} is expected"
+
+      :short_record_many -> "{1} takes {2} here, and these fields do not say which one; write %{3}{...}"
+
+      :either_or -> " or "
+
+      :hint_like -> "; did you mean {1}?"
+
+      :map_types_differ -> "the values of a map have one type, and here there are two: {1} and {2}"
+
+      :where_map_key -> "the key of a map"
+
+      :where_map_value -> "this value of the map"
+
+      :map_in_pattern -> "a map has no pattern; look for a key with Map.get, and match what it answers"
+
+      :map_key_repeated -> "the key \"{1}\" is twice in this map, and only the last value stays"
+
+      :at_reserved ->
+        "'@' starts an annotation, which goes before mod, struct, type, fn, a field, an alternative or a parameter; " <>
+          "never inside an expression"
+
+      :compile_stop_depth -> "call depth limit reached"
+
+      :derive_key_missing -> "{1} has no compile fn {2}, which derive needs"
+
+      :derive_key_stopped -> "{1} stopped at compile time: {2}"
+
+      :note_required -> "{1} needs @{2}({3}: ...), required by {4}"
+
+      :derive_field_unheld -> "{1}: {2} does not implement {3}; derive it or write impl {3}, for: {2}"
+
+      :annotation_no_effect -> "@{1} has no effect: {2} derives nothing"
+
+      :call_keeps_name ->
+        "{1} and {2} call each other in a circle, and here {1} lends a name of its own, so each turn takes more " <>
+          "stack until it ends; make the name an inout parameter of {1}, or a value that {2} takes and gives back"
+
+      :call_keeps_result ->
+        "{1} and {2} call each other in a circle, and here {3} has to become {4}, so each turn takes more stack " <>
+          "until it ends; give the two functions the same result type"
+
+      :derive_twice -> "{1} has two derive items; write derive Encode, Decode once"
+
+      :derive_no_type ->
+        "derive needs a module that is a type: a struct or a type named {1}; or write it right after a type"
+
+      :derive_beside ->
+        "this derive is right after the type {1}, and would be for the {3} {2}; write it beside the {3} {2}, or " <>
+          "give {1} a module of its own"
+
+      :derive_unknown -> "{1} cannot be derived; the derivable protocols are Encode, Decode"
+
+      :derive_too_many -> "{1} has more than 62 fields; derive takes at most 62"
+
+      :impl_compile_mismatch -> "{2} is {3} in protocol {1}; the impl must declare it as {3} {2} too"
+
+      :impl_extra_pub ->
+        "{1}.{2} is not in protocol {1}; functions of an impl outside the protocol are private (remove pub)"
+
+      :slot_mismatch -> "{1}: {2} is {3}, which impl {4} fills with {5}, not {6}"
+
+      :slot_ambiguous -> "{1}.{2} is ambiguous: {3} and {4} both have it"
+
+      :slot_no_owner ->
+        "{1}.{2}: {1} has no protocol with the slot {2}; add when {1}: P for a protocol P that declares it"
+
+      :slot_bad_fill -> "{1} cannot fill {2}: it is not an annotation allowed on {3}"
+
+      :slot_unfilled -> "impl {1} does not fill the annotation slot {2}"
+
+      :slot_unknown -> "{1} has no annotation slot {2}"
+
+      :slot_filled_twice -> "{1} is filled twice"
+
+      :slot_twice -> "{1} is declared twice"
+
+      :slot_name_bad ->
+        "{1} is not an annotation slot; the slots are struct_note, type_note, field_note and variant_note"
+
+      :expected_slot -> "expected an annotation slot name (struct_note, type_note, field_note or variant_note)"
+
+      :compile_stop_raise -> "raise: {1}"
+
+      :compile_stop_told -> "{1}"
+
+      :compile_stop_bounds -> "index out of bounds"
+
+      :compile_stop_zero -> "division by zero"
+
+      :compile_stop_unsupported -> "the interpreter cannot run {1}"
+
+      :compile_stop_match -> "no case clause matched"
+
+      :compile_stop_missing -> "function with no body: {1}"
+
+      :compile_stop_memory -> "memory limit reached"
+
+      :compile_stop_steps -> "step limit reached"
+
+      :compile_reason_native -> "uses a native operation"
+
+      :argument_open -> "nothing says the type of an argument"
+
+      :compile_reason_inexact -> "uses ** of Float, whose last digit depends on the machine"
+
+      :compile_stop_alternative -> "nothing says which alternative of {1} a value is"
+
+      :compile_reason_global -> "uses a global var"
+
+      :compile_reason_array -> "uses Array"
+
+      :compile_reason_pointer -> "uses Pointer"
+
+      :compile_reason_asm -> "is asm"
+
+      :compile_reason_io -> "does I/O"
+
+      :compile_reason_clock -> "reads the clock"
+
+      :compile_reason_chance -> "depends on chance"
+
+      :compile_reason_environment -> "reads the environment"
+
+      :compile_reason_process -> "uses processes"
+
+      :compile_reason_extern -> "is extern"
+
+      :compile_reason_body -> "has no body"
+
+      :compile_check_error -> "{1}: {2}"
+
+      :compile_check_stopped -> "the check of {1} stopped on {2}: {3}"
+
+      :check_program_signature ->
+        "check_program in {1} must be compile fn check_program(shape: ProgramShape(N, G, F, P)) :: [CompileError], " <>
+          "where N has the annotations of {1} with builds:, G the ones of modules, F the ones of functions and P " <>
+          "the ones of parameters, each one by its name, as {:key, Name} when there are several, or Never; {2} does " <>
+          "not fit"
+
+      :compile_check_signature ->
+        "check in {1} must be compile fn check(shape: TypeShape(M, S, T, F, V)) :: [CompileError] with annotations " <>
+          "of {1}"
+
+      :compile_fn_subset -> "{1} cannot run at compile time: {2}"
+
+      :note_place_variant -> "a variant"
+
+      :note_place_field -> "a field"
+
+      :note_place_type -> "a type"
+
+      :note_place_struct -> "a struct"
+
+      :note_place_mod -> "a module"
+
+      :annotation_word_unknown -> "an annotation has no word {1}:; after on: it may have {2}"
+
+      :annotation_word_twice -> "{1}: is given twice in the annotation {2}"
+
+      :annotation_word_option -> "{1}: {2} is not an option of {3}"
+
+      :annotation_word_name -> "{1}: of {2} takes a name"
+
+      :expected_annotation_word -> "a word of the annotation with a name, a module or true, such as first: name"
+
+      :annotation_first_missing -> "@{1} has no option that goes without its name; write name: value"
+
+      :annotated_without_body -> "@{1} needs a function of a module, with a body; {2} is not one"
+
+      :annotated_private -> "@{1} needs a pub function; {2} is private"
+
+      :annotated_parameter ->
+        "@{1} cannot go on {2}, which has the parameter {3}: an annotated function only reads values"
+
+      :option_module -> "expected the name of a module, such as Users"
+
+      :option_package_one -> "{1} is a package, and this option takes one module"
+
+      :option_package_import -> "no import of this file brings a package called {1}; add import {1}"
+
+      :option_package_many -> "{1} is both {2} and {3} in this file; rename one of them with as"
+
+      :option_package_library ->
+        "{1} is a package of a library, and another version could bring other modules; write the modules"
+
+      :option_package_empty -> "no module of the package {1} has an annotation of {2}"
+
+      :option_package_twice -> "{1} is already inside {2}; keep one"
+
+      :folder_unread -> "the folder {1}, of the package {2} that an annotation names, cannot be read: {3}"
+
+      :option_package_list -> "{1} is a package, which goes in a list: [{1}]"
+
+      :folder_not_package ->
+        "the folder {1} is inside the package {2}, which an annotation names, and cannot be a package: " <>
+          "write its name with lowercase letters, digits and _"
+
+      :option_function -> "expected the name of a function with its module, such as Users.show"
+
+      :option_function_many -> "{1} is defined {2} times, and an option names only one function"
+
+      :annotation_word_place -> "{1}: only goes in an annotation with on: :{2}"
+
+      :annotation_word_true -> "{1}: of {2} takes only true"
+
+      :annotation_word_module -> "{1}: of {2} takes a protocol"
+
+      :annotation_library -> "{1}: of {2} needs in {3} a function pub fn {4}"
+
+      :annotation_contract ->
+        "{1} cannot be built by {2}: it needs one function, with only type self between parentheses"
+
+      :annotation_protocol -> "builds: of {1} names {2}, and no protocol {2} is visible here"
+
+      :entry_no_source -> "{1}: {2} has no annotation that gives its value"
+
+      :entry_unsaid ->
+        "{1}: {2} has no annotation that gives its value, and @{3} says only {4}; write one before it: {5}"
+
+      :entry_unsaid_none ->
+        "{1}: {2} has no annotation that gives its value, and @{3} says no name here; write one before it: {4}"
+
+      :annotation_implies -> "implies: of {1} needs in {2} a function pub compile fn {3}"
+
+      :implied_twice -> "@{1} says that {2} comes from @{3} and also from @{4}; a parameter has one source"
+
+      :implied_key ->
+        "@{1} says that {2} comes from @{3}, which is not an annotation of its library that reads a parameter and " <>
+          "needs no option"
+
+      :entry_two_sources -> "{1}: {2} takes its value from @{3} and from @{4}; keep one"
+
+      :entry_receives ->
+        "{1} receives {2}, and @{3} runs it in the process that calls it, which has messages of its own; " <>
+          "an annotation with starts: gives each run a process"
+
+      :annotation_word_runs -> "{1}: only goes with runs: true"
+
+      :definitions_take -> "; it takes {1}"
+
+      :and_more -> "{1} and {2} more"
+
+      :entry_forgotten -> "no program reaches {1}: @{2} is above {3}, and it does not have this module"
+
+      :entry_forgotten_in -> "no program reaches {1}: write {2} in {3}: of the @{4} above {5}"
+
+      :entry_forgotten_many -> "no program reaches {1}: write {2} in {3}: of a @{4}, as the one above {5}"
+
+      :annotation_alternative ->
+        "{1} of {2} has the type Alternative, so who starts the process gives the parameter: {2} needs on: :param, " <>
+          "without reads: and asks:"
+
+      :option_alternative -> "expected the atom of a message that the function receives, such as :socket"
+
+      :told_twice -> "{1}: {2} and {3} are both given with the process; keep one"
+
+      :told_without_start -> "{1}: {2} is given with a process of its own, and the annotation of {1} starts none"
+
+      :told_type -> "{1}: {2} is {3}, and @{4} gives {5}"
+
+      :told_unheard -> "{1} receives nothing; write receives and a type that has {2}, which {3}: :{4} asks for"
+
+      :told_missing -> "{1} has no {2}, which {3}: :{4} asks for"
+
+      :entry_two_groups -> "{1} groups its entries by @{2} and by @{3}; keep one"
+
+      :annotation_asks_type -> "asks: of {1} needs {2} to have the type Function"
+
+      :annotation_keeps_type ->
+        "keeps: of {1} needs {2} to have two atoms: the life of the program and then the one of a run"
+
+      :asked_cycle -> "{1} asks for itself: {2}"
+
+      :asked_without_keeps -> "{1} has no annotation that says how long its value is kept, such as {2}"
+
+      :asked_type -> "{1}: {2} is {3}, and {4} gives {5}"
+
+      :kept_twice -> "@{2} and @{3} both say how long the value of {1} is kept; keep one"
+
+      :kept_reads -> "{1} is kept for {2}; {3} cannot be read by @{4}"
+
+      :kept_asks_run -> "{1} is kept for {2} and cannot ask for {3}, kept for {4}"
+
+      :group_cycle -> "{1} is inside itself: {2}"
+
+      :group_twice -> "{1} has two places under {2}: {3} and {4}; keep one"
+
+      :shape_without_notes ->
+        "TypeShape.all needs the type of its result, which says the notes: " <>
+          "let found: {TypeName, [TypeShape(M, S, T, F, V)]} = TypeShape.all(...)"
+
+      :shape_endless -> "the shape of {1} does not end: it holds a larger one of itself"
+
+      :reason_answer_parameters -> "{1} has @{2}, so it takes one parameter: the reason"
+
+      :reason_answer_twice -> "{1} already answers every reason; {2} cannot too in the same program, keep one"
+
+      :reason_without_answer -> "{1} refuses with {2}, and {3} has no answer for it"
+
+      :annotation_word_builds -> "{1}: only goes with builds:, because a copy of a program is a program"
+
+      :annotation_copy_type -> "{1}: of {2} needs an option of the type {3}"
+
+      :copy_not_program -> "{1} is not a program of {2}, so there is nothing to copy"
+
+      :copy_of_copy -> "{1} is a copy too; name the program that it copies"
+
+      :swap_not_asked -> "nothing in this program asks for {1}, so nothing can be in its place"
+
+      :swap_life -> "{1} is kept for {2}, and {3} for {4}; one goes in the place of the other only for the same time"
+
+      :swap_type -> "{1} gives {2}, and {3} gives {4}"
+
+      :swap_same -> "{1} is already itself"
+
+      :constraint_open ->
+        "{1} cannot tell the type {2} from what was given for {3}: give that a type first, as in 'let value: {3} = ...'"
+
+      :constraint_nil -> "{1} needs {2}, and nil alone does not say of what type: 'let value: String? = nil'"
+
+      :constraint_empty_list ->
+        "{1} needs {2} for the items of this list, and nothing says their type: 'let items: [String] = []'"
+
+      :constant_needs_type -> "const {1} needs its type: const {1}: {2} = ..."
+
+      :constant_type_unknown -> "const {1} needs its type, after the name: const {1}: Type = ..."
+
+      :constant_name_taken -> "{1} is already defined on line {2}; the name of a const is of nothing else in its module"
+
+      :constant_calls_plain ->
+        "{1} is of another package and is not a compile fn, so it does not promise that it can give the value of a " <>
+          "const"
+
+      :constant_calls_outside -> "a const has its value when the program is compiled, and {1} cannot run then: {2}"
+
+      :constant_unknown -> "the value of const {1} cannot be known when the program is compiled: {2}"
+
+      :constant_reads_name ->
+        "const {1} has its value when the program is compiled, and this name only has one when it runs; use " <> "let"
+
+      :constant_stopped -> "const {1} has no value, it stopped while the program was compiled: {2}"
+
+      :constant_type_held ->
+        "const {1} cannot have a {2} in it yet: it takes numbers, texts, Binary, atoms, Bool, nil, and the lists, " <>
+          "maps, tuples, records and unions of them"
+
+      :constant_cycle -> "const {1} needs its own value: {2}"
+
+      :constant_private -> "const {1} is private to module {2}"
+
+      :expected_constant -> "the name of a const"
+
+      :the_constant -> "const {1}"
+
+      :constant_missing -> "module {2} has no const called {1}"
+
+      :function_without_call -> "{1} is a function, and every call needs parentheses: write {1}(...)"
+
+      :constant_hidden -> "{1} is a const, and no other name here can be {1}; give this one a name of its own"
+
+      :constant_in_pattern ->
+        "{1} is a const, and a name in a pattern takes any value; to compare, write 'other when other == {1}', or " <>
+          "give this one a name of its own"
+
+      :const_value_inside ->
+        "{1} of {2} is a constant text, and this value would be inside it; give the value in another argument"
+
+      :constant_called -> "{1} is a const, not a function; write it without ()"
+
+      :constant_capture -> "{1} is a const, not a function; write it without & and without /{2}"
+
+      :const_text -> "{1} of {2} takes only a value written here, or a const"
+
+      :const_capture -> "{1} has a const parameter, which a function value cannot keep; call it with its value"
+
+      :hidden_option -> "{1} is an option of an annotation, which is written in the program; hidden is for a struct"
+
+      :self_option_record -> "{1} is not a record with known types, so an option of the type self has nothing to be"
+
+      :self_option_constant -> "this option is a value of {1} known when it compiles, such as %{name: \"Ana\"}"
+
+      :self_option_place -> "{1} of {2} is of the type self, the record below it; it needs on: :struct"
+
+      :self_option_name -> "each value of this option has a name before it: {\"empty\", %{size: 0}}"
+
+      :annotation_variables ->
+        "{1} may have type variables only with on: :fn, where the first one is the value that the function gives"
+
+      :annotation_variable_unknown ->
+        "nothing says what {2} is in {1}: the first type variable is the value that the function gives, and each " <>
+          "other one needs an option that is a function with it, such as close: (t) -> {2}"
+
+      :note_place_fn -> "a function"
+
+      :note_place_param -> "a parameter"
+
+      :annotation_option_twice -> "the option {1} is given twice in @{2}"
+
+      :annotation_constant ->
+        "the option {1} of @{2} takes a constant (a number, text, atom, true, false, nil or a list of these)"
+
+      :annotation_ambiguous -> "@{1} comes from {2} and from {3}; write @{4}.{1}"
+
+      :annotation_twice -> "@{1} is given twice on {2}"
+
+      :annotation_bare_option -> "@{1}({2}) needs a value: {2} is a {3} (write {2}: {4})"
+
+      :annotation_no_field -> "annotation {1} has no field {2}"
+
+      :annotation_option_elsewhere -> "{1} has no option {2}; {2} is an option of @{3} before {4}"
+
+      :annotation_goes_before -> "{1} goes before {2}"
+
+      :annotation_wrong_place -> "@{1} has no annotation for {2}; {3}"
+
+      :annotation_none -> "no annotation @{1} is visible here"
+
+      :annotation_not_visible -> "no annotation @{1} is visible here; import {2}"
+
+      :annotation_not_visible_any -> "no annotation @{1} is visible here; import one of {2}"
+
+      :annotation_unknown -> "no annotation @{1} is visible here; did you mean @{2} ({3})?"
+
+      :annotation_key_lowercase -> "key: of {1} is a lowercase atom"
+
+      :annotation_field_constant ->
+        "the field {1} of {2} must have a constant type (Int, Float, String, Bool, atoms, Function, Module, " <>
+          "the type of a function, or a list or a tuple of these)"
+
+      :annotation_clash -> "{1} and {2} are both @{3} on {4}"
+
+      :annotation_place_twice -> "the place :{1} is given twice in on: of {2}"
+
+      :annotation_no_places -> "annotation {1} needs at least one place in on:"
+
+      :annotation_bad_place -> "expected :mod, :struct, :type, :field, :variant, :fn or :param, found :{1}"
+
+      :expected_place -> "a place (:mod, :struct, :type, :field, :variant, :fn or :param) or a list of places"
+
+      :expected_annotation_key_atom -> "an atom after key:"
+
+      :expected_on_key -> "', on:' with the places of the annotation"
+
+      :annotation_before -> "an annotation cannot go before {1}"
+
+      :expected_annotation_option -> "an option (name: value) or ')'"
+
+      :expected_annotation_key -> "an annotation name after '@'"
+
+      :annotation_paren_line -> "the ( of an annotation goes on the same line as its name: @{1}("
+
+      :no_colon_assign -> "':=' does not exist; use 'let name = value'"
+
+      :no_update_assign -> "an operator does not join '='; write 'x = x + 1'"
+
+      :no_slash_comment -> "'//' does not exist; a comment starts with '#'"
+
+      :no_single_quote -> "a text goes between double quotes: \"text\""
+
+      :no_word -> "'{1}' does not exist; use '{2}'"
+
+      :no_return -> "'return' does not exist; a function gives back the value of its last line"
+
+      :no_bare_arrow -> "a function without a name is written 'fn x -> ... end'"
+
+      :no_else_if ->
+        "'else if' opens a second 'if', which needs an 'end' of its own; for several conditions use 'cond " <> "do'"
+
+      :end_missing -> "this 'do' has no 'end'"
+
+      :record_without_percent -> "a record is written with '%': %{1}{...}"
+
+      :type_name_case -> "type {1} does not exist; use {2}"
+
+      :item_types_differ -> "the items of a list have one type, and here there are two: {1} and {2}"
+
+      :text_joined_with_plus -> "'+' adds numbers; to join texts use '<>'"
+
+      :let_changed ->
+        "{1} does not change: only a name created with 'var' does. Create it with 'var {1} = ...', or give the " <>
+          "new value a name of its own with 'let'"
+
+      :module_in_package -> "module {1} needs an import at the top of the file: from {2} import { {1} }"
+
+      :definition_takes -> "no definition of {1} accepts ({2}); it takes ({3}){4}"
+
+      :output_missing -> "say where the program goes: zysu {1} -o program"
+
+      :unexpected_character -> "unexpected character"
+
+      :unclosed_interpolation -> "string with an unclosed \#{"
+
+      :chain_too_long -> "an expression with more than {1} operators in a row; split it with let"
+
+      :list_pattern_too_long ->
+        "a list pattern with more than {1} items; match the first ones and read the rest of the list"
+
+      :nested_too_deep -> "more than {1} brackets and blocks, one inside the other; give a name to an inner part"
+
+      :malformed_number -> "malformed number"
+
+      :integer_too_big -> "integer does not fit in 64 bits"
+
+      :unclosed_string -> "unclosed string"
+
+      :unknown_escape -> "unknown escape in string"
+
+      :hex_escape_digits -> "\\x needs two hexadecimal digits"
+
+      :unicode_escape_form -> "\\u needs the form \\u{H...}"
+
+      :unicode_escape_digits -> "\\u needs 1 to 6 hexadecimal digits between { }"
+
+      :invalid_code_point -> "\\u{{1}} is not a valid character"
+
+      :reserved_word -> "'{1}' is a reserved word and cannot be used as a name"
+
+      :expected_key -> "'{1}:'"
+
+      :expected_module_name -> "a module name"
+
+      :expected_rparen -> "')'"
+
+      :type_variable_bang -> "a type variable cannot end in '!'"
+
+      :type_empty_list -> "[] is not a type; a list type is written [T], as [String]"
+
+      :type_empty_map -> "%{} is not a type; a map type is written %{K => V}, as %{String => Int}"
+
+      :expected_fat_arrow -> "'=>'"
+
+      :expected_rbrace -> "'}'"
+
+      :expected_type -> "a type"
+
+      :function_type_parens -> "a function type must be in parentheses here"
+
+      :expected_arrow -> "'->'"
+
+      :not_a_pattern ->
+        "this cannot appear in a pattern, which is made of names, _, literals, \"text\" <> rest, tuples, lists and " <>
+          "records; compare anything else in a 'when'"
+
+      :call_in_pattern ->
+        "a call cannot appear in a pattern; give its result a name before, and compare it in a 'when': " <>
+          "x when x == result -> ..."
+
+      :operator_in_pattern ->
+        "an operator cannot appear in a pattern, except '<>' after the start of a text, as in \"/hello/\" <> name; " <>
+          "give this part a name and compare it in a 'when': x when x == a + 1 -> ..."
+
+      :float_in_pattern ->
+        "this cannot appear in a pattern: a Float is compared in a 'when', as in x when x > 1.5 -> ..."
+
+      :pattern_string_interpolation -> "a string used as a pattern cannot contain \#{}"
+
+      :record_pattern_bar -> "a record pattern cannot contain '|'"
+
+      :text_pattern_start ->
+        "with '<>', a pattern has the start of a text written and then its rest, as in \"/hello/\" <> name; for a " <>
+          "known end use String.strip_suffix, and to separate at a text in the middle String.split_once"
+
+      :text_pattern_rest ->
+        "after the start of a text, a pattern has a name, _ or one more text, as in \"/hello/\" <> name; to look at " <>
+          "the rest, give it a name and use 'when' or another case"
+
+      :text_pattern_binary ->
+        "a pattern for the start of a text matches a String, and this is a Binary; Binary.to_string gives its text"
+
+      :arm_never_reached -> "this arm never runs: one before it already matches everything that it matches"
+
+      :expected_lparen -> "'('"
+
+      :expected_assign_value -> "'=' and the value"
+
+      :var_single_name -> "'var' creates one variable: write 'var name = value'"
+
+      :expected_line_end_call -> "the end of the line (every function call needs parentheses)"
+
+      :expected_interpolation -> "'\#{'"
+
+      :expected_dot_function -> "'.' and the name of a function"
+
+      :expected_function_name -> "the name of a function"
+
+      :expected_call_parens -> "'(' (every function call needs parentheses)"
+
+      :expected_dot -> "'.'"
+
+      :expected_slash_arity -> "'/' and the number of arguments"
+
+      :expected_arity -> "the number of arguments"
+
+      :expected_field_key -> "'field:'"
+
+      :expected_bar -> "'|'"
+
+      :expected_lbrace -> "'{'"
+
+      :expected_parameter_name -> "the name of a parameter"
+
+      :expected_end -> "'end'"
+
+      :expected_do -> "'do'"
+
+      :expected_for_in -> "'(name in collection)' or '(pattern in collection)' after 'for'"
+
+      :expected_condition_parens -> "'(' around the condition of '{1}': {1} (...)"
+
+      :expected_condition_close -> "')' closing the condition of '{1}'"
+
+      :expected_do_or_short -> "'do' or ', do:'"
+
+      :expected_bind_or_assign -> "'<-' or '='"
+
+      :guard_with_assign -> "a step with '=' takes no when; use '<-', and the guard decides whether the step matches"
+
+      :expected_expression -> "an expression"
+
+      :expected_rbracket -> "']'"
+
+      :bare_process_word -> "'{1}' without parentheses is only valid at the start of a statement or after '='"
+
+      :expected_field_name -> "the name of a field"
+
+      :no_method_on_value ->
+        "there is no call with a dot after a value; a dot calls only the function of a module or unit " <>
+          "(Module.function(...)), and a copy is written 'copy x'"
+
+      :copy_is_prefix -> "write 'copy x' instead of x.copy()"
+
+      :pipe_needs_call -> "a function call must come after '|>'"
+
+      :expected_typed_parameter -> "a parameter in the form 'name: Type'"
+
+      :expected_constraint -> "'t: Protocol'"
+
+      :expected_return_type -> "'::' and the return type"
+
+      :expected_declared_function_name -> "the function name"
+
+      :duplicate_function -> "function {1} is already defined on line {2} with the same parameter types"
+
+      :expected_type_variable -> "a type variable"
+
+      :expected_assign -> "'='"
+
+      :expected_type_name -> "the name of the type"
+
+      :expected_field_type -> "'field: Type'"
+
+      :expected_fn -> "'fn'"
+
+      :library_name_interpolation -> "the end of the library name, without \#{}"
+
+      :expected_library_name -> "the library name in quotes"
+
+      :expected_for_key -> "', for:'"
+
+      :alias_removed ->
+        "'alias' was removed from the language; use 'import package.Module as Name' at the top of the file"
+
+      :import_at_top -> "'import' goes at the top of the file, before the first 'mod'"
+
+      :expected_after_pub -> "'fn', 'type' or 'struct' after 'pub'"
+
+      :expected_module_item -> "a module declaration (fn, pub fn, type, struct...)"
+
+      :one_struct_per_module -> "a module has at most one struct"
+
+      :expected_line_end -> "the end of the line"
+
+      :expected_package_or_module -> "the name of a package or of a module"
+
+      :expected_name_after_as -> "the new name after 'as'"
+
+      :expected_import_item -> "the name of a module, a function or a type"
+
+      :expected_import -> "'import'"
+
+      :type_outside_module -> "'type' can only appear inside a module"
+
+      :struct_outside_module -> "'struct' can only appear inside a module"
+
+      :expected_top_item -> "a declaration (fn, mod, struct, protocol, impl, import or from)"
+
+      :import_name_clash -> "the name {1} already means {2} in this file; give it another name with 'as'"
+
+      :package_missing -> "package {1} does not exist or has no modules"
+
+      :module_name_missing -> "the module name is missing"
+
+      :module_missing -> "module {1} does not exist"
+
+      :function_private -> "function {1} is private to module {2}"
+
+      :record_private -> "record {1} is private to module {2}; declare it with 'pub struct' to use it from outside"
+
+      :record_file_private -> "record {1} is private to file {2}; declare it with 'pub struct' to use it from outside"
+
+      :import_item_missing -> "module {1} has no function, const or type named {2}"
+
+      :type_private -> "type {1} is private to module {2}"
+
+      :type_variable_missing -> "type variable {1} does not exist here"
+
+      :record_type_variable ->
+        "type variable {1} does not exist here; a record with type parameters is written struct {2}({1}) do ... end"
+
+      :type_endless ->
+        "type {1} stands only for itself; a recursive type goes inside a tuple or a list, as {:pair, {1}, {1}} | :empty"
+
+      :type_recursion -> "{1} refers to itself as {2}; a recursive use must be {1}"
+
+      :default_open -> "the default of {1}.{2} does not fit every {3}; only [], nil and values without {3} fit"
+
+      :record_field_instance -> "field {1} of {2} wants {3} and got {4}"
+
+      :struct_when -> "constraints go on functions and impls, not on struct {1}; write when t: P where t is used"
+
+      :union_alternatives -> "a union only accepts atoms and tuples; to accept nil use ?"
+
+      :union_alternative_named ->
+        "a union only accepts atoms and tuples, and {1} is {2}; to accept nil write ? after " <>
+          "the whole union, as in (A | B)?"
+
+      :sequence_needs_item_type -> "{1} needs the element type: {2}(t)"
+
+      :map_string_keys -> "for now a map is written %{String => v}"
+
+      :type_missing -> "type {1} does not exist"
+
+      :type_needs_import -> "type {1} comes from the library; add 'from std.{2} import { {1} }' at the top of the file"
+
+      :pointer_only_std -> "Pointer is only available inside std"
+
+      :thread_var_only_std -> "thread var is only available inside std.internal: it is per-thread memory of the runtime"
+
+      :number_may_not_fit -> "a value of type {1} may not fit in {2}; declare the type as {2}? and handle nil"
+
+      :extern_public_std ->
+        "{1} is public: only std.internal talks to C or to the system; move the call into a module of " <>
+          "std.internal.os"
+
+      :extern_reserved -> "extern \"zysu\" no longer exists; write the function in zysu, or use extern \"C\" to call C"
+
+      :extern_unknown -> "extern \"{1}\" does not exist; use extern \"C\""
+
+      :extern_plain_types ->
+        "function {1} in extern \"C\" only takes Int, Float, fixed-size integers and Binary as parameters, and " <>
+          "cannot return Binary"
+
+      :variadic_only_extern -> "... can only end the parameters of a function in extern \"C\""
+
+      :variadic_needs_fixed -> "variadic function {1} needs at least one fixed parameter before ..."
+
+      :variadic_argument ->
+        "an argument after the fixed parameters of a variadic C function must be Int, Int32, UInt32, Float or a " <>
+          "pointer, not {1}"
+
+      :positional_after_named -> "a named argument (name: value); no positional argument comes after a named one"
+
+      :named_unknown -> "{1} has no named parameter {2}; the named ones are: {3}"
+
+      :named_none -> "{1} has no named parameters, and {2} was passed by name"
+
+      :named_twice -> "{1} was passed twice"
+
+      :named_only_by_name -> "{1} can only be passed by name: {1}: value"
+
+      :named_order -> "parameter {1} comes after a named parameter and needs a default value (the named ones go last)"
+
+      :default_constant ->
+        "the default value of {1} must be a constant (number, text, atom, true, false, nil, empty list or a tuple " <>
+          "of constants)"
+
+      :named_inout -> "named parameter {1} cannot be inout"
+
+      :named_not_here -> "named parameters do not exist in {1}"
+
+      :named_fun_ref -> "{1}/{2} counts the named parameters, which keep their values here; write &{1}/{3}"
+
+      :library_missing -> "library not found in {1}/std; check --home, set ZYSU_STD, or run make install"
+
+      :extern_library_only_std -> "extern with library: \"{1}\" is only allowed inside std.internal"
+
+      :extern_library_unknown -> "library \"{1}\" does not exist; the known ones are {2}"
+
+      :library_archive_missing -> "the program uses the {1} library, but {2} does not exist; build it with make tls"
+
+      :type_private_declare -> "type {1} is private to module {2}; declare it with 'pub type' to use it from outside"
+
+      :type_argument_count -> "type {1} takes {2} types in parentheses and got {3}: {4}"
+
+      :public_uses_private -> "{1} is pub but uses the private type {2}; declare {3} with pub or remove the pub here"
+
+      :module_name_dot -> "a module name cannot contain a dot; the hierarchy is the folders inside src/"
+
+      :module_duplicate -> "module {1} is already defined"
+
+      :module_lowercase -> "module names start with a capital letter: mod {1}"
+
+      :module_missing_like -> "{1} has no {2}; did you mean {3}?"
+
+      :name_in_use -> "name {1} is already in use"
+
+      :missing_protocol -> "protocol {1} is not defined, required by the impl {2}"
+
+      :impl_missing_fn -> "the impl {1} does not cover the protocol function {2}"
+
+      :impl_overlap -> "{1} overlaps {2}"
+
+      :impl_overlap_held -> "{1} overlaps {2}: both are for {3}, because {4}"
+
+      :impl_overlap_unknown ->
+        "{1} may overlap {2}: what their when asks for needs more and more, and nothing shows that no type has it all"
+
+      :impl_had -> "{1} has {2}"
+
+      :and_also -> " and "
+
+      :impl_asks -> "{1} needs {2} for {3}"
+
+      :mode_borrow -> "borrowed"
+
+      :impl_mode -> "{1}: the parameter {2} is {3} in the protocol; write it the same way in the impl"
+
+      :constraint_protocol_missing -> "protocol {1} is not defined, required by when {2}: {1}"
+
+      :constraint_var_missing -> "{1} in when is not a type variable of {2}"
+
+      :protocol_no_impl -> "{1} needs {2} for {3}; derive it in {3} or write impl {2}, for: {3}"
+
+      :protocol_no_impl_atom ->
+        "{1} needs {2} for {3}, and nothing is derived for an atom alone; give another value, or " <>
+          "write impl {2}, for: {3}"
+
+      :protocol_no_impl_function ->
+        "{1} needs {2} for {3}, and a function has none; give another value, as what the function answers"
+
+      :protocol_impls_refuse ->
+        "{1} needs {2} for {3}; write impl {2}, for: {3}, or give it what one that is written asks for: {4}"
+
+      :constraint_unheld -> "{1} needs {2} for {3}; add when {3}: {2}"
+
+      :type_param_plain -> "a type parameter is only type t; it takes no sink, inout or default"
+
+      :type_param_place -> "a type parameter is only allowed in a function of a module"
+
+      :type_arg_value -> "{1} takes a type as its {2} argument; found the value {3} (write {4})"
+
+      :type_arg_type -> "{1} takes a value; {2} is a type"
+
+      :type_param_capture -> "&{1}/{2} has a type parameter; write {3}"
+
+      :type_arg_where -> "{1} is a type, not a value"
+
+      :pipe_type_only -> "{1} has only type parameters; a pipe needs a value parameter"
+
+      :constraint_type_unknown -> "{1} cannot tell the type {2}: give the expected type (let value: T = ...)"
+
+      :feature_protocols -> "protocols"
+
+      :parameter_needs_type -> "parameter {1} needs a type"
+
+      :type_is_missing -> "the type is missing"
+
+      :native_only_std -> "native primitives are only allowed in std.internal"
+
+      :native_kernel_only -> "this primitive is only allowed in the internal CpuSyscalls module"
+
+      :native_static_word -> "static_word_address requires an Int module variable"
+
+      :overlapping_definition -> "this definition of {1} accepts the same arguments as another definition"
+
+      :return_mismatch -> "function {1} returns {2}, but the signature says {3}"
+
+      :inout_left_consumed -> "inout parameter {1} was consumed and the function ends without giving it a new value"
+
+      :function_without_body -> "function without a body"
+
+      :not_implemented -> "not implemented yet: {1}"
+
+      :expects_but_got -> "{1} expects {2}, but got {3}{4}"
+
+      :hint_widen -> "; an argument does not become wider by itself: write 'let wide: {1} = ...' and give wide"
+
+      :hint_process_call -> "; the one for a process is Processes.{1}(...)"
+
+      :hint_nil ->
+        "; inside 'if (x != nil)' a name, or a field of one, has no '?' until it is assigned again; give " <>
+          "anything else a name with 'let' first, or use case"
+
+      :expression_without_value -> "this expression has no value"
+
+      :number_out_of_range -> "this number does not fit in {1}"
+
+      :feature_loose_text -> "loose text"
+
+      :inout_outside_call -> "'&{1}' is only valid as the argument of an inout parameter"
+
+      :item_without_value -> "this item has no value"
+
+      :name_missing -> "the name {1} does not exist here"
+
+      :used_after_consumed ->
+        "{1} was consumed by {2} and cannot be used anymore; use the result of {3}, or copy it first with 'copy " <>
+          "{4}'"
+
+      :used_after_sent ->
+        "{1} was consumed by {2} and cannot be used anymore: it belongs to the process that gets it; copy it first " <>
+          "with 'copy {3}'"
+
+      :used_after_answer ->
+        "{1} was consumed by {2} and cannot be used anymore: a Reply takes one answer, and there is no copy of it"
+
+      :not_showable -> "this value cannot be converted to text"
+
+      :negate_unsigned -> "'-' is not valid for an unsigned type"
+
+      :where_minus -> "'-'"
+
+      :where_not -> "'not'"
+
+      :where_and -> "'and'"
+
+      :where_or -> "'or'"
+
+      :where_concat -> "'<>'"
+
+      :cannot_compare -> "cannot compare {1} with {2}"
+
+      :cannot_compare_functions -> "functions cannot be compared"
+
+      :cannot_compare_inside -> "functions cannot be compared, and {1} has one: {2}"
+
+      :cannot_compare_list ->
+        "functions cannot be compared, and {1} has one: {2}; to know whether the list is empty, write " <>
+          "case x do [] -> ..."
+
+      :function_field -> "the field {1} of {2} is {3}"
+
+      :function_inside -> "{1}, inside {2}"
+
+      :expected_list -> "a List fits here, but this is {1}"
+
+      :where_item -> "this item"
+
+      :head_tail_only_list -> "[head | tail] is only valid for List"
+
+      :record_field_missing -> "record {1} has no field {2}{3}"
+
+      :field_twice -> "field {1} appears twice"
+
+      :where_field -> "this field"
+
+      :where_record_update -> "the record update"
+
+      :not_a_record -> "{1} is not a record"
+
+      :fields_missing -> "fields are missing: {1} needs {2}"
+
+      :field_of_non_record -> "only a record has fields; this is {1}{2}"
+
+      :lambda_parameter_type -> "cannot tell the type of {1}; write {2}: Type"
+
+      :reply_type_unknown ->
+        "nothing says which type is replied to {1}; write it in the function: fn {1}: Reply(...) -> ..., with {2}"
+
+      :answer_type_unknown ->
+        "nothing says the type of {1}, which comes from what {2} gives; write it before it is used: " <>
+          "let answer: {3} = ..., with a type in the place of Type"
+
+      :result_type_unknown ->
+        "cannot infer the result of {2}: {1} is not bound; annotate the value (let value: Type = ...) or the " <>
+          "function parameter"
+
+      :lambda_without_value -> "the body of this function returns no value"
+
+      :lambda_return_mismatch -> "this function returns {1}, but {2} is expected here"
+
+      :capture_missing -> "function {1}/{2} does not exist"
+
+      :capture_types_unknown ->
+        "nothing here says the types of &{1}/{2}, which has type variables: give the name a type, or write {3} with " <>
+          "the types of its parameters"
+
+      :capture_ambiguous -> "there is more than one function {1}/{2}, and the expected type does not decide which"
+
+      :feature_with_optional_int -> "with without else where the unmatched value is an Int and the result is optional"
+
+      :parameter_mismatch -> "this parameter expects {1}, but got {2}"
+
+      :where_parameter -> "this parameter"
+
+      :argument_count -> "this function takes {1} arguments and got {2}: ({3})"
+
+      :call_of_non_function -> "only a function can be called; this is {1}{2}"
+
+      :module_missing_here ->
+        "module {1} does not exist here; if it belongs to another package, the import at the top of the file is " <>
+          "missing"
+
+      :not_inout_parameter -> "this parameter of {1} is not inout; pass {2} without the '&'"
+
+      :inout_apart ->
+        "{1} cannot go with '&' into a case with an exception line or a limit: the call may break in the middle, " <>
+          "and {1} would be left half changed; let the call give the new value, and keep it in the line where it " <>
+          "did not break"
+
+      :inout_in_lambda ->
+        "{1} is of the function outside, and an anonymous function has its own copy of it; let it give the new value"
+
+      :inout_needs_variable -> "{1} is not a variable; only a variable created with 'var' can be passed with '&'"
+
+      :inout_twice -> "{1} appears more than once in this call; with '&' the function needs exclusive access"
+
+      :inout_exact_type -> "with '&' the type of {1} must be exactly the parameter type"
+
+      :inout_parameter_needs_amp -> "this parameter of {1} is inout; pass a variable with '&'"
+
+      :borrowed_parameter_consumed ->
+        "{1} is a borrowed parameter and {2} takes ownership of it; declare 'sink {3}: ...' in the signature, " <>
+          "or copy it with 'copy {4}'"
+
+      :branch_types_differ -> "the branches return different types: {1} and {2}"
+
+      :where_if_condition -> "the if condition"
+
+      :where_cond_condition -> "the cond condition"
+
+      :where_guard -> "the guard"
+
+      :index_of_non_indexable -> "only an Array or a Binary has positions; this is {1}"
+
+      :assign_needs_variable -> "{1} is not a variable; only a variable created with 'var' can be changed"
+
+      :not_assignable -> "this cannot receive a value; the left side takes a variable, a field or a position"
+
+      :where_while_condition -> "the while condition"
+
+      :for_needs_collection -> "for iterates over a List or an Array, but got {1}"
+
+      :let_over_variable -> "{1} is a variable; to change its value write '{2} = ...', without let"
+
+      :variable_duplicate -> "variable {1} already exists in this scope"
+
+      :name_other_type ->
+        "{1} is {5} {2} from line {3} on, and this one is {6} {4}; give it a name of its own"
+
+      :lambda_assigns_outer -> "an anonymous function cannot change the value of an outer variable ({1}); use a loop"
+
+      :pattern_name_repeated ->
+        "{1} is bound more than once in this pattern, and only the last one can be read; rename one of them, and to " <>
+          "compare the two values use 'when'"
+
+      :parameter_repeated ->
+        "more than one parameter is called {1}, and only the last one can be read; rename one of them"
+
+      :missing_let -> "this binding is missing 'let'"
+
+      :where_variable -> "this variable"
+
+      :nothing_to_bind -> "this expression has no value to bind"
+
+      :pattern_layouts_differ ->
+        "this pattern matches shapes that store the fields in different places; start with the atom that " <>
+          "identifies the shape"
+
+      :pattern_never_matches -> "this pattern never matches a value of type {1}"
+
+      :pattern_types_differ ->
+        "this pattern matches shapes of different types; to take them apart, give each one an atom of its own, as " <>
+          "in {:made_user, User} | {:made_order, Order}"
+
+      :call_ambiguous -> "ambiguous call: more than one definition of {1} accepts ({2})"
+
+      :no_definition_accepts -> "no definition of {1} accepts ({2}){3}"
+
+      :function_missing_in_module -> "function {1} does not exist in module {2}"
+
+      :function_missing -> "function {1} does not exist"
+
+      :path_and_reason -> "{1}: {2}"
+
+      :unused_package_import -> "no module of package {1} is used in this file"
+
+      :unused_module_import -> "module {1} is imported and not used"
+
+      :unused_import -> "{1} is imported and not used"
+
+      :unused_name -> "{1} is never used; write _{1} when that is on purpose"
+
+      :unused_mark_read -> "{1} is used, and its _ says that it is not; call it {2}"
+
+      :prelude_import -> "{1} already comes from the prelude"
+
+      :internal_module_missing -> "module {1} does not exist"
+
+      :internal_function_without_body -> "function {1} has no body"
+
+      :main_missing -> "the program has no function main(args: [String])"
+
+      :main_duplicate -> "the program has more than one function main"
+
+      :usage ->
+        "usage: zysu build [--debug | --profile debug|release|max|small] [--jobs N] " <>
+          "[--target ARCH-OS[-ABI]] [--cpu CPU] [--emit bin|ll|obj] " <>
+          "[-o output|-] [--root src] [--entry package.Module] [--home dir]\n" <>
+          "       zysu run [build options] [-- arguments]\n" <>
+          "       zysu test [build options] [-v] [-k WORD] [--only TAG] [tests/file.sz[:LINE]...]\n" <>
+          "       zysu fetch\n" <> "       zysu tree\n" <> "       zysu search TEXT\n" <>
+          "       zysu add NAME[@VERSION] | ADDRESS[@VERSION]\n" <> "       zysu remove NAME\n" <>
+          "       zysu update [NAME]\n" <> "       zysu publish [major|minor|patch] [--check] [--yes]\n" <>
+          "       zysu fmt [--check] [file.sz|folder...]\n" <> "       zysu clean [--cache]\n" <>
+          "       zysu help\n" <> "       zysu --version\n" <> "       zysu file.sz... -o program | --emit ll -o -\n" <>
+          "       zysu build --ownership\n" <> "       zysu --ast file.sz\n" <> "       zysu --tokens file.sz\n" <>
+          "without --root and --entry, build and run read zysu.toml in the current folder ([project] and [build]); " <>
+          "the binary goes to build/bin and intermediate files to build/cache\n" <>
+          "build, run and test make a release program, or what profile says in [build]; --debug, which is " <>
+          "--profile debug, makes one that compiles sooner and runs slower\n" <>
+          "test runs the files of tests/, and " <>
+          "picks some with FILE, FILE:LINE, -k WORD of the name or --only TAG; -v names each one\n" <>
+          "--jobs N, or -j N, or jobs in [build], is how many processors build, run and test use to make the " <>
+          "program, from the first file to the linker; what is made is the same with any N, and the program, or the " <>
+          "tests, which run one after the other, use what they want\n" <>
+          "build, run, fetch and tree take --locked (do not change zysu.lock), --offline (download nothing) and " <>
+          "--quiet; search, add, remove and update take --offline and --quiet\n" <>
+          "the registry is the one of ZYSU_REGISTRY, default https://github.com/zysu-lang/registry; publish asks " <>
+          "before sending, and --check only checks\n" <>
+          "the objects of each part live in the user cache, by content (ZYSU_CACHE_DIR, default ~/.cache/zysu or " <>
+          "~/Library/Caches/zysu; ZYSU_CACHE_SIZE in MB, default 2048); clean --cache removes that cache\n" <>
+          "when nothing has changed build and run do nothing again; --fresh builds all of it, with nothing kept\n" <>
+          "on Linux and on macOS with Apple Silicon zysu compiles and links by itself, and uses clang only for " <>
+          "another target; ZYSU_TOOLCHAIN=clang always uses clang, ZYSU_TOOLCHAIN=embedded never does\n" <>
+          "for a -linux-gnu target that is not the one of this computer, ZYSU_SYSROOT is the folder with its libc " <>
+          "and gcc"
+
+      :toml_key -> "expected a key"
+
+      :toml_value -> "expected a value"
+
+      :toml_digit -> "expected a digit"
+
+      :toml_equals -> "expected = after the key {1}"
+
+      :toml_list_open -> "expected , or ] in a list"
+
+      :toml_nesting -> "more than 256 lists, or tables, one inside the other"
+
+      :toml_text_open -> "unterminated string"
+
+      :toml_table_open -> "expected ] at the end of the table name"
+
+      :toml_after_value -> "unexpected text after the value"
+
+      :toml_value_character -> "unexpected character in a value"
+
+      :toml_number_character -> "unexpected character in a number"
+
+      :toml_zeros -> "leading zeros are not allowed in an integer"
+
+      :toml_range -> "integer out of range"
+
+      :toml_escape -> "unsupported escape in a string"
+
+      :toml_escape_digits -> "\\u needs 4 and \\U needs 8 hexadecimal digits"
+
+      :toml_escape_scalar -> "the escape is not a Unicode scalar value"
+
+      :toml_key_twice -> "key {1} is defined twice"
+
+      :toml_table_twice -> "table [{1}] is defined twice"
+
+      :toml_not_a_table -> "{1} is not a table"
+
+      :toml_arrays_of_tables -> "arrays of tables are not supported"
+
+      :toml_dates -> "dates are not supported"
+
+      :toml_dotted_keys -> "dotted keys are not supported"
+
+      :toml_floats -> "floats are not supported"
+
+      :toml_inline_tables -> "inline tables are not supported"
+
+      :toml_multi_line -> "multi-line strings are not supported"
+
+      :toml_other_bases -> "hexadecimal, octal and binary integers are not supported"
+
+      :project_key_unknown -> "{1}: key {2} does not exist"
+
+      :project_missing -> "{1}: {2} is missing"
+
+      :project_wrong_type -> "{1}: {2} must be {3}"
+
+      :project_a_table -> "a table"
+
+      :project_a_text -> "a text"
+
+      :project_a_text_list -> "a list of texts"
+
+      :project_a_number -> "a number"
+
+      :emit_unknown -> "--emit {1} does not exist; use bin, ll or obj"
+
+      :profile_unknown -> "profile {1} does not exist; use debug, release, max or small"
+
+      :profile_twice -> "--debug is --profile debug, and --profile {1} asks for another one; give only one of them"
+
+      :jobs_invalid -> "--jobs must be a number greater than zero"
+
+      :emit_stdout_ll -> "-o - only works with --emit ll; --emit {1} needs an output file"
+
+      :sanitizer_unknown -> "ZYSU_SANITIZE={1} does not exist; the values are thread and address"
+
+      :sanitizer_needs_libc -> "ZYSU_SANITIZE={1} needs a target with libc; {2} has none"
+
+      :sanitizer_runtime_missing ->
+        "ZYSU_SANITIZE={1} needs {2}, which does not exist; install compiler-rt of LLVM 23 and run make toolchain, " <>
+          "or use clang with ZYSU_TOOLCHAIN=clang"
+
+      :toolchain_unknown -> "ZYSU_TOOLCHAIN={1} does not exist; the values are clang and embedded"
+
+      :toolchain_missing ->
+        "the embedded toolchain is missing: {1} does not exist; build it with make toolchain, or use clang with " <>
+          "ZYSU_TOOLCHAIN=clang"
+
+      :toolchain_not_loaded ->
+        "could not load the embedded toolchain: {1}; build it again with make toolchain, or use clang with " <>
+          "ZYSU_TOOLCHAIN=clang"
+
+      :toolchain_other_version ->
+        "the embedded toolchain in {1} is from another zysu version; build it again with make toolchain, or use " <>
+          "clang with ZYSU_TOOLCHAIN=clang"
+
+      :toolchain_target ->
+        "ZYSU_TOOLCHAIN=embedded does not build {1} yet, only x86_64-linux, x86_64-linux-gnu, aarch64-linux-gnu " <>
+          "and aarch64-macos; unset ZYSU_TOOLCHAIN to use clang"
+
+      :toolchain_startup -> "{1} not found to link with libc; install the development files of libc and gcc"
+
+      :toolchain_sdk -> "the macOS SDK was not found; install it with xcode-select --install"
+
+      :toolchain_sysroot -> "ZYSU_SYSROOT is only for the LLVM and LLD inside zysu; unset ZYSU_TOOLCHAIN"
+
+      :toolchain_link -> "linking {1} failed"
+
+      :toolchain_refused ->
+        "\nthis is a defect of zysu, and not of the program: LLVM refused the code of {1}. " <>
+          "Written in another way that function may pass. What LLVM got is in {2}"
+
+      :clean_options -> "zysu clean takes only the option --cache"
+
+      :command_missing -> "the command zysu {1} does not exist yet"
+
+      :option_unknown -> "the option {1} does not exist; zysu help lists the options"
+
+      :option_needs_value -> "the option {1} needs a value"
+
+      :argument_loose ->
+        "zysu {1} takes no files ({2}); the project comes from zysu.toml or from --root and --entry, and the " <>
+          "program's arguments go after --"
+
+      :format_needed -> "files without the shape of the language: {1}; zysu fmt writes them in it"
+
+      :format_unsafe ->
+        "{1} stays as it was: the shape that zysu fmt gave it would change the program; please report this error"
+
+      :notice_long_function ->
+        "long function: {1} has {2} lines; give a part of it a name, in a function of its own (up to 40)"
+
+      :notice_many_parameters -> "many parameters: {1} takes {2}; put the ones that go together in a struct (up to 5)"
+
+      :notice_deep_case ->
+        "deep case: it is inside two others; match the values together (case {a, b} do), or give it a function"
+
+      :notice_late_name ->
+        "late name: {1} needs nothing from the lines above; move this let up, to the names at the start of its block"
+
+      :notice_long_file -> "long file: {1} lines of code; give one of its subjects a file of its own (up to 500)"
+
+      :notice_long_line ->
+        "long line: {1} characters, and zysu fmt cannot break it; write it in shorter parts (up to 120)"
+
+      :notices_counted -> "notices: {1}, in {2} files; they are for you to decide, and no command fails because of them"
+
+      :file_not_source -> "{1} is not a command, an option or a .sz file; zysu help lists the commands"
+
+      :system_replaced -> "--system was replaced by --target; use --target {1}"
+
+      :target_unknown ->
+        "target {1} does not exist; use ARCH-OS[-ABI], like x86_64-linux, aarch64-linux-gnu or aarch64-macos " <>
+          "(architectures: x86_64, aarch64; systems: linux, macos; Linux ABI: none or gnu)"
+
+      :cpu_unknown -> "\"{1}\" is not the name of a processor, like apple-m1 or x86-64-v3"
+
+      :target_runtime_missing ->
+        "the runtime without libc is not ported to {1} yet: its asm functions exist only for x86_64; use " <>
+          "x86_64-linux"
+
+      :target_needs_libc ->
+        "{1} needs the Linux C library of that processor, and this computer is {2}; set ZYSU_SYSROOT to the folder " <>
+          "that has that library and gcc"
+
+      :target_without_libc -> ", or use x86_64-linux, which needs no libc"
+
+      :target_needs_sdk -> "{1} needs the Apple SDK, which only exists on macOS, and this computer is {2}"
+
+      :target_needs_lld -> "ld.lld is missing for --target {1}; install lld or use --emit obj"
+
+      :project_entry_form -> "{1}: entry = \"{2}\" must be \"file.sz\", \"folder\" or \"file.sz:Module.function\""
+
+      :entry_missing -> "entry function {1}(args: [String]) not found"
+
+      :project_name_form -> "{1}: name = \"{2}\" is also the name of the program file, so it cannot have /"
+
+      :project_version_form -> "{1}: version = \"{2}\" must be MAJOR.MINOR.PATCH, like \"1.2.0\" or \"1.2.0-beta\""
+
+      :dependency_name_std -> "{1}: a dependency cannot be named std: that is the standard library"
+
+      :dependency_name_form ->
+        "{1}: the dependency name \"{2}\" must start with a lowercase letter and have only lowercase letters, " <>
+          "digits and _"
+
+      :dependency_version_form ->
+        "{1}: {2}: \"{3}\" is not a version; write \"1.2.3\", \"1.2\", \"=1.2.3\" or \">=1.2, <1.5\""
+
+      :dependency_origin_twice -> "{1}: {2} has both git and path; keep only one"
+
+      :dependency_origin_missing -> "{1}: {2} does not say where the library comes from; give its folder in path"
+
+      :dependency_path_alone -> "{1}: {2} has path, so it takes neither version nor rev"
+
+      :dependency_git_form -> "{1}: {2}.git = \"{3}\" must be https://, ssh://, file:// or user@host:path"
+
+      :dependency_git_choice -> "{1}: {2} has git, so it needs exactly one of version and rev"
+
+      :dependency_rev_form -> "{1}: {2}.rev = \"{3}\" must be a full commit hash"
+
+      :project_a_version_or_table -> "a version or a table"
+
+      :dependency_missing -> "{1}: dependency {2} not found: {3} does not exist"
+
+      :library_not_here ->
+        "the library {1} is not in lib/, and no file is checked without it; run zysu fetch, which brings it or says " <>
+          "why not"
+
+      :dependency_name_differs -> "{1}: dependency {2} has another name in {3}: {4}"
+
+      :dependency_cycle -> "{1}: the dependencies form a cycle: {2}"
+
+      :dependency_two_places -> "library {1} comes from two places: {2} (asked by {3}) and {4} (asked by {5})"
+
+      :dependency_outside_name -> "{1}: library {2} may only have the package {2} and packages {2}.*, but it has {3}"
+
+      :dependency_name_taken ->
+        "{1}: the package {2} of the program has the name of a dependency (asked by {3}); rename the package"
+
+      :dependency_undeclared -> "library {1} is not declared; add [dependencies.{1}] to {2}"
+
+      :dependency_reaches_out ->
+        "library {1} imports {2}, which is not a package of its own nor of a library declared in {3}"
+
+      :dependency_local_in_git -> "{1}: library {2} has the path dependency {3}, so it cannot be used through git"
+
+      :dependency_no_toml -> "library {1} has no zysu.toml ({2})"
+
+      :dependency_entry_outside -> "{1}: entry = \"{2}\" points outside the library"
+
+      :dependency_tag_moved ->
+        "library {1}: the tag {2} of {3} was moved: it was the commit {4} and now is {5}; nothing was compiled"
+
+      :dependency_rev_missing -> "library {1}: the commit {2} does not exist in {3}"
+
+      :dependency_hash -> "library {1} {2}: what came from {3} is not what zysu.lock recorded; nothing was compiled"
+
+      :dependency_link -> "library {1}: {2} is a symbolic link, which is not allowed in a library"
+
+      :dependency_path_bad -> "library {1}: the path \"{2}\" is not allowed in a library"
+
+      :dependency_path_case -> "library {1}: {2} and {3} are the same path on systems that ignore case"
+
+      :library_turn -> "another zysu has had the turn of {1} for too long"
+
+      :lock_unsupported ->
+        "the disk of {1} has no file locks (flock), and zysu needs them; " <>
+          "put the project, or ZYSU_CACHE_DIR, on another disk"
+
+      :library_waiting -> "Waiting for another zysu to finish"
+
+      :git_missing -> "git is needed to get {1}, and it is not installed"
+
+      :git_failed -> "git could not read {1}: {2}"
+
+      :lock_damaged -> "zysu.lock: cannot be read ({1}); delete it to make it again"
+
+      :lock_stale -> "zysu.lock does not match zysu.toml, and --locked forbids changing it; run zysu fetch"
+
+      :lock_missing -> "zysu.lock does not exist, and --locked forbids making it; run zysu fetch"
+
+      :library_changed ->
+        "{1} was changed; the libraries in lib/ are not edited. To work on {2}, point path in zysu.toml to a copy; " <>
+          "to undo the change, delete lib/{2}"
+
+      :library_offline -> "library {1} ({2}) has to be downloaded, and --offline forbids it"
+
+      :store_damaged -> "the copy of library {1} in the store was damaged and was removed; run the command again"
+
+      :output_folder -> "{1} is a folder, and a file is written here; give the name of the file"
+
+      :cannot_write_file -> "{1}: could not write"
+
+      :versions_too_hard ->
+        "gave up choosing versions: there are too many combinations; ask for narrower versions in zysu.toml"
+
+      :versions_conflict -> "error: no versions work together\n  because {1}"
+
+      :versions_and -> "and"
+
+      :versions_project_needs -> "your project needs {1} {2}"
+
+      :versions_file_needs -> "{1} needs {2} {3}"
+
+      :versions_library_needs -> "{1} {2} needs {3} {4}"
+
+      :versions_none -> "{1} has no version: {2} has no tag like v1.2.0"
+
+      :versions_only -> "{1} only has {2}"
+
+      :one_library -> "1 library"
+
+      :many_libraries -> "{1} libraries"
+
+      :libraries_resolved -> "Resolved {1} in {2}"
+
+      :libraries_prepared -> "Prepared {1} in {2}"
+
+      :libraries_installed -> "Installed {1} in {2}"
+
+      :libraries_audited -> "Audited {1} in {2}"
+
+      :project_absent -> "zysu {1} needs a zysu.toml in the current folder"
+
+      :checked_alone -> "Checked every package; there is no main, so no program was made"
+
+      :registry_skipped -> "warning: {1} of the registry is malformed and was left out"
+
+      :publish_commit -> "  the commit {1} has: {2}"
+
+      :registry_unknown_old -> "the registry has no {1} (in its copy from {2} minutes ago, made again every ten)"
+
+      :argument_one -> "zysu {1} takes exactly one name"
+
+      :project_changed -> "zysu.toml changed while the command was running; run it again"
+
+      :add_form -> "\"{1}\" is not NAME, NAME@VERSION nor ADDRESS[@VERSION]"
+
+      :add_itself -> "this project is named {1}; it cannot depend on itself"
+
+      :add_other_origin -> "{1} is already in zysu.toml from another origin; run zysu remove {1} first"
+
+      :add_no_version -> "{1} only has versions withdrawn or with a suffix; choose one with zysu add {1}@VERSION"
+
+      :add_password ->
+        "{1} has a password, which would go to zysu.toml; take it out of the address and keep it in git " <>
+          "(credential.helper)"
+
+      :address_offline -> "{1} has to be read, and --offline forbids it"
+
+      :address_no_version -> "{1} has no tag that fits {2}"
+
+      :remove_absent -> "{1} is not in [dependencies] of zysu.toml"
+
+      :remove_stays -> "{1} stays in lib/, because it is asked by: {2}"
+
+      :search_text -> "zysu search needs a text"
+
+      :search_nothing -> "no library of the registry has \"{1}\""
+
+      :publish_step -> "zysu publish takes major, minor or patch, not {1}"
+
+      :publish_name ->
+        "project.name = \"{1}\" does not suit a library: start with a lowercase letter and use only lowercase " <>
+          "letters, digits and _"
+
+      :publish_field -> "zysu.toml: project.{1} is missing, in one line"
+
+      :publish_repository ->
+        "zysu.toml: project.repository = \"{1}\" must be the public address of the library, https:// and without a " <>
+          "user"
+
+      :publish_origin ->
+        "the dependency {1} does not come from the registry; a published library can only use libraries of the " <>
+          "registry"
+
+      :publish_repository_here ->
+        "zysu publish has to run at the root of a git repository, with at least one commit and on a branch"
+
+      :publish_dirty -> "there are changes without a commit: {1}"
+
+      :publish_taken -> "the name {1} belongs to {2} in the registry"
+
+      :publish_not_higher -> "{1} {2} is not higher than {3}, already published; use zysu publish patch, minor or major"
+
+      :publish_waiting ->
+        "version {1} already has its commit and tag and was not published; run zysu publish, without major, minor " <>
+          "or patch"
+
+      :publish_tag_exists -> "the tag {1} already exists at another commit"
+
+      :publish_git -> "git refused the {1}: {2}"
+
+      :publish_shown ->
+        "To send, {1} {2}:\n  to {3}\n    the branch {4}, up to the commit {5}, and the tag v{2}\n  to {6}\n    " <>
+          "the branch {7}, with this in {8}:\n"
+
+      :publish_question -> "Send? [y/N]"
+
+      :publish_not_sent -> "Nothing was sent. The commit and the tag v{1} stay here; zysu publish goes on from them"
+
+      :publish_no_terminal -> "there is no terminal to ask; use zysu publish --yes to confirm"
+
+      :publish_push ->
+        "git did not send the library: {1}\nnothing was sent; the commit and the tag v{2} stay here, and zysu " <>
+          "publish tries again"
+
+      :publish_elsewhere ->
+        "{1} does not have the tag {2} with this commit; check project.repository and the remote origin"
+
+      :publish_done -> "Sent {1} {2}. The version enters the registry when the change in the branch {3} is accepted"
+
+      :publish_registry_refused ->
+        "{1} {2} was sent, but the registry refused the change: {3}\nopen a pull request in {6} with the file {4} " <>
+          "as {5}"
+
+      :from_registry -> "the registry"
+
+      :downloading -> "Downloading {1}"
+
+      :hint -> "hint: {1}"
+
+      :hint_or -> ", or "
+
+      :hint_raise -> "raise {1} to {2} in zysu.toml"
+
+      :hint_use -> "use {1} {2}"
+
+      :versions_withdrawn -> "every version of {1} in the registry was withdrawn"
+
+      :version_newer -> "{1} stays at {2}: there is {3}, which the requirements here do not accept"
+
+      :registry_address -> "ZYSU_REGISTRY = \"{1}\" must be https://, ssh://, file:// or user@host:path"
+
+      :registry_offline -> "there is no copy of the registry {1} yet, and --offline forbids downloading it"
+
+      :registry_unread -> "git could not read the registry {1}: {2}"
+
+      :registry_old -> "warning: using the copy of the registry from {1} minutes ago: {2}"
+
+      :registry_unknown -> "the registry has no {1}"
+
+      :registry_entry -> "registry: {1}: bad value ({2})"
+
+      :registry_changed ->
+        "the registry changed {1} {2}, which was already published: it was the commit {3} and now is {4}; nothing " <>
+          "was compiled"
+
+      :registry_hash -> "library {1} {2}: what came from {3} is not what the registry published; nothing was compiled"
+
+      :registry_differs ->
+        "library {1} {2}: the zysu.toml that came from {3} does not have the version and the dependencies of the " <>
+          "registry"
+
+      :library_withdrawn -> "warning: {1} {2} was withdrawn: {3}"
+
+      :library_not_locked -> "{1} is not a downloaded library of this project; zysu tree shows the ones it uses"
+
+      :edit_failed -> "zysu.toml could not be changed without touching the rest; change it by hand: {1}"
+
+      :asm_header_form -> "an asm function starts with asm(@architecture.dialect), like asm(@x86_64.att)"
+
+      :asm_header_do -> "the header of an asm function is one line that ends with do"
+
+      :asm_unclosed -> "the asm function has no end alone on a line to close it"
+
+      :asm_only_std -> "asm functions can only be written in std.internal"
+
+      :asm_dialect_unknown -> "asm(@{1}.{2}) does not exist; use @x86_64.att, @x86_64.intel or @aarch64.gnu"
+
+      :asm_error -> "{1} (in {2})"
+
+      :internal_import -> "{1} is internal to the standard library: only std itself can import it"
+
+      :optional_twice -> "an optional type cannot be optional again: write t? instead of t??"
+
+      :case_not_covered -> "this case does not cover every value; missing for example: {1}"
+
+      :with_not_covered ->
+        "the else of this with does not cover every value that a step can miss with; missing for example: {1}"
+
+      :word_never_name ->
+        "'{1}' is a word that opens, closes or joins code, and is no name in any place, not even after a dot"
+
+      :word_or_function ->
+        "{1}(...) without a module is the word of the language, and {2} has a function {1}: write {2}.{1}(...) for " <>
+          "the function, or without parentheses for the word: {3}"
+
+      :process_call_hidden ->
+        "this {1} is the function of {2}, and the one of Processes would take it too; write {2}.{1}(...) or " <>
+          "Processes.{1}(...) to say which"
+
+      :import_word ->
+        "'{1}' alone is a word of the language: import the module and call it with a dot, Module.{1}(...), or give " <>
+          "it another name: {1} as name"
+
+      :spawn_stack -> "a stack is a number of bytes above 0; without stack: the process has the usual one"
+
+      :value_type_unknown ->
+        "nothing says the type of this value; write it where it gets its name, as in fn value: Type -> ... or " <>
+          "let value: Type = ..."
+
+      :item_not_covered ->
+        "an item of this for may not fit the pattern: the items are {1}, and it leaves out for example {2}; a for " <>
+          "never skips an item, so give it one name and write a case in the body"
+
+      :pattern_not_covered ->
+        "this pattern does not cover every value of {1}; missing for example: {2}; use case to handle the rest"
+
+      :error_ignored ->
+        "the result of this expression can be an error ({1}) and is not handled; handle it with case or with, or " <>
+          "discard it on purpose with let _ = ..."
+
+      :result_arity ->
+        "Result takes 1 or 2 types: Result(error) is :ok | {:error, error}; Result(value, error) is {:ok, value} | " <>
+          "{:error, error}"
+
+      :expected_because -> "', because: \"reason\"' after an unsupported function"
+
+      :expected_reason_text -> "the reason as plain text, without interpolation"
+
+      :unsupported_call -> "{1} is not available on this target: {2}\n  path: {3}"
+
+      :instance_endless ->
+        "{1} needs itself with a larger type each time, and this has no end: {2}; a generic function that calls " <>
+          "itself, or that another one calls back, has to do it with types that do not grow"
+
+      :recursion_grows ->
+        "this recursion takes one stack frame per call and the compiler cannot fold it into an accumulator by " <>
+          "itself (it would need to prove the sign of the terms); for a constant stack, carry the result in a " <>
+          "parameter, as in sum(rest, total + x)"
+
+      :view_stored ->
+        "a slice of a UdpBatch, made at line {2}, cannot be stored ({1}): it points into the batch's memory, which " <>
+          "will be reused; to keep it, make a copy with Binary.copy"
+
+      :text_view_changed ->
+        "the text is passed with & or replaced while a view of it, made at line {1}, is still used after this " <>
+          "point (line {2}); use the view first, or keep a copy made with copy x"
+
+      :view_changed ->
+        "the batch is passed with & or replaced while a slice of it, made at line {1}, is still used after this " <>
+          "point (line {2}); use the slice first, or keep a copy made with Binary.copy"
+
+      :view_in_tuple -> "in a tuple"
+
+      :view_in_record -> "in a record"
+
+      :view_in_list -> "in a list or array"
+
+      :view_in_capture -> "captured by an anonymous function that leaves this place"
+
+      :view_in_sink -> "passed to a parameter that keeps the value"
+
+      :view_in_result -> "returned by the function"
+
+      :view_in_edit_result ->
+        "in the result of the function given to Udp.edit; give the bytes back as the second element of {result, " <>
+          "bytes}"
+
+      :edit_inline ->
+        "Udp.edit takes the function written in place (fn data -> ... end), so that the compiler can check that " <>
+          "the slot's bytes do not leave it"
+
+      :receives_missing ->
+        "{1} receives {2}{4}, and the signature of {3} does not say so: write 'receives {2}' after its result type"
+
+      :receives_other ->
+        "{1} receives {2}{5}, and {3} receives {4}: a process has one type of message. Give both the same, or run " <>
+          "{1} in a process of its own, with spawn"
+
+      :receives_in_lambda ->
+        "{1} receives {2}, and an anonymous function may run in any process: call {1} outside of it, with a for in " <>
+          "the place of List.each, or in the body of a spawn"
+
+      :receives_two ->
+        "{1} receives {2}, and {3}, which this process calls too, receives {4}: a process has one type of message"
+
+      :receives_capture -> "{1} receives {2}, and a function value does not say so: call it, or give it to spawn"
+
+      :receives_unsaid ->
+        "{1} receives {2}, and nothing says what Never is there: write the type of the process, as in " <>
+          "'let server: Pid(Message) = spawn fn -> ... end'"
+
+      :receives_hint ->
+        "For self(), write 'receives Message' after the result type of the function, or, in an anonymous one, " <>
+          "'let me = self()' before it"
+
+      :receives_way -> ", through {1}"
+
+      :self_without_receives ->
+        "a {1} is wanted, and the signature of {3} does not say which messages it receives: write 'receives {2}' " <>
+          "after its result type"
+
+      :self_in_lambda ->
+        "a {1} is wanted, and in an anonymous function self() is only an address, because it may run in any " <>
+          "process: write 'let me = self()' before it, and use me"
+
+      :silent_address ->
+        "a {1} is wanted, and nothing can be sent to this address. If it is self(), write 'receives {2}' after the " <>
+          "result type of {3}; if it is a spawn, after the one of the function that it runs"
+
+      :silent_in_lambda ->
+        "a {1} is wanted, and nothing can be sent to this address. If it is self(), write 'let me = self()' before " <>
+          "the anonymous function, and use me"
+
+      :any_pid_closed ->
+        "a {1} is wanted, and an AnyPid does not say its messages: keep the Pid that spawn or self() gave"
+
+      :unsaid_address -> "this is a {1}, and nothing said what Never is there: write its type where it is made, {2}"
+
+      :raw_process -> "{1} gives an address without a type, and is only for the standard library: use {2}"
+
+      :forged_address -> "only the standard library makes a {1} out of a pointer"
+
+      :receive_without_receives -> "receive can only appear in a function that declares receives Type"
+
+      :receive_not_covered -> "this receive does not cover every alternative of the message type; missing: {1}"
+
+      :send_not_pid -> "send expects a Pid(m); {1} is not a process"
+
+      :send_any_pid -> "an AnyPid does not carry the message type and cannot be sent to; use a Pid(m)"
+
+      :await_any_pid -> "an AnyPid does not carry the message type and cannot be awaited; use a Pid(m)"
+
+      :await_no_messages ->
+        "this process receives no messages (Pid(Never)); take has nothing to deliver. " <> text(:receives_hint)
+
+      :send_no_messages ->
+        "this process receives no messages (Pid(Never)); send has nothing to deliver. " <> text(:receives_hint)
+
+      :send_wrong_type -> "send expects a message of type {1}, got {2}"
+
+      :send_arguments -> "send takes the process and one message: send pid, value"
+
+      :spawn_arguments ->
+        "spawn takes a function: spawn fn -> ... end, and a stack: spawn fn -> ... end, stack: 8388608"
+
+      :spawn_not_function -> "spawn expects a function; got {1}"
+
+      :spawn_returns_ok -> "a process function returns :ok; this one returns {1}"
+
+      :call_not_pid -> "call expects a Pid(m); {1} is not a process"
+
+      :call_any_pid -> "an AnyPid does not carry the message type and cannot be called; use a Pid(m)"
+
+      :call_no_messages ->
+        "this process receives no messages (Pid(Never)); call has nothing to deliver. " <> text(:receives_hint)
+
+      :call_no_reply ->
+        "the message type of this process has no Reply(t) alternative, so the call has no way to receive the answer"
+
+      :call_ambiguous_reply ->
+        "the message type of this process has more than one Reply(t) type; the call cannot choose which answer it " <>
+          "waits for"
+
+      :call_arguments ->
+        "call takes the process and the function that builds the message: call pid, fn r -> ... end, timeout: ms"
+
+      :reply_not_reply -> "reply expects a Reply(t); {1} is not a reply address"
+
+      :reply_wrong_type -> "reply expects a value of type {1}, got {2}"
+
+      :reply_arguments -> "reply takes the reply address and the value: reply r, value"
+
+      :reply_copied -> "a Reply(t) is single use and cannot be copied"
+
+      :tests_memory -> "every test passed, but nobody released {1}; -k and FILE:LINE pick a few, to find which one"
+
+      :tests_absent ->
+        "there is no folder tests/ here; put a file there with: " <>
+          "mod PriceTest do ... test \"what it checks\" do ... assert ... end"
+
+      :tests_none -> "no file of tests/ has a test: test \"what it checks\" do ... end"
+
+      :test_outside -> "a test goes in a file of the folder tests/, where zysu test finds it"
+
+      :assert_outside ->
+        "assert is for the files of the folder tests/; in the program, raise(:reason) ends what cannot go on"
+
+      :test_twice -> "the test \"{1}\" is already in line {2} of this module; give this one another name"
+
+      :test_name_empty -> "a test needs a name that says what it checks"
+
+      :test_name_fixed -> "the name of a test is a text without \#{}, for it is known before the test runs"
+
+      :exception_only_case -> "an exception line goes only in a case, for what is between case and do"
+
+      :exception_not_raised -> "nothing in this program raises :{1}, so this line is never used"
+
+      :exception_taken -> "a line above takes this exception already"
+
+      :option_without_program ->
+        "@{1}.{2} is for the program: the module of this function has no annotation that makes one"
+
+      :option_twice -> "the program has another function with @{1}.{2} already"
+
+      :raise_needs_atom -> "raise expects an atom as the reason, got {1}"
+
+      :exit_needs_atom -> "exit expects an atom as the reason, got {1}"
+
+      :notice_missing -> "this function has no {1} alternative in its receives, so it has no way to receive the notice"
+
+      :cannot_read_file -> "{1}: could not read the file"
+
+      :command_failed -> "failed: {1}"
+
+      :program_too_many_blocks ->
+        "more than {1} types of the program hold a function, or hold each other in a cycle; use fewer types"
+
+      :program_too_deep ->
+        "the compiler ran out of stack: an expression, a list or a function of the program is too long; split it"
+
+      :out_of_memory -> "out of memory"
+
+      :no_sources -> "no .sz file found in {1}/"
+
+      :expected_found -> "expected {1}, found {2}"
+
+      :end_of_file -> "the end of the file"
+
+      :end_of_line -> "the end of the line"
+
+      :where_operation -> "this operation"
+
+      :where_comparison -> "this comparison"
+
+      :the_type -> "type {1}"
+
+      :the_record -> "record {1}"
+
+      :the_function -> "function {1}"
+
+      :type_unit -> "no value"
+
+      :type_never -> "Never"
+
+      :method_not_supported -> "method not supported"
+
+      :uri_missing -> "the file address is missing"
+
+      :file_not_open -> "file not open"
+
+      :editor_is_old ->
+        "another zysu was installed after this language server started, and it shows no errors from now on; " <>
+          "restart it (in Zed: editor: restart language server)"
+
+      :file_has_syntax_error -> "the file has a syntax error"
+
+      :kind_error -> "error"
+
+      :kind_warning -> "warning"
+
+      :kind_syntax -> "syntax error"
+
+      :kind_declaration -> "declaration error"
+
+      :kind_name -> "name error"
+
+      :kind_type -> "type error"
+
+      :kind_ownership -> "ownership error"
+
+      :kind_pattern -> "pattern error"
+    end
+  end
+end

@@ -1,0 +1,98 @@
+from compiler.messages import { Msg }
+
+mod QuotedText do
+  pub fn opened(sink reading: Reading, stop: Int) :: Reading do
+    let at = reading.at
+    let strings = [{at, 0} | reading.strings]
+
+    %Reading{Reading.push(reading, {:str_start, at}, stop) | mode: :text, strings: strings}
+  end
+
+  pub fn brace_closed(sink reading: Reading, stop: Int) :: Reading do
+    let at = reading.at
+
+    case reading.strings do
+      [{_, 0} | _] -> %Reading{Reading.push(reading, {:interp_end, at}, stop) | mode: :text}
+      _ -> Reading.push(Reading.deeper(reading, -1), {:sym, at, :rbrace}, stop)
+    end
+  end
+
+  pub fn read(lexer: Lexer, sink reading: Reading) :: Lexer.Checked(Reading) do
+    let at = reading.at
+    let stop = text_end(lexer, at)
+
+    if (stop >= lexer.size) do
+      {:error, start(reading), Msg.of(:unclosed_string, [])}
+    else
+      with {:ok, text} <- Escape.decoded(lexer, at, stop, "") do
+        let whole = if (stop > at), do: Reading.push(reading, {:str_text, at, text}, stop), else: reading
+        let quoted = Lexer.class_at(lexer, stop, lexer.size) == :quote
+
+        {:ok, if (quoted), do: closed(whole), else: interpolated(whole)}
+      end
+    end
+  end
+
+  pub fn raw?(lexer: Lexer, at: Int, stop: Int) :: Bool do
+    stop - at == 1 and String.byte_at(lexer.text, at) == 114 and Lexer.class_at(lexer, stop, lexer.size) == :quote
+  end
+
+  # A raw text ends at the next quote: no escapes and no interpolation.
+  pub fn read_raw(lexer: Lexer, quote: Int, sink reading: Reading) :: Lexer.Checked(Reading) do
+    let at = reading.at
+    let first = quote + 1
+    let last = raw_end(lexer, first)
+
+    if (last >= lexer.size) do
+      {:error, at, Msg.of(:unclosed_string, [])}
+    else
+      let started = Reading.push(reading, {:str_start, at}, first)
+      let whole = if (last > first) do
+        Reading.push(started, {:str_text, first, Lexer.part(lexer, first, last)}, last)
+      else
+        started
+      end
+
+      {:ok, Reading.push(whole, {:str_end, last}, last + 1)}
+    end
+  end
+
+  fn raw_end(lexer: Lexer, at: Int) :: Int do
+    case Lexer.class_at(lexer, at, lexer.size) do
+      :eof -> at
+      :quote -> at
+      _ -> raw_end(lexer, at + 1)
+    end
+  end
+
+  fn start(reading: Reading) :: Int do
+    case reading.strings do
+      [{start, _} | _] -> start
+      [] -> reading.at
+    end
+  end
+
+  fn closed(sink reading: Reading) :: Reading do
+    let at = reading.at
+    let ended = Reading.push(reading, {:str_end, at}, at + 1)
+
+    %Reading{ended | mode: :code, strings: List.drop(ended.strings, 1)}
+  end
+
+  # At depth zero, this closing brace ends the interpolation and the string goes on.
+  fn interpolated(sink reading: Reading) :: Reading do
+    let at = reading.at
+
+    %Reading{Reading.push(reading, {:interp_start, at}, at + 2) | mode: :code}
+  end
+
+  fn text_end(lexer: Lexer, at: Int) :: Int do
+    case Lexer.class_at(lexer, at, lexer.size) do
+      :eof -> at
+      :quote -> at
+      :hash when Lexer.class_at(lexer, at + 1, lexer.size) == :lbrace -> at
+      :backslash -> text_end(lexer, at + 2)
+      _ -> text_end(lexer, at + 1)
+    end
+  end
+end

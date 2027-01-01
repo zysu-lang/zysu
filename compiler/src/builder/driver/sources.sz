@@ -1,0 +1,47 @@
+from std.io import { File }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.project import { Attempt, Dependencies, Discover, Options }
+
+mod Sources do
+  pub fn program(o: Options) :: Compile.Result(Compile.Loaded) do
+    with {:ok, {[], _}} <- Discover.run(o.roots, o.dependencies, o.entry) do
+      case everything(o) do
+        {:ok, _} when o.entry == "" -> {:error, Msg.text(:main_missing, [shown_roots(o)])}
+        _ -> {:error, Msg.text(:no_sources, [shown_roots(o)])}
+      end
+    end
+  end
+
+  pub fn everything(o: Options) :: Compile.Result(Compile.Loaded) do
+    with {:ok, {[], _}} <- Discover.everything(o.roots, own_roots(o), o.dependencies) do
+      {:error, Msg.text(:no_sources, [shown_roots(o)])}
+    end
+  end
+
+  pub fn own_roots(o: Options) :: [String] do
+    let outside = Dependencies.roots(o.dependencies)
+
+    List.filter(o.roots, fn root -> not List.member?(outside, root) end)
+  end
+
+  fn shown_roots(o: Options) :: String, do: String.join(o.roots, "/, ")
+
+  pub fn given(paths: [String]) :: Compile.Result(Compile.Loaded) do
+    let sources = Attempt.map(paths, fn path ->
+      with {:ok, text} <- read(path) do
+        {:ok, {path, text}}
+      end
+    end)
+
+    with {:ok, found} <- sources do
+      {:ok, {found, []}}
+    end
+  end
+
+  pub fn read(path: String) :: Compile.Result(String) do
+    with {:error, _} <- File.read(path) do
+      {:error, Msg.text(:cannot_read_file, [path])}
+    end
+  end
+end

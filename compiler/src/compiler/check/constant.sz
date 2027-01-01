@@ -1,0 +1,128 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Layout, Mod, Program }
+
+# A value built by the compiler for a library, usable both at compile time and as generated code.
+mod Constant do
+  pub type T =
+    | {:text, String}
+    | {:int, Int}
+    | {:float, Float}
+    | {:bool, Bool}
+    | {:atom, String}
+    | :nothing
+    | {:list, [T]}
+    | {:tuple, [{Type.T, T}]}
+    # A record of `std.compile.annotations`.
+    | {:record, String, [{String, T}]} | {:made, Value.T} | {:code, Ast.Expr}
+
+  pub fn text_or_nil(text: String?) :: T do
+    case text do
+      nil -> :nothing
+      found -> {:text, found}
+    end
+  end
+
+  pub fn tagged(tag: String, parts: [T]) :: T do
+    {:tuple, [{{:atom, tag}, {:atom, tag}} | List.map(parts, fn part -> {kind(part), part} end)]}
+  end
+
+  fn kind(part: T) :: Type.T do
+    case part do
+      {:text, _} -> :string
+      {:int, _} -> :int
+      {:float, _} -> :float
+      {:bool, _} -> :bool
+      _ -> {:list, :int}
+    end
+  end
+
+  pub fn value(program: Program, constant: T) :: Value.T do
+    case constant do
+      {:text, text} ->
+        {:text, text}
+
+      {:int, n} ->
+        {:int, n}
+
+      {:bool, flag} ->
+        {:bool, flag}
+
+      {:atom, name} ->
+        {:atom, name}
+
+      :nothing ->
+        {:nil}
+
+      {:list, items} ->
+        {:list, List.map(items, fn item -> value(program, item) end)}
+
+      {:tuple, parts} ->
+        let {types, items} = List.unzip(parts)
+        let {places, _} = Layout.tuple(program, types)
+
+        {:tuple, List.zip(places, List.map(items, fn item -> value(program, item) end))}
+
+      {:record, name, given} ->
+        AnnotationValue.record(program, name, List.map(given, fn field ->
+          let {field_name, one} = field
+
+          {field_name, value(program, one)}
+        end))
+
+      {:float, n} ->
+        {:float, n}
+
+      {:made, found} ->
+        found
+
+      {:code, _} ->
+        {:nil}
+    end
+  end
+
+  pub fn code(constant: T, at: Int) :: Ast.Expr do
+    case constant do
+      {:text, text} ->
+        {:string, at, [{:text, at, text}]}
+
+      {:int, n} ->
+        {:int, at, n < 0, "#{Int.abs(n)}"}
+
+      {:bool, flag} ->
+        {:bool, at, flag}
+
+      {:atom, name} ->
+        {:atom, at, name}
+
+      :nothing ->
+        {:nothing, at}
+
+      {:list, items} ->
+        {:list, at, List.map(items, fn item -> code(item, at) end), nil}
+
+      {:tuple, parts} ->
+        {:tuple, at, List.map(parts, fn part ->
+          let {_, item} = part
+
+          code(item, at)
+        end)}
+
+      {:record, name, given} ->
+        {:record, at, Mod.full("std.compile.annotations", name), nil, List.map(given, fn field ->
+          let {field_name, one} = field
+
+          {field_name, code(one, at)}
+        end)}
+
+      {:float, n} ->
+        if (n < 0.0), do: {:unary, at, :neg, {:float, at, "#{0.0 - n}"}}, else: {:float, at, "#{n}"}
+
+      {:made, _} ->
+        {:nothing, at}
+
+      {:code, found} ->
+        found
+    end
+  end
+end

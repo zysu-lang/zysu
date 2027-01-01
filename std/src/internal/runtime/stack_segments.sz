@@ -1,0 +1,305 @@
+from std.internal.os import { CpuContext, CpuTls, OsMemory, OsThreads }
+
+# Extra stack segments of a process (StackRoom). Each is a mapping with a guard page and a record of eight words at its
+# top: the previous stack limit, its size, and the next segment. The task has two lists: segments in use, newest first,
+# and segments kept for reuse. All are freed when the process ends.
+mod StackSegments do
+  pub type Work = () -> :ok
+
+  var main_limit: Int = 0
+  var main_total: Int = 0
+  var main_used: Int = 0
+  var main_kept: Int = 0
+
+  fn record_bytes() :: Int, do: 64
+
+  fn most_bytes() :: Int, do: 16777216
+
+  # Limit for all segments of a process, to stop endless recursion.
+  pub fn ceiling() :: Int, do: 1073741824
+
+  fn task_total() :: Int, do: 20
+
+  fn task_used() :: Int, do: 21
+
+  fn task_kept() :: Int, do: 22
+
+  fn task_away() :: Int, do: 23
+
+  fn inside?(task: Pointer(Int)) :: Bool, do: task[task_used()] != 0
+
+  pub fn whole?(task: Pointer(Int)) :: Bool do
+    let segment: Pointer(Int) = address_pointer(task[task_used()])
+
+    not inside?(task) or lent?(segment)
+  end
+
+  fn lent?(segment: Pointer(Int)) :: Bool, do: segment[3] != 0
+
+  pub fn given_away(task: Pointer(Int), until: Int) :: :ok do
+    task[task_away()] = until
+    :ok
+  end
+
+  pub fn asleep?(task: Pointer(Int)) :: Bool, do: task[task_away()] != 0
+
+  pub fn taken_back(task: Pointer(Int), low: Int) :: :ok do
+    let until = task[task_away()]
+
+    if (until != 0) do
+      task[task_away()] = 0
+      OsMemory.wanted_again(address_pointer(low), until - low)
+    end
+    :ok
+  end
+
+  fn word(task: Pointer(Int), index: Int) :: Int do
+    let at: Int = task
+
+    cond do
+      at != 0 -> task[index]
+      index == task_total() -> main_total
+      index == task_used() -> main_used
+      true -> main_kept
+    end
+  end
+
+  fn word_set(task: Pointer(Int), index: Int, value: Int) :: :ok do
+    let at: Int = task
+
+    cond do
+      at != 0 -> task[index] = value
+      index == task_total() -> main_total = value
+      index == task_used() -> main_used = value
+      true -> main_kept = value
+    end
+    :ok
+  end
+
+  fn limit_of(task: Pointer(Int)) :: Int do
+    let at: Int = task
+
+    cond do
+      at != 0 -> task[15]
+      main_limit != 0 -> main_limit
+      true -> OsThreads.main_limit()
+    end
+  end
+
+  fn limit_set(task: Pointer(Int), limit: Int) :: :ok do
+    let at: Int = task
+
+    if (at == 0) do
+      main_limit = limit
+      CpuTls.thread_limit_set(limit)
+    else
+      task[15] = limit
+      CpuTls.task_set(task)
+    end
+    :ok
+  end
+
+  pub fn limit_now() :: Int, do: limit_of(CpuTls.task_current())
+
+  # After `Caught`: an overflowed stack has its check off, and a sleeping process returned part of its stack.
+  pub fn limit_again(limit: Int) :: :ok do
+    let task = CpuTls.task_current()
+    let at: Int = task
+
+    limit_set(task, limit)
+    if (at != 0 and whole?(task)), do: taken_back(task, limit - OsThreads.margin_bytes()), else: :ok
+  end
+
+  pub fn room() :: Int, do: CpuTls.room()
+
+  # At least as large as all the segments in use, up to 16 MiB, so deep work asks few times.
+  fn wanted(bytes: Int, total: Int) :: Int do
+    let grown = if (total > most_bytes()), do: most_bytes(), else: total
+    let size = if (bytes > grown), do: bytes, else: grown
+
+    (size + 65535) &&& ~~~65535
+  end
+
+  # Returns the top of the segment, now the current stack. Ends the process at the ceiling or without memory.
+  pub fn taken(bytes: Int) :: Pointer(Int) do
+    let task = CpuTls.task_current()
+    let total = word(task, task_total())
+    let size = wanted(bytes, total)
+
+    if (total + size > ceiling()) do
+      Runtime.stack_overflowed()
+    end
+    entered(task, found(task, size))
+  end
+
+  pub fn lent() :: Pointer(Int) do
+    let task = CpuTls.task_current()
+    let at: Int = task
+    let segment = if (at == 0 or inside?(task)), do: nil, else: SchedulerCore.stack_lent(task)
+    let top: Int = segment
+
+    if (top == 0) do
+      nil
+    else
+      segment[1] = top - OsThreads.stack_limit(segment, CpuContext.task_bytes())
+      entered(task, segment)
+    end
+  end
+
+  fn entered(task: Pointer(Int), segment: Pointer(Int)) :: Pointer(Int) do
+    let at: Int = segment
+
+    if (at == 0) do
+      Runtime.out_of_memory()
+    end
+    segment[0] = limit_of(task)
+    segment[2] = word(task, task_used())
+    word_set(task, task_used(), at)
+    word_set(task, task_total(), word(task, task_total()) + segment[1])
+    limit_set(task, OsThreads.large_stack_limit(segment, segment[1]))
+    segment
+  end
+
+  fn found(task: Pointer(Int), size: Int) :: Pointer(Int) do
+    let kept: Pointer(Int) = address_pointer(word(task, task_kept()))
+    let at: Int = kept
+
+    cond do
+      at == 0 ->
+        made(size)
+
+      kept[1] >= size ->
+        word_set(task, task_kept(), kept[2])
+        kept
+
+      true ->
+        found_after(kept, size)
+    end
+  end
+
+  fn found_after(before: Pointer(Int), size: Int) :: Pointer(Int) do
+    let next: Pointer(Int) = address_pointer(before[2])
+    let at: Int = next
+
+    cond do
+      at == 0 ->
+        made(size)
+
+      next[1] >= size ->
+        before[2] = next[2]
+        next
+
+      true ->
+        found_after(next, size)
+    end
+  end
+
+  fn made(size: Int) :: Pointer(Int) do
+    let segment = OsThreads.large_stack(size, record_bytes())
+    let at: Int = segment
+
+    if (at != 0) do
+      segment[1] = size
+    end
+    segment
+  end
+
+  # A lent stack goes back. Any other is kept until the process ends, because mapping it each time is slow.
+  pub fn given(segment: Pointer(Int)) :: :ok do
+    let task = CpuTls.task_current()
+
+    if (lent?(segment)) do
+      returned(task, segment)
+      SchedulerCore.lent_ended(segment)
+      SchedulerCore.lendable(task, segment)
+    else
+      left(task, segment)
+    end
+  end
+
+  # A failure is leaving the newest segment. Keep the segment: the unwinder may still be running on it.
+  pub fn abandoned() :: :ok do
+    let task = CpuTls.task_current()
+    let segment: Pointer(Int) = address_pointer(word(task, task_used()))
+    let at: Int = segment
+
+    if (at != 0) do
+      away_forgotten(task, segment)
+      left(task, segment)
+      work_done(segment)
+    end
+    :ok
+  end
+
+  pub fn work_bytes() :: Int, do: 16
+
+  pub fn work_kept(segment: Pointer(Int), sink work: Work) :: Pointer(Pointer(Int)) do
+    let top: Pointer(UInt8) = segment
+    let place: Pointer(Work) = top - work_bytes()
+    let words: Pointer(Pointer(Int)) = top - work_bytes()
+
+    place[0] = work
+    words
+  end
+
+  pub fn work_done(segment: Pointer(Int)) :: :ok do
+    let top: Pointer(UInt8) = segment
+    let place: Pointer(Work) = top - work_bytes()
+    let _ = Memory.take(place, 0)
+
+    :ok
+  end
+
+  fn returned(task: Pointer(Int), segment: Pointer(Int)) :: :ok do
+    word_set(task, task_used(), segment[2])
+    word_set(task, task_total(), word(task, task_total()) - segment[1])
+    limit_set(task, segment[0])
+  end
+
+  fn left(task: Pointer(Int), segment: Pointer(Int)) :: :ok do
+    let at: Int = segment
+
+    returned(task, segment)
+    segment[2] = word(task, task_kept())
+    word_set(task, task_kept(), at)
+  end
+
+  # The returned range belongs to the lent stack, not to the process.
+  fn away_forgotten(task: Pointer(Int), segment: Pointer(Int)) :: :ok do
+    let at: Int = segment
+
+    if (at != 0 and lent?(segment)) do
+      task[task_away()] = 0
+    end
+    :ok
+  end
+
+  pub fn released(task: Pointer(Int)) :: :ok do
+    let used: Pointer(Int) = address_pointer(task[task_used()])
+    let kept: Pointer(Int) = address_pointer(task[task_kept()])
+
+    away_forgotten(task, used)
+    task[task_used()] = 0
+    task[task_kept()] = 0
+    task[task_total()] = 0
+    released_from(used)
+    released_from(kept)
+  end
+
+  fn released_from(segment: Pointer(Int)) :: :ok do
+    let at: Int = segment
+
+    if (at != 0) do
+      let next: Pointer(Int) = address_pointer(segment[2])
+
+      if (lent?(segment)) do
+        SchedulerCore.lent_ended(segment)
+        OsThreads.release_stack(segment, CpuContext.task_bytes())
+      else
+        OsThreads.release_large_stack(segment, segment[1], record_bytes())
+      end
+      released_from(next)
+    end
+    :ok
+  end
+end

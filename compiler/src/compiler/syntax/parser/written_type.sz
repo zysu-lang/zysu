@@ -1,0 +1,149 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod WrittenType do
+  pub fn parse(tokens: Tokens) :: Parsed(Ast.Type), do: parse(tokens, true)
+
+  pub fn without_arrow(tokens: Tokens) :: Parsed(Ast.Type), do: parse(tokens, false)
+
+  fn parse(tokens: Tokens, arrow: Bool) :: Parsed(Ast.Type) do
+    with {:ok, alternatives, rest} <- alternatives(tokens, arrow, []) do
+      {:ok, union(alternatives), rest}
+    end
+  end
+
+  fn alternatives(tokens: Tokens, arrow: Bool, found: [Ast.Type]) :: Parsed([Ast.Type]) do
+    with {:ok, one, rest} <- alternative(tokens, arrow) do
+      if (Tokens.at?(rest, :bar)) do
+        alternatives(Tokens.drop(rest), arrow, [one | found])
+      else
+        {:ok, List.reverse([one | found]), rest}
+      end
+    end
+  end
+
+  pub fn union(alternatives: [Ast.Type]) :: Ast.Type do
+    case alternatives do
+      [] -> {:t_union, 0, []}
+      [only] -> only
+      [first | _] -> {:t_union, Ast.type_at(first), alternatives}
+    end
+  end
+
+  pub fn alternative(tokens: Tokens, arrow: Bool) :: Parsed(Ast.Type) do
+    with {:ok, t, rest} <- single(tokens, arrow) do
+      marked(t, rest)
+    end
+  end
+
+  fn marked(t: Ast.Type, tokens: Tokens) :: Parsed(Ast.Type) do
+    case tokens do
+      [{:sym, at, :qmark} | rest] -> marked({:t_opt, at, t}, rest)
+      _ -> {:ok, t, tokens}
+    end
+  end
+
+  fn single(tokens: Tokens, arrow: Bool) :: Parsed(Ast.Type) do
+    case tokens do
+      [{:name, at, _}, {:sym, _, :dot}, {:module, _, _} | _] -> named(at, tokens)
+
+      [{:module, at, _} | _] -> named(at, tokens)
+
+      [{:name, at, owner}, {:sym, _, :dot}, {:name, _, slot} | rest] -> {:ok, variable(at, owner <> "." <> slot), rest}
+
+      [{:name, at, name} | rest] ->
+        if (String.ends_with?(name, "!")) do
+          {:error, at, Msg.of(:type_variable_bang, [])}
+        else
+          {:ok, variable(at, name), rest}
+        end
+
+      [{:atom, at, name} | rest] -> {:ok, {:t_atom, at, name}, rest}
+
+      [{:sym, at, :lbrace} | rest] -> tuple(at, rest)
+
+      [{:sym, at, :lparen} | rest] -> parenthesized(at, rest, arrow)
+
+      [{:sym, at, :lbracket} | rest] -> list(at, rest)
+
+      [{:sym, at, :map_open} | rest] -> map(at, rest)
+
+      _ -> Parsed.unexpected(tokens, :expected_type)
+    end
+  end
+
+  fn named(at: Int, tokens: Tokens) :: Parsed(Ast.Type) do
+    with {:ok, name, rest} <- ModulePath.qualified(tokens), {:ok, arguments, rest} <- arguments(rest) do
+      {:ok, {:t_named, at, name, arguments}, rest}
+    end
+  end
+
+  fn arguments(tokens: Tokens) :: Parsed([Ast.Type]) do
+    if (Tokens.at?(tokens, :lparen)), do: listed(Tokens.drop(tokens)), else: {:ok, [], tokens}
+  end
+
+  fn listed(tokens: Tokens) :: Parsed([Ast.Type]) do
+    Parsed.ended(Parsed.separated(tokens, &parse/1), :rparen, :expected_rparen)
+  end
+
+  fn variable(at: Int, name: String) :: Ast.Type do
+    case String.strip_suffix(name, "?") do
+      nil -> {:t_var, at, name}
+      plain -> {:t_opt, at, {:t_var, at, plain}}
+    end
+  end
+
+  fn tuple(at: Int, tokens: Tokens) :: Parsed(Ast.Type) do
+    with {:ok, items, rest} <- Parsed.enclosed(tokens, :rbrace, :expected_rbrace, &parse/1) do
+      {:ok, {:t_tuple, at, items}, rest}
+    end
+  end
+
+  fn list(at: Int, tokens: Tokens) :: Parsed(Ast.Type) do
+    if (Tokens.at?(tokens, :rbracket)) do
+      {:error, at, Msg.of(:type_empty_list, [])}
+    else
+      with {:ok, item, rest} <- Parsed.ended(parse(tokens), :rbracket, :expected_rbracket) do
+        {:ok, {:t_named, at, "List", [item]}, rest}
+      end
+    end
+  end
+
+  fn map(at: Int, tokens: Tokens) :: Parsed(Ast.Type) do
+    if (Tokens.at?(tokens, :rbrace)) do
+      {:error, at, Msg.of(:type_empty_map, [])}
+    else
+      with {:ok, key, rest} <- Parsed.ended(parse(tokens), :fat_arrow, :expected_fat_arrow),
+           {:ok, value, rest} <- Parsed.ended(parse(rest), :rbrace, :expected_rbrace) do
+        {:ok, {:t_named, at, "Map", [key, value]}, rest}
+      end
+    end
+  end
+
+  fn parenthesized(at: Int, tokens: Tokens, arrow: Bool) :: Parsed(Ast.Type) do
+    with {:ok, items, rest} <- Parsed.enclosed(tokens, :rparen, :expected_rparen, &parameter/1) do
+      let follows = Tokens.at?(rest, :arrow)
+
+      case items do
+        _ when arrow and follows -> function(at, items, Tokens.drop(rest))
+        [{false, only}] -> {:ok, only, rest}
+        _ when follows -> {:error, at, Msg.of(:function_type_parens, [])}
+        _ -> Parsed.unexpected(rest, :expected_arrow)
+      end
+    end
+  end
+
+  fn function(at: Int, parameters: [Ast.TypeParam], tokens: Tokens) :: Parsed(Ast.Type) do
+    with {:ok, returned, rest} <- parse(tokens) do
+      {:ok, {:t_fn, at, parameters, returned}, rest}
+    end
+  end
+
+  fn parameter(tokens: Tokens) :: Parsed(Ast.TypeParam) do
+    let takes = Tokens.at?(tokens, :sink)
+
+    with {:ok, t, rest} <- parse(if (takes), do: Tokens.drop(tokens), else: tokens) do
+      {:ok, {takes, t}, rest}
+    end
+  end
+end

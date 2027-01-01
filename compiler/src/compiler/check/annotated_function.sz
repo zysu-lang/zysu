@@ -1,0 +1,91 @@
+from compiler.program import { Mod }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+
+mod AnnotatedFunction do
+  pub fn problems(m: Mod) :: [Problem.T] do
+    List.flat_map(m.items, fn item ->
+      case item do
+        {:function, d} -> of(m, d, m.role == :plain and d.body != nil)
+        {:asm_function, d, _} -> of(m, d, false)
+        {:unsupported, d, _} -> of(m, d, false)
+        {:extern, _, _, _, decls} -> List.flat_map(decls, fn d -> of(m, d, false) end)
+        _ -> []
+      end
+    end)
+  end
+
+  fn of(m: Mod, d: Decl, written: Bool) :: [Problem.T] do
+    case first_note(d) do
+      nil -> []
+
+      {:note, at, _, key, _} ->
+        cond do
+          not written -> Problem.of(m.file, at, Msg.of(:annotated_without_body, [key, d.name]))
+          d.private -> Problem.of(m.file, at, Msg.of(:annotated_private, [key, d.name]))
+          true -> parameter_problems(m, d, at, key)
+        end
+    end
+  end
+
+  fn first_note(d: Decl) :: Ast.Note? do
+    case {d.notes, d.param_notes} do
+      {[note | _], _} -> note
+      {[], [{_, [note | _]} | _]} -> note
+      _ -> nil
+    end
+  end
+
+  fn parameter_problems(m: Mod, d: Decl, at: Int, key: String) :: [Problem.T] do
+    let changed = List.find(d.params, fn param -> not read?(param) end)
+
+    case {d.types, changed} do
+      {[{_, name} | _], _} -> Problem.of(m.file, at, Msg.of(:annotated_parameter, [key, d.name, "type " <> name]))
+
+      {[], {:param, place, name, mode, _}} ->
+        let word = case mode do
+          :sink -> "sink "
+          :const -> "const "
+          _ -> "inout "
+        end
+
+        Problem.of(m.file, place, Msg.of(:annotated_parameter, [key, d.name, word <> name]))
+
+      {[], nil} -> open_problems(m, d, at, key)
+    end
+  end
+
+  fn read?(param: Ast.Param) :: Bool do
+    let {:param, _, _, mode, _} = param
+
+    mode == :borrow
+  end
+
+  # A parameter `x: t` would introduce a type parameter, like `type t`.
+  fn open_problems(m: Mod, d: Decl, at: Int, key: String) :: [Problem.T] do
+    case List.flat_map(d.params, &open_in/1) do
+      [] -> []
+      [name | _] -> Problem.of(m.file, at, Msg.of(:annotated_parameter, [key, d.name, "type " <> name]))
+    end
+  end
+
+  fn open_in(param: Ast.Param) :: [String] do
+    let {:param, _, _, _, written} = param
+
+    case written do
+      nil -> []
+      t -> variables(t)
+    end
+  end
+
+  fn variables(t: Ast.Type) :: [String] do
+    case t do
+      {:t_var, _, name} -> [name]
+      {:t_named, _, _, args} -> List.flat_map(args, &variables/1)
+      {:t_tuple, _, items} -> List.flat_map(items, &variables/1)
+      {:t_union, _, items} -> List.flat_map(items, &variables/1)
+      {:t_opt, _, inner} -> variables(inner)
+      _ -> []
+    end
+  end
+end

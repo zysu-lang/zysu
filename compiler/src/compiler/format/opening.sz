@@ -1,0 +1,45 @@
+# One line if it fits; otherwise opened, with one item on each line.
+
+mod Opening do
+  pub type Form = ([Piece], Int) -> [Line]?
+
+  pub fn opened(pieces: [Piece], indent: Int) :: [Line] do
+    cond do
+      Pieces.fits?(pieces, indent) -> [Line.at(indent, pieces)]
+      Pieces.ends?(pieces, :comma) -> followed(opened(Pieces.without_last(pieces), indent), Piece.of(:comma))
+      true -> formed(forms(), pieces, indent)
+    end
+  end
+
+  fn followed(lines: [Line], piece: Piece) :: [Line] do
+    let {before, last} = List.split_at(lines, List.length(lines) - 1)
+
+    before ++ List.map(last, fn line -> Line.at(line.indent, line.pieces ++ [%Piece{piece | spaced: false}]) end)
+  end
+
+  fn forms() :: [Form] do
+    [
+      &BlockForm.arm/2,
+      &BlockForm.answer/2,
+      &BlockForm.choice/2,
+      &BlockForm.steps/2,
+      &TypeForm.alternatives/2,
+      &BlockForm.function/2,
+      &BracketForm.short_parts/2,
+      &BracketForm.items/2,
+      &BracketForm.parts/2
+    ]
+  end
+
+  fn formed(forms: [Form], pieces: [Piece], indent: Int) :: [Line] do
+    case forms do
+      [] -> [Line.at(indent, pieces)]
+
+      [form | rest] ->
+        case form(pieces, indent) do
+          nil -> formed(rest, pieces, indent)
+          lines -> lines
+        end
+    end
+  end
+end

@@ -1,0 +1,96 @@
+from compiler.syntax import { Utf8 }
+from compiler.messages import { Msg }
+
+mod Escape do
+  type Piece =
+    | :start | :stop | :plain | :escape | :simple | :x | :x1 | :x2 | :u | :open | :u1 | :u2 | :u3 | :u4 | :u5 | :u6
+    | :close
+
+  pub fn decoded(lexer: Lexer, at: Int, limit: Int, sink found: String) :: Lexer.Checked(String) do
+    if (at >= limit) do
+      {:ok, found}
+    else
+      let {piece, stop} = longest(lexer, at, limit, :start)
+
+      case piece do
+        :plain -> decoded(lexer, stop, limit, found <> Lexer.part(lexer, at, stop))
+        :simple -> decoded(lexer, stop, limit, found <> simple(String.byte_at(lexer.text, at + 1)))
+        :x2 -> decoded(lexer, stop, limit, found <> String.from_byte(hex_value(lexer, at + 2, stop, 0)))
+        :close -> code_point(lexer, at, stop, limit, found)
+        :escape -> {:error, at, Msg.of(:unknown_escape, [])}
+        :x -> {:error, at, Msg.of(:hex_escape_digits, [])}
+        :x1 -> {:error, at, Msg.of(:hex_escape_digits, [])}
+        :u -> {:error, at, Msg.of(:unicode_escape_form, [])}
+        _ -> {:error, at, Msg.of(:unicode_escape_digits, [])}
+      end
+    end
+  end
+
+  fn longest(lexer: Lexer, at: Int, limit: Int, piece: Piece) :: {Piece, Int} do
+    let following = next(piece, Lexer.class_at(lexer, at, limit))
+
+    if (following == :stop), do: {piece, at}, else: longest(lexer, at + 1, limit, following)
+  end
+
+  fn next(piece: Piece, c: Character.Class) :: Piece do
+    case piece do
+      :start -> if (c == :backslash), do: :escape, else: only(c != :eof, :plain)
+      :plain -> only(c != :backslash and c != :eof, :plain)
+      :escape -> after_backslash(c)
+      :x -> only(Character.hex?(c), :x1)
+      :x1 -> only(Character.hex?(c), :x2)
+      :u -> only(c == :lbrace, :open)
+      :open -> only(Character.hex?(c), :u1)
+      :u1 -> in_braces(c, :u2)
+      :u2 -> in_braces(c, :u3)
+      :u3 -> in_braces(c, :u4)
+      :u4 -> in_braces(c, :u5)
+      :u5 -> in_braces(c, :u6)
+      :u6 -> only(c == :rbrace, :close)
+      _ -> :stop
+    end
+  end
+
+  fn only(wanted: Bool, piece: Piece) :: Piece, do: if (wanted), do: piece, else: :stop
+
+  fn in_braces(c: Character.Class, more: Piece) :: Piece do
+    if (c == :rbrace), do: :close, else: only(Character.hex?(c), more)
+  end
+
+  fn after_backslash(c: Character.Class) :: Piece do
+    cond do
+      c == :x -> :x
+      c == :u -> :u
+      c == :n or c == :t or c == :r or c == :zero -> :simple
+      true -> only(c == :backslash or c == :quote or c == :hash, :simple)
+    end
+  end
+
+  fn simple(byte: Int) :: String do
+    case byte do
+      110 -> "\n"
+      116 -> "\t"
+      114 -> "\r"
+      48 -> String.from_byte(0)
+      _ -> String.from_byte(byte)
+    end
+  end
+
+  fn hex_value(lexer: Lexer, at: Int, stop: Int, value: Int) :: Int do
+    if (at >= stop) do
+      value
+    else
+      hex_value(lexer, at + 1, stop, value * 16 + NumberLiteral.digit_value(String.byte_at(lexer.text, at)))
+    end
+  end
+
+  fn code_point(lexer: Lexer, at: Int, stop: Int, limit: Int, sink found: String) :: Lexer.Checked(String) do
+    let value = hex_value(lexer, at + 3, stop - 1, 0)
+
+    if (Utf8.code_point?(value)) do
+      decoded(lexer, stop, limit, found <> Utf8.encode(value))
+    else
+      {:error, at, Msg.of(:invalid_code_point, [Utf8.hex(value)])}
+    end
+  end
+end

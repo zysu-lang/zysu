@@ -1,0 +1,13 @@
+mod CompressError do
+  # :truncated: the input ends too soon. :trailing: there is data after the end.
+  pub type CompressError = :too_large | :truncated | :trailing | {:damaged, String}
+
+  pub fn show(why: CompressError) :: String do
+    case why do
+      :too_large -> "there are more bytes than the limit allows"
+      :truncated -> "the compressed bytes end too soon"
+      :trailing -> "there is something after the end of the compressed bytes"
+      {:damaged, what} -> "the compressed bytes are damaged: " <> what
+    end
+  end
+end

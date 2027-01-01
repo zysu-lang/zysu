@@ -1,0 +1,121 @@
+from std.text import { Json }
+from std.internal.time import { Civil }
+
+mod LogText do
+  pub fn line(record: Log.Record) :: String do
+    let said = flat(record.message)
+    let head = cond do
+      record.event == "" -> said
+      said == "" -> flat(record.event)
+      true -> "#{flat(record.event)}: #{said}"
+    end
+
+    if (record.about == [] and record.fields == []) do
+      head
+    else
+      String.concat([head | List.map(renamed(record.about, record.fields, []), fn field -> beside(field) end)])
+    end
+  end
+
+  fn beside(field: {String, Log.Value}) :: String do
+    let {key, value} = field
+
+    " #{flat(key)}=#{json_of(value)}"
+  end
+
+  pub fn flat(text: String) :: String, do: String.replace(String.replace(text, "\r", " "), "\n", " ")
+
+  pub fn json(record: Log.Record) :: String do
+    let first: Log.Fields = [{"time", {:text, time(record.at)}}, {"level", {:text, "#{record.level}"}}]
+    let named = if (record.event == ""), do: first, else: first ++ [{"event", {:text, record.event}}]
+    let said = if (record.message == ""), do: named, else: named ++ [{"message", {:text, record.message}}]
+
+    json_of({:map, said ++ renamed(record.about, record.fields, ["time", "level", "event", "message"])})
+  end
+
+  # A name that is already taken gets a _ at its end, so a field never passes for the `time` or `level` of the line.
+  fn renamed(about: Log.Fields, own: Log.Fields, taken: [String]) :: Log.Fields do
+    freed(about ++ own, taken, [])
+  end
+
+  fn freed(sink fields: Log.Fields, taken: [String], sink done: Log.Fields) :: Log.Fields do
+    case fields do
+      [] ->
+        List.reverse(done)
+
+      [{key, value} | rest] ->
+        let name = free(key, taken)
+
+        freed(rest, [name | taken], [{name, value} | done])
+    end
+  end
+
+  fn free(key: String, taken: [String]) :: String do
+    if (List.member?(taken, key)), do: free(key <> "_", taken), else: key
+  end
+
+  fn json_of(value: Log.Value) :: String do
+    case value do
+      {:text, text} -> quoted(text)
+      {:word, word} -> quoted(word)
+      {:int, number} -> "#{number}"
+      {:float, number} -> if (Float.finite?(number)), do: Float.show(number), else: quoted(Float.show(number))
+      {:bool, yes} -> if (yes), do: "true", else: "false"
+      {:list, items} -> "[#{String.join(List.map(items, fn item -> json_of(item) end), ",")}]"
+      {:keyed, fields} -> json_of({:map, fields})
+      {:map, fields} -> "{#{String.join(List.map(fields, fn field -> member(field) end), ",")}}"
+      :null -> "null"
+    end
+  end
+
+  fn member(field: {String, Log.Value}) :: String do
+    let {key, value} = field
+
+    "#{quoted(key)}:#{json_of(value)}"
+  end
+
+  fn quoted(text: String) :: String do
+    case Json.quote("", text) do
+      {:ok, done} -> done
+
+      {:error, _} ->
+        case Json.quote("", mended(text, 0, 0, "")) do
+          {:ok, done} -> done
+          {:error, _} -> "\"\""
+        end
+    end
+  end
+
+  fn mended(text: String, start: Int, index: Int, sink done: String) :: String do
+    if (index >= String.byte_size(text)) do
+      String.appended(done, String.slice(text, start, index - start))
+    else
+      let byte = String.byte_at(text, index)
+      let width = if (byte < 128), do: 1, else: Json.utf8_width(text, index, byte)
+
+      if (width > 0) do
+        mended(text, start, index + width, done)
+      else
+        let good = String.appended(done, String.slice(text, start, index - start))
+
+        mended(text, index + 1, index + 1, String.appended(good, "\u{fffd}"))
+      end
+    end
+  end
+
+  # 2026-12-30T10:52:03.118Z
+  pub fn time(at: Int) :: String do
+    let ms = Int.modulo(at / 1000000, 86400000)
+    let {year, month, day} = Civil.date((at / 1000000 - ms) / 86400000)
+    let date = "#{padded(year, 4)}-#{padded(month, 2)}-#{padded(day, 2)}"
+    let hour = "#{padded(ms / 3600000, 2)}:#{padded(Int.rem(ms / 60000, 60), 2)}"
+
+    "#{date}T#{hour}:#{padded(Int.rem(ms / 1000, 60), 2)}.#{padded(Int.rem(ms, 1000), 3)}Z"
+  end
+
+  fn padded(number: Int, width: Int) :: String do
+    let digits = "#{number}"
+
+    String.repeat("0", Int.max(width - String.byte_size(digits), 0)) <> digits
+  end
+end

@@ -1,0 +1,164 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.check import { AnnotationUse, FunctionAnswer }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+# For libraries whose `entry` takes `EntryTypes` (std.compile.annotations): the types of the parameters, the result and
+# the reasons. Each provider describes its own part in its module, where its types are visible; entries join the parts.
+mod EntryTypes do
+  pub struct
+    read: Type.T,
+    given: Type.T,
+    stop: Type.T
+
+  type Heard = {Mod, ProviderGraph}
+
+  pub fn of(p: Program, owner: Mod) :: EntryTypes? do
+    let found = List.flat_map(Ast.functions(owner.items), fn d ->
+      case {d.name, d.params} do
+        {"entry", [_, _, _, {:param, _, _, _, types}]} ->
+          List.flat_map(ProviderLibrary.known(p, owner, types), &taken/1)
+
+        _ -> []
+      end
+    end)
+
+    List.first(found)
+  end
+
+  fn taken(t: Type.T) :: [EntryTypes] do
+    case t do
+      {:record, name, [read, given, stop]} ->
+        let own = name == "std.compile.annotations.EntryTypes"
+
+        if (own), do: [%EntryTypes{read: read, given: given, stop: stop}], else: []
+
+      _ -> []
+    end
+  end
+
+  fn name(one: Provider, what: String) :: String, do: ProviderCode.name(one, what)
+
+  pub fn info(one: Provider, at: Int) :: Ast.Expr do
+    {:remote, at, Program.reference(one.module.name), name(one, "info"), []}
+  end
+
+  pub fn functions(one: Provider, p: Program, graph: ProviderGraph) :: [Decl] do
+    let at = one.at
+    let whole = FunctionInfo.whole(p, graph, {one.module, one.decl, at}, one.sources)
+    let told = decl(at, name(one, "info"), {:record, StandardLibrary.std_full(p, "FnInfo"), []}, whole)
+
+    case of(p, one.library.module) do
+      nil -> [told]
+
+      types ->
+        let library = one.library.module.name
+        let reads = {:list, at, List.flat_map(one.sources, fn source -> seen(library, p, source) end), nil}
+
+        [told, decl(at, name(one, "reads"), {:list, types.read}, reads)]
+    end
+  end
+
+  # Values kept for the whole program only stop the start-up, so they have no answers.
+  pub fn answering(one: Provider, p: Program, graph: ProviderGraph) :: [Decl] do
+    let at = one.at
+
+    case of(p, one.library.module) do
+      nil -> []
+
+      _ when one.lasts == :program -> []
+
+      types ->
+        let heard = {one.library.module, graph}
+        let stops = {:list, at, stopped(p, heard, one.answer, info(one, at), at), nil}
+
+        [decl(at, name(one, "stops"), {:list, types.stop}, stops)]
+    end
+  end
+
+  fn decl(at: Int, name: String, ret: Type.T, body: Ast.Expr) :: Decl do
+    %Decl{at: at, name: name, params: [], ret: KnownType.written(at, ret), body: WrittenCode.block(at, body)}
+  end
+
+  fn seen(library: String, p: Program, source: ParameterSource) :: [Ast.Expr] do
+    let at = source.at
+    let t = {:type_arg, at, ParameterSource.value_type(source)}
+    let args = [ParameterSource.whole_info(source, p, nil), AnnotationUse.value(source.use, at), t]
+
+    if (source.asked == nil), do: [called(library, "seen", at, args)], else: []
+  end
+
+  # Only for functions that may refuse. With one more parameter `stops` also receives the answers to the reasons, and
+  # with two more the samples of reasons that carry a value.
+  fn stopped(p: Program, heard: Heard, answer: FunctionAnswer.Answer, info: Ast.Expr, at: Int) :: [Ast.Expr] do
+    let {library, graph} = heard
+
+    case answer do
+      {:result, _, bad} ->
+        let sampled = SampledReason.heard?(library)
+        let known = if (sampled or hears_answers?(library)) do
+          [ReasonAnswer.known(p, graph.answers, library.name, at, bad)]
+        else
+          []
+        end
+        let more = if (sampled), do: known ++ [SampledReason.told(p, graph, library, at, bad)], else: known
+
+        [called(library.name, "stops", at, [info, {:type_arg, at, KnownType.written(at, bad)} | more])]
+
+      _ -> []
+    end
+  end
+
+  fn hears_answers?(library: Mod) :: Bool do
+    List.any?(Ast.functions(library.items), fn d -> d.name == "stops" and List.length(d.params) == 2 end)
+  end
+
+  fn called(library: String, function: String, at: Int, args: [Ast.Expr]) :: Ast.Expr do
+    {:remote, at, Program.reference(library), function, args}
+  end
+
+  # Typed explicitly, because the lists may be empty. `asked` are the providers used in a run, without repetitions.
+  pub fn argument(e: EntryCode, info: Ast.Expr, asked: [Provider], graph: ProviderGraph) :: Ast.Expr do
+    let record = record(e, info, asked, graph)
+
+    case of(e.program, e.library.module) do
+      nil ->
+        record
+
+      types ->
+        let full = StandardLibrary.std_full(e.program, "EntryTypes")
+        let t = KnownType.written(e.at, {:record, full, [types.read, types.given, types.stop]})
+
+        {:typed, e.at, record, t}
+    end
+  end
+
+  fn record(e: EntryCode, info: Ast.Expr, asked: [Provider], graph: ProviderGraph) :: Ast.Expr do
+    let at = e.at
+    let library = e.library.module.name
+    let answer = FunctionAnswer.of(e.program, e.module, e.decl)
+    let value = {:type_arg, at, KnownType.written(at, FunctionAnswer.value(answer))}
+    let own = List.flat_map(e.sources, fn source -> seen(library, e.program, source) end)
+    let stops = stopped(e.program, {e.library.module, graph}, answer, info, at)
+
+    {
+      :record,
+      at,
+      StandardLibrary.std_full(e.program, "EntryTypes"),
+      nil,
+      [
+        {"reads", joined(at, own, asked, "reads")},
+        {"gives", called(library, "gives", at, [KnownType.noted(e.note, at), value])},
+        {"stops", joined(at, stops, asked, "stops")}
+      ]
+    }
+  end
+
+  fn joined(at: Int, own: [Ast.Expr], asked: [Provider], what: String) :: Ast.Expr do
+    let start: Ast.Expr = {:list, at, own, nil}
+
+    List.reduce(asked, start, fn one, all ->
+      {:binary, at, :concat, all, {:remote, at, Program.reference(one.module.name), name(one, what), []}}
+    end)
+  end
+end

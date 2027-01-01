@@ -1,0 +1,1200 @@
+from std.internal.os import { CpuStack, CpuUnwind, TraceIo }
+
+mod FrameWalk do
+  pub fn scratch_bytes() :: Int, do: 32768
+
+  fn entry_room() :: Int, do: 20000
+
+  pub fn frames_at() :: Int, do: 900
+
+  pub fn most_frames() :: Int, do: 64
+
+  pub fn starts_at() :: Int, do: 970
+
+  pub fn opened() :: Pointer(Int) do
+    cold()
+    let scratch = TraceIo.map_scratch(scratch_bytes())
+    let at: Int = scratch
+
+    if (at == 0) do
+      nil
+    else
+      let w: Pointer(Int) = scratch
+
+      w[137] = 0
+      w[138] = 0
+      w[140] = 0
+      w[142] = 0
+      w[1203] = 0
+      w
+    end
+  end
+
+  pub fn closed(w: Pointer(Int)) :: :ok do
+    cold()
+    let raw: Pointer(UInt8) = w
+
+    TraceIo.unmap(raw, scratch_bytes())
+  end
+
+  pub fn byte(address: Int) :: Int do
+    cold()
+    let p: Pointer(UInt8) = address_pointer(address)
+    let v: Int = p[0]
+
+    v
+  end
+
+  pub fn u16(a: Int) :: Int, do: byte(a) ||| (byte(a + 1) <<< 8)
+
+  pub fn u32(a: Int) :: Int, do: u16(a) ||| (u16(a + 2) <<< 16)
+
+  pub fn u64(a: Int) :: Int, do: u32(a) ||| (u32(a + 4) <<< 32)
+
+  pub fn s16(a: Int) :: Int do
+    let v = u16(a)
+
+    if (v >= 32768), do: v - 65536, else: v
+  end
+
+  pub fn s32(a: Int) :: Int do
+    let v = u32(a)
+
+    if (v >= 2147483648), do: v - 4294967296, else: v
+  end
+
+  fn next_byte(w: Pointer(Int)) :: Int do
+    cold()
+    let at = w[120]
+
+    w[120] = at + 1
+    byte(at)
+  end
+
+  fn uleb(w: Pointer(Int)) :: Int, do: uleb_from(w, 0, 0)
+
+  fn uleb_from(w: Pointer(Int), value: Int, shift: Int) :: Int do
+    cold()
+    let b = next_byte(w)
+    let more = value ||| ((b &&& 127) <<< shift)
+
+    if ((b &&& 128) != 0 and shift < 63), do: uleb_from(w, more, shift + 7), else: more
+  end
+
+  fn sleb(w: Pointer(Int)) :: Int, do: sleb_from(w, 0, 0)
+
+  fn sleb_from(w: Pointer(Int), value: Int, shift: Int) :: Int do
+    cold()
+    let b = next_byte(w)
+    let more = value ||| ((b &&& 127) <<< shift)
+    let next = shift + 7
+
+    if ((b &&& 128) != 0 and shift < 63) do
+      sleb_from(w, more, next)
+    else
+      if ((b &&& 64) != 0 and next < 64), do: more ||| (-1 <<< next), else: more
+    end
+  end
+
+  pub fn encoded(w: Pointer(Int), encoding: Int) :: Int do
+    cold()
+    if (encoding == 255) do
+      0
+    else
+      let start = w[120]
+      let raw = encoded_raw(w, encoding &&& 15)
+      let applied = encoding &&& 112
+      let based = cond do
+        applied == 16 -> raw + start
+        applied == 48 -> raw + w[132]
+        true -> raw
+      end
+
+      if ((encoding &&& 128) != 0), do: u64(based), else: based
+    end
+  end
+
+  fn encoded_raw(w: Pointer(Int), format: Int) :: Int do
+    cold()
+    let at = w[120]
+
+    cond do
+      format == 1 -> uleb(w)
+
+      format == 2 ->
+        w[120] = at + 2
+        u16(at)
+
+      format == 3 ->
+        w[120] = at + 4
+        u32(at)
+
+      format == 9 -> sleb(w)
+
+      format == 10 ->
+        w[120] = at + 2
+        s16(at)
+
+      format == 11 ->
+        w[120] = at + 4
+        s32(at)
+
+      true ->
+        w[120] = at + 8
+        u64(at)
+    end
+  end
+
+  pub fn header_found(w: Pointer(Int), header: Int) :: Bool do
+    cold()
+    w[131] = 1
+    w[132] = header
+    if (byte(header) != 1) do
+      false
+    else
+      let frame_encoding = byte(header + 1)
+      let count_encoding = byte(header + 2)
+      let table_encoding = byte(header + 3)
+
+      w[120] = header + 4
+      let _ = encoded(w, frame_encoding)
+      let count = encoded(w, count_encoding)
+
+      w[133] = w[120]
+      w[134] = count
+      count > 0 and table_encoding == 59
+    end
+  end
+
+  pub fn unwind_info_found(w: Pointer(Int), info: Int, eh_frame: Int, base: Int) :: Bool do
+    cold()
+    w[131] = 2
+    w[132] = info
+    w[136] = eh_frame
+    w[145] = base
+    u32(info) == 1
+  end
+
+  fn fde_for(w: Pointer(Int), pc: Int) :: Int do
+    cold()
+    if (w[131] == 2), do: compact_fde(w, pc), else: table_fde(w, pc)
+  end
+
+  fn table_fde(w: Pointer(Int), pc: Int) :: Int do
+    cold()
+    let table = w[133]
+    let count = w[134]
+    let header = w[132]
+
+    if (pc < s32(table) + header) do
+      0
+    else
+      let index = searched(table, 8, header, pc, 0, count - 1)
+
+      s32(table + index * 8 + 4) + header
+    end
+  end
+
+  fn searched(table: Int, stride: Int, base: Int, pc: Int, low: Int, high: Int) :: Int do
+    cold()
+    if (low >= high) do
+      low
+    else
+      let middle = (low + high + 1) / 2
+
+      if (s32(table + middle * stride) + base <= pc) do
+        searched(table, stride, base, pc, middle, high)
+      else
+        searched(table, stride, base, pc, low, middle - 1)
+      end
+    end
+  end
+
+  fn unsigned_searched(table: Int, stride: Int, pc: Int, low: Int, high: Int) :: Int do
+    cold()
+    if (low >= high) do
+      low
+    else
+      let middle = (low + high + 1) / 2
+
+      if (u32(table + middle * stride) <= pc) do
+        unsigned_searched(table, stride, pc, middle, high)
+      else
+        unsigned_searched(table, stride, pc, low, middle - 1)
+      end
+    end
+  end
+
+  fn compact_fde(w: Pointer(Int), pc: Int) :: Int do
+    cold()
+    let info = w[132]
+    let offset = pc - w[145]
+    let index_at = info + u32(info + 20)
+    let indices = u32(info + 24)
+
+    if (indices < 2 or offset < u32(index_at)) do
+      0
+    else
+      let top = unsigned_searched(index_at, 12, offset, 0, indices - 2)
+      let page = u32(index_at + top * 12 + 4)
+
+      if (page == 0) do
+        0
+      else
+        let encoding = page_encoding(w, info, info + page, offset)
+
+        w[162] = encoding
+        let mode = encoding &&& 251658240
+
+        cond do
+          mode == 50331648 -> w[136] + (encoding &&& 16777215)
+          mode == 67108864 -> -1
+          true -> 0
+        end
+      end
+    end
+  end
+
+  fn page_encoding(w: Pointer(Int), info: Int, page: Int, offset: Int) :: Int do
+    cold()
+    let kind = u32(page)
+
+    if (kind == 2) do
+      let entries = page + u16(page + 4)
+      let count = u16(page + 6)
+      let index = unsigned_searched(entries, 8, offset, 0, count - 1)
+
+      w[146] = u32(entries + index * 8) + w[145]
+      u32(entries + index * 8 + 4)
+    else
+      if (kind == 3) do
+        let base = u32(top_entry_for(info, offset))
+        let entries = page + u16(page + 4)
+        let count = u16(page + 6)
+        let encodings = page + u16(page + 8)
+        let common_count = u32(info + 8)
+        let index = compressed_searched(entries, offset - base, 0, count - 1)
+        let entry = u32(entries + index * 4)
+
+        w[146] = base + (entry &&& 16777215) + w[145]
+        let which = (entry >>> 24) &&& 255
+
+        if (which < common_count) do
+          u32(info + u32(info + 4) + which * 4)
+        else
+          u32(encodings + (which - common_count) * 4)
+        end
+      else
+        0
+      end
+    end
+  end
+
+  fn top_entry_for(info: Int, offset: Int) :: Int do
+    cold()
+    let index_at = info + u32(info + 20)
+    let indices = u32(info + 24)
+    let top = unsigned_searched(index_at, 12, offset, 0, indices - 2)
+
+    index_at + top * 12
+  end
+
+  fn compressed_searched(entries: Int, offset: Int, low: Int, high: Int) :: Int do
+    cold()
+    if (low >= high) do
+      low
+    else
+      let middle = (low + high + 1) / 2
+
+      if ((u32(entries + middle * 4) &&& 16777215) <= offset) do
+        compressed_searched(entries, offset, middle, high)
+      else
+        compressed_searched(entries, offset, low, middle - 1)
+      end
+    end
+  end
+
+  pub fn walked(w: Pointer(Int)) :: :ok, do: walking(w, 0)
+
+  # Where the failure continues: the next frame with something to release, or the `Caught` call that stops it.
+  pub fn pad_found(w: Pointer(Int)) :: Int do
+    cold()
+    if (caught?(w)), do: CpuStack.caught_pad(), else: pad_above(w, w[CpuUnwind.pc_slot()])
+  end
+
+  fn caught?(w: Pointer(Int)) :: Bool do
+    let pc = w[CpuUnwind.pc_slot()]
+    let start = CpuStack.caught_start()
+
+    pc > start and pc <= start + CpuStack.caught_bytes()
+  end
+
+  fn pad_above(w: Pointer(Int), pc: Int) :: Int do
+    cold()
+    if (pc == 0 or w[1203] == 1) do
+      0
+    else
+      let fde = passed(w, pc)
+
+      cond do
+        fde == 0 -> 0
+
+        fde == -1 ->
+          if (compact_boundary?(w)) do
+            0
+          else
+            if (frame_stepped(w)), do: pad_found(w), else: 0
+          end
+
+        true ->
+          let saved = saved_registers(w)
+
+          if (not stepped(w, fde, pc - 1)) do
+            0
+          else
+            let edge = w[161] != 0 and w[161] == CpuUnwind.boundary_marker()
+            let lsda = w[148]
+            let pad = if (lsda == 0), do: 0, else: call_site_pad(w, lsda, w[149], pc - 1)
+
+            cond do
+              pad != 0 ->
+                let args_size = w[160]
+
+                restored_frame(w, saved)
+                let sp = CpuUnwind.stack_register()
+
+                w[sp] = w[sp] + args_size
+                if (edge) do
+                  w[1203] = 1
+                end
+                pad
+
+              edge -> 0
+
+              true -> pad_found(w)
+            end
+          end
+      end
+    end
+  end
+
+  fn compact_boundary?(w: Pointer(Int)) :: Bool do
+    let index = (w[162] >>> 28) &&& 3
+
+    if (w[131] != 2 or index == 0) do
+      false
+    else
+      let info = w[132]
+      let slot = w[145] + u32(info + u32(info + 12) + (index - 1) * 4)
+
+      u64(slot) == CpuUnwind.boundary_marker()
+    end
+  end
+
+  fn saved_registers(w: Pointer(Int)) :: Int do
+    cold()
+    copied(w, 0, 1100, 40)
+    1100
+  end
+
+  fn restored_frame(w: Pointer(Int), saved: Int) :: :ok, do: copied(w, saved, 0, 40)
+
+  fn call_site_pad(w: Pointer(Int), lsda: Int, start: Int, pc: Int) :: Int do
+    cold()
+    w[120] = lsda
+    let lp_encoding = next_byte(w)
+    let lp_start = if (lp_encoding == 255), do: start, else: encoded(w, lp_encoding)
+    let type_encoding = next_byte(w)
+
+    if (type_encoding != 255) do
+      let _ = uleb(w)
+    end
+    let site_encoding = next_byte(w)
+    let length = uleb(w)
+    let table_end = w[120] + length
+
+    site_searched(w, site_encoding, table_end, lp_start, pc - start)
+  end
+
+  fn site_searched(w: Pointer(Int), encoding: Int, stop: Int, lp_start: Int, offset: Int) :: Int do
+    cold()
+    if (w[120] >= stop) do
+      0
+    else
+      let site = encoded(w, encoding)
+      let length = encoded(w, encoding)
+      let pad = encoded(w, encoding)
+      let _ = uleb(w)
+
+      cond do
+        offset < site -> 0
+        offset < site + length -> if (pad == 0), do: 0, else: lp_start + pad
+        true -> site_searched(w, encoding, stop, lp_start, offset)
+      end
+    end
+  end
+
+  fn walking(w: Pointer(Int), count: Int) :: :ok do
+    cold()
+    let pc = w[CpuUnwind.pc_slot()]
+
+    if (count >= most_frames() or pc == 0 or caught?(w)) do
+      w[137] = count
+      :ok
+    else
+      w[frames_at() + count] = pc
+      w[146] = 0
+      let fde = fde_for(w, pc - 1)
+
+      w[starts_at() + count] = w[146]
+      let moved = cond do
+        fde == 0 -> false
+        fde == -1 -> frame_stepped(w)
+        true -> stepped(w, fde, pc - 1)
+      end
+
+      if (not moved) do
+        w[137] = count + 1
+        :ok
+      else
+        walking(w, count + 1)
+      end
+    end
+  end
+
+  fn frame_stepped(w: Pointer(Int)) :: Bool do
+    cold()
+    let fp = w[CpuUnwind.frame_register()]
+    let sp = CpuUnwind.stack_register()
+
+    if ((fp <= w[sp] and not crossing?(w)) or fp == 0) do
+      false
+    else
+      if (w[131] == 2) do
+        pairs_restored(w, w[162], fp - 8, 0)
+      end
+      w[CpuUnwind.frame_register()] = u64(fp)
+      w[CpuUnwind.pc_slot()] = u64(fp + 8)
+      w[sp] = fp + 16
+      w[CpuUnwind.pc_slot()] != 0
+    end
+  end
+
+  fn crossing?(w: Pointer(Int)) :: Bool do
+    let pc = w[CpuUnwind.pc_slot()]
+    let start = CpuStack.run_start()
+
+    pc > start and pc <= start + CpuStack.run_bytes()
+  end
+
+  # On leaving a stack segment the limit of the stack below must be restored before its landing pads run.
+  fn passed(w: Pointer(Int), pc: Int) :: Int do
+    if (crossing?(w)) do
+      StackSegments.abandoned()
+    end
+    fde_for(w, pc - 1)
+  end
+
+  fn pairs_restored(w: Pointer(Int), encoding: Int, at: Int, pair: Int) :: :ok do
+    if (pair < 5) do
+      if ((encoding &&& (1 <<< pair)) != 0) do
+        w[19 + pair * 2] = u64(at)
+        w[20 + pair * 2] = u64(at - 8)
+        pairs_restored(w, encoding, at - 16, pair + 1)
+      else
+        pairs_restored(w, encoding, at, pair + 1)
+      end
+    else
+      :ok
+    end
+  end
+
+  pub fn stepped(w: Pointer(Int), fde: Int, pc: Int) :: Bool do
+    cold()
+    let length = u32(fde)
+
+    if (length == 0 or length == 4294967295) do
+      false
+    else
+      let cie = fde + 4 - u32(fde + 4)
+      let fde_end = fde + 4 + length
+
+      if (not cie_read(w, cie)) do
+        false
+      else
+        w[120] = fde + 8
+        let begin = encoded(w, w[126])
+        let range = encoded(w, w[126] &&& 15)
+
+        if (pc < begin or pc >= begin + range) do
+          false
+        else
+          w[148] = 0
+          w[149] = begin
+          if (w[130] != 0) do
+            let skip = uleb(w)
+            let data = w[120]
+
+            if (w[147] != 255 and skip > 0) do
+              w[148] = encoded(w, w[147])
+            end
+            w[120] = data + skip
+          end
+          w[127] = begin
+          w[128] = pc
+          let body = w[120]
+
+          if (not executed(w, body, fde_end)), do: false, else: unwound(w)
+        end
+      end
+    end
+  end
+
+  fn cie_read(w: Pointer(Int), cie: Int) :: Bool do
+    cold()
+    let length = u32(cie)
+    let version = byte(cie + 8)
+    let cie_end = cie + 4 + length
+
+    w[126] = 0
+    w[130] = 0
+    w[147] = 255
+    w[161] = 0
+    let text = cie + 9
+
+    w[120] = string_end(text) + 1
+    if (byte(text) == 101 and byte(text + 1) == 104) do
+      w[120] = w[120] + 8
+    end
+    w[123] = uleb(w)
+    w[124] = sleb(w)
+    w[125] = if (version == 1), do: next_byte(w), else: uleb(w)
+    if (byte(text) == 122) do
+      w[130] = 1
+      let size = uleb(w)
+      let data_end = w[120] + size
+
+      augmentation(w, text + 1)
+      w[120] = data_end
+    end
+    reset_rules(w)
+    w[127] = 0
+    w[128] = -1
+    executed(w, w[120], cie_end)
+  end
+
+  fn string_end(at: Int) :: Int, do: if (byte(at) == 0), do: at, else: string_end(at + 1)
+
+  fn augmentation(w: Pointer(Int), at: Int) :: :ok do
+    cold()
+    let c = byte(at)
+
+    cond do
+      c == 0 -> :ok
+
+      c == 82 ->
+        w[126] = next_byte(w)
+        augmentation(w, at + 1)
+
+      c == 80 ->
+        let encoding = next_byte(w)
+
+        w[161] = encoded(w, encoding)
+        augmentation(w, at + 1)
+
+      c == 76 ->
+        w[147] = next_byte(w)
+        augmentation(w, at + 1)
+
+      true -> augmentation(w, at + 1)
+    end
+  end
+
+  fn reset_rules(w: Pointer(Int)) :: :ok do
+    cold()
+    w[121] = CpuUnwind.stack_register()
+    w[122] = 0
+    w[129] = 0
+    w[160] = 0
+    w[163] = 0
+    cleared(w, 0)
+  end
+
+  fn cleared(w: Pointer(Int), r: Int) :: :ok do
+    cold()
+    if (r < 40) do
+      w[40 + r] = 0
+      w[80 + r] = 0
+      cleared(w, r + 1)
+    else
+      :ok
+    end
+  end
+
+  fn executed(w: Pointer(Int), at: Int, stop: Int) :: Bool do
+    cold()
+    if (at >= stop) do
+      true
+    else
+      if (w[128] >= 0 and w[127] > w[128]) do
+        true
+      else
+        w[120] = at
+        if (instruction(w)), do: executed(w, w[120], stop), else: false
+      end
+    end
+  end
+
+  fn advanced(w: Pointer(Int), delta: Int) :: Bool do
+    cold()
+    w[127] = w[127] + delta * w[123]
+    true
+  end
+
+  fn ruled(w: Pointer(Int), r: Int, kind: Int, value: Int) :: Bool do
+    cold()
+    if (r >= 0 and r < 40) do
+      w[40 + r] = kind
+      w[80 + r] = value
+    end
+    true
+  end
+
+  fn instruction(w: Pointer(Int)) :: Bool do
+    cold()
+    let op = next_byte(w)
+    let high = op &&& 192
+    let low = op &&& 63
+
+    cond do
+      high == 64 -> advanced(w, low)
+
+      high == 128 -> ruled(w, low, 1, uleb(w) * w[124])
+
+      high == 192 -> ruled(w, low, 0, 0)
+
+      op == 0 -> true
+
+      op == 1 ->
+        w[127] = encoded(w, w[126])
+        true
+
+      op == 2 -> advanced(w, next_byte(w))
+
+      op == 3 ->
+        let at = w[120]
+
+        w[120] = at + 2
+        advanced(w, u16(at))
+
+      op == 4 ->
+        let at = w[120]
+
+        w[120] = at + 4
+        advanced(w, u32(at))
+
+      op == 5 ->
+        let r = uleb(w)
+
+        ruled(w, r, 1, uleb(w) * w[124])
+
+      op == 6 -> ruled(w, uleb(w), 0, 0)
+
+      op == 7 -> ruled(w, uleb(w), 4, 0)
+
+      op == 8 -> ruled(w, uleb(w), 0, 0)
+
+      op == 9 ->
+        let r = uleb(w)
+
+        ruled(w, r, 2, uleb(w))
+
+      op == 10 -> remembered(w)
+
+      op == 11 -> restored(w)
+
+      op == 12 ->
+        w[121] = uleb(w)
+        w[122] = uleb(w)
+        w[163] = 0
+        true
+
+      op == 13 ->
+        w[121] = uleb(w)
+        true
+
+      op == 14 ->
+        w[122] = uleb(w)
+        true
+
+      op == 15 ->
+        w[163] = w[120]
+        skipped(w)
+
+      op == 16 or op == 22 ->
+        let r = uleb(w)
+
+        skipped(w) and r >= 40
+
+      op == 17 ->
+        let r = uleb(w)
+
+        ruled(w, r, 1, sleb(w) * w[124])
+
+      op == 18 ->
+        w[121] = uleb(w)
+        w[122] = sleb(w) * w[124]
+        w[163] = 0
+        true
+
+      op == 19 ->
+        w[122] = sleb(w) * w[124]
+        true
+
+      op == 20 ->
+        let r = uleb(w)
+
+        ruled(w, r, 3, uleb(w) * w[124])
+
+      op == 21 ->
+        let r = uleb(w)
+
+        ruled(w, r, 3, sleb(w) * w[124])
+
+      op == 46 ->
+        w[160] = uleb(w)
+        true
+
+      op == 47 ->
+        let r = uleb(w)
+
+        ruled(w, r, 1, 0 - uleb(w) * w[124])
+
+      true -> false
+    end
+  end
+
+  fn skipped(w: Pointer(Int)) :: Bool do
+    cold()
+    let size = uleb(w)
+
+    w[120] = w[120] + size
+    true
+  end
+
+  fn frame_address(w: Pointer(Int)) :: Int do
+    cold()
+    let r = w[121]
+
+    if (w[163] == 0) do
+      if (r < 0 or r >= 40), do: 0, else: w[r] + w[122]
+    else
+      w[120] = w[163]
+      let size = uleb(w)
+
+      computed(w, w[120] + size, 0)
+    end
+  end
+
+  fn computed(w: Pointer(Int), stop: Int, depth: Int) :: Int do
+    cold()
+    let top = 164 + depth
+
+    if (w[120] >= stop) do
+      if (depth == 1), do: w[164], else: 0
+    else
+      let op = next_byte(w)
+
+      cond do
+        depth < 8 and op >= 48 and op < 80 ->
+          w[top] = op - 48
+          computed(w, stop, depth + 1)
+
+        depth < 8 and op >= 112 and op < 144 ->
+          w[top] = w[op - 112] + sleb(w)
+          computed(w, stop, depth + 1)
+
+        depth < 8 and op == 146 ->
+          let r = uleb(w)
+
+          w[top] = sleb(w) + (if (r < 32), do: w[r], else: CpuUnwind.vector_register(r))
+          computed(w, stop, depth + 1)
+
+        depth < 8 and op == 16 ->
+          w[top] = uleb(w)
+          computed(w, stop, depth + 1)
+
+        depth < 8 and op == 17 ->
+          w[top] = sleb(w)
+          computed(w, stop, depth + 1)
+
+        depth >= 1 and op == 35 ->
+          w[top - 1] = w[top - 1] + uleb(w)
+          computed(w, stop, depth)
+
+        depth >= 2 and op == 28 ->
+          w[top - 2] = w[top - 2] - w[top - 1]
+          computed(w, stop, depth - 1)
+
+        depth >= 2 and op == 30 ->
+          w[top - 2] = w[top - 2] * w[top - 1]
+          computed(w, stop, depth - 1)
+
+        depth >= 2 and op == 34 ->
+          w[top - 2] = w[top - 2] + w[top - 1]
+          computed(w, stop, depth - 1)
+
+        true -> 0
+      end
+    end
+  end
+
+  fn remembered(w: Pointer(Int)) :: Bool do
+    cold()
+    let depth = w[129]
+
+    if (depth >= 8) do
+      false
+    else
+      let base = 200 + depth * 83
+
+      w[base] = w[121]
+      w[base + 1] = w[122]
+      w[base + 82] = w[163]
+      copied(w, 40, base + 2, 80)
+      w[129] = depth + 1
+      true
+    end
+  end
+
+  fn restored(w: Pointer(Int)) :: Bool do
+    cold()
+    let depth = w[129]
+
+    if (depth == 0) do
+      false
+    else
+      let base = 200 + (depth - 1) * 83
+
+      w[121] = w[base]
+      w[122] = w[base + 1]
+      w[163] = w[base + 82]
+      copied(w, base + 2, 40, 80)
+      w[129] = depth - 1
+      true
+    end
+  end
+
+  fn copied(w: Pointer(Int), source: Int, target: Int, left: Int) :: :ok do
+    cold()
+    if (left > 0) do
+      w[target] = w[source]
+      copied(w, source + 1, target + 1, left - 1)
+    else
+      :ok
+    end
+  end
+
+  fn unwound(w: Pointer(Int)) :: Bool do
+    cold()
+    let sp = CpuUnwind.stack_register()
+    let cfa = frame_address(w)
+
+    if (cfa <= w[sp] and not crossing?(w)) do
+      false
+    else
+      let ra = w[125]
+      let ra_kind = if (ra >= 0 and ra < 40), do: w[40 + ra], else: 4
+      let ra_value = if (ra >= 0 and ra < 40), do: w[80 + ra], else: 0
+      let next_pc = cond do
+        ra_kind == 1 -> u64(cfa + ra_value)
+        ra_kind == 0 and ra < CpuUnwind.pc_slot() -> w[ra]
+        true -> 0
+      end
+
+      restored_registers(w, cfa, 0)
+      w[sp] = cfa
+      w[CpuUnwind.pc_slot()] = next_pc
+      next_pc != 0
+    end
+  end
+
+  fn restored_registers(w: Pointer(Int), cfa: Int, r: Int) :: :ok do
+    cold()
+    if (r < CpuUnwind.pc_slot()) do
+      let kind = w[40 + r]
+      let value = w[80 + r]
+
+      cond do
+        kind == 1 -> w[r] = u64(cfa + value)
+        kind == 3 -> w[r] = cfa + value
+        kind == 2 and value >= 0 and value < 40 -> w[r] = w[value]
+        true -> :ok
+      end
+      restored_registers(w, cfa, r + 1)
+    else
+      :ok
+    end
+  end
+
+  pub fn symbol_for(w: Pointer(Int), pc: Int) :: Int do
+    cold()
+    let best = best_symbol(w, pc, 0, -1, 0)
+
+    if (best < 0) do
+      -1
+    else
+      let at = w[139] + best * w[144]
+
+      if (w[144] == 24 and pc >= symbol_start(w, at) + u64(at + 16)), do: -1, else: best
+    end
+  end
+
+  fn best_symbol(w: Pointer(Int), pc: Int, index: Int, best: Int, best_start: Int) :: Int do
+    cold()
+    if (index >= w[140]) do
+      best
+    else
+      let at = w[139] + index * w[144]
+      let start = symbol_start(w, at)
+
+      if (symbol_function?(w, at) and start <= pc and (best < 0 or start > best_start)) do
+        best_symbol(w, pc, index + 1, index, start)
+      else
+        best_symbol(w, pc, index + 1, best, best_start)
+      end
+    end
+  end
+
+  fn symbol_start(w: Pointer(Int), at: Int) :: Int, do: u64(at + 8) + w[135]
+
+  fn symbol_function?(w: Pointer(Int), at: Int) :: Bool do
+    cold()
+    if (w[144] == 24), do: (byte(at + 4) &&& 15) == 2, else: (byte(at + 4) &&& 238) == 14
+  end
+
+  pub fn reason_written(w: Pointer(Int), reason: String) :: :ok do
+    w[138] = 0
+    text_out(w, "process ended with :")
+    text_out(w, reason)
+    text_out(w, "\n")
+  end
+
+  pub fn told(w: Pointer(Int), target: Int, reason: String, held: Bool) :: String do
+    if (held) do
+      let raw: Pointer(UInt8) = address_pointer(line_at(w))
+
+      raw[w[138]] = 0
+      Runtime.from_c(raw)
+    else
+      flushed(w, target, reason == "stack_overflow" or reason == "out_of_memory")
+      ""
+    end
+  end
+
+  pub fn frames_written(w: Pointer(Int), index: Int) :: :ok do
+    cold()
+    if (index < w[137] and frame(w, index)), do: frames_written(w, index + 1), else: :ok
+  end
+
+  pub fn frame(w: Pointer(Int), index: Int) :: Bool do
+    cold()
+    if (index < w[137]) do
+      let pc = w[frames_at() + index]
+      let found = symbol_for(w, pc - 1)
+      let symbol = if (
+        found >= 0 and
+        w[144] == 16 and
+        symbol_start(w, w[139] + found * 16) != w[starts_at() + index]
+      ) do
+        -1
+      else
+        found
+      end
+
+      if (symbol < 0) do
+        text_out(w, "    at 0x")
+        hex_out(w, pc - w[135])
+        text_out(w, "\n")
+        true
+      else
+        let entry = w[139] + symbol * w[144]
+        let name = w[141] + u32(entry)
+        let plain = if (byte(name) == 95 and w[144] == 16), do: name + 1, else: name
+
+        if (entry_name?(plain)) do
+          false
+        else
+          if (not hidden?(plain)) do
+            text_out(w, "    at ")
+            name_out(w, plain)
+            text_out(w, " +0x")
+            hex_out(w, pc - symbol_start(w, entry))
+            text_out(w, "\n")
+          end
+          true
+        end
+      end
+    else
+      false
+    end
+  end
+
+  fn entry_name?(name: Int) :: Bool do
+    cold()
+    equal?(name, "main") or equal?(name, "_start") or equal?(name, "zy_zysu_invoke") or equal?(name, "zy_enter_task")
+  end
+
+  fn hidden?(name: Int) :: Bool do
+    cold()
+    starts?(name, "zy_f_std_internal_os_StackTrace.") or starts?(name, "zy_f_std_internal_runtime_FrameWalk.") or
+      starts?(name, "zy_f_std_internal_runtime_Runtime.") or starts?(name, "zy_f_std_internal_runtime_ProcessIo.") or
+      starts?(name, "zy_f_std_os_Processes.task_failed") or between_stacks?(name)
+  end
+
+  fn between_stacks?(name: Int) :: Bool do
+    cold()
+    starts?(name, "zy_f_std_internal_runtime_StackRoom.") or
+      starts?(name, "zy_f_std_internal_runtime_StackSegments.") or equal?(name, "zy_stack_run")
+  end
+
+  fn equal?(at: Int, text: String) :: Bool, do: starts?(at, text) and byte(at + text.size) == 0
+
+  fn starts?(at: Int, prefix: String) :: Bool, do: same_from(at, prefix.bytes, 0, prefix.size)
+
+  fn same_from(at: Int, text: Pointer(UInt8), index: Int, size: Int) :: Bool do
+    cold()
+    if (index >= size) do
+      true
+    else
+      let expected: Int = text[index]
+
+      if (byte(at + index) != expected), do: false, else: same_from(at, text, index + 1, size)
+    end
+  end
+
+  fn name_out(w: Pointer(Int), name: Int) :: :ok do
+    cold()
+    if (starts?(name, "zy.h")), do: text_out(w, "(anonymous fn)"), else: named_out(w, name)
+  end
+
+  fn named_out(w: Pointer(Int), name: Int) :: :ok do
+    cold()
+    let start = if (starts?(name, "zy_f_")), do: name + 5, else: name
+
+    bytes_out(w, start, name_stop(start, 0))
+  end
+
+  fn name_stop(at: Int, dots: Int) :: Int do
+    cold()
+    let c = byte(at)
+
+    cond do
+      c == 0 -> at
+      c == 46 and dots >= 1 -> at
+      c == 46 -> name_stop(at + 1, dots + 1)
+      true -> name_stop(at + 1, dots)
+    end
+  end
+
+  fn bytes_out(w: Pointer(Int), at: Int, stop: Int) :: :ok do
+    cold()
+    if (at < stop and w[138] < entry_room()) do
+      byte_out(w, byte(at))
+      bytes_out(w, at + 1, stop)
+    else
+      :ok
+    end
+  end
+
+  fn line_at(w: Pointer(Int)) :: Int do
+    cold()
+    let base: Int = w
+
+    base + 12000
+  end
+
+  pub fn byte_out(w: Pointer(Int), value: Int) :: :ok do
+    cold()
+    let p: Pointer(UInt8) = address_pointer(line_at(w))
+    let length = w[138]
+
+    if (length < entry_room()) do
+      let cut: UInt8 = value
+
+      p[length] = cut
+      w[138] = length + 1
+    end
+    :ok
+  end
+
+  pub fn number_out(w: Pointer(Int), value: Int) :: :ok do
+    cold()
+    if (value >= 10) do
+      number_out(w, value / 10)
+    end
+    byte_out(w, 48 + value - value / 10 * 10)
+  end
+
+  pub fn text_out(w: Pointer(Int), text: String) :: :ok, do: text_bytes_out(w, text.bytes, 0, text.size)
+
+  fn text_bytes_out(w: Pointer(Int), bytes: Pointer(UInt8), index: Int, size: Int) :: :ok do
+    cold()
+    if (index < size) do
+      let value: Int = bytes[index]
+
+      byte_out(w, value)
+      text_bytes_out(w, bytes, index + 1, size)
+    else
+      :ok
+    end
+  end
+
+  fn hex_out(w: Pointer(Int), value: Int) :: :ok do
+    cold()
+    if (value >= 16 or value < 0) do
+      hex_out(w, (value >>> 4) &&& 1152921504606846975)
+    end
+    let digit = value &&& 15
+
+    byte_out(w, if (digit < 10), do: 48 + digit, else: 87 + digit)
+  end
+
+  fn flushed(w: Pointer(Int), target: Int, direct: Bool) :: :ok do
+    cold()
+    let p: Pointer(UInt8) = address_pointer(line_at(w))
+
+    sent(target, p, w[138], direct)
+  end
+
+  fn sent(target: Int, at: Pointer(UInt8), left: Int, direct: Bool) :: :ok do
+    cold()
+    if (left > 0) do
+      let n = if (direct), do: Output.direct(target, at, left), else: Output.write(target, at, left)
+
+      if (n > 0), do: sent(target, at + n, left - n, direct), else: :ok
+    else
+      :ok
+    end
+  end
+
+  pub fn text_place(w: Pointer(Int), text: String) :: Pointer(UInt8) do
+    cold()
+    let base: Int = w
+    let p: Pointer(UInt8) = address_pointer(base + 8000)
+
+    placed(p, text.bytes, 0, text.size)
+    p[text.size] = 0
+    p
+  end
+
+  fn placed(target: Pointer(UInt8), source: Pointer(UInt8), index: Int, size: Int) :: :ok do
+    cold()
+    if (index < size) do
+      target[index] = source[index]
+      placed(target, source, index + 1, size)
+    else
+      :ok
+    end
+  end
+end

@@ -1,0 +1,138 @@
+mod CpuUnwind do
+  pub asm(@aarch64.gnu) fn image() :: Pointer(UInt8) do
+    adrp x0, __mh_execute_header@PAGE
+    add x0, x0, __mh_execute_header@PAGEOFF
+    ret
+  end
+
+  # The line table. Empty here: the build replaces it.
+  pub asm(@aarch64.gnu) fn lines() :: Pointer(UInt8) do
+    .pushsection __TEXT,__const
+    .weak_definition _zysu_lines
+    .private_extern _zysu_lines
+    .p2align 3
+    _zysu_lines:
+    .zero 56
+    .popsection
+    adrp x0, _zysu_lines@PAGE
+    add x0, x0, _zysu_lines@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn capture(registers: Pointer(Int)) :: :ok do
+    stp x19, x20, [x0, #152]
+    stp x21, x22, [x0, #168]
+    stp x23, x24, [x0, #184]
+    stp x25, x26, [x0, #200]
+    stp x27, x28, [x0, #216]
+    stp x29, x30, [x0, #232]
+    mov x1, sp
+    str x1, [x0, #248]
+    str x30, [x0, #256]
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn resume(registers: Pointer(Int), target: Int, exception: Pointer(Int)) :: :ok do
+    mov x16, x1
+    ldp x19, x20, [x0, #152]
+    ldp x21, x22, [x0, #168]
+    ldp x23, x24, [x0, #184]
+    ldp x25, x26, [x0, #200]
+    ldp x27, x28, [x0, #216]
+    ldp x29, x30, [x0, #232]
+    ldr x17, [x0, #248]
+    mov sp, x17
+    mov x0, x2
+    mov x1, #0
+    br x16
+  end
+
+  pub asm(@aarch64.gnu) fn personality() :: Int as "zy_personality" do
+    mov x0, #0
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn boundary_personality() :: Int as "zy_boundary_personality" do
+    mov x0, #0
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn boundary_marker() :: Int do
+    adrp x0, _zy_boundary_personality@PAGE
+    add x0, x0, _zy_boundary_personality@PAGEOFF
+    ret
+  end
+
+  extern "C" do
+    fn sigaction(signal: Int32, action: Pointer(UInt8), old: Pointer(UInt8)) :: Int32
+    fn sigaltstack(stack: Pointer(UInt8), old: Pointer(UInt8)) :: Int32
+  end
+
+  pub asm(@aarch64.gnu) fn fault_entry() :: Int do
+    adrp x0, _zy_stack_fault@PAGE
+    add x0, x0, _zy_stack_fault@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn stop_entry() :: Int do
+    adrp x0, _zy_stop_signal@PAGE
+    add x0, x0, _zy_stop_signal@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn stack_now() :: Int do
+    mov x0, sp
+    ret
+  end
+
+  pub fn fault_signals() :: {Int, Int}, do: {10, 11}
+
+  pub fn alternate_set(base: Pointer(UInt8), size: Int, room: Pointer(Int)) :: Bool do
+    let at: Int = base
+
+    room[0] = at
+    room[1] = size
+    room[2] = 0
+    let raw: Pointer(UInt8) = room
+
+    sigaltstack(raw, nil) == 0
+  end
+
+  pub fn handler_set(signal: Int, handler: Int, room: Pointer(Int)) :: Bool, do: handled(signal, handler, 65, room)
+
+  # With SA_RESTART.
+  pub fn handler_restarting(signal: Int, handler: Int, room: Pointer(Int)) :: Bool do
+    handled(signal, handler, 67, room)
+  end
+
+  fn handled(signal: Int, handler: Int, flags: Int, room: Pointer(Int)) :: Bool do
+    let raw: Pointer(UInt8) = room
+    let number: Int32 = signal
+
+    room[0] = handler
+    room[1] = if (handler == 0), do: 0, else: flags <<< 32
+    sigaction(number, raw, nil) == 0
+  end
+
+  fn machine(context: Pointer(UInt8)) :: Pointer(Int) do
+    let slots: Pointer(Pointer(Int)) = context + 48
+
+    slots[0]
+  end
+
+  pub fn fault_address(info: Pointer(UInt8), _context: Pointer(UInt8)) :: Int do
+    let words: Pointer(Int) = info + 24
+
+    words[0]
+  end
+
+  pub fn context_stack(context: Pointer(UInt8)) :: Int, do: machine(context)[33]
+
+  pub fn pc_slot() :: Int, do: 32
+
+  pub fn stack_register() :: Int, do: 31
+
+  pub fn frame_register() :: Int, do: 29
+
+  pub fn vector_register(_number: Int) :: Int, do: 0
+end

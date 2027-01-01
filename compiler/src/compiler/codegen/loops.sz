@@ -1,0 +1,95 @@
+from compiler.check import { Tree, Typed }
+from compiler.llvm import { CellLoop, Code, Flow, IndexLoop, Pad, Value }
+
+mod Loops do
+  pub fn repeat(context: Context, inout code: Code, test: Typed.E, body: Typed.E) :: Value do
+    let top = Code.label(&code)
+    let inside = Code.label(&code)
+    let done = Code.label(&code)
+
+    Flow.meet(&code, top)
+    entered(context, &code, [test, body])
+    Code.branch(&code, Expression.value(context, &code, test).ref, inside, done)
+    Code.start(&code, inside)
+    Expression.value(context, &code, body)
+    left(&code)
+    Code.jump(&code, top)
+    Code.start(&code, done)
+    Value.unit()
+  end
+
+  pub fn range(context: Context, inout code: Code, id: Int, source: Typed.E, body: Typed.E) :: Value do
+    let range = Expression.value(context, &code, source)
+    let first = Code.extract(&code, range, 0)
+    let last = Code.extract(&code, range, 1)
+    let slot = Code.slot(&code, "i64")
+    let top = Code.label(&code)
+    let inside = Code.label(&code)
+    let done = Code.label(&code)
+
+    Code.store(&code, Value.int(first), slot)
+    Code.branch(&code, Code.set(&code, "icmp sgt i64 #{first}, #{last}"), done, top)
+    Code.start(&code, top)
+    Variables.store(&code, id, Code.loaded(&code, "i64", slot), :int)
+    entered(context, &code, [body])
+    Expression.value(context, &code, body)
+    left(&code)
+    let now = Code.load(&code, "i64", slot)
+
+    Code.branch(&code, Code.set(&code, "icmp eq i64 #{now}, #{last}"), done, inside)
+    Code.start(&code, inside)
+    Code.store(&code, Code.value(&code, "i64", "add i64 #{now}, 1"), slot)
+    Code.jump(&code, top)
+    Code.start(&code, done)
+    Value.unit()
+  end
+
+  pub fn array(context: Context, inout code: Code, id: Int, source: Typed.E, body: Typed.E) :: Value do
+    let items = Expression.value(context, &code, source)
+    let item = Arrays.item(context, Typed.type_of(source))
+    let slot = IndexLoop.counter(&code)
+    let data = %Operand{value: Value.pointer(Code.extract(&code, items, 0)), holds: {:pointer, item}}
+    let loop = IndexLoop.open(&code, slot, Code.extract(&code, items, 1))
+
+    Variables.store(&code, id, Memory.load(context, &code, data, Value.int(loop.index), item), item)
+    entered(context, &code, [body])
+    Expression.value(context, &code, body)
+    left(&code)
+    IndexLoop.close(&code, loop)
+    Value.unit()
+  end
+
+  pub fn list(context: Context, inout code: Code, id: Int, source: Typed.E, body: Typed.E) :: Value do
+    let items = Expression.value(context, &code, source)
+    let item = Lists.item(context, Typed.type_of(source))
+    let node = Lists.node(context, item)
+    let cursor = Code.slot(&code, "ptr")
+
+    Code.store(&code, items, cursor)
+    let loop = CellLoop.open(&code, cursor)
+
+    Variables.store(&code, id, Lists.head(context, &code, loop.cell, item), item)
+    entered(context, &code, [body])
+    Expression.value(context, &code, body)
+    left(&code)
+    CellLoop.next(&code, loop, node)
+    CellLoop.close(&code, loop)
+    Value.unit()
+  end
+
+  fn entered(context: Context, inout code: Code, turn: [Typed.E]) :: :ok do
+    let body = Tree.last(turn)
+
+    CarriedValues.settled(context, &code, turn)
+    KeptBlocks.between_turns(&code, [body])
+    code.frame.pad = Pad.looped(code.frame.pad, ParameterHomes.assigned(body, []))
+    :ok
+  end
+
+  fn left(inout code: Code) :: :ok do
+    let ended = code.frame.ended
+
+    code.frame.pad = Pad.merged(Pad.arm_done(code.frame.pad, ended), true)
+    :ok
+  end
+end

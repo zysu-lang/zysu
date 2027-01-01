@@ -1,0 +1,37 @@
+from std.os import { Process }
+from compiler.pipeline import { Compile }
+
+mod Cache do
+  pub struct
+    folder: String,
+    scratch: String,
+    passing: Bool = false
+
+  pub fn opened(otherwise: String) :: Cache do
+    let folder = Home.cache(otherwise)
+
+    %Cache{folder: folder, scratch: "#{folder}/tmp/#{Unique.name()}"}
+  end
+
+  pub fn alone(place: String) :: Cache do
+    let folder = "#{place}-#{Unique.name()}"
+
+    %Cache{folder: folder, scratch: folder <> "/tmp/own", passing: true}
+  end
+
+  pub fn turn_in(folder: String) :: String, do: folder <> "/cache.turn"
+
+  # The shared lock stops `zysu clean` from deleting the cache. The scratch folder belongs to this process only.
+  pub fn used(cache: Cache, act: () -> t) :: Compile.Result(t) do
+    with {:ok, turn} <- Turn.taken(turn_in(cache.folder), :shared, true) do
+      let scratch = Shell.quoted(cache.scratch)
+      let result = with :ok <- Shell.run("mkdir -p #{Shell.quoted(cache.folder <> "/tmp")} && mkdir #{scratch}") do
+        {:ok, act()}
+      end
+
+      Process.run("rm -rf " <> if (cache.passing), do: Shell.quoted(cache.folder), else: scratch)
+      FileLock.released(turn)
+      result
+    end
+  end
+end

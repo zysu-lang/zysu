@@ -1,0 +1,253 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+mod CaseSubject do
+  pub fn case_node(context: Context, scope: Scope, e: Typed.E, use: Use) :: Walk.Out do
+    let {_, subject, arms} = case_parts(e)
+    let around = %Branches{use: use, pool: FreeNames.of_arms(scope, arms), gone: Ids.none(), moved: []}
+
+    cond do
+      Trivial.by_value?(context.program, Typed.type_of(subject)) ->
+        plain_case(context, scope, e, around)
+
+      Subject.split(subject, arms) != [] ->
+        split_case(context, scope, e, use)
+
+      LentParts.lent_tuple?(context, scope, subject) ->
+        lent_tuple_case(context, scope, e, around)
+
+      not Borrow.steady?(context, scope, subject) ->
+        let sliced = sliced?(context, Typed.type_of(subject))
+
+        if (sliced), do: sliced_case(context, scope, e, around), else: held_case(context, scope, e, around)
+
+      true ->
+        let out = lent_case(context, scope, e, use)
+
+        if (costly_part?(context, scope, subject, out)), do: held_case(context, scope, e, around), else: out
+    end
+  end
+
+  fn case_parts(e: Typed.E) :: {Type.T, Typed.E, [Typed.Arm]} do
+    case e do
+      {_, t, {:case, subject, arms}} -> {t, subject, arms}
+      {_, t, _} -> {t, e, []}
+    end
+  end
+
+  fn with_arms(context: Context, scope: Scope, around: Branches, e: Typed.E, subject: Typed.E) :: Walk.Out do
+    let {t, _, arms} = case_parts(e)
+    let {made, next, gone} = Branches.walked_arms(context, scope, around, arms)
+
+    {Typed.new(t, {:case, subject, made}), next, Ids.union(gone, around.gone), Ids.none()}
+  end
+
+  fn plain_case(context: Context, scope: Scope, e: Typed.E, around: Branches) :: Walk.Out do
+    let {_, subject, _} = case_parts(e)
+    let after_subject = Ids.union(around.pool, around.use.later)
+    let {made, next, gone, temps} = Operands.one(context, scope, subject, Use.keep(after_subject))
+    let pool = Ids.union(Ids.union(FreeNames.reached(next, subject), around.pool), temps)
+
+    with_arms(context, next, %Branches{around | pool: pool, gone: gone}, e, made)
+  end
+
+  fn lent_tuple_case(context: Context, scope: Scope, e: Typed.E, around: Branches) :: Walk.Out do
+    let {_, subject, arms} = case_parts(e)
+    let after_subject = Ids.union(around.pool, around.use.later)
+    let {made, walked, gone, temps} = LentParts.lent_items(context, scope, subject, after_subject)
+    let owners = Borrow.owners_of_all(context, walked, Tree.parts(subject))
+    let next = Scope.aliasing(walked, FreeNames.all_bound(arms), owners)
+    let pool = Ids.union(Ids.union(FreeNames.reached(next, subject), FreeNames.of_arms(next, arms)), temps)
+
+    with_arms(context, next, %Branches{around | pool: pool, gone: gone}, e, made)
+  end
+
+  fn sliced_case(context: Context, scope: Scope, e: Typed.E, around: Branches) :: Walk.Out do
+    let {t, subject, arms} = case_parts(e)
+    let st = Typed.type_of(subject)
+    let after_subject = Ids.union(around.pool, around.use.later)
+    let {made, walked, gone, temps} = Walk.walk(context, scope, subject, Use.take(after_subject))
+    let {holder, held} = Scope.owned_holder(walked, st)
+    let named = Typed.new(t, {:case, Tree.name(st, holder), arms})
+    let {inner, next, inner_gone, inner_temps} = case_node(context, held, named, around.use)
+    let all_temps = Ids.union(Ids.added(temps, holder), inner_temps)
+
+    {Tree.block(t, [Tree.bound(holder, made), inner]), next, Ids.union(inner_gone, gone), all_temps}
+  end
+
+  fn held_case(context: Context, scope: Scope, e: Typed.E, around: Branches) :: Walk.Out do
+    let {t, subject, arms} = case_parts(e)
+    let st = Typed.type_of(subject)
+    let after_subject = Ids.union(around.pool, around.use.later)
+    let {made, walked, gone, temps} = Walk.walk(context, scope, subject, Use.take(after_subject))
+    let {holder, held} = Scope.owned_holder(walked, st)
+    let pool = Ids.union(Ids.union(around.pool, temps), FreeNames.reached(held, subject))
+    let inside = %Branches{around | pool: pool, gone: Ids.added(gone, holder), moved: [{holder, st, nil}]}
+    let owning = Scope.owning(held, FreeNames.all_bound(arms))
+    let {inner, next, all_gone, _} = with_arms(context, owning, inside, e, Tree.name(st, holder))
+
+    {Tree.block(t, [Tree.bound(holder, made), inner]), next, all_gone, Ids.none()}
+  end
+
+  fn split_case(context: Context, scope: Scope, e: Typed.E, use: Use) :: Walk.Out do
+    let {_, subject, arms} = case_parts(e)
+    let parts = List.map(Subject.parts(subject, arms), fn part -> Subject.value(part) end)
+
+    if (List.all?(parts, fn part -> Borrow.plain_part?(context, scope, part) end)) do
+      let out = lent_case(context, scope, e, use)
+      let costly = List.map(parts, fn part ->
+        if (use.role == :take and costly_part?(context, scope, part, out)), do: copied(part), else: nil
+      end)
+
+      if (any_named?(costly)), do: named_case(context, scope, e, costly, use), else: out
+    else
+      let loose = List.map(parts, fn part ->
+        cond do
+          Borrow.fixed_part?(context, scope, part) -> nil
+          Borrow.borrowed?(context, scope, part) -> copied(part)
+          true -> part
+        end
+      end)
+
+      named_case(context, scope, e, loose, use)
+    end
+  end
+
+  fn copied(part: Typed.E) :: Typed.E, do: Typed.new(Typed.type_of(part), {:copy, part})
+
+  fn any_named?(values: [Typed.E?]) :: Bool, do: List.any?(values, fn value -> value != nil end)
+
+  fn named_case(context: Context, scope: Scope, e: Typed.E, values: [Typed.E?], use: Use) :: Walk.Out do
+    let {t, {at, st, x}, arms} = case_parts(e)
+    let parts = Tree.children(x)
+    let {lets, kids} = named_parts(parts, in_order(parts, values), scope.next)
+    let again = Typed.new(t, {:case, {at, st, Tree.rebuilt(x, kids)}, arms})
+    let next = %Scope{scope | next: scope.next + List.length(lets)}
+
+    Statements.block(context, next, lets ++ [again], use, Ids.none())
+  end
+
+  # Names are bound before the case, so operands evaluated earlier need names too, to keep the order.
+  fn in_order(parts: [Typed.E], values: [Typed.E?]) :: [Typed.E?] do
+    case {parts, values} do
+      {[part | rest], [value | more]} ->
+        let others = in_order(rest, more)
+        let first = value == nil and any_named?(others) and Borrow.runs?(part)
+
+        [if (first), do: part, else: value | others]
+
+      _ ->
+        []
+    end
+  end
+
+  fn named_parts(parts: [Typed.E], values: [Typed.E?], next: Int) :: {[Typed.E], [Typed.E]} do
+    case {parts, values} do
+      {[part | rest], [value | more]} ->
+        case value do
+          nil ->
+            let {lets, kids} = named_parts(rest, more, next)
+
+            {lets, [part | kids]}
+
+          found ->
+            let {lets, kids} = named_parts(rest, more, next + 1)
+
+            {[Tree.bound(next, found) | lets], [Tree.name(Typed.type_of(part), next) | kids]}
+        end
+
+      _ ->
+        {[], []}
+    end
+  end
+
+  fn lent_case(context: Context, scope: Scope, e: Typed.E, use: Use) :: Walk.Out do
+    let {_, subject, arms} = case_parts(e)
+    let used = Ids.union(FreeNames.of_arms(scope, arms), use.later)
+    let parts = Subject.parts(subject, arms)
+    let {made, walked, gone, temps} = LentParts.lent_items(context, scope, subject, used)
+    let moved = List.flat_map(parts, fn part ->
+      moved_part(context, scope, part, Ids.union(used, others_free(scope, parts, part)))
+    end)
+    let ids = List.reduce(moved, Ids.none(), fn found, acc ->
+      let {id, _, _} = found
+
+      Ids.added(acc, id)
+    end)
+    let next = List.reduce(parts, walked, fn part, acc -> part_bound(context, acc, part, arms, ids) end)
+    let alive = Ids.union(Ids.union(FreeNames.reached(next, subject), FreeNames.of_arms(next, arms)), temps)
+    let around = %Branches{use: use, pool: Ids.minus(alive, ids), gone: Ids.union(gone, ids), moved: moved}
+
+    with_arms(context, next, around, e, made)
+  end
+
+  fn others_free(scope: Scope, parts: [Subject.T], one: Subject.T) :: Ids.T do
+    let {place, _} = one
+
+    List.reduce(parts, Ids.none(), fn part, acc ->
+      let {at, e} = part
+
+      if (at == place), do: acc, else: Ids.union(FreeNames.reached(scope, e), acc)
+    end)
+  end
+
+  fn moved_part(context: Context, scope: Scope, part: Subject.T, used: Ids.T) :: [Subject.Moved] do
+    let {place, e} = part
+    let t = Typed.type_of(e)
+    let whole = not Trivial.by_value?(context.program, t) and not sliced?(context, t)
+
+    case Borrow.whole_name(e) do
+      nil -> []
+      id -> if (whole and LastUse.moving?(scope, e, used)), do: [{id, t, place}], else: []
+    end
+  end
+
+  fn part_bound(context: Context, scope: Scope, part: Subject.T, arms: [Typed.Arm], moved: Ids.T) :: Scope do
+    let {place, e} = part
+    let t = Typed.type_of(e)
+    let here = Subject.arms_at(arms, place)
+    let names = FreeNames.all_bound(here)
+    let whole = Borrow.whole_name(e)
+    let taken = case whole do
+      nil -> false
+      id -> Ids.has?(moved, id)
+    end
+
+    cond do
+      Trivial.by_value?(context.program, t) -> scope
+
+      taken -> Scope.owning(scope, names)
+
+      true ->
+        let lent = Scope.aliasing(scope, names, Borrow.lenders(context, scope, e))
+
+        if (sliced?(context, t)), do: lent, else: Scope.parted(lent, whole, t, here)
+    end
+  end
+
+  fn sliced?(context: Context, t: Type.T) :: Bool, do: Types.slice_item(context.program, t) != nil
+
+  fn costly_part?(context: Context, scope: Scope, e: Typed.E, out: Walk.Out) :: Bool do
+    let {made, _, _, _} = out
+    let {_, _, arms} = case_parts(made)
+    let owners = Borrow.owners(context, scope, e)
+
+    Borrow.whole_name(e) == nil and not Trivial.by_value?(context.program, Typed.type_of(e)) and
+      List.any?(Tree.bodies(arms), fn body -> copies_owner?(body, owners) end)
+  end
+
+  fn copies_owner?(e: Typed.E, owners: Ids.T) :: Bool do
+    let {_, _, x} = e
+    let copied = case x do
+      {:copy, inner} -> Borrow.whole_name(inner)
+      _ -> nil
+    end
+
+    case copied do
+      nil -> Tree.fold_within(x, false, owners, :none, fn child, found, of, _ -> found or copies_owner?(child, of) end)
+      id -> Ids.has?(owners, id)
+    end
+  end
+end

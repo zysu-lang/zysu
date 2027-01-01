@@ -1,0 +1,27 @@
+from compiler.syntax import { Ast }
+
+mod Lambda do
+  pub fn parse(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, parameters, rest} <- Parsed.enclosed(tokens, :arrow, :expected_arrow, &parameter/1),
+         {:ok, body, rest} <- Parsed.ended(Statement.block(rest), :end, :expected_end) do
+      {:ok, {:lambda, at, parameters, body}, rest}
+    end
+  end
+
+  fn parameter(tokens: Tokens) :: Parsed(Ast.Param) do
+    case tokens do
+      [{:kw_key, at, name} | _] ->
+        Parsed.reserved(at, name)
+
+      [{:key, at, name} | rest] ->
+        with {:ok, t, rest} <- WrittenType.without_arrow(rest) do
+          {:ok, {:param, at, name, :borrow, t}, rest}
+        end
+
+      _ ->
+        with {:ok, at, name, rest} <- Parsed.name(tokens, :expected_parameter_name) do
+          {:ok, {:param, at, name, :borrow, nil}, rest}
+        end
+    end
+  end
+end

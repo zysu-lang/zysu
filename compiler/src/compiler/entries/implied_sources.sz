@@ -1,0 +1,278 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program.collect import { Collect }
+from compiler.syntax import { Ast, Bound, Decl }
+from compiler.program import { Fun, Mod, Named, Program, Types }
+from compiler.check import {
+  Annotation,
+  AnnotationLibrary,
+  AnnotationUse,
+  AnnotationValue,
+  AnnotationWord,
+  Budget,
+  CallGraph,
+  Check,
+  Declaration,
+  Evaluator,
+  Value
+}
+
+# Annotations with `implies:` give meaning to parameters without an annotation, such as the names in a route. The
+# library function runs at compile time, only when a function has such a parameter.
+mod ImpliedSources do
+  pub struct
+    owner: String,
+    library: String,
+    names: [{String, Mod}]
+
+  # `:unknown` after an error that is already reported elsewhere.
+  pub type Said = {:names, ImpliedSources} | {:fault, Msg.T} | :unknown
+
+  type Reader = {Fun, CallGraph}
+
+  pub fn none() :: %{String => Said}, do: Map.new()
+
+  # Results by the key of `of`. `files` do not have the generated entries yet.
+  pub fn all(p: Program, annotations: [Mod], files: Collect.Files, homes: %{String => String}) :: %{String => Said} do
+    let implying = List.filter(annotations, fn a -> AnnotationWord.implies(a) != nil end)
+    let modules = List.filter(Program.modules(p, p.names), fn m -> asking(p, annotations, m) != [] end)
+
+    if (implying == [] or modules == []) do
+      none()
+    else
+      # So far only types were collected; running a function needs all the functions.
+      let {whole, _} = Collect.run_homed(files, p.texts, homes)
+      let known = Annotation.all(whole)
+      let readers = Map.from_pairs(List.map(implying, fn a -> {a.name, reader(whole, a)} end))
+
+      Map.from_pairs(List.flat_map(Program.modules(whole, List.map(modules, fn m -> m.name end)), fn m ->
+        List.flat_map(asking(whole, known, m), fn d -> said(whole, known, readers, m, d) end)
+      end))
+    end
+  end
+
+  pub fn of(all: %{String => Said}, m: Mod, d: Decl, annotation: Mod) :: Said? do
+    Map.get(all, key(m, d, annotation))
+  end
+
+  fn key(m: Mod, d: Decl, annotation: Mod) :: String, do: "#{m.name}@#{d.at}@#{annotation.name}"
+
+  fn asking(p: Program, annotations: [Mod], m: Mod) :: [Decl] do
+    if (m.role != :plain) do
+      []
+    else
+      List.filter(Ast.functions(m.items), fn d ->
+        d.notes != [] and not d.private and d.body != nil and List.any?(d.params, fn param ->
+          let {:param, _, name, _, _} = param
+
+          not List.any?(Decl.notes_of(d, name), fn note -> source?(p, annotations, note) end)
+        end)
+      end)
+    end
+  end
+
+  fn source?(p: Program, annotations: [Mod], note: Ast.Note) :: Bool do
+    let {:note, _, _, key, _} = note
+
+    List.any?(annotations, fn a -> Annotation.key(a) == key and AnnotationLibrary.gives_value?(p, a) end)
+  end
+
+  fn reader(p: Program, annotation: Mod) :: {:ok, Reader} | {:error, Msg.T} | :unknown do
+    case AnnotationLibrary.implying(p, annotation) do
+      nil -> :unknown
+
+      f ->
+        case CallGraph.reach(p, f) do
+          {:ok, graph} -> {:ok, {f, graph}}
+
+          {:error, chain, reason} ->
+            let why = String.join(chain, " -> ") <> " " <> Msg.text(reason)
+
+            {:error, Msg.of(:compile_fn_subset, [CallGraph.shown(p, f), why])}
+        end
+    end
+  end
+
+  fn said(
+    p: Program,
+    annotations: [Mod],
+    readers: %{String => {:ok, Reader} | {:error, Msg.T} | :unknown},
+    m: Mod,
+    d: Decl
+  ) :: [{String, Said}] do
+    List.flat_map(d.notes, fn note ->
+      case AnnotationUse.on_function(p, annotations, m, d, note) do
+        {:ok, use} ->
+          let found: Said? = case Map.get(readers, use.annotation.name) do
+            nil -> nil
+            :unknown -> :unknown
+            {:error, why} -> {:fault, why}
+            {:ok, reader} -> told(p, annotations, reader, {m, d}, {note, use})
+          end
+
+          if (found == nil), do: [], else: [{key(m, d, use.annotation), found}]
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn told(
+    p: Program,
+    annotations: [Mod],
+    reader: Reader,
+    owner: {Mod, Decl},
+    noted: {Ast.Note, AnnotationUse}
+  ) :: Said do
+    let {f, graph} = reader
+    let {m, d} = owner
+    let {{:note, at, _, _, _}, use} = noted
+    let evaluator = %Evaluator{program: p, graph: graph}
+    let group = List.at(f.params, 1)
+    var budget = %Budget{}
+    let given = with {:ok, note} <- value(evaluator, &budget, m, use, at) do
+      if (group == nil) do
+        {:ok, [note]}
+      else
+        with {:ok, of_module} <- grouped(evaluator, &budget, annotations, m, group) do
+          {:ok, [note, of_module]}
+        end
+      end
+    end
+
+    case given do
+      :unknown -> :unknown
+
+      {:stop, why} -> {:fault, stopped(p, f, {m, d}, why)}
+
+      {:ok, values} ->
+        case Evaluator.invoke(evaluator, &budget, f.symbol, values) do
+          {:stop, why} -> {:fault, stopped(p, f, {m, d}, why)}
+          {:ok, found} -> names(p, annotations, use.annotation, Value.items(found))
+        end
+    end
+  end
+
+  fn stopped(p: Program, f: Fun, owner: {Mod, Decl}, why: Msg.T) :: Msg.T do
+    let {m, d} = owner
+
+    Msg.of(:compile_check_stopped, [CallGraph.shown(p, f), m.short <> "." <> d.name, Msg.text(why)])
+  end
+
+  type Given = {:ok, Value.T} | {:stop, Msg.T} | :unknown
+
+  fn value(evaluator: Evaluator, inout budget: Budget, m: Mod, use: AnnotationUse, at: Int) :: Given do
+    case Check.constant(evaluator.program, m, AnnotationUse.value(use, at), AnnotationUse.type_of(use)) do
+      {:error, _, _} -> :unknown
+
+      {:ok, code} ->
+        case Evaluator.evaluate(evaluator, &budget, code) do
+          {:ok, found} -> {:ok, found}
+          {:stop, why} -> {:stop, why}
+        end
+    end
+  end
+
+  fn grouped(evaluator: Evaluator, inout budget: Budget, annotations: [Mod], m: Mod, wanted: Type.T) :: Given do
+    let p = evaluator.program
+    let name = AnnotationValue.record_name(p, Types.without_nil(p, wanted))
+    let found = List.flat_map(m.notes, fn note ->
+      case AnnotationUse.of(p, annotations, m, "mod", note) do
+        {:ok, use} when use.annotation.name == name -> [{note, use}]
+        _ -> []
+      end
+    end)
+
+    case found do
+      [] -> {:ok, {:nil}}
+      [{{:note, at, _, _, _}, use} | _] -> value(evaluator, &budget, m, use, at)
+    end
+  end
+
+  # Each annotation must read a parameter and need no options.
+  fn names(p: Program, annotations: [Mod], annotation: Mod, items: [Value.T]) :: Said do
+    let given = List.map(items, fn item ->
+      let param = Value.text(AnnotationValue.field(p, "Implied", item, "param"))
+      let key = Value.text(AnnotationValue.field(p, "Implied", item, "key"))
+
+      {param, key}
+    end)
+    let owner = label(p, annotation)
+    let pairs = List.map(given, fn one ->
+      let {param, key} = one
+
+      {param, List.find(annotations, fn a -> reads_alone?(annotation, a, key) end)}
+    end)
+    let wrong = List.find(List.zip(given, pairs), fn one ->
+      let {_, {_, found}} = one
+
+      found == nil
+    end)
+
+    case wrong do
+      {{param, key}, _} -> {:fault, Msg.of(:implied_key, [owner, param, key])}
+
+      nil ->
+        let names = List.flat_map(pairs, fn one ->
+          case one do
+            {_, nil} -> []
+            {param, found} -> [{param, found}]
+          end
+        end)
+
+        case twice(given) do
+          nil -> {:names, %ImpliedSources{owner: owner, library: annotation.scope, names: names}}
+          {param, first, second} -> {:fault, Msg.of(:implied_twice, [owner, param, first, second])}
+        end
+    end
+  end
+
+  # A name given with two different keys. The same key twice is fine: a name may be in two parts of a path.
+  fn twice(given: [{String, String}]) :: {String, String, String}? do
+    case given do
+      [] -> nil
+
+      [{param, key} | rest] ->
+        case List.find(rest, fn one -> other_key?(one, param, key) end) do
+          nil -> twice(rest)
+          {_, second} -> {param, key, second}
+        end
+    end
+  end
+
+  fn other_key?(one: {String, String}, param: String, key: String) :: Bool do
+    let {name, other} = one
+
+    name == param and other != key
+  end
+
+  fn reads_alone?(annotation: Mod, other: Mod, key: String) :: Bool do
+    other.scope == annotation.scope and Annotation.key(other) == key and Annotation.places(other) == ["param"] and
+      AnnotationWord.reads(other) != nil and Declaration.unset(other, []) == []
+  end
+
+  fn label(p: Program, annotation: Mod) :: String do
+    Declaration.short_name(p, annotation.scope) <> "." <> Text.or_empty(Annotation.key(annotation))
+  end
+
+  # `_id` also matches `id`.
+  pub fn annotation(implied: ImpliedSources, param: String) :: Mod? do
+    case Named.find(implied.names, param) do
+      nil -> Named.find(implied.names, Bound.plain(param))
+      found -> found
+    end
+  end
+
+  pub fn missing(implied: ImpliedSources, p: Program, annotations: [Mod], shown: String, param: String) :: Msg.T do
+    let sources = List.filter(annotations, fn a ->
+      a.scope == implied.library and AnnotationLibrary.gives_value?(p, a)
+    end)
+    let all = String.join(List.map(sources, fn a -> "@" <> label(p, a) end), ", ")
+
+    case Named.names(implied.names) do
+      [] -> Msg.of(:entry_unsaid_none, [shown, param, implied.owner, all])
+      names -> Msg.of(:entry_unsaid, [shown, param, implied.owner, String.join(List.uniq(names), ", "), all])
+    end
+  end
+end

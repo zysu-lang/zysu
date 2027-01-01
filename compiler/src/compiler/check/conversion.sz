@@ -1,0 +1,213 @@
+from compiler.messages import { Msg }
+from compiler.types import { Numbers, Type }
+from compiler.program import { Assignable, Try, Types }
+
+mod Conversion do
+  pub fn coerce(context: Context, value: Typed.E, t: Type.T) :: Typed.E do
+    let source = Context.resolve(context, value)
+
+    if (source == :never or source == :unit or source == Context.resolve(context, t)) do
+      value
+    else
+      Typed.new(t, {:cast, value})
+    end
+  end
+
+  pub fn coerce(context: Context, values: [Typed.E], t: Type.T) :: [Typed.E] do
+    List.map(values, fn value -> coerce(context, value, t) end)
+  end
+
+  pub fn settled(context: Context, value: Typed.E, want: Type.T?) :: Typed.E do
+    case want do
+      nil -> value
+
+      t ->
+        if (Assignable.assignable?(context.program, Typed.type_of(value), t)) do
+          coerce(context, value, t)
+        else
+          value
+        end
+    end
+  end
+
+  pub fn wants(context: Context, at: Int, value: Typed.E, want: Type.T, where: Msg.Key) :: Scope.Passed do
+    let got = Typed.type_of(value)
+    let present = Types.without_nil(context.program, got)
+
+    cond do
+      Assignable.assignable?(context.program, got, want) -> :ok
+
+      Assignable.assignable?(context.program, present, want) ->
+        {
+          :error,
+          at,
+          Msg.of(:expects_but_got, [Msg.text(where, []), Type.show(want), Type.show(got), nil_hint(context, got)])
+        }
+
+      true ->
+        case Inbox.refused(context, value, want) do
+          nil -> expected(at, where, want, got)
+          why -> {:error, at, why}
+        end
+    end
+  end
+
+  pub fn nil_hint(context: Context, t: Type.T) :: String do
+    if (Types.head(context.program, t) == :opt), do: Msg.text(:hint_nil, []), else: ""
+  end
+
+  pub fn expected(at: Int, where: Msg.Key, want: Type.T, got: Type.T) :: {:error, Int, Msg.T} do
+    {:error, at, Msg.of(:expects_but_got, [Msg.text(where, []), Type.show(want), Type.show(got)])}
+  end
+
+  pub fn merged(context: Context, at: Int, a: Type.T, b: Type.T) :: Try.T(Type.T) do
+    case Types.join(context.program, a, b) do
+      nil -> {:error, at, Msg.of(:branch_types_differ, [Type.show(a), Type.show(b)])}
+      t -> {:ok, t}
+    end
+  end
+
+  pub fn refused(context: Context, value: Typed.E, t: Type.T) :: Msg.T do
+    let got = Typed.type_of(value)
+
+    if (number(context, got) != nil and number(context, t) != nil) do
+      Msg.of(:number_may_not_fit, [Type.show(got), Type.show(t)])
+    else
+      case Inbox.refused(context, value, t) do
+        nil -> Msg.of(:expects_but_got, [Msg.text(:where_variable, []), Type.show(t), Type.show(got)])
+        why -> why
+      end
+    end
+  end
+
+  pub fn converted(context: Context, value: Typed.E, t: Type.T) :: Typed.E? do
+    let got = Typed.type_of(value)
+    let source = Context.resolve(context, got)
+    let target = Context.resolve(context, t)
+    let library = Context.in_std?(context)
+
+    cond do
+      Assignable.assignable?(context.program, got, t) -> coerce(context, value, t)
+
+      pointer?(source) and pointer?(target) -> Typed.new(t, {:cast, value})
+
+      library and handle?(source) and handle?(target) -> Typed.new(t, {:cast, value})
+
+      library and text?(source) and text?(target) -> Typed.new(t, {:cast, value})
+
+      library and pointer?(source) and Types.head(context.program, t) == :int -> Typed.new(:int, {:address, value})
+
+      true ->
+        case number(context, source) do
+          nil -> nil
+          kind -> numeric(context, value, kind, t)
+        end
+    end
+  end
+
+  # Widens an integer when every value fits. Nil for anything else, including Float.
+  pub fn widened(context: Context, value: Typed.E, t: Type.T) :: Typed.E? do
+    let wanted = Types.without_nil(context.program, t)
+
+    if (wider_integer?(context, Typed.type_of(value), wanted)), do: converted(context, value, t), else: nil
+  end
+
+  pub fn wider_integer?(context: Context, source: Type.T, target: Type.T) :: Bool do
+    case {number(context, source), number(context, target)} do
+      {{:sized, bits, signed}, {:sized, more, same}} ->
+        (bits != more or signed != same) and wider?({:sized, bits, signed}, {:sized, more, same})
+
+      _ -> false
+    end
+  end
+
+  fn text?(t: Type.T) :: Bool, do: t == :string or t == :binary
+
+  fn pointer?(t: Type.T) :: Bool do
+    case t do
+      {:pointer, _} -> true
+      _ -> false
+    end
+  end
+
+  fn handle?(t: Type.T) :: Bool do
+    case t do
+      {:pointer, _} -> true
+      {:pid, _} -> true
+      {:reply, _} -> true
+      {:map, _} -> true
+      _ -> false
+    end
+  end
+
+  fn numeric(context: Context, value: Typed.E, source: Type.T, t: Type.T) :: Typed.E? do
+    let library = Context.in_std?(context)
+
+    case Context.resolve(context, t) do
+      {:opt, inner} ->
+        case number(context, inner) do
+          nil -> nil
+
+          target ->
+            cond do
+              wider?(source, target) -> coerce(context, Typed.new(inner, {:convert, value}), t)
+              library or (source != :float and target != :float) -> Typed.new(t, {:narrow, value})
+              true -> nil
+            end
+        end
+
+      plain ->
+        case number(context, plain) do
+          nil -> nil
+
+          target ->
+            let fits = library or wider?(source, target) or masked?(value, target)
+
+            if (fits), do: Typed.new(t, {:convert, value}), else: nil
+        end
+    end
+  end
+
+  fn number(context: Context, t: Type.T) :: Type.T? do
+    case Context.resolve(context, t) do
+      :int -> {:sized, 64, true}
+      :float -> :float
+      {:sized, bits, signed} -> {:sized, bits, signed}
+      _ -> nil
+    end
+  end
+
+  fn wider?(source: Type.T, target: Type.T) :: Bool do
+    case {source, target} do
+      {{:sized, bits, _}, :float} -> bits <= 32
+
+      {{:sized, bits, signed}, {:sized, more, same}} ->
+        if (signed == same), do: more >= bits, else: not signed and more > bits
+
+      _ -> target == :float
+    end
+  end
+
+  fn masked?(value: Typed.E, target: Type.T) :: Bool do
+    case {value, target} do
+      {{_, _, {:bit_op, :band, _, _, a, b}}, {:sized, bits, signed}} ->
+        let most = if (signed), do: Numbers.most(bits), else: Numbers.mask(bits)
+
+        within?(a, bits, most) or within?(b, bits, most)
+
+      _ -> false
+    end
+  end
+
+  fn within?(value: Typed.E, bits: Int, most: Int) :: Bool do
+    case value do
+      {_, _, {:int, false, digits}} ->
+        case String.to_int(digits) do
+          nil -> false
+          n -> n >= 0 and (bits == 64 or n <= most)
+        end
+
+      _ -> false
+    end
+  end
+end

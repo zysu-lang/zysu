@@ -1,0 +1,13 @@
+from std.internal.runtime import { Descriptor }
+
+mod TlsConfig do
+  pub struct
+    context: Descriptor,
+    block: Int,
+    client: Bool,
+    platform: Bool,
+    handshake_ms: Int,
+    alpn: Binary,
+    # The name for SNI and certificate checks; "" uses the host of each connection.
+    server_name: String = ""
+end

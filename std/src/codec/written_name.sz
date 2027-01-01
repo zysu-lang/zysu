@@ -1,0 +1,102 @@
+from std.compile.annotations import { CompileError, FieldInfo, SourceAt }
+
+mod WrittenName do
+  pub type Renaming = :none | :camel_case | :snake_case
+
+  pub struct
+    name: String,
+    key: String,
+    at: SourceAt
+
+  pub fn renamed(name: String, how: Renaming) :: String do
+    case how do
+      :none -> name
+      :camel_case -> camel(name, 0, false, "")
+      :snake_case -> snake(name, 0, "")
+    end
+  end
+
+  pub compile fn repeated(names: [WrittenName]) :: [CompileError], do: repeats(names, Map.new(), [])
+
+  pub compile fn clashes(names: [WrittenName], tag: String, record: String, union: String) :: [CompileError] do
+    case names do
+      [] ->
+        []
+
+      [written | rest] ->
+        let others = clashes(rest, tag, record, union)
+        let message = "field #{written.name} of #{record} clashes with the tag of #{union}"
+
+        if (written.key == tag), do: [CompileError.at(written.at, message) | others], else: others
+    end
+  end
+
+  pub compile fn skipped(field: FieldInfo, annotation: String) :: [CompileError] do
+    if (field.has_default or field.optional) do
+      []
+    else
+      let advice = "give it one (= value) or make it optional"
+
+      [CompileError.at(field.at, "#{field.name} is skipped by @#{annotation}(skip) but has no default; #{advice}")]
+    end
+  end
+
+  compile fn repeats(
+    names: [WrittenName],
+    sink seen: %{String => String},
+    sink acc: [CompileError]
+  ) :: [CompileError] do
+    case names do
+      [] ->
+        List.reverse(acc)
+
+      [written | rest] ->
+        case Map.get(seen, written.key) do
+          nil -> repeats(rest, Map.put(seen, written.key, written.name), acc)
+          first -> repeats(rest, seen, [repeat(written, first) | acc])
+        end
+    end
+  end
+
+  compile fn repeat(written: WrittenName, first: String) :: CompileError do
+    CompileError.at(written.at, "#{written.name} is written as \"#{written.key}\", like #{first}")
+  end
+
+  fn camel(name: String, index: Int, up: Bool, sink acc: String) :: String do
+    if (index >= String.byte_size(name)) do
+      acc
+    else
+      let byte = String.byte_at(name, index)
+
+      cond do
+        byte == underscore() and index > 0 -> camel(name, index + 1, true, acc)
+        up and lowercase?(byte) -> camel(name, index + 1, false, acc <> String.from_byte(byte - case_distance()))
+        true -> camel(name, index + 1, false, acc <> String.from_byte(byte))
+      end
+    end
+  end
+
+  fn snake(name: String, index: Int, sink acc: String) :: String do
+    if (index >= String.byte_size(name)) do
+      acc
+    else
+      let byte = String.byte_at(name, index)
+
+      if (uppercase?(byte)) do
+        let mark = if (index > 0), do: "_", else: ""
+
+        snake(name, index + 1, acc <> mark <> String.from_byte(byte + case_distance()))
+      else
+        snake(name, index + 1, acc <> String.from_byte(byte))
+      end
+    end
+  end
+
+  fn underscore() :: Int, do: 95
+
+  fn case_distance() :: Int, do: 32
+
+  fn uppercase?(byte: Int) :: Bool, do: byte >= 65 and byte <= 90
+
+  fn lowercase?(byte: Int) :: Bool, do: byte >= 97 and byte <= 122
+end

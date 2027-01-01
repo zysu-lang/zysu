@@ -1,0 +1,246 @@
+protocol Encode do
+  fn encode(value: self, inout e: enc) :: :ok when enc: Encoder
+end
+
+impl Encode, for: Int do
+  pub fn encode(value, inout e), do: Encoder.int(&e, value)
+end
+
+impl Encode, for: Float do
+  pub fn encode(value, inout e), do: Encoder.float(&e, value)
+end
+
+impl Encode, for: Bool do
+  pub fn encode(value, inout e), do: Encoder.bool(&e, value)
+end
+
+impl Encode, for: String do
+  pub fn encode(value, inout e), do: Encoder.string(&e, value)
+end
+
+impl Encode, for: Binary do
+  pub fn encode(value, inout e), do: Encoder.binary(&e, value)
+end
+
+impl Encode, for: Int8 do
+  pub fn encode(value, inout e), do: Encoder.int(&e, Int8.to_int(value))
+end
+
+impl Encode, for: Int16 do
+  pub fn encode(value, inout e), do: Encoder.int(&e, Int16.to_int(value))
+end
+
+impl Encode, for: Int32 do
+  pub fn encode(value, inout e), do: Encoder.int(&e, Int32.to_int(value))
+end
+
+impl Encode, for: Int64 do
+  pub fn encode(value, inout e), do: Encoder.int(&e, Int64.to_int(value))
+end
+
+impl Encode, for: UInt8 do
+  pub fn encode(value, inout e), do: Encoder.int(&e, UInt8.to_int(value))
+end
+
+impl Encode, for: UInt16 do
+  pub fn encode(value, inout e), do: Encoder.int(&e, UInt16.to_int(value))
+end
+
+impl Encode, for: UInt32 do
+  pub fn encode(value, inout e), do: Encoder.int(&e, UInt32.to_int(value))
+end
+
+impl Encode, for: UInt64 do
+  pub fn encode(value, inout e) do
+    case UInt64.to_int(value) do
+      nil -> Encoder.uint64(&e, value)
+      n -> Encoder.int(&e, n)
+    end
+  end
+end
+
+impl Encode, for: [t] when t: Encode do
+  pub fn encode(value, inout e) do
+    let count = List.length(value)
+
+    Encoder.begin_list(&e, count)
+    var i = 0
+
+    for (item in value) do
+      if (Encoder.element(&e, i)), do: Encode.encode(item, &e)
+      i = i + 1
+    end
+    Encoder.end_list(&e, count)
+  end
+end
+
+impl Encode, for: Array(t) when t: Encode do
+  pub fn encode(value, inout e) do
+    let count = Array.length(value)
+
+    Encoder.begin_list(&e, count)
+    var i = 0
+
+    while (i < count) do
+      if (Encoder.element(&e, i)), do: Encode.encode(Array.at(value, i), &e)
+      i = i + 1
+    end
+    Encoder.end_list(&e, count)
+  end
+end
+
+impl Encode, for: %{String => t} when t: Encode do
+  pub fn encode(value, inout e) do
+    let pairs = Map.pairs(value)
+    let count = List.length(pairs)
+
+    Encoder.begin_map(&e, count)
+    var i = 0
+
+    for (pair in pairs) do
+      let {key, item} = pair
+
+      if (Encoder.map_key(&e, key, i)), do: Encode.encode(item, &e)
+      i = i + 1
+    end
+    Encoder.end_map(&e, count)
+  end
+end
+
+impl Encode, for: t? when t: Encode do
+  pub fn encode(value, inout e) do
+    case value do
+      nil -> Encoder.null(&e)
+      found -> Encode.encode(found, &e)
+    end
+  end
+end
+
+impl Encode, for: {} do
+  pub fn encode(value, inout e) do
+    Encoder.begin_list(&e, 0)
+    Encoder.end_list(&e, 0)
+  end
+end
+
+impl Encode, for: {t1, t2} when t1: Encode, t2: Encode do
+  pub fn encode(value, inout e) do
+    let {x0, x1} = value
+
+    Encoder.begin_list(&e, 2)
+    if (Encoder.element(&e, 0)), do: Encode.encode(x0, &e)
+    if (Encoder.element(&e, 1)), do: Encode.encode(x1, &e)
+    Encoder.end_list(&e, 2)
+  end
+end
+
+impl Encode, for: {t1, t2, t3} when t1: Encode, t2: Encode, t3: Encode do
+  pub fn encode(value, inout e) do
+    let {x0, x1, x2} = value
+
+    Encoder.begin_list(&e, 3)
+    if (Encoder.element(&e, 0)), do: Encode.encode(x0, &e)
+    if (Encoder.element(&e, 1)), do: Encode.encode(x1, &e)
+    if (Encoder.element(&e, 2)), do: Encode.encode(x2, &e)
+    Encoder.end_list(&e, 3)
+  end
+end
+
+impl Encode, for: {t1, t2, t3, t4} when t1: Encode, t2: Encode, t3: Encode, t4: Encode do
+  pub fn encode(value, inout e) do
+    let {x0, x1, x2, x3} = value
+
+    Encoder.begin_list(&e, 4)
+    if (Encoder.element(&e, 0)), do: Encode.encode(x0, &e)
+    if (Encoder.element(&e, 1)), do: Encode.encode(x1, &e)
+    if (Encoder.element(&e, 2)), do: Encode.encode(x2, &e)
+    if (Encoder.element(&e, 3)), do: Encode.encode(x3, &e)
+    Encoder.end_list(&e, 4)
+  end
+end
+
+impl Encode, for: {t1, t2, t3, t4, t5} when t1: Encode, t2: Encode, t3: Encode, t4: Encode, t5: Encode do
+  pub fn encode(value, inout e) do
+    let {x0, x1, x2, x3, x4} = value
+
+    Encoder.begin_list(&e, 5)
+    if (Encoder.element(&e, 0)), do: Encode.encode(x0, &e)
+    if (Encoder.element(&e, 1)), do: Encode.encode(x1, &e)
+    if (Encoder.element(&e, 2)), do: Encode.encode(x2, &e)
+    if (Encoder.element(&e, 3)), do: Encode.encode(x3, &e)
+    if (Encoder.element(&e, 4)), do: Encode.encode(x4, &e)
+    Encoder.end_list(&e, 5)
+  end
+end
+
+impl Encode, for: {
+  t1,
+  t2,
+  t3,
+  t4,
+  t5,
+  t6
+} when t1: Encode, t2: Encode, t3: Encode, t4: Encode, t5: Encode, t6: Encode do
+  pub fn encode(value, inout e) do
+    let {x0, x1, x2, x3, x4, x5} = value
+
+    Encoder.begin_list(&e, 6)
+    if (Encoder.element(&e, 0)), do: Encode.encode(x0, &e)
+    if (Encoder.element(&e, 1)), do: Encode.encode(x1, &e)
+    if (Encoder.element(&e, 2)), do: Encode.encode(x2, &e)
+    if (Encoder.element(&e, 3)), do: Encode.encode(x3, &e)
+    if (Encoder.element(&e, 4)), do: Encode.encode(x4, &e)
+    if (Encoder.element(&e, 5)), do: Encode.encode(x5, &e)
+    Encoder.end_list(&e, 6)
+  end
+end
+
+impl Encode, for: {
+  t1,
+  t2,
+  t3,
+  t4,
+  t5,
+  t6,
+  t7
+} when t1: Encode, t2: Encode, t3: Encode, t4: Encode, t5: Encode, t6: Encode, t7: Encode do
+  pub fn encode(value, inout e) do
+    let {x0, x1, x2, x3, x4, x5, x6} = value
+
+    Encoder.begin_list(&e, 7)
+    if (Encoder.element(&e, 0)), do: Encode.encode(x0, &e)
+    if (Encoder.element(&e, 1)), do: Encode.encode(x1, &e)
+    if (Encoder.element(&e, 2)), do: Encode.encode(x2, &e)
+    if (Encoder.element(&e, 3)), do: Encode.encode(x3, &e)
+    if (Encoder.element(&e, 4)), do: Encode.encode(x4, &e)
+    if (Encoder.element(&e, 5)), do: Encode.encode(x5, &e)
+    if (Encoder.element(&e, 6)), do: Encode.encode(x6, &e)
+    Encoder.end_list(&e, 7)
+  end
+end
+
+impl Encode, for: {
+  t1,
+  t2,
+  t3,
+  t4,
+  t5,
+  t6,
+  t7,
+  t8
+} when t1: Encode, t2: Encode, t3: Encode, t4: Encode, t5: Encode, t6: Encode, t7: Encode, t8: Encode do
+  pub fn encode(value, inout e) do
+    let {x0, x1, x2, x3, x4, x5, x6, x7} = value
+
+    Encoder.begin_list(&e, 8)
+    if (Encoder.element(&e, 0)), do: Encode.encode(x0, &e)
+    if (Encoder.element(&e, 1)), do: Encode.encode(x1, &e)
+    if (Encoder.element(&e, 2)), do: Encode.encode(x2, &e)
+    if (Encoder.element(&e, 3)), do: Encode.encode(x3, &e)
+    if (Encoder.element(&e, 4)), do: Encode.encode(x4, &e)
+    if (Encoder.element(&e, 5)), do: Encode.encode(x5, &e)
+    if (Encoder.element(&e, 6)), do: Encode.encode(x6, &e)
+    if (Encoder.element(&e, 7)), do: Encode.encode(x7, &e)
+    Encoder.end_list(&e, 8)
+  end
+end

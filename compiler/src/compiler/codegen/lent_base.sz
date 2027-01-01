@@ -1,0 +1,29 @@
+from compiler.check import { Typed }
+
+# Reads a borrowed name instead of taking it: it keeps its value while the new one is built.
+
+mod LentBase do
+  pub fn of(e: Typed.E, id: Int) :: Typed.E do
+    case e do
+      {at, t, {:update, base, n, slots}} -> {at, t, {:update, name(base, id), n, slots}}
+      {at, t, {:concat, first, second}} -> {at, t, {:concat, name(first, id), second}}
+      {at, t, {:block, items}} -> {at, t, {:block, last(items, id)}}
+      _ -> e
+    end
+  end
+
+  fn last(items: [Typed.E], id: Int) :: [Typed.E] do
+    case items do
+      [] -> []
+      [only] -> [of(only, id)]
+      [item | rest] -> [item | last(rest, id)]
+    end
+  end
+
+  fn name(e: Typed.E, id: Int) :: Typed.E do
+    case e do
+      {at, t, {:take_var, found}} -> if (found == id), do: {at, t, {:var, id}}, else: e
+      _ -> e
+    end
+  end
+end

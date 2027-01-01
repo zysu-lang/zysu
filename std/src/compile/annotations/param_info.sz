@@ -1,0 +1,14 @@
+# `source` is the key of the annotation that gives the value, and `index` the place among parameters with that source.
+mod ParamInfo do
+  pub struct
+    name: String,
+    source: String,
+    index: Int,
+    type_text: String,
+    optional: Bool,
+    default: String? = nil,
+    # `holds`, `asks` and `doc` are only filled when the program starts, because they cost time on each run.
+    holds: TypeName = {:other, ""},
+    asks: FnInfo? = nil,
+    doc: String = ""
+end

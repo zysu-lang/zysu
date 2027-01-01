@@ -1,0 +1,221 @@
+from compiler.types import { Type }
+from compiler.check import { Need, Tree, Typed }
+from compiler.program import { Layout, Program, StandardLibrary, Types }
+
+mod Worker do
+  pub type Made = {Typed.E, Int, [Need.T]}
+  pub type Joined = {Typed.E, [Need.T]}
+
+  pub struct
+    p: Program,
+    symbol: String,
+    name: String,
+    rebuild: String,
+    family: Recursion.Family,
+    acc: Typed.E,
+    ret: Type.T,
+    inside: Bool,
+    holes: Bool
+
+  pub fn rewritten(worker: Worker, e: Typed.E, next: Int) :: Made do
+    let {at, t, x} = e
+
+    case x do
+      {:again, args} when worker.inside ->
+        {{at, t, {:again, args ++ [worker.acc]}}, next, []}
+
+      _ when Tree.branching?(x) ->
+        let {made, after_all, needs} = each(worker, Tree.results(x), next, {[], []})
+
+        {{at, t, Tree.with_results(x, made)}, after_all, needs}
+
+      _ ->
+        let {made, after_all, needs} = case Recursion.site(worker.symbol, e) do
+          nil -> based(worker, e, next)
+          found -> jumped(worker, found, next)
+        end
+
+        {CastPush.cast_to(Typed.placed(made, at), t), after_all, needs}
+    end
+  end
+
+  pub fn values(parts: [Recursion.Part]) :: [Typed.E] do
+    case parts do
+      [] -> []
+      [{:item, e} | rest] -> [e | values(rest)]
+      [{:items, e} | rest] -> [e | values(rest)]
+    end
+  end
+
+  fn each(worker: Worker, results: [Typed.E], next: Int, done: {[Typed.E], [Need.T]}) :: {[Typed.E], Int, [Need.T]} do
+    let {made, needs} = done
+
+    case results do
+      [] ->
+        {List.reverse(made), next, needs}
+
+      [result | rest] ->
+        let {changed, after_it, more} = rewritten(worker, result, next)
+
+        each(worker, rest, after_it, {[changed | made], needs ++ more})
+    end
+  end
+
+  fn jumped(worker: Worker, found: Recursion, next: Int) :: Made do
+    let {lets, before, after_lets} = bound(found.before, next, [], [])
+    let parts = before ++ List.map(found.later, fn part -> {:item, part} end)
+
+    if (worker.holes and not worker.inside) do
+      let {calls, after_calls} = rooted(worker, found.args, parts, after_lets)
+
+      {{0, worker.ret, {:block, lets ++ calls}}, after_calls, []}
+    else
+      let {value, needs} = accumulated(worker, parts)
+      let jump = if (worker.inside) do
+        {0, :never, {:again, found.args ++ [value]}}
+      else
+        {0, worker.ret, {:call, worker.name, found.args ++ [value]}}
+      end
+
+      {{0, Typed.type_of(jump), {:block, lets ++ [jump]}}, after_lets, needs}
+    end
+  end
+
+  fn rooted(worker: Worker, args: [Typed.E], parts: [Recursion.Part], next: Int) :: {[Typed.E], Int} do
+    let hole = {:pointer, worker.ret}
+    let root = {0, hole, {:var, next}}
+    let made = {0, hole, {:native, :hole_root, [empty_list(worker)]}}
+    let started = {0, worker.ret, {:call, worker.name, args ++ [{0, hole, {:var, next + 1}}]}}
+    let lets = [
+      {0, hole, {:let, next, made}},
+      {0, hole, {:let, next + 1, holed(worker, root, parts)}},
+      {0, worker.ret, {:let, next + 2, started}}
+    ]
+
+    {lets ++ [{0, worker.ret, {:native, :hole_take, [root]}}], next + 3}
+  end
+
+  fn holed(worker: Worker, hole: Typed.E, parts: [Recursion.Part]) :: Typed.E do
+    {0, {:pointer, worker.ret}, {:native, :hole_cons, [hole | values(parts)]}}
+  end
+
+  fn accumulated(worker: Worker, parts: [Recursion.Part]) :: Joined do
+    if (worker.holes) do
+      {holed(worker, worker.acc, parts), []}
+    else
+      case worker.family do
+        {:frame, _, _, _} -> {framed(worker, values(parts)), []}
+        :cons -> pushed(worker, if (worker.inside), do: worker.acc, else: empty_list(worker), parts, [])
+        {:text, false} -> {prefixed(values(parts), if (worker.inside), do: worker.acc, else: nil), []}
+        _ -> {operated(worker.family, if (worker.inside), do: worker.acc, else: nil, values(parts)), []}
+      end
+    end
+  end
+
+  fn empty_list(worker: Worker) :: Typed.E, do: {0, worker.ret, {:list, [], nil}}
+
+  fn bound(
+    parts: [Recursion.Part],
+    next: Int,
+    sink lets: [Typed.E],
+    sink names: [Recursion.Part]
+  ) :: {[Typed.E], [Recursion.Part], Int} do
+    case parts do
+      [] ->
+        {List.reverse(lets), List.reverse(names), next}
+
+      [part | rest] ->
+        let {kind, value} = part
+        let t = Typed.type_of(value)
+        let name = {0, t, {:var, next}}
+        let named = if (kind == :item), do: {:item, name}, else: {:items, name}
+
+        bound(rest, next + 1, [{0, t, {:let, next, value}} | lets], [named | names])
+    end
+  end
+
+  fn pushed(worker: Worker, acc: Typed.E, parts: [Recursion.Part], needs: [Need.T]) :: Joined do
+    case parts do
+      [] ->
+        {acc, needs}
+
+      [{:item, e} | rest] ->
+        pushed(worker, {0, worker.ret, {:list, [e], acc}}, rest, needs)
+
+      [{:items, e} | rest] ->
+        let {called, more} = reversed_onto(worker, e, acc)
+
+        pushed(worker, called, rest, needs ++ more)
+    end
+  end
+
+  fn reversed_onto(worker: Worker, items: Typed.E, rest: Typed.E) :: Joined do
+    Need.library(worker.p, StandardLibrary.std_full(worker.p, "List"), "reverse_onto", worker.ret, [items, rest])
+  end
+
+  fn framed(worker: Worker, parts: [Typed.E]) :: Typed.E do
+    let types = List.map(parts, fn part -> Typed.type_of(part) end)
+    let {places, size} = Layout.tuple(worker.p, types)
+    let frame = {0, {:tuple, types}, {:tuple, size, List.zip(places, parts)}}
+    let frames = if (worker.inside), do: Typed.type_of(worker.acc), else: {:list, {:tuple, types}}
+
+    {0, frames, {:list, [frame], if (worker.inside), do: worker.acc, else: nil}}
+  end
+
+  fn prefixed(parts: [Typed.E], tail: Typed.E?) :: Typed.E do
+    case {parts, tail} do
+      {[], nil} -> {0, :string, {:text, ""}}
+      {[], _} -> Tree.or_unit(tail)
+      {[only], nil} -> only
+      {[part | rest], _} -> {0, :string, {:concat, part, prefixed(rest, tail)}}
+    end
+  end
+
+  fn operated(family: Recursion.Family, acc: Typed.E?, parts: [Typed.E]) :: Typed.E do
+    case Tree.present(acc) ++ parts do
+      [] -> Tree.unit()
+      [first | rest] -> List.reduce(rest, first, fn part, done -> joined(family, done, part) end)
+    end
+  end
+
+  fn joined(family: Recursion.Family, a: Typed.E, b: Typed.E) :: Typed.E do
+    let t = Typed.type_of(a)
+
+    case family do
+      {:int, op} -> {0, t, {:int_op, op, a, b}}
+      {:sized, op, bits, signed} -> {0, t, {:sized_op, op, bits, signed, a, b}}
+      {:bits, op, bits, signed} -> {0, t, {:bit_op, op, bits, signed, a, b}}
+      _ -> {0, :string, {:concat, a, b}}
+    end
+  end
+
+  fn based(worker: Worker, e: Typed.E, next: Int) :: Made do
+    let t = Types.resolve(worker.p, Typed.type_of(e))
+
+    if (not worker.inside or t == :never) do
+      {e, next, []}
+    else
+      let fits = t == Types.resolve(worker.p, worker.ret)
+      let {value, needs} = finished(worker, if (fits), do: e, else: {0, worker.ret, {:cast, e}})
+
+      {value, next, needs}
+    end
+  end
+
+  fn finished(worker: Worker, last: Typed.E) :: Joined do
+    case worker.family do
+      :cons when worker.holes ->
+        let filled = {0, :unit, {:native, :hole_fill, [worker.acc, last]}}
+
+        {{0, worker.ret, {:block, [filled, empty_list(worker)]}}, []}
+
+      :cons -> reversed_onto(worker, worker.acc, last)
+
+      {:text, false} -> {{0, :string, {:concat, last, worker.acc}}, []}
+
+      {:frame, _, _, _} -> {{0, worker.ret, {:call, worker.rebuild, [worker.acc, last]}}, []}
+
+      _ -> {joined(worker.family, worker.acc, last), []}
+    end
+  end
+end

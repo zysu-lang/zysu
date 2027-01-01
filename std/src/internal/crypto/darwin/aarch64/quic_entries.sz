@@ -1,0 +1,31 @@
+mod QuicEntries do
+  pub asm(@aarch64.gnu) fn set_read_secret() :: Pointer(UInt8) do
+    adrp x0, _zy_quic_set_read_secret@PAGE
+    add x0, x0, _zy_quic_set_read_secret@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn set_write_secret() :: Pointer(UInt8) do
+    adrp x0, _zy_quic_set_write_secret@PAGE
+    add x0, x0, _zy_quic_set_write_secret@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn add_handshake_data() :: Pointer(UInt8) do
+    adrp x0, _zy_quic_add_handshake_data@PAGE
+    add x0, x0, _zy_quic_add_handshake_data@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn flush_flight() :: Pointer(UInt8) do
+    adrp x0, _zy_quic_flush_flight@PAGE
+    add x0, x0, _zy_quic_flush_flight@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn send_alert() :: Pointer(UInt8) do
+    adrp x0, _zy_quic_send_alert@PAGE
+    add x0, x0, _zy_quic_send_alert@PAGEOFF
+    ret
+  end
+end

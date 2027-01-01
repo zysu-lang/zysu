@@ -1,0 +1,640 @@
+from std.internal.os import { CpuTls, OsMemory, OsThreads, Sockets }
+
+mod RingBatch do
+  var refused: Bool = false
+  var group_next: Int = 0
+  var table_lock: Int = 0
+  var live: Int = 0
+  var table: Pointer(Int) = nil
+
+  pub fn batch_mark() :: Int, do: 3
+
+  pub fn timer_mark() :: Int, do: 4
+
+  pub fn fallback() :: Int, do: -100000
+
+  fn table_room() :: Int, do: 1024
+
+  fn filled() :: Int, do: 1 <<< 40
+
+  fn header_words() :: Int, do: 34
+
+  pub fn at(address: Int) :: Pointer(Int) do
+    let words: Pointer(Int) = address_pointer(address)
+
+    words
+  end
+
+  fn null?(address: Pointer(Int)) :: Bool do
+    let value: Int = address
+
+    value == 0
+  end
+
+  fn locked(rec: Pointer(Int)) :: :ok do
+    while (atomic_compare_exchange(rec + 3, 0, 1) != 0) do
+      OsThreads.relax()
+    end
+    :ok
+  end
+
+  fn unlocked(rec: Pointer(Int)) :: :ok do
+    atomic_exchange(rec + 3, 0)
+    :ok
+  end
+
+  pub fn of(cell: Pointer(Int), slots: Int, max: Int) :: Pointer(Int) do
+    let seen = atomic_load(cell + 1)
+
+    if (seen < -1) do
+      at(-2 - seen)
+    else
+      if (refused) do
+        at(0)
+      else
+        let made = record_made(slots, max)
+
+        if (null?(made)) do
+          made
+        else
+          let at: Int = made
+
+          if (atomic_compare_exchange(cell + 1, -1, -2 - at) == -1) do
+            listed(made)
+            made
+          else
+            freed(made)
+            of(cell, slots, max)
+          end
+        end
+      end
+    end
+  end
+
+  fn power_from(n: Int, p: Int) :: Int, do: if (p >= n), do: p, else: power_from(n, p * 2)
+
+  fn record_made(slots: Int, max: Int) :: Pointer(Int) do
+    let buffers = slots * 2
+    let entries = power_from(buffers, 1)
+    let room = buffers * 2 + 16
+    let raw = OsMemory.allocate((header_words() + slots + room * 2) * 8)
+    let rec: Pointer(Int) = raw
+
+    if (null?(rec)) do
+      rec
+    else
+      Intrinsics.fill(raw, 0, (header_words() + slots + room * 2) * 8)
+      let stride = 144 + (max + 7) / 8 * 8
+      let ring_bytes = (entries * 16 + 4095) / 4096 * 4096
+      let ring = OsMemory.map(ring_bytes)
+      let memory = OsMemory.allocate(buffers * stride)
+
+      rec[0] = batch_mark()
+      rec[5] = -1
+      let ring_at: Int = ring
+      let memory_at: Int = memory
+
+      rec[7] = ring_at
+      rec[8] = ring_bytes
+      rec[9] = entries
+      rec[10] = buffers
+      rec[11] = memory_at
+      rec[12] = buffers * stride
+      rec[13] = stride
+      rec[14] = max
+      rec[19] = room
+      rec[24 + 1] = 32
+      rec[24 + 5] = 96
+      let mapped = ring_at != 0 and ring_at != -1
+
+      if (not mapped or memory_at == 0) do
+        if (mapped) do
+          let _ = OsMemory.unmap(ring, ring_bytes)
+        end
+        if (memory_at != 0), do: OsMemory.release(memory)
+        OsMemory.release(raw)
+        at(0)
+      else
+        Intrinsics.fill(ring, 0, ring_bytes)
+        if (group_registered(rec, 0)) do
+          buffers_given(rec, 0, buffers)
+          published(rec)
+          rec
+        else
+          let _ = OsMemory.unmap(ring, ring_bytes)
+
+          OsMemory.release(memory)
+          OsMemory.release(raw)
+          at(0)
+        end
+      end
+    end
+  end
+
+  fn group_registered(rec: Pointer(Int), tries: Int) :: Bool do
+    let group = (atomic_load(static_word_address(group_next)) &&& 32767) + 1
+
+    atomic_exchange(static_word_address(group_next), group)
+    let reg = OsMemory.allocate(40)
+
+    Intrinsics.fill(reg, 0, 40)
+    let words: Pointer(Int) = reg
+
+    words[0] = rec[7]
+    words[1] = rec[9] + (group <<< 32)
+    let done = SchedulerCore.ring_registered(22, reg, 1)
+
+    OsMemory.release(reg)
+    cond do
+      done >= 0 ->
+        rec[6] = group
+        true
+
+      done == -17 and tries < 64 -> group_registered(rec, tries + 1)
+
+      true ->
+        refused = true
+        false
+    end
+  end
+
+  fn group_unregistered(rec: Pointer(Int)) :: :ok do
+    let reg = OsMemory.allocate(40)
+
+    Intrinsics.fill(reg, 0, 40)
+    let words: Pointer(Int) = reg
+
+    words[1] = rec[6] <<< 32
+    let _ = SchedulerCore.ring_registered(23, reg, 1)
+
+    OsMemory.release(reg)
+    :ok
+  end
+
+  fn buffers_given(rec: Pointer(Int), first: Int, count: Int) :: :ok do
+    if (count > 0) do
+      buffer_given(rec, first)
+      buffers_given(rec, first + 1, count - 1)
+    end
+    :ok
+  end
+
+  fn buffer_given(rec: Pointer(Int), id: Int) :: :ok do
+    let ring = at(rec[7])
+    let tail = rec[20]
+    let index = tail &&& (rec[9] - 1)
+    let entry = ring + index * 2
+
+    entry[0] = rec[11] + id * rec[13]
+    let length = rec[13] - 0
+
+    if (index == 0) do
+      let kept = atomic_load(ring + 1) &&& -281474976710656
+      let _ = atomic_exchange(entry + 1, length ||| (id <<< 32) ||| kept)
+
+      :ok
+    else
+      entry[1] = length ||| (id <<< 32)
+      :ok
+    end
+    rec[20] = tail + 1
+    :ok
+  end
+
+  fn published(rec: Pointer(Int)) :: :ok do
+    let ring = at(rec[7])
+    let word = atomic_load(ring + 1)
+    let tail = rec[20] &&& 65535
+
+    atomic_exchange(ring + 1, (word &&& 281474976710655) ||| (tail <<< 48))
+    :ok
+  end
+
+  fn lent_returned(rec: Pointer(Int)) :: :ok do
+    let count = rec[23]
+
+    if (count > 0) do
+      returned_from(rec, 0, count)
+      rec[23] = 0
+      published(rec)
+    end
+    :ok
+  end
+
+  fn returned_from(rec: Pointer(Int), i: Int, count: Int) :: :ok do
+    if (i < count) do
+      buffer_given(rec, rec[header_words() + i])
+      returned_from(rec, i + 1, count)
+    end
+    :ok
+  end
+
+  fn queue_at(rec: Pointer(Int), position: Int, slots: Int) :: Pointer(Int) do
+    rec + header_words() + slots + (position - position / rec[19] * rec[19]) * 2
+  end
+
+  fn slots_of(rec: Pointer(Int)) :: Int, do: rec[10] / 2
+
+  pub fn read(rec: Pointer(Int), fd: Int, headers: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    let task = CpuTls.task_current()
+
+    if (null?(task)) do
+      fallback()
+    else
+      locked(rec)
+      lent_returned(rec)
+      waited(rec, task, fd, headers, count, limit, false)
+    end
+  end
+
+  fn waited(
+    rec: Pointer(Int),
+    task: Pointer(Int),
+    fd: Int,
+    headers: Pointer(UInt8),
+    count: Int,
+    limit: Int,
+    reaped: Bool
+  ) :: Int do
+    let stale = rec[5] != -1 and (rec[5] != fd or rec[22] != 0)
+
+    cond do
+      stale and rec[4] != 0 ->
+        disarmed(rec)
+        parked(rec, task)
+        locked(rec)
+        waited(rec, task, fd, headers, count, limit, false)
+
+      stale ->
+        settled(rec)
+        queue_cleared(rec)
+        rec[22] = 0
+        rec[5] = -1
+        waited(rec, task, fd, headers, count, limit, false)
+
+      true ->
+        let taken = taken_from(rec, headers, 0, count)
+
+        cond do
+          taken != 0 ->
+            unlocked(rec)
+            taken
+
+          limit != 0 and SchedulerCore.now_ms() >= limit ->
+            unlocked(rec)
+            Sockets.timed_out()
+
+          rec[4] == 0 and rec[17] == atomic_load(rec + 18) and not armed(rec, fd) ->
+            unlocked(rec)
+            fallback()
+
+          not reaped ->
+            unlocked(rec)
+            SchedulerCore.ring_reaped()
+            locked(rec)
+            waited(rec, task, fd, headers, count, limit, true)
+
+          true ->
+            if (limit != 0 and (rec[31] == 0 or rec[31] > limit)), do: timer_armed(rec, limit)
+            parked(rec, task)
+            locked(rec)
+            waited(rec, task, fd, headers, count, limit, false)
+        end
+    end
+  end
+
+  fn parked(rec: Pointer(Int), task: Pointer(Int)) :: :ok do
+    let token = rec + 1
+
+    atomic_exchange(token, 5)
+    let at: Int = task
+
+    rec[2] = at
+    let signal = ProcessIo.signal_word()
+
+    unlocked(rec)
+    CpuTls.task_set(nil)
+    SchedulerCore.park_io_signalled(task, token, 5, signal)
+    CpuTls.task_set(task)
+    locked(rec)
+    rec[2] = 0
+    unlocked(rec)
+  end
+
+  fn queue_cleared(rec: Pointer(Int)) :: :ok do
+    let slots = slots_of(rec)
+
+    if (rec[17] < atomic_load(rec + 18)) do
+      let entry = queue_at(rec, rec[17], slots)
+      let flags = entry[1]
+
+      if (entry[0] >= 0 and (flags &&& 1) != 0) do
+        buffer_given(rec, (flags &&& 4294967295) >>> 16)
+      end
+      entry[1] = 0
+      rec[17] = rec[17] + 1
+      queue_cleared(rec)
+    else
+      published(rec)
+    end
+  end
+
+  fn armed(rec: Pointer(Int), fd: Int) :: Bool do
+    let message: Int = rec + 24
+    let head = 10 ||| (32 <<< 8) ||| (2 <<< 16) ||| (fd <<< 32)
+    let at: Int = rec
+    let sent = SchedulerCore.ring_submitted(head, 0, message, 1, at, rec[6])
+
+    if (sent) do
+      rec[4] = 1
+      rec[5] = fd
+    end
+    sent
+  end
+
+  fn disarmed(rec: Pointer(Int)) :: :ok do
+    if (rec[4] == 1) do
+      let at: Int = rec
+
+      if (SchedulerCore.ring_submitted(14 - (1 <<< 32), 0, at, 0, 0, 0)) do
+        rec[4] = 2
+      end
+    end
+    :ok
+  end
+
+  fn timer_armed(rec: Pointer(Int), limit: Int) :: :ok do
+    let left = limit - SchedulerCore.now_ms()
+    let raw = OsMemory.allocate(48)
+    let timer: Pointer(Int) = raw
+
+    if (not null?(timer)) do
+      timer[0] = timer_mark()
+      let owner: Int = rec
+
+      timer[1] = owner
+      timer[2] = limit
+      let ms = if (left < 1), do: 1, else: left
+
+      timer[3] = ms / 1000
+      timer[4] = (ms - ms / 1000 * 1000) * 1000000
+      let at: Int = raw
+      let spec: Int = timer + 3
+
+      if (SchedulerCore.ring_submitted(11 - (1 <<< 32), 0, spec, 1, at, 0)) do
+        rec[16] = rec[16] + 1
+        rec[31] = limit
+      else
+        OsMemory.release(raw)
+      end
+    end
+    :ok
+  end
+
+  fn taken_from(rec: Pointer(Int), headers: Pointer(UInt8), i: Int, count: Int) :: Int do
+    let slots = slots_of(rec)
+
+    if (i >= count or rec[17] >= atomic_load(rec + 18)) do
+      i
+    else
+      let entry = queue_at(rec, rec[17], slots)
+      let result = entry[0]
+      let flags = entry[1]
+
+      cond do
+        (flags &&& filled()) == 0 -> i
+
+        result >= 0 and (flags &&& 1) != 0 ->
+          entry[1] = 0
+          rec[17] = rec[17] + 1
+          let id = (flags &&& 4294967295) >>> 16
+          let body: Pointer(UInt8) = address_pointer(rec[11] + id * rec[13])
+
+          Sockets.ring_slot_set(headers + i * 64, body, rec[14])
+          rec[header_words() + rec[23]] = id
+          rec[23] = rec[23] + 1
+          taken_from(rec, headers, i + 1, count)
+
+        result == -105 or result >= 0 ->
+          entry[1] = 0
+          rec[17] = rec[17] + 1
+          taken_from(rec, headers, i, count)
+
+        result == -22 and i == 0 and not ever_received(rec) ->
+          entry[1] = 0
+          rec[17] = rec[17] + 1
+          refused = true
+          fallback()
+
+        i == 0 ->
+          entry[1] = 0
+          rec[17] = rec[17] + 1
+          result
+
+        true -> i
+      end
+    end
+  end
+
+  fn ever_received(rec: Pointer(Int)) :: Bool, do: rec[23] > 0 or rec[32] != 0
+
+  pub fn arrived(rec: Pointer(Int), position: Int, result: Int, flags: Int) :: Pointer(Int) do
+    locked(rec)
+    let slots = slots_of(rec)
+    let entry = queue_at(rec, position, slots)
+
+    entry[0] = result
+    entry[1] = flags ||| filled()
+    in_flight_added(rec, -1)
+    if (result >= 0) do
+      rec[32] = 1
+    end
+    if ((flags &&& 2) == 0) do
+      rec[4] = 0
+    end
+    let gone = rec[15] != 0 and rec[4] == 0 and rec[16] == 0 and atomic_load(rec + 33) == 0
+    let waiting = rec[2]
+
+    rec[2] = 0
+    unlocked(rec)
+    if (gone) do
+      freed_listed(rec)
+      at(0)
+    else
+      at(waiting)
+    end
+  end
+
+  pub fn reserved(rec: Pointer(Int)) :: Int do
+    let position = atomic_load(rec + 18)
+
+    atomic_exchange(rec + 18, position + 1)
+    in_flight_added(rec, 1)
+    position
+  end
+
+  fn in_flight_added(rec: Pointer(Int), n: Int) :: :ok do
+    let seen = atomic_load(rec + 33)
+
+    if (atomic_compare_exchange(rec + 33, seen, seen + n) != seen), do: in_flight_added(rec, n)
+    :ok
+  end
+
+  fn settled(rec: Pointer(Int)) :: :ok do
+    if (atomic_load(rec + 33) != 0) do
+      unlocked(rec)
+      OsThreads.relax()
+      locked(rec)
+      settled(rec)
+    end
+    :ok
+  end
+
+  pub fn timer_owner(timer: Pointer(Int)) :: Pointer(Int), do: at(timer[1])
+
+  pub fn timer_done(timer: Pointer(Int), _result: Int) :: Pointer(Int) do
+    let rec = at(timer[1])
+    let limit = timer[2]
+    let raw: Pointer(UInt8) = timer
+
+    OsMemory.release(raw)
+    locked(rec)
+    rec[16] = rec[16] - 1
+    if (rec[31] == limit) do
+      rec[31] = 0
+    end
+    let gone = rec[15] != 0 and rec[4] == 0 and rec[16] == 0 and atomic_load(rec + 33) == 0
+    let waiting = rec[2]
+
+    rec[2] = 0
+    unlocked(rec)
+    if (gone) do
+      freed_listed(rec)
+      at(0)
+    else
+      at(waiting)
+    end
+  end
+
+  pub fn dropped(rec: Pointer(Int)) :: :ok do
+    locked(rec)
+    rec[15] = 1
+    disarmed(rec)
+    let gone = rec[4] == 0 and rec[16] == 0 and atomic_load(rec + 33) == 0
+
+    unlocked(rec)
+    if (gone), do: freed_listed(rec)
+    :ok
+  end
+
+  pub fn fd_closing(fd: Int) :: :ok do
+    if (atomic_load(static_word_address(live)) > 0) do
+      table_locked()
+      cancelled_on(fd, 0)
+      table_unlocked()
+    end
+    :ok
+  end
+
+  fn cancelled_on(fd: Int, i: Int) :: :ok do
+    if (i < table_room() and not null?(table)) do
+      let found = table[i]
+
+      if (found != 0) do
+        let rec = at(found)
+
+        locked(rec)
+        if (rec[5] == fd) do
+          rec[22] = 1
+          disarmed(rec)
+        end
+        unlocked(rec)
+      end
+      cancelled_on(fd, i + 1)
+    end
+    :ok
+  end
+
+  fn table_locked() :: :ok do
+    while (atomic_compare_exchange(static_word_address(table_lock), 0, 1) != 0) do
+      OsThreads.relax()
+    end
+    :ok
+  end
+
+  fn table_unlocked() :: :ok do
+    atomic_exchange(static_word_address(table_lock), 0)
+    :ok
+  end
+
+  fn listed(rec: Pointer(Int)) :: :ok do
+    table_locked()
+    if (null?(table)) do
+      let made = OsMemory.allocate(table_room() * 8)
+      let words: Pointer(Int) = made
+
+      if (not null?(words)) do
+        Intrinsics.fill(made, 0, table_room() * 8)
+        table = words
+      end
+    end
+    let at: Int = rec
+    let put = not null?(table) and placed_at(at, 0)
+
+    if (put) do
+      atomic_exchange(static_word_address(live), atomic_load(static_word_address(live)) + 1)
+    end
+    table_unlocked()
+    :ok
+  end
+
+  fn placed_at(at: Int, i: Int) :: Bool do
+    cond do
+      i >= table_room() -> false
+
+      table[i] == 0 ->
+        table[i] = at
+        true
+
+      true -> placed_at(at, i + 1)
+    end
+  end
+
+  fn unlisted_at(at: Int, i: Int) :: :ok do
+    if (i < table_room()) do
+      if (table[i] == at) do
+        table[i] = 0
+        let _ = atomic_exchange(static_word_address(live), atomic_load(static_word_address(live)) - 1)
+
+        :ok
+      else
+        unlisted_at(at, i + 1)
+      end
+    end
+    :ok
+  end
+
+  fn freed_listed(rec: Pointer(Int)) :: :ok do
+    table_locked()
+    if (not null?(table)) do
+      let at: Int = rec
+
+      unlisted_at(at, 0)
+    end
+    table_unlocked()
+    freed(rec)
+  end
+
+  fn freed(rec: Pointer(Int)) :: :ok do
+    group_unregistered(rec)
+    let ring: Pointer(UInt8) = address_pointer(rec[7])
+    let _ = OsMemory.unmap(ring, rec[8])
+    let memory: Pointer(UInt8) = address_pointer(rec[11])
+
+    OsMemory.release(memory)
+    let raw: Pointer(UInt8) = rec
+
+    OsMemory.release(raw)
+    :ok
+  end
+end

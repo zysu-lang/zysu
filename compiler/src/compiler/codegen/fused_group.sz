@@ -1,0 +1,178 @@
+from compiler.check import { Body }
+from compiler.llvm import { ArmSlots, Code, Frame, Oversized, Pad, SpareBlock, Value, Variable }
+
+mod FusedGroup do
+  pub struct
+    body: Body,
+    index: Int,
+    params: [Value],
+    frame: Frame,
+    failing: String
+
+  pub fn text(context: Context, inout code: Code, bodies: [Body]) :: String do
+    code.frame = %Frame{Frame.new() | fused: true}
+    var members: [FusedGroup] = []
+
+    for (pair in List.with_index(bodies)) do
+      let {b, index} = pair
+
+      members = [written(context, &code, bodies, b, index) | members]
+    end
+    joined(context, &code, List.reverse(members))
+  end
+
+  fn written(context: Context, inout code: Code, group: [Body], b: Body, index: Int) :: FusedGroup do
+    let inside = %Context{
+      context | symbol: b.fun.symbol,
+      placed: FunctionPlace.known?(context, b.fun),
+      params: b.params,
+      ret: b.fun.ret,
+      top: "top#{index}"
+    }
+    let params = List.map(List.zip(b.params, b.fun.params), fn pair ->
+      let {id, t} = pair
+
+      %Value{kind: Context.kind(context, t), ref: "#{index}.#{id}"}
+    end)
+    let temps = code.frame.temps
+    let labels = code.frame.labels
+    let shared = code.frame.shared
+    let arms = ArmSlots.next(code.frame.arms)
+
+    FunctionPlace.entered(context, &code, b.fun)
+    code.frame = %Frame{
+      Frame.padded(pad(context, b, index)) | temps: temps,
+      labels: labels,
+      fused: true,
+      shared: shared,
+      arms: arms
+    }
+    for (pair in List.zip(List.zip(b.params, b.fun.params), params)) do
+      let {{id, t}, param} = pair
+
+      Code.remember(&code, id, %Variable{kind: param.kind, place: "%f#{param.ref}"})
+      Code.bound_as(&code, id, t)
+    end
+    Code.start(&code, inside.top)
+    code.frame.body = String.appended(code.frame.body, FunctionPlace.member(context, b.fun))
+    KeptBlocks.between_turns(&code, List.map(group, fn member -> member.code end))
+    for (pair in List.zip(b.params, params)) do
+      let {id, param} = pair
+
+      Code.arrive(&code, id, %Variable{kind: param.kind, place: "%f#{param.ref}"})
+    end
+    code.frame.pad = Pad.entered(code.frame.pad)
+    let value = Expression.value(inside, &code, TailPlaces.marked(inside, b), FunctionCode.destination(context, b))
+
+    FunctionCode.finished(inside, &code, b, value)
+    LandingPad.closed(inside, &code)
+    let given = PadNames.given(context, b.code, FunctionCode.inout_ids(b), List.zip(b.params, b.fun.params))
+    let failing = StackCheck.failing(context, &code, given, "#{index}")
+
+    %FusedGroup{body: b, index: index, params: params, frame: code.frame, failing: failing}
+  end
+
+  fn pad(context: Context, b: Body, index: Int) :: Pad do
+    let pad = PadNames.pad(context, b.code, FunctionCode.inout_ids(b), List.zip(b.params, b.fun.params))
+
+    if (pad.label == ""), do: pad, else: %Pad{pad | label: "#{pad.label}#{index}"}
+  end
+
+  fn joined(context: Context, inout code: Code, members: [FusedGroup]) :: String do
+    case members do
+      [] ->
+        ""
+
+      [first | rest] ->
+        let returned = ReturnPlace.returned(context, first.body.fun)
+        let place = FunctionCode.result_place(context, first.body)
+        let all = List.flat_map(members, fn member -> member.params end)
+        let params = List.map(all, fn param -> named("%g", param) end)
+        let given = Value.show(place ++ [which("%which") | params])
+        let rows = each(members, fn member -> member.frame.entry end) <> each(members, fn member -> slots(member) end)
+        let {bytes, _} = List.reduce(members, {0, 0}, fn member, before ->
+          let {sum, temps} = before
+
+          # Temporaries are numbered across members.
+          {sum + StackCheck.measured(context, member.frame, temps), member.frame.temps}
+        end)
+        let large = StackCheck.large?(context, first.body.fun.symbol, bytes)
+        let tested = not large and List.any?(members, fn member ->
+          StackCheck.tested?(context, member.body.fun.symbol, bytes)
+        end)
+        let cases = each(rest, fn member -> " i32 #{member.index}, label %start#{member.index}" end)
+        let dispatch = "  switch i32 %which, label %start0 [#{cases} ]\n"
+        let spares = List.flat_map(members, fn member -> member.frame.spare end)
+        let bodies = SpareBlock.filled(each(members, fn member -> member.frame.body end), spares)
+        let padded = List.any?(members, fn member -> member.frame.pad.used end)
+        let personality = if (padded), do: LandingPad.personality(), else: ""
+        let starts = each(members, fn member -> start(context, member, if (tested), do: :tested, else: :plain) end)
+        let notes = each(members, fn member -> FunctionPlace.note(context, member.body.fun) end)
+
+        if (tested) do
+          Code.declare(&code, "llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0()")
+        end
+        let text = if (tested), do: rows <> StackCheck.test(context.program, 0), else: rows
+        let check = if (large), do: checked(context, members, {rows, bytes}, dispatch), else: nil
+        let parts = {
+          "internal ",
+          returned,
+          {first.body.fun.symbol, ".group"},
+          given,
+          Oversized.attributes(bodies) <> personality,
+          text <> dispatch <> starts <> Oversized.text(bodies)
+        }
+
+        StackCheck.definition(context, &code, notes, parts, check) <>
+          each(members, fn member -> entry(context, members, first, member) end)
+    end
+  end
+
+  # Each member releases its own parameters when it fails.
+  fn checked(context: Context, members: [FusedGroup], entry: {String, Int}, dispatch: String) :: StackCheck do
+    let {rows, bytes} = entry
+    let starts = each(members, fn member -> start(context, member, :failed) end)
+    let slots = StackCheck.used_slots(rows, starts)
+
+    %StackCheck{room: bytes, over: slots <> dispatch <> starts}
+  end
+
+  fn group_symbol(first: FusedGroup) :: String, do: first.body.fun.symbol <> ".group"
+
+  fn which(ref: String) :: Value, do: %Value{kind: "i32", ref: ref}
+
+  fn named(prefix: String, param: Value) :: Value, do: %Value{param | ref: prefix <> param.ref}
+
+  fn each(members: [FusedGroup], text: (FusedGroup) -> String) :: String, do: String.concat(List.map(members, text))
+
+  fn slots(member: FusedGroup) :: String do
+    String.concat(List.map(member.params, fn param -> "  %f#{param.ref} = alloca #{param.kind}\n" end))
+  end
+
+  fn start(context: Context, member: FusedGroup, ending: :plain | :tested | :failed) :: String do
+    let stores = List.map(member.params, fn param ->
+      "  store #{Value.show(named("%g", param))}, ptr %f#{param.ref}\n"
+    end)
+    let top = "top#{member.index}"
+    let left = case ending do
+      :plain -> "  br label %#{top}\n"
+      :tested -> StackCheck.passed("#{member.index}", top, member.failing)
+      :failed -> "  br label %zy.overflow#{member.index}\n" <> member.failing
+    end
+
+    "start#{member.index}:\n#{FunctionPlace.member(context, member.body.fun)}#{String.concat(stores)}#{left}"
+  end
+
+  fn entry(context: Context, members: [FusedGroup], first: FusedGroup, member: FusedGroup) :: String do
+    let place = FunctionCode.result_place(context, member.body)
+    let own = List.zip_with(member.body.params, member.params, fn id, param -> %Value{param | ref: "%p#{id}"} end)
+    let passed = List.flat_map(members, fn other ->
+      let unused = List.map(other.params, fn param -> %Value{param | ref: "undef"} end)
+
+      if (other.index == member.index), do: own, else: unused
+    end)
+    let given = Value.show(place ++ [which("#{member.index}") | passed])
+
+    Wrapper.forwarding(context, member.body, place ++ own, "", "@\"#{group_symbol(first)}\"(#{given})")
+  end
+end

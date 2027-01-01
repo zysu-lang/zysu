@@ -1,0 +1,105 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod Conditional do
+  type Progress = {[Typed.Test], Type.T, [Msg.Fault]}
+
+  type End = {Typed.E, [Presence.Path]}
+
+  pub fn if_expr(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    test: Ast.Expr,
+    branches: {Ast.Expr, Ast.Expr?}
+  ) :: Scope.Value do
+    let {yes, no} = branches
+
+    with {:ok, flag, tested} <- Expression.test(context, scope, test, :where_if_condition),
+         {:ok, a, s2} <- Branch.branch(context, Presence.learned(Scope.open(tested), scope, test, true), yes) do
+      let refuted = Presence.learned(tested, scope, test, false)
+      let otherwise = %Scope{s2 | present: refuted.present}
+
+      case no do
+        nil ->
+          with :ok <- Block.let_go(context, yes, a) do
+            let known = met(context, {a, s2.present}, {Tree.unit(), refuted.present})
+
+            {:ok, Typed.new(:unit, {:if, flag, Tree.discarded(a), nil}), Scope.settle(%Scope{s2 | present: known})}
+          end
+
+        other ->
+          with {:ok, b, s3} <- Branch.branch(context, otherwise, other),
+               {:ok, t} <- Conversion.merged(context, at, Typed.type_of(a), Typed.type_of(b)) do
+            let shape = {:if, flag, Conversion.coerce(context, a, t), Conversion.coerce(context, b, t)}
+            let known = met(context, {a, s2.present}, {b, s3.present})
+
+            {:ok, Typed.new(t, shape), Scope.settle(%Scope{s3 | present: known})}
+          end
+      end
+    end
+  end
+
+  # What both branches know; a branch that does not return does not count.
+  fn met(context: Context, yes: End, no: End) :: [Presence.Path] do
+    let {a, first} = yes
+    let {b, second} = no
+
+    cond do
+      not Branch.returns?(context, a) -> second
+      not Branch.returns?(context, b) -> first
+      true -> Presence.common(first, second)
+    end
+  end
+
+  pub fn cond_expr(context: Context, scope: Scope, tests: [Ast.Test]) :: Scope.Value do
+    with {:ok, value, last} <- each(context, %Scope{Scope.open(scope) | ends: []}, tests, {[], :never, []}) do
+      {:ok, value, Scope.met(last, scope)}
+    end
+  end
+
+  fn each(context: Context, scope: Scope, tests: [Ast.Test], progress: Progress) :: Scope.Value do
+    let {done, t, faults} = progress
+
+    case {tests, faults} do
+      {[], []} ->
+        let coerced = List.map(List.reverse(done), fn branch ->
+          let {flag, value} = branch
+
+          {flag, Conversion.coerce(context, value, t)}
+        end)
+
+        {:ok, Typed.new(t, {:cond, coerced}), Scope.settle(scope)}
+
+      {[], _} -> Msg.joined(faults)
+
+      {[{:test, head, statements} | rest], _} ->
+        case branch(context, scope, head, statements, t) do
+          {:ok, {flag, value, joined}, next} ->
+            each(context, next, rest, {[{flag, value} | done], joined, faults})
+
+          {:error, at, message} ->
+            let known = Presence.learned(scope, scope, head, false)
+
+            each(context, known, rest, {done, t, faults ++ Msg.faults(at, message)})
+        end
+    end
+  end
+
+  fn branch(
+    context: Context,
+    scope: Scope,
+    head: Ast.Expr,
+    statements: [Ast.Expr],
+    t: Type.T
+  ) :: Scope.Out({Typed.E, Typed.E, Type.T}) do
+    with {:ok, flag, s1} <- Expression.test(context, scope, head, :where_cond_condition),
+         {:ok, value, s2} <- Block.block(context, Presence.learned(s1, scope, head, true), statements),
+         {:ok, joined} <- Conversion.merged(context, Ast.at(head), t, Typed.type_of(value)) do
+      let refuted = Presence.learned(s1, scope, head, false)
+
+      {:ok, {flag, value, joined}, Scope.leave_arm(s2, scope, refuted.present, Branch.returns?(context, value))}
+    end
+  end
+end

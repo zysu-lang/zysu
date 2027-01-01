@@ -1,0 +1,46 @@
+from std.internal.crypto import { HpkeCrypto }
+from std.internal.runtime import { Descriptor, Descriptors, Runtime }
+
+# Opens what was sealed for its public key. Never printed or encoded, and zeroed when its last copy is freed.
+mod HpkeKey do
+  pub type Failure = :unsupported | :bad_key
+
+  pub struct held: Descriptor
+
+  # A random key. `:unsupported` without a C library, as BoringSSL is missing.
+  pub fn generate() :: {:ok, HpkeKey} | {:error, :unsupported} do
+    if (HpkeCrypto.available?()), do: {:ok, kept(HpkeCrypto.drawn())}, else: {:error, :unsupported}
+  end
+
+  pub fn from_bytes(octets: Binary) :: Result(HpkeKey, Failure) do
+    if (not HpkeCrypto.available?()) do
+      {:error, :unsupported}
+    else
+      case HpkeCrypto.private_of(octets) do
+        0 -> {:error, :bad_key}
+        key -> {:ok, kept(key)}
+      end
+    end
+  end
+
+  # Always the same key for a secret (DeriveKeyPair, RFC 9180, 7.1.3). Raises on fewer than 32 bytes.
+  pub fn derive(secret: Binary) :: {:ok, HpkeKey} | {:error, :unsupported} do
+    if (Binary.size(secret) < 32) do
+      Runtime.bad_argument()
+    end
+    if (HpkeCrypto.available?()), do: {:ok, kept(HpkeCrypto.derived(secret))}, else: {:error, :unsupported}
+  end
+
+  pub fn public(key: HpkeKey) :: HpkePublicKey do
+    case HpkePublicKey.from_bytes(HpkeCrypto.public(Descriptors.value(key.held))) do
+      {:ok, public} -> public
+      {:error, _} -> Runtime.no_match()
+    end
+  end
+
+  pub fn reveal(key: HpkeKey) :: Binary, do: HpkeCrypto.private(Descriptors.value(key.held))
+
+  fn kept(key: Int) :: HpkeKey do
+    %HpkeKey{held: Descriptors.holding(key, fn made -> HpkeCrypto.released(made) end)}
+  end
+end

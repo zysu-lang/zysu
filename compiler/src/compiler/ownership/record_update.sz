@@ -1,0 +1,157 @@
+from compiler.types import { Type }
+from compiler.check import { Tree, Typed }
+from compiler.program import { Layout, Types }
+
+mod RecordUpdate do
+  pub fn update_node(context: Context, scope: Scope, e: Typed.E, later: Ids.T) :: Walk.Out do
+    case e do
+      {_, t, {:update, base, _, _}} ->
+        let free = LastUse.moving?(scope, base, Ids.union(scope.strict, later))
+
+        if (free and same_type?(context, base, t)) do
+          in_place(context, scope, e, later)
+        else
+          Walk.rebuilt(context, scope, e, later, {:all, :take})
+        end
+
+      _ ->
+        Walk.rebuilt(context, scope, e, later, {:all, :take})
+    end
+  end
+
+  pub fn self_update?(context: Context, scope: Scope, id: Int, init: Typed.E) :: Bool do
+    case init do
+      {_, t, {:update, base, _, placed}} ->
+        Borrow.whole_name(base) == id and Ids.has?(scope.inouts, id) and same_type?(context, base, t) and
+          only_replaced_reads?(placed, id)
+
+      _ -> false
+    end
+  end
+
+  pub fn in_place(context: Context, scope: Scope, e: Typed.E, later: Ids.T) :: Walk.Out do
+    case e do
+      {_, t, {:update, base, n, original}} ->
+        let id = Borrow.whole_id(base)
+        let {placed, nested} = nested_updates(scope, id, original, [])
+        let values = Tree.values(placed)
+        let wholes = reads(values, id, nil)
+        let once = List.filter(placed, fn slot -> wholes + reads(values, id, Tree.slot_place(slot)) <= 1 end)
+        let replaceable = List.map(once, fn slot -> {id, Tree.slot_place(slot)} end)
+        let inside = %Scope{nested | replaceable: replaceable}
+        let {made, walked, gone, temps} = Operands.all(context, inside, values, Ids.added(later, id), {:all, :take})
+        let closed = %Scope{walked | replaceable: nested.replaceable}
+        let {lets, names, next} = Temporaries.held(closed, made, [], [])
+        let holders = List.map(names, fn name -> Temporaries.moved(context, name) end)
+        let taken = Typed.new(Typed.type_of(base), {:take_var, id})
+        let node = Typed.new(t, {:update, taken, n, Tree.replaced_places(placed, holders)})
+
+        {Tree.block(t, HandedCall.moved_last(List.zip(values, lets)) ++ [node]), next, Ids.added(gone, id), temps}
+
+      _ ->
+        Walk.walk(context, scope, e, Use.take(later))
+    end
+  end
+
+  fn same_type?(context: Context, base: Typed.E, t: Type.T) :: Bool do
+    Types.resolve(context.program, Typed.type_of(base)) == Types.resolve(context.program, t)
+  end
+
+  fn only_replaced_reads?(original: [Typed.Placed], id: Int) :: Bool do
+    let placed = List.map(original, fn slot -> flattened_slot(slot, id) end)
+    let values = Tree.values(placed)
+    let found = List.map(placed, fn slot -> reads(values, id, Tree.slot_place(slot)) end)
+    let uses = List.reduce(values, 0, fn value, count -> uses_in(value, id, count) end)
+
+    List.all?(found, fn count -> count <= 1 end) and uses == List.sum(found)
+  end
+
+  fn flattened_slot(slot: Typed.Placed, id: Int) :: Typed.Placed do
+    let {place, value} = slot
+
+    {place, held_update(value, id, place, -1)}
+  end
+
+  fn nested_updates(
+    scope: Scope,
+    id: Int,
+    placed: [Typed.Placed],
+    sink acc: [Typed.Placed]
+  ) :: {[Typed.Placed], Scope} do
+    case placed do
+      [] ->
+        {List.reverse(acc), scope}
+
+      [{place, value} | rest] ->
+        let next = case updated_field(value, id, place) do
+          nil ->
+            scope
+
+          base ->
+            let {_, held} = Scope.holder(scope, Typed.type_of(base))
+
+            held
+        end
+
+        nested_updates(next, id, rest, [{place, held_update(value, id, place, scope.next)} | acc])
+    end
+  end
+
+  fn held_update(value: Typed.E, id: Int, place: Layout.Place, holder: Int) :: Typed.E do
+    case updated_field(value, id, place) do
+      nil -> value
+      base -> Tree.block(Typed.type_of(value), [Tree.bound(holder, base), substituted(value, id, place, holder)])
+    end
+  end
+
+  fn updated_field(value: Typed.E, id: Int, place: Layout.Place) :: Typed.E? do
+    case value do
+      {_, _, {:update, base, _, _}} -> if (field_of?(base, id, place)), do: base, else: nil
+      _ -> nil
+    end
+  end
+
+  fn field_of?(e: Typed.E, id: Int, place: Layout.Place) :: Bool do
+    case e do
+      {_, _, {:field, {_, _, {:var, base}}, at}} -> base == id and at == place
+      _ -> false
+    end
+  end
+
+  fn substituted(e: Typed.E, id: Int, place: Layout.Place, holder: Int) :: Typed.E do
+    let {at, t, x} = e
+
+    if (field_of?(e, id, place)) do
+      Tree.name(t, holder)
+    else
+      let kids = List.map(Tree.children(x), fn kid -> substituted(kid, id, place, holder) end)
+
+      if (kids == []), do: e, else: {at, t, Tree.rebuilt(x, kids)}
+    end
+  end
+
+  fn uses_in(e: Typed.E, id: Int, count: Int) :: Int do
+    let {_, _, x} = e
+
+    case x do
+      {:var, other} -> if (other == id), do: count + 1, else: count
+      {:lambda, _, _, code} -> uses_in(code, id, count)
+      _ -> Tree.fold_within(x, count, id, :none, fn child, acc, wanted, _ -> uses_in(child, wanted, acc) end)
+    end
+  end
+
+  fn reads(values: [Typed.E], id: Int, place: Layout.Place?) :: Int do
+    List.reduce(values, 0, fn value, count -> reads_in(value, id, place, count) end)
+  end
+
+  fn reads_in(e: Typed.E, id: Int, place: Layout.Place?, count: Int) :: Int do
+    let {_, _, x} = e
+
+    case x do
+      {:field, {_, _, {:var, base}}, at} -> if (base == id and at == place), do: count + 1, else: count
+      {:var, other} -> if (other == id and place == nil), do: count + 1, else: count
+      {:lambda, _, _, code} -> reads_in(code, id, place, count)
+      _ -> Tree.fold_within(x, count, id, place, fn child, acc, wanted, at -> reads_in(child, wanted, at, acc) end)
+    end
+  end
+end

@@ -1,0 +1,65 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+# `%{`: a record whose name comes from the context, `%{name: "Ana"}`, or a map, `%{"Ana" => 30}`.
+mod ShortLiteral do
+  pub fn parse(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    cond do
+      Tokens.at?(tokens, :rbrace) -> {:ok, {:map, at, []}, Tokens.drop(tokens)}
+
+      Tokens.key(tokens) != nil -> record(at, nil, tokens)
+
+      true ->
+        with {:ok, first, rest} <- Expression.parse(tokens) do
+          if (Tokens.at?(rest, :bar)), do: record(at, first, Tokens.drop(rest)), else: map(at, first, rest)
+        end
+    end
+  end
+
+  fn record(at: Int, base: Ast.Expr?, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, fields, rest} <- Parsed.enclosed(tokens, :rbrace, :expected_rbrace, &field/1) do
+      {:ok, {:record, at, "_", base, fields}, rest}
+    end
+  end
+
+  fn field(tokens: Tokens) :: Parsed(Ast.Field) do
+    if (Tokens.key(tokens) == nil), do: mixed(tokens), else: RecordValue.field(tokens)
+  end
+
+  fn map(at: Int, first: Ast.Expr, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, one, rest} <- value_of(first, tokens) do
+      if (Tokens.at?(rest, :comma)) do
+        with {:ok, others, rest} <- Parsed.ended(
+          Parsed.separated(Tokens.drop(rest), &pair/1),
+          :rbrace,
+          :expected_rbrace
+        ) do
+          {:ok, {:map, at, [one | others]}, rest}
+        end
+      else
+        with {:ok, rest} <- Parsed.expect(rest, :rbrace, :expected_rbrace) do
+          {:ok, {:map, at, [one]}, rest}
+        end
+      end
+    end
+  end
+
+  fn pair(tokens: Tokens) :: Parsed(Ast.Pair) do
+    if (Tokens.key(tokens) != nil) do
+      mixed(tokens)
+    else
+      with {:ok, key, rest} <- Expression.parse(tokens) do
+        value_of(key, rest)
+      end
+    end
+  end
+
+  fn value_of(key: Ast.Expr, tokens: Tokens) :: Parsed(Ast.Pair) do
+    with {:ok, rest} <- Parsed.expect(tokens, :fat_arrow, :expected_fat_arrow),
+         {:ok, value, rest} <- Expression.parse(rest) do
+      {:ok, {key, value}, rest}
+    end
+  end
+
+  fn mixed(tokens: Tokens) :: {:error, Int, Msg.T}, do: {:error, Tokens.here(tokens), Msg.of(:short_literal_mixed, [])}
+end

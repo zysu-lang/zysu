@@ -1,0 +1,101 @@
+from std.io import { File }
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.system import { Path, Target }
+
+mod Glibc do
+  struct
+    arch: String,
+    root: String,
+    loader: String,
+    loader_folders: [String]
+
+  pub fn around(target: Target) :: Compile.Result({[String], [String]}) do
+    let g = of(target)
+    let folders = List.filter(library_folders(g), fn folder -> File.exists?(g.root <> folder) end)
+
+    with {:ok, loader} <- folder_with(g, g.loader_folders, g.loader),
+         {:ok, libc} <- folder_with(g, folders, "Scrt1.o"),
+         {:ok, gcc} <- folder_with(g, gcc_folders(g), "crtbeginS.o") do
+      let start = ["#{g.root}#{libc}/Scrt1.o", "#{g.root}#{libc}/crti.o", "#{g.root}#{gcc}/crtbeginS.o"]
+      let finish = ["#{g.root}#{gcc}/crtendS.o", "#{g.root}#{libc}/crtn.o"]
+      let searched = List.map([gcc | folders], fn folder -> "-L#{g.root}#{folder}" end)
+      let program = ["-pie", "-dynamic-linker", "#{loader}/#{g.loader}"]
+
+      {:ok, {sysroot(g) ++ program ++ start ++ searched, libraries() ++ finish}}
+    end
+  end
+
+  pub fn read(target: Target) :: [String] do
+    case around(target) do
+      {:error, why} ->
+        [why]
+
+      {:ok, {first, last}} ->
+        let libraries = ["libc.so", "libc.so.6", "libc_nonshared.a", "libm.so", "libm.so.6", "libgcc.a", "libgcc_s.so"]
+
+        List.flat_map(first ++ last, fn flag ->
+          case String.strip_prefix(flag, "-L") do
+            nil -> if (String.starts_with?(flag, "/")), do: [flag], else: []
+            folder -> List.map(libraries, fn name -> "#{folder}/#{name}" end)
+          end
+        end)
+    end
+  end
+
+  fn of(target: Target) :: Glibc do
+    let root = Text.or_empty(Target.sysroot())
+
+    case target.arch do
+      :aarch64 ->
+        %Glibc{arch: "aarch64", root: root, loader: "ld-linux-aarch64.so.1", loader_folders: ["/lib"]}
+
+      :x86_64 ->
+        let folders = ["/lib64", "/lib/x86_64-linux-gnu"]
+
+        %Glibc{arch: "x86_64", root: root, loader: "ld-linux-x86-64.so.2", loader_folders: folders}
+    end
+  end
+
+  fn sysroot(g: Glibc) :: [String], do: if (g.root == ""), do: [], else: ["--sysroot=" <> g.root]
+
+  fn libraries() :: [String] do
+    let gcc = ["-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed"]
+
+    ["-lm"] ++ gcc ++ ["-lc"] ++ gcc
+  end
+
+  fn library_folders(g: Glibc) :: [String] do
+    ["/usr/lib/#{g.arch}-linux-gnu", "/lib/#{g.arch}-linux-gnu", "/usr/lib64", "/lib64", "/usr/lib", "/lib"]
+  end
+
+  fn folder_with(g: Glibc, folders: [String], name: String) :: Compile.Result(String) do
+    case List.find(folders, fn folder -> File.exists?("#{g.root}#{folder}/#{name}") end) do
+      nil -> {:error, Msg.text(:toolchain_startup, [missing(g, name)]) <> "\n"}
+      folder -> {:ok, folder}
+    end
+  end
+
+  fn missing(g: Glibc, name: String) :: String do
+    if (g.root == ""), do: name, else: "#{name} (ZYSU_SYSROOT=#{g.root})"
+  end
+
+  fn gcc_folders(g: Glibc) :: [String] do
+    let cross = if (g.root == ""), do: [], else: ["/../lib/gcc", "/../lib/gcc-cross"]
+    let places = ["/usr/lib/gcc", "/usr/lib64/gcc"] ++ cross
+
+    places
+    |> List.flat_map(fn folder -> inside(g, folder) end)
+    |> List.filter(fn folder -> String.starts_with?(Path.base_name(folder), g.arch <> "-") end)
+    |> List.flat_map(fn folder -> inside(g, folder) end)
+    |> List.sort_by(fn folder -> -Linker.major(Path.base_name(folder)) end)
+  end
+
+  fn inside(g: Glibc, folder: String) :: [String] do
+    case File.ls(g.root <> folder) do
+      {:ok, names} -> List.map(names, fn name -> "#{folder}/#{name}" end)
+      {:error, _} -> []
+    end
+  end
+end

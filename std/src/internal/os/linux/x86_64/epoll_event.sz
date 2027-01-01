@@ -1,0 +1,5 @@
+mod EpollEvent do
+  pub fn bytes() :: Int, do: 12
+
+  pub fn data_offset() :: Int, do: 4
+end

@@ -1,0 +1,107 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Named, Try, TypeVariables }
+
+mod DefaultValue do
+  pub fn changing(defaults: [Ast.Field]) :: [Msg.Fault] do
+    List.flat_map(defaults, fn default ->
+      let {name, value} = default
+
+      if (constant?(value)), do: [], else: Msg.faults(Ast.at(value), Msg.of(:default_constant, [name]))
+    end)
+  end
+
+  pub fn too_narrow(m: Mod, fields: [Mod.Field], defaults: [Ast.Field]) :: [Msg.Fault] do
+    List.flat_map(defaults, fn default ->
+      let {name, value} = default
+
+      case Named.find(fields, name) do
+        nil -> []
+
+        t ->
+          let message = Msg.of(:default_open, [m.short, name, String.join(m.vars, ", ")])
+
+          if (fits_every?(value, t)), do: [], else: Msg.faults(Ast.at(value), message)
+      end
+    end)
+  end
+
+  fn fits_every?(value: Ast.Expr, t: Type.T) :: Bool do
+    not TypeVariables.open?(t) or case {value, t} do
+      {{:nothing, _}, {:opt, _}} -> true
+      {{:list, _, [], nil}, {:list, _}} -> true
+      {{:tuple, _, items}, {:tuple, types}} -> all_fit?(items, types)
+      _ -> false
+    end
+  end
+
+  fn all_fit?(items: [Ast.Expr], types: [Type.T]) :: Bool do
+    case {items, types} do
+      {[], []} -> true
+      {[value | more], [t | others]} -> fits_every?(value, t) and all_fit?(more, others)
+      _ -> false
+    end
+  end
+
+  pub fn fit(d: Decl) :: Try.Done, do: if (d.defaults == []), do: :ok, else: in_order(d.params, d.defaults, false)
+
+  fn in_order(params: [Ast.Param], defaults: [Ast.Field], seen: Bool) :: Try.Done do
+    case params do
+      [] -> :ok
+
+      [{:param, at, name, mode, _} | rest] ->
+        case Named.find(defaults, name) do
+          nil -> if (seen), do: {:error, at, Msg.of(:named_order, [name])}, else: in_order(rest, defaults, false)
+
+          value ->
+            cond do
+              mode == :inout -> {:error, at, Msg.of(:named_inout, [name])}
+              constant?(value) -> in_order(rest, defaults, true)
+              true -> {:error, Ast.at(value), Msg.of(:default_constant, [name])}
+            end
+        end
+    end
+  end
+
+  # Sets all positions to the place of use, which may be in another file.
+  pub fn used(e: Ast.Expr, at: Int) :: Ast.Expr do
+    case e do
+      {:int, _, negative, digits} -> {:int, at, negative, digits}
+      {:float, _, digits} -> {:float, at, digits}
+      {:atom, _, name} -> {:atom, at, name}
+      {:bool, _, flag} -> {:bool, at, flag}
+      {:nothing, _} -> {:nothing, at}
+      {:text, _, text} -> {:text, at, text}
+      {:string, _, parts} -> {:string, at, List.map(parts, fn part -> used(part, at) end)}
+      {:unary, _, op, inner} -> {:unary, at, op, used(inner, at)}
+      {:list, _, items, nil} -> {:list, at, List.map(items, fn item -> used(item, at) end), nil}
+      {:tuple, _, items} -> {:tuple, at, List.map(items, fn item -> used(item, at) end)}
+      {:map, _, pairs} -> {:map, at, List.map(pairs, fn pair -> used_pair(pair, at) end)}
+      _ -> e
+    end
+  end
+
+  fn used_pair(pair: Ast.Pair, at: Int) :: Ast.Pair do
+    let {key, value} = pair
+
+    {used(key, at), used(value, at)}
+  end
+
+  fn constant?(e: Ast.Expr) :: Bool do
+    case e do
+      {:int, _, _, _} -> true
+      {:float, _, _} -> true
+      {:atom, _, _} -> true
+      {:bool, _, _} -> true
+      {:nothing, _} -> true
+      {:text, _, _} -> true
+      {:string, _, parts} -> List.all?(parts, &constant?/1)
+      {:unary, _, _, inner} -> constant?(inner)
+      {:list, _, [], nil} -> true
+      {:tuple, _, items} -> List.all?(items, &constant?/1)
+      {:map, _, pairs} -> List.all?(Ast.in_pairs(pairs), &constant?/1)
+      _ -> false
+    end
+  end
+end

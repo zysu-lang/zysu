@@ -1,0 +1,56 @@
+mod Lines do
+  pub struct
+    text: String,
+    starts: Array(Int)
+
+  pub fn new(text: String) :: Lines, do: %Lines{text: text, starts: scan(text, 0, Array.push(Array.new(), 0))}
+
+  fn scan(text: String, at: Int, sink starts: Array(Int)) :: Array(Int) do
+    let stop = line_end(text, at)
+
+    if (stop == String.byte_size(text)), do: starts, else: scan(text, stop + 1, Array.push(starts, stop + 1))
+  end
+
+  pub fn line_end(text: String, at: Int) :: Int do
+    if (at >= String.byte_size(text) or String.byte_at(text, at) == 10), do: at, else: line_end(text, at + 1)
+  end
+
+  pub fn text(lines: Lines, line: Int) :: String do
+    let start = Array.at(lines.starts, line - 1)
+
+    String.slice(lines.text, start, line_end(lines.text, start) - start)
+  end
+
+  pub fn has?(lines: Lines, at: Int) :: Bool, do: at >= 0 and at <= String.byte_size(lines.text)
+
+  pub fn locate(lines: Lines, at: Int) :: {Int, Int} do
+    let line = line_at(lines, at)
+
+    {line, column(lines.text, Array.at(lines.starts, line - 1), at, 1)}
+  end
+
+  pub fn line_at(lines: Lines, at: Int) :: Int do
+    line_of(lines.starts, at, 0, Array.length(lines.starts) - 1) + 1
+  end
+
+  fn line_of(starts: Array(Int), at: Int, first: Int, last: Int) :: Int do
+    let middle = (first + last + 1) / 2
+
+    cond do
+      first >= last -> first
+      Array.at(starts, middle) <= at -> line_of(starts, at, middle, last)
+      true -> line_of(starts, at, first, middle - 1)
+    end
+  end
+
+  fn column(text: String, i: Int, at: Int, found: Int) :: Int do
+    if (i >= at) do
+      found
+    else
+      let byte = String.byte_at(text, i)
+      let continues = byte >= 128 and byte < 192
+
+      column(text, i + 1, at, if (continues), do: found, else: found + 1)
+    end
+  end
+end

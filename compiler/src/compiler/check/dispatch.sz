@@ -1,0 +1,315 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Fun, Impls, Mod, Named, Program, Types, TypeVariables }
+
+mod Dispatch do
+  pub type Chosen = {:ok, Fun, Unify.Env} | {:error, Int, Msg.T}
+
+  pub fn chosen(context: Context, invocation: Invocation, f: Fun, values: [Typed.E], env: Unify.Env) :: Chosen do
+    if (Mod.protocol?(invocation.module)) do
+      let at = invocation.at
+
+      case Named.find(returning(context, f, env), "self") do
+        nil -> {:error, at, Msg.of(:constraint_type_unknown, [called_name(context, f), "self"])}
+
+        {:var, name} when given?(context, invocation.module.name, name) -> held(context, invocation, f, name, env)
+
+        t ->
+          with {:ok, {module, bound}} <- implementation(context, invocation, f, t, env) do
+            implemented(context, at, {module, bound}, f, values)
+          end
+      end
+    else
+      {:ok, f, env}
+    end
+  end
+
+  fn given?(context: Context, contract: String, name: String) :: Bool do
+    Impls.given?({contract, {:var, name}}, constraints(context.function))
+  end
+
+  fn held(context: Context, invocation: Invocation, f: Fun, name: String, env: Unify.Env) :: Chosen do
+    let contract = invocation.module
+    let fills = List.map(contract.slots, fn slot -> {slot, {:var, name <> "." <> slot}} end)
+
+    case slot_clash(context, f, returning(context, f, env), fills, name) do
+      nil ->
+        let missing = List.filter(contract.slots, fn slot -> not Named.has?(env, slot) end)
+
+        {:ok, f, env ++ List.map(missing, fn slot -> {slot, {:var, name <> "." <> slot}} end)}
+
+      message -> {:error, invocation.at, message}
+    end
+  end
+
+  fn implementation(
+    context: Context,
+    invocation: Invocation,
+    f: Fun,
+    t: Type.T,
+    env: Unify.Env
+  ) :: {:ok, {String, Unify.Env}} | {:error, Int, Msg.T} do
+    let contract = Mod.short_of(invocation.module.name)
+
+    case Impls.find(context.program, {invocation.module.name, t}, constraints(context.function)) do
+      nil -> {:error, invocation.at, lacking(context, f, {invocation.module.name, t})}
+
+      {found, bound} ->
+        case slot_clash(context, f, returning(context, f, env), found.fills, "#{contract}, for: #{Type.show(t)}") do
+          nil -> {:ok, {found.module, bound}}
+          message -> {:error, invocation.at, message}
+        end
+    end
+  end
+
+  fn slot_clash(context: Context, f: Fun, bound: Unify.Env, fills: Unify.Env, owner: String) :: Msg.T? do
+    case fills do
+      [] -> nil
+
+      [{slot, filled} | rest] ->
+        let given = case Named.find(bound, slot) do
+          nil -> filled
+          t -> t
+        end
+
+        if (given == filled) do
+          slot_clash(context, f, bound, rest, owner)
+        else
+          let shown = [called_name(context, f), param_of(f, slot), slot, owner, Type.show(filled), Type.show(given)]
+
+          Msg.of(:slot_mismatch, shown)
+        end
+    end
+  end
+
+  fn param_of(f: Fun, slot: String) :: String do
+    let params = case f.decl do
+      nil -> []
+      decl -> decl.params
+    end
+
+    case List.find(List.zip(f.params, params), fn pair -> typed_by?(pair, slot) end) do
+      {_, {:param, _, name, _, _}} -> name
+      nil -> slot
+    end
+  end
+
+  fn typed_by?(pair: {Type.T, Ast.Param}, slot: String) :: Bool do
+    let {t, _} = pair
+
+    t == {:var, slot}
+  end
+
+  # With `type self` no argument shows the type, so the implementation's variables come from its target.
+  fn implemented(context: Context, at: Int, chosen: {String, Unify.Env}, f: Fun, values: [Typed.E]) :: Chosen do
+    let {module, bound} = chosen
+
+    case Program.get(context.program, module) do
+      nil -> {:error, at, Msg.of(:internal_module_missing, [module])}
+
+      owner ->
+        let arity = List.length(f.params)
+
+        case List.find(owner.funs, fn other -> other.name == f.name and List.length(other.params) == arity end) do
+          nil -> {:error, at, Msg.of(:function_missing_in_module, [f.name, owner.name])}
+
+          found when found.generic and Fun.type_places(f) != [] ->
+            let given = List.filter(given_env(context, found, values), fn one ->
+              let {name, _} = one
+
+              not Named.has?(bound, name)
+            end)
+
+            {:ok, found, bound ++ given}
+
+          found -> {:ok, found, given_env(context, found, values)}
+        end
+    end
+  end
+
+  fn given_env(context: Context, f: Fun, values: [Typed.E]) :: Unify.Env do
+    let types = List.map(values, &Typed.type_of/1)
+    let env = if (f.generic), do: Unify.all(context.program, f.params, types, []), else: nil
+
+    case env do
+      nil -> []
+      found -> found
+    end
+  end
+
+  pub fn returning(context: Context, f: Fun, env: Unify.Env) :: Unify.Env do
+    case context.want do
+      nil -> env
+
+      t when f.generic ->
+        let found = Unify.answering(context.program, {f.params, f.ret}, t, env)
+
+        if (answers?(context, f, found, t)), do: found, else: present(context, f, t, {env, found})
+
+      _ -> env
+    end
+  end
+
+  fn answers?(context: Context, f: Fun, env: Unify.Env, want: Type.T) :: Bool do
+    let given = Unify.subst(f.ret, env)
+
+    not Assignable.unsaid?(given) or Assignable.assignable?(context.program, given, want)
+  end
+
+  # Where a `T?` is expected, the function may return `T`.
+  fn present(context: Context, f: Fun, want: Type.T, envs: {Unify.Env, Unify.Env}) :: Unify.Env do
+    let {env, found} = envs
+    let t = Types.without_nil(context.program, want)
+    let other = Unify.answering(context.program, {f.params, f.ret}, t, env)
+
+    if (answers?(context, f, other, t)), do: other, else: found
+  end
+
+  pub fn projected(context: Context, f: Fun, bound: Unify.Env) :: Unify.Env do
+    List.fold(constraints(f), bound, fn constraint, acc ->
+      let {variable, contract} = constraint
+
+      acc ++ slots_of(context, contract, variable, acc)
+    end)
+  end
+
+  fn slots_of(context: Context, contract: String, variable: String, bound: Unify.Env) :: Unify.Env do
+    let slots = case Program.get(context.program, contract) do
+      nil -> []
+      m -> List.filter(m.slots, fn slot -> not Named.has?(bound, variable <> "." <> slot) end)
+    end
+    let fills = case Named.find(bound, variable) do
+      nil -> []
+
+      {:var, name} when given?(context, contract, name) ->
+        List.map(slots, fn slot -> {slot, {:var, name <> "." <> slot}} end)
+
+      t ->
+        case Impls.find(context.program, {contract, t}, constraints(context.function)) do
+          nil -> []
+          {found, _} -> found.fills
+        end
+    end
+
+    List.flat_map(slots, fn slot ->
+      case Named.find(fills, slot) do
+        nil -> []
+        t -> [{variable <> "." <> slot, t}]
+      end
+    end)
+  end
+
+  fn constraints(f: Fun) :: [Ast.Constraint] do
+    case f.decl do
+      nil -> []
+      decl -> decl.constraints
+    end
+  end
+
+  pub fn constraints_hold(context: Context, at: Int, f: Fun, bound: Unify.Env) :: Scope.Passed do
+    constraints_hold(context, at, f, constraints(f), bound)
+  end
+
+  fn constraints_hold(context: Context, at: Int, f: Fun, left: [Ast.Constraint], bound: Unify.Env) :: Scope.Passed do
+    case left do
+      [] -> :ok
+
+      [{variable, contract} | rest] ->
+        let refusal = case Named.find(bound, variable) do
+          nil -> open(context, f, {variable, contract})
+          t -> unheld(context, f, contract, t)
+        end
+
+        case refusal do
+          nil -> constraints_hold(context, at, f, rest, bound)
+          message -> {:error, at, message}
+        end
+    end
+  end
+
+  # A type variable that nothing determines. If a parameter has it, the argument has no type of its own, such as `[]` or
+  # `nil`, and that is reported instead.
+  fn open(context: Context, f: Fun, constraint: Ast.Constraint) :: Msg.T do
+    let {variable, contract} = constraint
+    let name = called_name(context, f)
+    let given = List.find(f.params, fn t -> List.member?(TypeVariables.vars_of([t], []), variable) end)
+
+    case given do
+      nil -> Msg.of(:constraint_type_unknown, [name, variable])
+      {:list, _} -> Msg.of(:constraint_empty_list, [name, Mod.short_of(contract)])
+      {:array, _} -> Msg.of(:constraint_empty_list, [name, Mod.short_of(contract)])
+      {:opt, _} -> Msg.of(:constraint_nil, [name, Mod.short_of(contract)])
+      t -> Msg.of(:constraint_open, [name, variable, Type.show(t)])
+    end
+  end
+
+  fn unheld(context: Context, f: Fun, contract: String, t: Type.T) :: Msg.T? do
+    let wanted = {contract, t}
+
+    if (Impls.holds?(context.program, wanted, constraints(context.function))) do
+      nil
+    else
+      lacking(context, f, wanted)
+    end
+  end
+
+  fn lacking(context: Context, f: Fun, wanted: Impls.Wanted) :: Msg.T do
+    let name = called_name(context, f)
+
+    case {wanted, Impls.missing(context.program, wanted, constraints(context.function))} do
+      {{contract, {:var, variable}}, _} -> Msg.of(:constraint_unheld, [name, Mod.short_of(contract), variable])
+      {{_, t}, :too_deep} -> Msg.of(:instance_endless, [name, Text.shortened(Type.show(t), 40)])
+      {_, {:lacks, inner, refusals}} -> without(name, inner, refusals)
+    end
+  end
+
+  # The items of `[]` and the type of `nil` are unknown, so suggesting `derive` would be wrong.
+  fn without(name: String, wanted: Impls.Wanted, refusals: [Impls.Refusal]) :: Msg.T do
+    let {_, inner} = List.unzip(refusals)
+    let {contract, t} = wanted
+    let shown = [name, Mod.short_of(contract), Type.show(t)]
+
+    case List.find([wanted | inner], &untyped?/1) do
+      {lacking, :never} -> Msg.of(:constraint_empty_list, [name, Mod.short_of(lacking)])
+      {lacking, _} -> Msg.of(:constraint_nil, [name, Mod.short_of(lacking)])
+      nil when refusals == [] -> Msg.of(not_derived(t), shown)
+      nil -> Msg.of(:protocol_impls_refuse, shown ++ [String.join(List.map(refusals, &reason/1), "; ")])
+    end
+  end
+
+  fn not_derived(t: Type.T) :: Msg.Key do
+    case t do
+      {:atom, _} -> :protocol_no_impl_atom
+      {:fn, _, _} -> :protocol_no_impl_function
+      _ -> :protocol_no_impl
+    end
+  end
+
+  fn untyped?(wanted: Impls.Wanted) :: Bool do
+    let {_, t} = wanted
+
+    t == :never or t == :nothing
+  end
+
+  fn reason(refusal: Impls.Refusal) :: String do
+    let {found, {contract, t}} = refusal
+
+    Msg.text(:impl_asks, [Impls.shown(found), Mod.short_of(contract), Type.show(t)])
+  end
+
+  fn called_name(context: Context, f: Fun) :: String do
+    let owner = case Program.get(context.program, f.module) do
+      nil -> f.module
+
+      m ->
+        case m.role do
+          {:impl, _, contract, _, _} -> contract
+          _ -> f.module
+        end
+    end
+
+    Mod.short_of(owner) <> "." <> f.name
+  end
+end

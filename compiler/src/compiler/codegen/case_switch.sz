@@ -1,0 +1,87 @@
+from compiler.llvm import { Code }
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.layout import { Alternatives }
+
+mod CaseSwitch do
+  type Choice = {Typed.Arm, Int?, String}
+
+  pub struct
+    tag: String,
+    count: Int,
+    fail: String
+
+  pub fn fewest_tags() :: Int, do: 2
+
+  pub fn tags(context: Context, arms: [Typed.Arm], t: Type.T) :: [Int?] do
+    List.map(arms, fn pair ->
+      let {pat, _, _} = pair
+
+      PatternAlternative.tag(context, pat, t)
+    end)
+  end
+
+  pub fn arms(context: Context, inout code: Code, subject: Operand, tagged: [{Typed.Arm, Int?}], join: Join) :: :ok do
+    var choices: [Choice] = []
+
+    for (pair in tagged) do
+      let {arm, tag} = pair
+
+      choices = [{arm, tag, Code.label(&code)} | choices]
+    end
+    let fail = Code.label(&code)
+    let inside = Boxing.opened(context, &code, subject.value, subject.holds)
+    let tag = Code.extract(&code, inside, 0)
+    let count = List.length(Alternatives.of(context.program, subject.holds))
+    let switch = %CaseSwitch{tag: tag, count: count, fail: fail}
+
+    dispatched(&code, switch, List.reverse(choices))
+    each(context, &code, switch, subject, {List.reverse(choices), join})
+    Code.start(&code, fail)
+  end
+
+  fn each(context: Context, inout code: Code, switch: CaseSwitch, subject: Operand, left: {[Choice], Join}) :: :ok do
+    let {choices, join} = left
+
+    case choices do
+      [] ->
+        :ok
+
+      [{arm, tag, here} | rest] ->
+        let {_, _, body} = arm
+        let resume = Code.label(&code)
+        let off = if (tag == nil), do: resume, else: target(switch, rest, tag)
+
+        Code.start(&code, here)
+        CaseExpression.entered(context, &code, arm, {:whole, subject}, off)
+        Join.arm(context, &code, join, body)
+        if (tag == nil) do
+          Code.start(&code, resume)
+          dispatched(&code, switch, rest)
+        end
+        each(context, &code, switch, subject, {rest, join})
+    end
+  end
+
+  fn dispatched(inout code: Code, switch: CaseSwitch, choices: [Choice]) :: :ok do
+    let usual = target(switch, choices, nil)
+    let cases = List.map(List.range(0, switch.count), fn tag ->
+      let label = target(switch, choices, tag)
+
+      if (label == usual), do: "", else: " i32 #{tag}, label %#{label}"
+    end)
+
+    Code.finish(&code, "switch i32 #{switch.tag}, label %#{usual} [#{String.concat(cases)} ]")
+  end
+
+  fn target(switch: CaseSwitch, choices: [Choice], tag: Int?) :: String do
+    case List.find(choices, fn pair ->
+      let {_, wanted, _} = pair
+
+      wanted == nil or wanted == tag
+    end) do
+      nil -> switch.fail
+      {_, _, label} -> label
+    end
+  end
+end

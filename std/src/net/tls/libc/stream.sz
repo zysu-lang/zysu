@@ -1,0 +1,12 @@
+from std.net import { TcpSocket }
+from std.internal.runtime import { Descriptor }
+
+mod TlsStream do
+  pub struct
+    conn: Descriptor,
+    # Guards `send_sealed`, so that `conn` stays free for the other processes meanwhile.
+    line: Descriptor,
+    socket: TcpSocket,
+    read_ms: Int,
+    write_ms: Int
+end

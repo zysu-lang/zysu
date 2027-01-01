@@ -1,0 +1,114 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Impl, Impls, Mod, Named, Try }
+
+mod DerivedExpression do
+  pub struct
+    at: Int,
+    kind: String,
+    helper: String,
+    extra: [Ast.Expr],
+    site: AnnotationSite,
+    found: Impl,
+    bound: Type.T
+
+  pub fn derived_node(context: Context, scope: Scope, at: Int, site: Ast.Site, extra: [Ast.Expr]) :: Scope.Value do
+    let {:site, kind, variable, helper, owner, member, place, index} = site
+
+    case Named.find(context.env, variable) do
+      nil -> open(context, scope, at, site)
+
+      {:var, _} -> open(context, scope, at, site)
+
+      bound ->
+        case Impls.find(context.program, {helper, bound}, []) do
+          nil ->
+            {:error, at, Msg.of(:protocol_no_impl, [Mod.short_of(helper), Mod.short_of(helper), Type.show(bound)])}
+
+          {found, _} ->
+            let own = %AnnotationSite{owner: owner, place: place, member: member, index: index}
+            let derived = %DerivedExpression{
+              at: at,
+              kind: kind,
+              helper: helper,
+              extra: extra,
+              site: own,
+              found: found,
+              bound: bound
+            }
+
+            with {:ok, code} <- code(context, scope, derived) do
+              Expression.node(context, scope, code)
+            end
+        end
+    end
+  end
+
+  fn open(context: Context, scope: Scope, at: Int, site: Ast.Site) :: Scope.Value do
+    let {:site, kind, variable, _, _, _, place, _} = site
+
+    case kind do
+      "note" -> {:ok, Typed.new({:var, variable <> "." <> place <> "_note"}, {:native, :trap, []}), scope}
+      _ -> Expression.node(context, scope, absent(at, kind))
+    end
+  end
+
+  fn absent(at: Int, kind: String) :: Ast.Expr do
+    if (kind == "key"), do: {:string, at, [{:text, at, ""}]}, else: {:bool, at, false}
+  end
+
+  fn code(context: Context, scope: Scope, derived: DerivedExpression) :: Try.T(Ast.Expr) do
+    with {:ok, own} <- annotation(context, derived, derived.site) do
+      if (derived.kind == "note") do
+        {:ok, own}
+      else
+        with {:ok, key} <- key(context, scope, derived, own) do
+          {:ok, key_code(derived, key)}
+        end
+      end
+    end
+  end
+
+  fn annotation(context: Context, derived: DerivedExpression, site: AnnotationSite) :: Try.T(Ast.Expr) do
+    Annotation.written(context.program, derived.at, site, derived.found.fills, derived.bound)
+  end
+
+  fn key(context: Context, scope: Scope, derived: DerivedExpression, own: Ast.Expr) :: Try.T(String?) do
+    let parent_place = case derived.site.place do
+      "field" -> "struct"
+      "variant" -> "type"
+      place -> place
+    end
+    let parent_site = %AnnotationSite{derived.site | place: parent_place, index: -1}
+
+    with {:ok, parent} <- annotation(context, derived, parent_site),
+         {:ok, parent_value, next} <- Expression.node(context, scope, parent, nil),
+         {:ok, own_value, _} <- Expression.node(context, next, own, nil) do
+      case DerivedKey.of(context.program, derived.found.module, derived.site, parent_value, own_value) do
+        {:ok, key} -> {:ok, key}
+        {:error, message} -> {:error, derived.at, message}
+      end
+    end
+  end
+
+  fn key_code(derived: DerivedExpression, key: String?) :: Ast.Expr do
+    let at = derived.at
+
+    case key do
+      nil -> absent(at, derived.kind)
+
+      found ->
+        let text = {:string, at, [{:text, at, found}]}
+
+        case derived.extra do
+          [size, data | _] ->
+            let same_size = {:binary, at, :eq, size, {:int, at, false, "#{String.byte_size(found)}"}}
+
+            {:binary, at, :and, same_size, {:remote, at, derived.helper, "key_equals?", [data, text]}}
+
+          _ -> text
+        end
+    end
+  end
+end

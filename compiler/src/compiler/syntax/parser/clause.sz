@@ -1,0 +1,98 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod Clause do
+  type Body = {:ok, [Ast.Expr], Ast.Expr?, Tokens} | {:error, Int, Msg.T}
+
+  pub fn list(tokens: Tokens) :: Parsed([Ast.Clause]) do
+    with {:ok, head, rest} <- Expression.parse(tokens) do
+      list_from(head, rest, [])
+    end
+  end
+
+  pub fn without_exception(tokens: Tokens) :: Parsed([Ast.Clause]) do
+    with {:ok, clauses, rest} <- list(tokens) do
+      case ExceptionClause.misplaced(clauses) do
+        nil -> {:ok, clauses, rest}
+        at -> {:error, at, Msg.of(:exception_only_case, [])}
+      end
+    end
+  end
+
+  fn list_from(head: Ast.Expr, tokens: Tokens, found: [Ast.Clause]) :: Parsed([Ast.Clause]) do
+    with {:ok, pattern} <- Pattern.of(head),
+         {:ok, guard, rest} <- guard(tokens),
+         {:ok, rest} <- Parsed.expect(rest, :arrow, :expected_arrow),
+         {:ok, body, following, rest} <- body(rest, true, []) do
+      let done = [{:clause, Ast.pat_at(pattern), pattern, guard, body} | found]
+
+      case following do
+        nil -> {:ok, List.reverse(done), rest}
+        next -> list_from(next, rest, done)
+      end
+    end
+  end
+
+  pub fn guard(tokens: Tokens) :: Parsed(Ast.Expr?), do: Parsed.optional(tokens, :when, &Expression.parse/1)
+
+  pub fn tests(tokens: Tokens) :: Parsed([Ast.Test]) do
+    with {:ok, head, rest} <- Expression.parse(tokens) do
+      tests_from(head, rest, [])
+    end
+  end
+
+  fn tests_from(head: Ast.Expr, tokens: Tokens, found: [Ast.Test]) :: Parsed([Ast.Test]) do
+    with {:ok, rest} <- Parsed.expect(tokens, :arrow, :expected_arrow),
+         {:ok, body, following, rest} <- body(rest, false, []) do
+      let done = [{:test, head, body} | found]
+
+      case following do
+        nil -> {:ok, List.reverse(done), rest}
+        next -> tests_from(next, rest, done)
+      end
+    end
+  end
+
+  # A body only ends where the head of the next clause appears, so it returns that head too.
+  fn body(tokens: Tokens, guards: Bool, found: [Ast.Expr]) :: Body do
+    with :ok <- Statement.not_reserved(tokens) do
+      cond do
+        Statement.block_end?(tokens) -> {:ok, List.reverse(found), nil, tokens}
+
+        only_statement?(tokens) ->
+          with {:ok, one, rest} <- Statement.parse(tokens) do
+            next_line(rest, guards, [one | found])
+          end
+
+        true -> statement_or_head(tokens, guards, found)
+      end
+    end
+  end
+
+  fn only_statement?(tokens: Tokens) :: Bool do
+    ProcessWord.bare?(tokens) or Tokens.at?(tokens, :let) or Tokens.at?(tokens, :var)
+  end
+
+  fn statement_or_head(tokens: Tokens, guards: Bool, found: [Ast.Expr]) :: Body do
+    with {:ok, e, rest} <- Expression.parse(tokens) do
+      if (Tokens.at?(rest, :arrow) or (guards and Tokens.at?(rest, :when))) do
+        {:ok, List.reverse(found), e, rest}
+      else
+        with {:ok, one, rest} <- Statement.assigned(e, rest) do
+          next_line(rest, guards, [one | found])
+        end
+      end
+    end
+  end
+
+  fn next_line(tokens: Tokens, guards: Bool, found: [Ast.Expr]) :: Body do
+    case tokens do
+      [{:nl, _} | rest] -> body(rest, guards, found)
+
+      _ ->
+        with :ok <- Statement.ended(tokens) do
+          {:ok, List.reverse(found), nil, tokens}
+        end
+    end
+  end
+end

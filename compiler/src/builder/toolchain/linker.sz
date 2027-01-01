@@ -1,0 +1,43 @@
+from builder.system import { Target }
+from compiler.pipeline import { Compile }
+
+mod Linker do
+  pub struct
+    target: Target,
+    triple: String,
+    sdk: Sdk,
+    profile: Profile.Kind,
+    lto: Profile.Lto,
+    cpu: String,
+    features: String,
+    jobs: Int,
+    cache: String,
+    scratch: String,
+    out: String,
+    objects: [String],
+    native: [String],
+    places: [String] = [],
+    libraries: [String] = [],
+    weak: [String] = []
+
+  pub fn linked(l: Linker, t: Toolchain) :: Compile.Result([{Int, Int}]) do
+    let safe = %Linker{l | out: plain(l.out), objects: plain(l.objects), native: plain(l.native)}
+
+    with :ok <- (if (l.target.system == :macos), do: Macho.linked(safe, t), else: Elf.linked(safe, t)) do
+      LineObject.placed(safe, t)
+    end
+  end
+
+  fn plain(paths: [String]) :: [String], do: List.map(paths, fn path -> plain(path) end)
+
+  fn plain(path: String) :: String do
+    if (String.starts_with?(path, "@") or String.starts_with?(path, "-")), do: "./" <> path, else: path
+  end
+
+  pub fn major(version: String) :: Int do
+    case String.to_int(String.concat(List.take(String.split(version, "."), 1))) do
+      nil -> 0
+      number -> number
+    end
+  end
+end

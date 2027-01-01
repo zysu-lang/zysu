@@ -1,0 +1,109 @@
+from std.io import { File }
+from std.os import { Process }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.reporting import { Report }
+from compiler.pipeline import { Compile }
+
+mod GitDownload do
+  pub fn all(wanted: [Revision], scratch: String, progress: Bool) :: :ok do
+    let scripts = List.flat_map(wanted, fn revision -> new_script(revision, scratch) end)
+
+    if (scripts != []) do
+      let command = run_all(scripts, scratch)
+      let text = Msg.text(:downloading, [Report.counted(List.length(scripts))])
+
+      Process.run(if (progress), do: Report.watched(command, text), else: command)
+    end
+    :ok
+  end
+
+  pub fn one(name: String, wanted: Revision, scratch: String) :: Compile.Result(String) do
+    let repository = place(wanted, scratch)
+
+    cond do
+      File.exists?(repository <> "/zysu-ready") -> {:ok, repository}
+
+      not Git.here?() -> {:error, Msg.text(:git_missing, [wanted.address])}
+
+      true ->
+        if (not File.exists?(errors(wanted, scratch))) do
+          all([wanted], scratch, false)
+        end
+        arrived(name, wanted, scratch)
+    end
+  end
+
+  fn place(wanted: Revision, scratch: String) :: String, do: "#{scratch}/#{wanted.commit}.git"
+
+  fn errors(wanted: Revision, scratch: String) :: String, do: "#{scratch}/#{wanted.commit}.err"
+
+  fn run_all(scripts: [String], scratch: String) :: String do
+    let list = scratch <> "/downloads"
+    let _ = File.write(list, String.concat(List.map(scripts, fn path -> path <> "\n" end)))
+
+    case scripts do
+      [only] -> "sh #{Shell.quoted(only)}"
+      _ -> "tr '\\n' '\\0' < #{Shell.quoted(list)} | xargs -0 -P 8 -n 1 sh"
+    end
+  end
+
+  fn new_script(wanted: Revision, scratch: String) :: [String] do
+    let path = "#{scratch}/#{wanted.commit}.sh"
+
+    if (File.exists?(path) or File.write(path, script(wanted, scratch)) != {:ok, :ok}), do: [], else: [path]
+  end
+
+  # Some servers refuse to send a single commit. Without a tag, the second try fetches every branch and tag.
+  fn script(wanted: Revision, scratch: String) :: String do
+    let repository = Shell.quoted(place(wanted, scratch))
+    let errors = Shell.quoted(errors(wanted, scratch))
+    let format = if (String.byte_size(wanted.commit) == 64), do: "sha256", else: "sha1"
+    let created = Git.alone("", "init -q --bare --template= --object-format=#{format} -- #{repository}")
+    let fetch = "-C #{repository} fetch -q --no-tags --no-recurse-submodules"
+    let origin = "-- " <> Shell.quoted(wanted.address)
+    let branches = "'+refs/heads/*:refs/zysu/heads/*' '+refs/tags/*:refs/zysu/tags/*'"
+    let source = if (wanted.tag == nil), do: wanted.commit, else: "refs/tags/#{Revision.label(wanted)}"
+    let alone = Git.configured("#{fetch} --depth=1 #{origin} #{Shell.quoted("+#{source}:refs/zysu/wanted")}")
+    let whole = " || #{Git.configured("#{fetch} #{origin} #{branches}")} 2> #{errors}"
+
+    "{ #{created} && #{alone}; } 2> #{errors}#{if (wanted.tag == nil), do: whole, else: ""}\n" <>
+      "[ $? = 0 ] && : > #{repository}/zysu-fetched\nexit 0\n"
+  end
+
+  fn arrived(name: String, wanted: Revision, scratch: String) :: Compile.Result(String) do
+    let repository = place(wanted, scratch)
+
+    if (File.exists?(repository <> "/zysu-fetched")) do
+      with :ok <- proven(name, wanted, repository, scratch) do
+        let _ = File.write(repository <> "/zysu-ready", "")
+
+        {:ok, repository}
+      end
+    else
+      {:error, Msg.text(:git_failed, [wanted.address, Git.errors_in(errors(wanted, scratch))])}
+    end
+  end
+
+  fn proven(name: String, wanted: Revision, repository: String, scratch: String) :: Shell.Done do
+    let place = if (wanted.tag == nil), do: wanted.commit, else: "refs/zysu/wanted"
+    let missing = Msg.text(:dependency_rev_missing, [name, wanted.commit, wanted.address])
+
+    case Git.asked_in(repository, "rev-parse --verify -q #{Shell.quoted(place <> "^{commit}")}", scratch) do
+      {:error, _} -> {:error, missing}
+
+      {:ok, said} ->
+        let found = String.trim(said)
+
+        cond do
+          found == wanted.commit -> :ok
+          wanted.tag == nil -> {:error, missing}
+          true -> {:error, moved(name, wanted, found)}
+        end
+    end
+  end
+
+  fn moved(name: String, wanted: Revision, found: String) :: String do
+    Msg.text(:dependency_tag_moved, [name, Revision.label(wanted), wanted.address, wanted.commit, found])
+  end
+end

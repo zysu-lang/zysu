@@ -1,0 +1,74 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program, Try }
+
+mod Notes do
+  pub type Found = {[Noted], [Problem.T]}
+  type Picked = {:ok, Mod, Typed.E} | {:error, Int, Msg.T}
+
+  pub fn run(program: Program) :: Found do
+    let modules = Program.modules(program, program.names)
+    let all = Annotation.all(program)
+    let functions = List.flat_map(modules, fn m -> AnnotatedFunction.problems(m) end)
+    let start = {[], AnnotationDeclaration.problems(program, all) ++ functions}
+    let {noted, problems} = List.fold(modules, start, fn m, acc ->
+      List.fold(AnnotationSite.all(m), acc, fn site, found -> in_site(program, all, m, site, found) end)
+    end)
+
+    {List.reverse(noted), problems}
+  end
+
+  fn in_site(program: Program, all: [Mod], m: Mod, site: AnnotationSite, found: Found) :: Found do
+    let start: {[String], [Noted], [Problem.T]} = {[], [], []}
+    let {_, noted, problems} = List.fold(site.written, start, fn note, acc ->
+      let {used, kept, errors} = acc
+      let {:note, at, _, key, _} = note
+
+      case picked(program, all, m, site, note) do
+        {:error, where, message} -> {used, kept, errors ++ Problem.of(m.file, where, message)}
+
+        {:ok, annotation, value} ->
+          if (List.member?(used, annotation.name)) do
+            let twice = Msg.of(:annotation_twice, [key, AnnotationSite.text(m, site)])
+
+            {used, kept, errors ++ Problem.of(m.file, at, twice)}
+          else
+            {[annotation.name | used], [noted_at(site, at, annotation, value) | kept], errors}
+          end
+      end
+    end)
+    let {before, errors} = found
+
+    {noted ++ before, errors ++ problems}
+  end
+
+  fn noted_at(site: AnnotationSite, at: Int, annotation: Mod, value: Typed.E) :: Noted do
+    %Noted{
+      owner: site.owner,
+      place: site.place,
+      member: site.member,
+      index: site.index,
+      at: at,
+      annotation: annotation.name,
+      value: value
+    }
+  end
+
+  fn picked(program: Program, all: [Mod], m: Mod, site: AnnotationSite, note: Ast.Note) :: Picked do
+    let {:note, at, _, _, _} = note
+
+    with {:ok, use} <- used(program, all, m, site, note),
+         {:ok, value} <- Check.constant(program, m, AnnotationUse.value(use, at), AnnotationUse.type_of(use)) do
+      {:ok, use.annotation, value}
+    end
+  end
+
+  fn used(program: Program, all: [Mod], m: Mod, site: AnnotationSite, note: Ast.Note) :: Try.T(AnnotationUse) do
+    let functions = if (site.place == "fn"), do: Ast.functions(m.items), else: []
+
+    case List.find(functions, fn d -> d.at == site.index end) do
+      nil -> AnnotationUse.of(program, all, m, site.place, note)
+      d -> AnnotationUse.on_function(program, all, m, d, note)
+    end
+  end
+end

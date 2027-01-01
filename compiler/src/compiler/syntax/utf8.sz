@@ -1,0 +1,64 @@
+mod Utf8 do
+  pub fn first_bad(text: String, at: Int) :: Int do
+    if (at >= String.byte_size(text)) do
+      String.byte_size(text)
+    else
+      case character_end(text, at) do
+        nil -> at
+        next -> first_bad(text, next)
+      end
+    end
+  end
+
+  fn character_end(text: String, at: Int) :: Int? do
+    let first = String.byte_at(text, at)
+
+    cond do
+      first < 128 -> at + 1
+      first >= 192 and first < 224 -> sequence_end(text, at, 1, first - 192, 128)
+      first >= 224 and first < 240 -> sequence_end(text, at, 2, first - 224, 2048)
+      first >= 240 and first < 248 -> sequence_end(text, at, 3, first - 240, 65536)
+      true -> nil
+    end
+  end
+
+  fn sequence_end(text: String, at: Int, more: Int, start: Int, smallest: Int) :: Int? do
+    if (at + more >= String.byte_size(text)) do
+      nil
+    else
+      case continued(text, at + 1, more, start) do
+        nil -> nil
+        value -> if (value >= smallest and code_point?(value)), do: at + more + 1, else: nil
+      end
+    end
+  end
+
+  fn continued(text: String, at: Int, left: Int, value: Int) :: Int? do
+    if (left == 0) do
+      value
+    else
+      let byte = String.byte_at(text, at)
+
+      if (byte < 128 or byte >= 192), do: nil, else: continued(text, at + 1, left - 1, value * 64 + byte - 128)
+    end
+  end
+
+  pub fn code_point?(value: Int) :: Bool, do: value <= 1114111 and (value < 55296 or value > 57343)
+
+  pub fn encode(value: Int) :: String do
+    cond do
+      value < 128 -> String.from_byte(value)
+      value < 2048 -> String.from_byte(192 + value / 64) <> tail(value)
+      value < 65536 -> String.from_byte(224 + value / 4096) <> tail(value / 64) <> tail(value)
+      true -> String.from_byte(240 + value / 262144) <> tail(value / 4096) <> tail(value / 64) <> tail(value)
+    end
+  end
+
+  fn tail(value: Int) :: String, do: String.from_byte(128 + (value &&& 63))
+
+  pub fn hex(value: Int) :: String do
+    let digit = String.slice("0123456789ABCDEF", value &&& 15, 1)
+
+    if (value < 16), do: digit, else: hex(value / 16) <> digit
+  end
+end

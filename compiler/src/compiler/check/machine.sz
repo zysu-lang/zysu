@@ -1,0 +1,65 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod Machine do
+  pub type With = {{Int, Type.T}, [Typed.Step], Typed.E, Typed.E?}
+  pub type Pending = {Operation.T, [Typed.E], [Value.T]}
+  pub type Decision =
+    | {:both, Typed.E}
+    | {:either, Typed.E}
+    | {:if, Typed.E, Typed.E?}
+    | {:cond, Typed.E, [Typed.Test]}
+    | {:guard, Value.T, Typed.E, [Typed.Arm], Value.Bindings}
+    | {:with_guard, {Value.T, Type.T}, With, Value.Bindings}
+    | {:while, Typed.E, Typed.E}
+  pub type Frame =
+    | {:decide, Decision}
+    | {:let, Int}
+    | {:cast, Type.T, Type.T}
+    | {:assign, Int}
+    | {:block, [Typed.E]}
+    | {:operands, Pending}
+    | {:case, [Typed.Arm]}
+    | {:match, Typed.Pat}
+    | {:list, Typed.E?, [Typed.E], [Value.T]}
+    | {:list_rest, Typed.E}
+    | {:onto, [Value.T]}
+    | {:with, Typed.Step, With}
+    | {:repeat, Typed.E, Typed.E}
+    | {:for, Int, Typed.E}
+    | {:for_next, Int, [Value.T], Typed.E}
+    | {:for_range, Int, Typed.E}
+    # The current number, and the last one.
+    | {:for_number, Int, {Int, Int}, Typed.E} | {:return, Value.Bindings, Body, [Int]} | {:closure, Value.Bindings}
+  pub type State = {:evaluate, Typed.E, Machine} | {:give, Value.T, Machine} | Value.Result
+
+  pub struct
+    bindings: Value.Bindings = [],
+    frames: [Frame] = []
+
+  pub fn push(machine: Machine, frame: Frame) :: Machine, do: %Machine{machine | frames: [frame | machine.frames]}
+
+  pub fn decide(machine: Machine, test: Typed.E, decision: Decision) :: State do
+    {:evaluate, test, push(machine, {:decide, decision})}
+  end
+
+  pub fn bind(machine: Machine, id: Int, value: Value.T) :: Machine do
+    %Machine{machine | bindings: Value.bound(machine.bindings, id, value)}
+  end
+
+  pub fn lookup(bindings: Value.Bindings, id: Int) :: Value.T do
+    case bindings do
+      [] -> {:nil}
+      [{found, value} | rest] -> if (found == id), do: value, else: lookup(rest, id)
+    end
+  end
+
+  pub fn given(result: Value.Result, machine: Machine) :: State do
+    case result do
+      {:ok, value} -> {:give, value, machine}
+      {:stop, why} -> {:stop, why}
+    end
+  end
+
+  pub fn stop(key: Msg.Key) :: State, do: {:stop, Msg.of(key, [])}
+end

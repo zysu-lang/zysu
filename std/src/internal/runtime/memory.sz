@@ -1,0 +1,1697 @@
+from std.internal.os import { OsMemory }
+
+mod Memory do
+  var mode: Int = 0
+  var checking: Bool = false
+  var left_running: Int = 0
+  var tracing: Bool = false
+  var debugging: Bool = false
+  var quick: Bool = false
+  var shared: Bool = false
+  var spare_heaps: Pointer(UInt8) = nil
+  var abandoned: Pointer(UInt8) = nil
+  var adoptable: Int = 0
+  var stop_at: Int = -1
+  var events: Int = 0
+  var queues: Pointer(Pointer(UInt8)) = nil
+  var segment: Pointer(UInt8) = nil
+  var segment_next: Int = 64
+  var spare_pages: Pointer(UInt8) = nil
+  var spare_spans: Pointer(UInt8) = nil
+  var empty_segments: Int = 0
+  var pages_busy: Int = 0
+  var pages_peak: Int = 0
+  var live_bytes: Int = 0
+  var live_blocks: Int = 0
+  var peak_bytes: Int = 0
+  var total_blocks: Int = 0
+  var system_bytes: Int = 0
+  var allocated_total: Int = 0
+  var copy_table: Pointer(Int) = nil
+  var copy_names: Pointer(Pointer(UInt8)) = nil
+  var copy_sites: Int = 0
+  var kept_large: Pointer(UInt8) = nil
+  var kept_bytes: Int = 0
+  var kept_blocks: Int = 0
+  var asked_first: Int = 0
+  var asked_second: Int = 0
+  var asked_third: Int = 0
+  var asked_fourth: Int = 0
+
+  pub fn start() :: :ok do
+    if (mode == 0) do
+      mode = 1
+      let table = fresh(OsMemory.page_size())
+
+      if (none?(table)), do: Runtime.out_of_memory()
+      let made: Pointer(Pointer(UInt8)) = table
+
+      queues = made
+      let alloc_mode = set?("ZYSU_ALLOC", 109) or sanitizing_address?()
+      let check_mode = set?("ZYSU_MEMCHECK", 0)
+      let trace_mode = set?("ZYSU_MEMTRACE", 0)
+      let stop_event = number_of("ZYSU_MEMSTOP")
+      let shared_heap = set?("ZYSU_HEAP", 109)
+
+      checking = check_mode
+      tracing = trace_mode
+      stop_at = stop_event
+      debugging = checking or tracing or stop_at >= 0
+      LineTable.everything_shown(set?("ZYSU_TRACE", 97))
+      if (alloc_mode) do
+        mode = 2
+      end
+      shared = shared_heap
+      settle_quick()
+      if (threads_possible()) do
+        HeapSync.set_current(queues)
+      end
+    end
+    :ok
+  end
+
+  fn settle_quick() :: :ok do
+    let was = quick
+
+    quick = mode == 1 and not debugging and not shared and copy_sites == 0
+    if (was and not quick) do
+      flattened()
+    end
+    :ok
+  end
+
+  fn flattened() :: :ok do
+    let d = queues[60]
+
+    if (not none?(d)) do
+      let ints: Pointer(Int) = d
+      let slots: Pointer(Pointer(UInt8)) = d
+
+      queues[60] = slots[7]
+      slots[7] = nil
+      slots[8] = nil
+      ints[9] = 0
+      flattened()
+    end
+    :ok
+  end
+
+  pub fn allocate(bytes: Int) :: Pointer(UInt8) do
+    hot()
+    let size = bytes + 8
+    let block = if (quick and size <= small_limit()) do
+      heap_allocate(current_heap(), size)
+    else
+      shared_allocate(size)
+    end
+    let head: Pointer(Int) = block
+
+    head[0] = HeapSync.initial_count()
+    block + 8
+  end
+
+  fn current_heap() :: Pointer(Pointer(UInt8)) do
+    hot()
+    if (threads_possible()) do
+      let h = HeapSync.current()
+
+      if (missing?(h)), do: claimed_heap(), else: h
+    else
+      queues
+    end
+  end
+
+  fn missing?(h: Pointer(Pointer(UInt8))) :: Bool do
+    let at: Int = h
+
+    at == 0
+  end
+
+  fn heap_allocate(h: Pointer(Pointer(UInt8)), size: Int) :: Pointer(UInt8) do
+    hot()
+    let class = class_of(size)
+    let d = h[class]
+    let block = if (none?(d)), do: nil, else: popped(d)
+
+    if (none?(block)), do: refilled(h, class), else: block
+  end
+
+  fn popped(d: Pointer(UInt8)) :: Pointer(UInt8) do
+    hot()
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let head = slots[2]
+
+    if (not none?(head)) do
+      let links: Pointer(Pointer(UInt8)) = head
+
+      slots[2] = links[1]
+      ints[5] = ints[5] + 1
+      head
+    else
+      let bump = slots[3]
+      let at: Int = bump
+      let end_at: Int = slots[4]
+
+      if (at + ints[1] <= end_at) do
+        slots[3] = bump + ints[1]
+        ints[5] = ints[5] + 1
+        bump
+      else
+        nil
+      end
+    end
+  end
+
+  fn refilled(h: Pointer(Pointer(UInt8)), class: Int) :: Pointer(UInt8) do
+    cold()
+    let d = h[class]
+    let words: Pointer(Int) = h
+    let ready = if (none?(d)), do: nil, else: popped(d)
+
+    cond do
+      not none?(ready) ->
+        ready
+
+      not none?(d) and gathered(d) > 0 ->
+        popped(d)
+
+      not none?(d) ->
+        unlinked(h, class, d)
+        linked(h, 60, d, 2)
+        refilled(h, class)
+
+      atomic_load(words + 61) != 0 ->
+        atomic_exchange(words + 61, 0)
+        swept(h, h[60])
+        refilled(h, class)
+
+      adopted(h) ->
+        refilled(h, class)
+
+      true ->
+        HeapSync.enter(false)
+        let made = new_page(class)
+
+        HeapSync.leave(false)
+        if (none?(made)), do: Runtime.out_of_memory()
+        page_noted(h)
+        owned_by(made, h)
+        linked(h, class, made, 1)
+        popped(made)
+    end
+  end
+
+  fn owned_by(d: Pointer(UInt8), h: Pointer(Pointer(UInt8))) :: :ok do
+    let ints: Pointer(Int) = d
+    let mine: Int = h
+    let main: Int = queues
+
+    if (mine != main and ints[14] == 0) do
+      ints[14] = 1
+      HeapSync.page_taken()
+    end
+    atomic_exchange(ints + 12, mine)
+    :ok
+  end
+
+  fn gathered(d: Pointer(UInt8)) :: Int do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+
+    if (atomic_load(ints + 13) == 0) do
+      0
+    else
+      let first = atomic_exchange(ints + 13, 0)
+      let list = address_pointer(first)
+      let n = chained(list, slots[2], 1)
+
+      slots[2] = list
+      ints[5] = ints[5] - n
+      n
+    end
+  end
+
+  fn chained(block: Pointer(UInt8), rest: Pointer(UInt8), n: Int) :: Int do
+    let links: Pointer(Pointer(UInt8)) = block
+    let next = links[1]
+
+    if (none?(next)) do
+      links[1] = rest
+      n
+    else
+      chained(next, rest, n + 1)
+    end
+  end
+
+  fn swept(h: Pointer(Pointer(UInt8)), d: Pointer(UInt8)) :: :ok do
+    if (none?(d)) do
+      :ok
+    else
+      let slots: Pointer(Pointer(UInt8)) = d
+      let ints: Pointer(Int) = d
+      let next = slots[7]
+
+      if (gathered(d) > 0) do
+        unlinked(h, 60, d)
+        settled_page(h, d, ints[0] - 1)
+      end
+      swept(h, next)
+    end
+  end
+
+  fn settled_page(h: Pointer(Pointer(UInt8)), d: Pointer(UInt8), class: Int) :: :ok do
+    let ints: Pointer(Int) = d
+
+    if (ints[5] == 0 and not none?(h[class])) do
+      dropped_page(d)
+    else
+      linked(h, class, d, 1)
+    end
+  end
+
+  fn adopted(h: Pointer(Pointer(UInt8))) :: Bool do
+    if (atomic_load_relaxed(static_word_address(adoptable)) == 0) do
+      false
+    else
+      HeapSync.enter(false)
+      let first = abandoned
+
+      now_abandoned(nil)
+      claimed_pages(first, h)
+      HeapSync.leave(false)
+      placed(h, first)
+      true
+    end
+  end
+
+  fn now_abandoned(first: Pointer(UInt8)) :: :ok do
+    abandoned = first
+    atomic_store_relaxed(static_word_address(adoptable), if (none?(first)), do: 0, else: 1)
+  end
+
+  fn claimed_pages(d: Pointer(UInt8), h: Pointer(Pointer(UInt8))) :: :ok do
+    if (not none?(d)) do
+      let slots: Pointer(Pointer(UInt8)) = d
+
+      owned_by(d, h)
+      claimed_pages(slots[7], h)
+    end
+    :ok
+  end
+
+  fn placed(h: Pointer(Pointer(UInt8)), d: Pointer(UInt8)) :: :ok do
+    if (not none?(d)) do
+      let slots: Pointer(Pointer(UInt8)) = d
+      let ints: Pointer(Int) = d
+      let next = slots[7]
+
+      slots[7] = nil
+      slots[8] = nil
+      ints[9] = 0
+      gathered(d)
+      settled_page(h, d, ints[0] - 1)
+      placed(h, next)
+    end
+    :ok
+  end
+
+  fn linked(h: Pointer(Pointer(UInt8)), slot: Int, d: Pointer(UInt8), state: Int) :: :ok do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let first = h[slot]
+
+    slots[7] = first
+    slots[8] = nil
+    if (not none?(first)) do
+      let others: Pointer(Pointer(UInt8)) = first
+
+      others[8] = d
+    end
+    h[slot] = d
+    ints[9] = state
+    :ok
+  end
+
+  fn unlinked(h: Pointer(Pointer(UInt8)), slot: Int, d: Pointer(UInt8)) :: :ok do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let before = slots[8]
+    let behind = slots[7]
+
+    if (none?(before)) do
+      h[slot] = behind
+    else
+      let links: Pointer(Pointer(UInt8)) = before
+
+      links[7] = behind
+    end
+    if (not none?(behind)) do
+      let links: Pointer(Pointer(UInt8)) = behind
+
+      links[8] = before
+    end
+    slots[7] = nil
+    slots[8] = nil
+    ints[9] = 0
+    :ok
+  end
+
+  fn dropped_page(d: Pointer(UInt8)) :: :ok do
+    let ints: Pointer(Int) = d
+
+    HeapSync.enter(false)
+    if (ints[14] != 0) do
+      ints[14] = 0
+      HeapSync.page_dropped()
+    end
+    atomic_exchange(ints + 12, 0)
+    retired(d)
+    HeapSync.leave(false)
+  end
+
+  fn claimed_heap() :: Pointer(Pointer(UInt8)) do
+    cold()
+    HeapSync.enter(false)
+    let reused = spare_heaps
+    let raw = if (none?(reused)) do
+      fresh(OsMemory.page_size())
+    else
+      let links: Pointer(Pointer(UInt8)) = reused
+
+      spare_heaps = links[0]
+      Intrinsics.fill(reused, 0, OsMemory.page_size())
+      reused
+    end
+
+    HeapSync.leave(false)
+    if (none?(raw)), do: Runtime.out_of_memory()
+    let h: Pointer(Pointer(UInt8)) = raw
+
+    HeapSync.set_current(h)
+    h
+  end
+
+  pub fn finish_worker() :: :ok do
+    if (threads_possible()) do
+      let h = HeapSync.current()
+      let mine: Int = h
+      let main: Int = queues
+
+      if (mine != 0 and mine != main) do
+        HeapSync.set_current(nil)
+        left_classes(h, 0)
+        left_pages(h, 60)
+        HeapSync.enter(false)
+        let links: Pointer(Pointer(UInt8)) = h
+
+        links[0] = spare_heaps
+        let raw: Pointer(UInt8) = h
+
+        spare_heaps = raw
+        HeapSync.leave(false)
+      end
+    end
+    :ok
+  end
+
+  fn left_classes(h: Pointer(Pointer(UInt8)), class: Int) :: :ok do
+    if (class < 60) do
+      left_pages(h, class)
+      left_classes(h, class + 1)
+    end
+    :ok
+  end
+
+  fn left_pages(h: Pointer(Pointer(UInt8)), slot: Int) :: :ok do
+    let d = h[slot]
+
+    if (not none?(d)) do
+      let ints: Pointer(Int) = d
+
+      unlinked(h, slot, d)
+      gathered(d)
+      if (ints[5] == 0) do
+        dropped_page(d)
+      else
+        HeapSync.enter(false)
+        atomic_exchange(ints + 12, 0)
+        let slots: Pointer(Pointer(UInt8)) = d
+
+        slots[7] = abandoned
+        ints[9] = 3
+        now_abandoned(d)
+        HeapSync.leave(false)
+      end
+      left_pages(h, slot)
+    end
+    :ok
+  end
+
+  # Returns empty pages, once per second at most: they are often needed again. Result: ms until the next time, or -1.
+  pub fn unused_returned(now: Int) :: Int do
+    let h = if (threads_possible() and quick), do: HeapSync.current(), else: nil
+
+    if (missing?(h)) do
+      -1
+    else
+      let words: Pointer(Int) = h
+      let left = words[63] - now
+
+      cond do
+        words[62] == 0 and atomic_load(words + 61) == 0 -> -1
+        left > 0 -> left
+        true -> returned_now(words, now)
+      end
+    end
+  end
+
+  pub fn heap_here() :: Pointer(Int) do
+    let words: Pointer(Int) = if (threads_possible() and quick), do: HeapSync.current(), else: nil
+
+    words
+  end
+
+  pub fn given_from_afar?(heap: Pointer(Int)) :: Bool do
+    let at: Int = heap
+
+    at != 0 and atomic_load(heap + 61) != 0
+  end
+
+  fn returned_now(words: Pointer(Int), now: Int) :: Int do
+    words[62] = 0
+    atomic_exchange(words + 61, 0)
+    trim_worker()
+    if (surplus_returned()) do
+      words[62] = 1
+      words[63] = now + 100
+      100
+    else
+      words[63] = now + 1000
+      -1
+    end
+  end
+
+  fn page_noted(h: Pointer(Pointer(UInt8))) :: :ok do
+    let words: Pointer(Int) = h
+
+    words[62] = 1
+    :ok
+  end
+
+  # Keeps empty segments for half of the recent peak, which decays towards the current use. true: there is more to do.
+  fn surplus_returned() :: Bool do
+    HeapSync.enter(false)
+    pages_peak = pages_busy + (pages_peak - pages_busy) * 7 / 8
+    if (empty_segments > pages_peak / 126 + 1) do
+      let chain = empties_chained(spare_spans, empties_chained(spare_pages, nil))
+
+      segments_dropped(chain, 32)
+    end
+    let more = pages_peak > pages_busy + 126 or empty_segments > pages_peak / 126 + 1
+
+    HeapSync.leave(false)
+    more
+  end
+
+  fn empties_chained(d: Pointer(UInt8), chain: Pointer(UInt8)) :: Pointer(UInt8) do
+    if (none?(d)) do
+      chain
+    else
+      let ints: Pointer(Int) = d
+      let slots: Pointer(Pointer(UInt8)) = d
+      let counts = segment_counts(d)
+      let base: Pointer(UInt8) = counts
+      let here: Int = base
+      let current: Int = segment
+
+      if (ints[6] == 1 and counts[0] == 63 and here != current) do
+        let links: Pointer(Pointer(UInt8)) = base
+
+        links[1] = chain
+        empties_chained(slots[7], base)
+      else
+        empties_chained(slots[7], chain)
+      end
+    end
+  end
+
+  fn segments_dropped(base: Pointer(UInt8), most: Int) :: :ok do
+    if (not none?(base) and most > 0 and empty_segments > pages_peak / 126 + 1) do
+      let links: Pointer(Pointer(UInt8)) = base
+      let next = links[1]
+
+      unspared(base, 1)
+      empty_segments = empty_segments - 1
+      unmapped(base, 4194304)
+      segments_dropped(next, most - 1)
+    end
+    :ok
+  end
+
+  pub fn trim_worker() :: :ok do
+    if (threads_possible() and quick) do
+      let h = HeapSync.current()
+
+      if (not missing?(h)) do
+        swept(h, h[60])
+        trimmed_classes(h, 0)
+      end
+    end
+    :ok
+  end
+
+  fn trimmed_classes(h: Pointer(Pointer(UInt8)), class: Int) :: :ok do
+    if (class < 60) do
+      trimmed_pages(h, class, h[class])
+      trimmed_classes(h, class + 1)
+    end
+    :ok
+  end
+
+  fn trimmed_pages(h: Pointer(Pointer(UInt8)), class: Int, d: Pointer(UInt8)) :: :ok do
+    if (not none?(d)) do
+      let ints: Pointer(Int) = d
+      let slots: Pointer(Pointer(UInt8)) = d
+      let next = slots[7]
+
+      gathered(d)
+      if (ints[5] == 0) do
+        unlinked(h, class, d)
+        dropped_page(d)
+      end
+      trimmed_pages(h, class, next)
+    end
+    :ok
+  end
+
+  fn shared_allocate(size: Int) :: Pointer(UInt8) do
+    HeapSync.enter(debugging)
+    let block = obtained(size)
+
+    HeapSync.leave(debugging)
+    if (none?(block)), do: Runtime.out_of_memory(), else: block
+  end
+
+  pub fn release(block: Pointer(UInt8), bytes: Int) :: :ok do
+    if (not none?(block)) do
+      let raw = block - 8
+      let size = bytes + 8
+
+      if (quick and size <= small_limit()) do
+        heap_release(raw)
+      else
+        HeapSync.enter(debugging)
+        given_back(raw, size)
+        HeapSync.leave(debugging)
+      end
+    end
+    :ok
+  end
+
+  fn heap_release(raw: Pointer(UInt8)) :: :ok do
+    let d = owner(raw)
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let h = if (threads_possible()), do: HeapSync.current(), else: queues
+    let mine: Int = h
+
+    if (mine != 0 and ints[12] == mine) do
+      let links: Pointer(Pointer(UInt8)) = raw
+
+      links[1] = slots[2]
+      slots[2] = raw
+      ints[5] = ints[5] - 1
+      if (ints[9] != 1 or ints[5] == 0) do
+        settled(h, d)
+      end
+    else
+      remote_release(d, raw)
+    end
+    :ok
+  end
+
+  fn settled(h: Pointer(Pointer(UInt8)), d: Pointer(UInt8)) :: :ok do
+    cold()
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let class = ints[0] - 1
+
+    page_noted(h)
+    if (ints[9] == 2) do
+      unlinked(h, 60, d)
+      linked(h, class, d, 1)
+    end
+    let first: Int = h[class]
+    let here: Int = d
+
+    if (ints[5] == 0 and not (first == here and none?(slots[7]))) do
+      unlinked(h, class, d)
+      dropped_page(d)
+    end
+    :ok
+  end
+
+  fn remote_release(d: Pointer(UInt8), raw: Pointer(UInt8)) :: :ok do
+    let ints: Pointer(Int) = d
+    let holder = atomic_load(ints + 12)
+
+    if (holder == 0) do
+      orphan_release(d, raw)
+    else
+      pushed(ints + 13, raw)
+      let flags: Pointer(Int) = address_pointer(holder)
+
+      atomic_exchange(flags + 61, 1)
+      :ok
+    end
+  end
+
+  fn pushed(word: Pointer(Int), raw: Pointer(UInt8)) :: :ok do
+    let seen = atomic_load(word)
+    let links: Pointer(Int) = raw
+
+    links[1] = seen
+    let at: Int = raw
+
+    if (atomic_compare_exchange(word, seen, at) != seen), do: pushed(word, raw), else: :ok
+  end
+
+  fn orphan_release(d: Pointer(UInt8), raw: Pointer(UInt8)) :: :ok do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+
+    HeapSync.enter(false)
+    if (atomic_load(ints + 12) != 0) do
+      HeapSync.leave(false)
+      remote_release(d, raw)
+    else
+      gathered(d)
+      let links: Pointer(Pointer(UInt8)) = raw
+
+      links[1] = slots[2]
+      slots[2] = raw
+      ints[5] = ints[5] - 1
+      if (ints[5] == 0) do
+        now_abandoned(without(abandoned, d))
+        if (ints[14] != 0) do
+          ints[14] = 0
+          HeapSync.page_dropped()
+        end
+        retired(d)
+      end
+      HeapSync.leave(false)
+    end
+  end
+
+  fn without(list: Pointer(UInt8), d: Pointer(UInt8)) :: Pointer(UInt8) do
+    if (none?(list)) do
+      list
+    else
+      let slots: Pointer(Pointer(UInt8)) = list
+      let here: Int = list
+      let target: Int = d
+
+      if (here == target) do
+        slots[7]
+      else
+        slots[7] = without(slots[7], d)
+        list
+      end
+    end
+  end
+
+  pub fn count_of(block: Pointer(UInt8)) :: Int do
+    let head: Pointer(Int) = block + (0 - 8)
+
+    HeapSync.count(head)
+  end
+
+  pub fn shared?(block: Pointer(UInt8)) :: Bool, do: not none?(block) and count_of(block) != 1
+
+  pub fn share(shared _value: t) :: :ok, do: :ok
+
+  pub fn retiring(sink _owner: t, result: r) :: r, do: result
+
+  # Returns nil without memory. Failing here would leave the heap locked, and ending the process needs it.
+  fn obtained(bytes: Int) :: Pointer(UInt8) do
+    let wanted = if (bytes < 1), do: 1, else: bytes
+    let {block, taken} = cond do
+      mode == 2 -> {OsMemory.allocate(wanted), wanted}
+      wanted > small_limit() -> {large_block(paged(wanted)), paged(wanted)}
+      true -> {from_class(class_of(wanted)), class_size(class_of(wanted))}
+    end
+
+    if (not none?(block)) do
+      counted(taken)
+      if (tracing) do
+        traced(97, block, wanted)
+      end
+    end
+    block
+  end
+
+  pub fn stopped_here(_block: Pointer(UInt8)) :: :ok do
+    Runtime.output_direct(2, "zysu memstop\n")
+    Intrinsics.debug_trap()
+    :ok
+  end
+
+  fn number_of(name: String) :: Int do
+    let text = Runtime.c_text(name)
+    let found = OsMemory.env(text)
+
+    Runtime.c_done(text, name)
+    if (none?(found)), do: -1, else: digits_of(found, 0, 0)
+  end
+
+  fn digits_of(text: Pointer(UInt8), i: Int, acc: Int) :: Int do
+    let byte: Int = text[i]
+
+    if (byte < 48 or byte > 57), do: acc, else: digits_of(text, i + 1, acc * 10 + byte - 48)
+  end
+
+  fn traced(kind: Int, block: Pointer(UInt8), bytes: Int) :: :ok do
+    let at: Int = block
+    let was = tracing
+
+    tracing = false
+    Runtime.output_direct(2, "#{if (kind == 97), do: "a", else: "r"} #{at} #{bytes} #{events}\n")
+    tracing = was
+    :ok
+  end
+
+  fn given_back(block: Pointer(UInt8), bytes: Int) :: :ok do
+    if (none?(block)) do
+      :ok
+    else
+      let wanted = if (bytes < 1), do: 1, else: bytes
+
+      if (debugging) do
+        events = events + 1
+        if (events == stop_at) do
+          stopped_here(block)
+        end
+        if (tracing) do
+          traced(114, block, wanted)
+        end
+      end
+      live_blocks = live_blocks - 1
+      cond do
+        mode == 2 ->
+          live_bytes = live_bytes - wanted
+          OsMemory.release(block)
+
+        wanted > small_limit() ->
+          live_bytes = live_bytes - paged(wanted)
+          large_returned(block, paged(wanted))
+
+        true ->
+          let class = class_of(wanted)
+
+          live_bytes = live_bytes - class_size(class)
+          returned(block, class)
+      end
+    end
+  end
+
+  pub fn zeroed(bytes: Int) :: Pointer(UInt8) do
+    let block = allocate(bytes)
+
+    Intrinsics.fill(block, 0, bytes)
+    block
+  end
+
+  pub fn resized(block: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    cond do
+      none?(block) ->
+        allocate(new_size)
+
+      mode == 1 and old_size + 8 <= small_limit() and new_size + 8 <= small_limit() and old_size > 0 and
+        class_of(old_size + 8) == class_of(new_size + 8) ->
+        block
+
+      mode != 2 and old_size + 8 > small_limit() and new_size + 8 > small_limit() and
+        paged(old_size + 8) == paged(new_size + 8) ->
+        block
+
+      mode != 2 and old_size + 8 > small_limit() and new_size + 8 > small_limit() ->
+        grown(block, old_size, new_size)
+
+      true ->
+        let made = allocate(new_size)
+
+        Intrinsics.move(made, block, if (old_size < new_size), do: old_size, else: new_size)
+        release(block, old_size)
+        made
+    end
+  end
+
+  fn grown(block: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    let before = paged(old_size + 8)
+    let later = paged(new_size + 8)
+
+    HeapSync.enter(debugging)
+    let moved = OsMemory.remap(block - 8, before, later)
+
+    if (not none?(moved)) do
+      system_bytes = system_bytes + later - before
+      live_bytes = live_bytes + later - before
+      allocated_total = allocated_total + later - before
+      if (live_bytes > peak_bytes) do
+        peak_bytes = live_bytes
+      end
+    end
+    HeapSync.leave(debugging)
+    if (none?(moved)) do
+      let made = allocate(new_size)
+
+      Intrinsics.move(made, block, if (old_size < new_size), do: old_size, else: new_size)
+      release(block, old_size)
+      made
+    else
+      moved + 8
+    end
+  end
+
+  pub fn take(items: Pointer(t), index: Int) :: t, do: items[index]
+
+  pub fn discard(_items: Pointer(t), _index: Int) :: :ok, do: :ok
+
+  pub fn forget(_value: t) :: :ok, do: :ok
+
+  pub fn lent(_owner: o, value: t) :: t, do: value
+
+  pub fn view(_owner: o, at: Pointer(UInt8), count: Int) :: String do
+    let bytes = owned_bytes(at, count)
+
+    %String{bytes: bytes, size: count, capacity: count + 1}
+  end
+
+  pub fn owned_bytes(at: Pointer(UInt8), count: Int) :: Pointer(UInt8) do
+    let bytes = allocate(count + 1)
+
+    copy_bytes(bytes, at, count)
+    bytes[count] = 0
+    bytes
+  end
+
+  pub fn allocated() :: Int do
+    HeapSync.enter(debugging)
+    let value = total_blocks
+
+    HeapSync.leave(debugging)
+    value
+  end
+
+  pub fn live() :: Int do
+    HeapSync.enter(debugging)
+    let value = live_bytes
+
+    HeapSync.leave(debugging)
+    value
+  end
+
+  pub fn live_count() :: Int do
+    HeapSync.enter(debugging)
+    let value = live_blocks
+
+    HeapSync.leave(debugging)
+    value
+  end
+
+  pub fn peak() :: Int do
+    HeapSync.enter(debugging)
+    let value = peak_bytes
+
+    HeapSync.leave(debugging)
+    value
+  end
+
+  pub fn counting(names: Pointer(Pointer(UInt8)), count: Int) :: :ok do
+    let block = fresh(count * 16 + 16)
+
+    if (none?(block)), do: Runtime.out_of_memory()
+    let table: Pointer(Int) = block
+
+    copy_table = table
+    copy_names = names
+    copy_sites = count
+    settle_quick()
+  end
+
+  pub fn reset_copies() :: :ok do
+    if (copy_sites > 0) do
+      cleared_copies(0)
+    end
+    :ok
+  end
+
+  fn cleared_copies(i: Int) :: :ok do
+    if (i >= copy_sites) do
+      :ok
+    else
+      copy_table[i * 2] = 0
+      copy_table[i * 2 + 1] = 0
+      cleared_copies(i + 1)
+    end
+  end
+
+  pub fn copy_started() :: Int do
+    HeapSync.enter(debugging)
+    let value = allocated_total
+
+    HeapSync.leave(debugging)
+    value
+  end
+
+  pub fn copy_ended(site: Int, before: Int) :: :ok do
+    HeapSync.enter(debugging)
+    if (copy_sites > site) do
+      copy_table[site * 2] = copy_table[site * 2] + 1
+      copy_table[site * 2 + 1] = copy_table[site * 2 + 1] + allocated_total - before
+    end
+    HeapSync.leave(debugging)
+    :ok
+  end
+
+  fn copies_reported() :: :ok do
+    if (copy_sites > 0) do
+      let all = summed(0, 0, 0)
+      let {times, bytes} = all
+
+      Runtime.output_direct(2, "zysu copies: #{times} copies, #{bytes} bytes; by site, most bytes first:\n")
+      listed(0)
+    end
+    :ok
+  end
+
+  fn summed(i: Int, times: Int, bytes: Int) :: {Int, Int} do
+    if (i >= copy_sites) do
+      {times, bytes}
+    else
+      summed(i + 1, times + copy_table[i * 2], bytes + copy_table[i * 2 + 1])
+    end
+  end
+
+  fn listed(shown: Int) :: :ok do
+    let best = heaviest(0, -1)
+
+    if (shown < 40 and best >= 0) do
+      let raw = copy_names[best]
+      let name = %String{bytes: raw, size: c_length(raw), capacity: 0}
+
+      Runtime.output_direct(2, "  #{copy_table[best * 2 + 1]} bytes  #{copy_table[best * 2]} times  #{name}\n")
+      copy_table[best * 2] = 0 - copy_table[best * 2] - 1
+      listed(shown + 1)
+    else
+      :ok
+    end
+  end
+
+  fn heaviest(i: Int, best: Int) :: Int do
+    cond do
+      i >= copy_sites -> best
+      copy_table[i * 2] <= 0 -> heaviest(i + 1, best)
+      best < 0 or copy_table[i * 2 + 1] > copy_table[best * 2 + 1] -> heaviest(i + 1, i)
+      true -> heaviest(i + 1, best)
+    end
+  end
+
+  pub fn checking?() :: Bool, do: checking
+
+  pub fn cut_off(processes: Int) :: :ok do
+    left_running = processes
+    :ok
+  end
+
+  pub fn finished() :: :ok do
+    copies_reported()
+    if (checking) do
+      HeapSync.enter(debugging)
+      let {left, blocks, peak, total, system} = {live_bytes, live_blocks, peak_bytes, total_blocks, system_bytes}
+
+      HeapSync.leave(debugging)
+      if (left_running > 0) do
+        Runtime.output_direct(2, "zysu memcheck: main ended before #{left_running} processes\n")
+      end
+      Runtime.output_direct(
+        2,
+        "zysu memcheck: #{left} bytes in #{blocks} blocks still live; peak #{peak} bytes; #{total} blocks allocated; #{system} bytes from the system\n"
+      )
+    end
+    :ok
+  end
+
+  pub fn copy_bytes(target: Pointer(UInt8), source: Pointer(UInt8), count: Int) :: :ok do
+    let to: Int = target
+    let origin: Int = source
+
+    cond do
+      count <= 0 -> :ok
+      to + count <= origin or origin + count <= to -> copy_apart(target, source, count)
+      true -> Intrinsics.move(target, source, count)
+    end
+  end
+
+  pub fn copy_apart(target: Pointer(UInt8), source: Pointer(UInt8), count: Int) :: :ok do
+    cond do
+      count > 32 -> Intrinsics.copy(target, source, count)
+
+      count >= 16 ->
+        Intrinsics.copy(target, source, 16)
+        Intrinsics.copy(target + count - 16, source + count - 16, 16)
+
+      count >= 8 ->
+        Intrinsics.copy(target, source, 8)
+        Intrinsics.copy(target + count - 8, source + count - 8, 8)
+
+      count >= 4 ->
+        Intrinsics.copy(target, source, 4)
+        Intrinsics.copy(target + count - 4, source + count - 4, 4)
+
+      count > 0 ->
+        target[0] = source[0]
+        target[count >>> 1] = source[count >>> 1]
+        target[count - 1] = source[count - 1]
+        :ok
+
+      true -> :ok
+    end
+  end
+
+  pub fn same?(first: Pointer(UInt8), second: Pointer(UInt8), count: Int) :: Bool, do: compared(first, second, 0, count)
+
+  pub fn c_length(text: Pointer(UInt8)) :: Int, do: measured(text, 0)
+
+  fn set?(name: String, first: Int) :: Bool do
+    let text = Runtime.c_text(name)
+    let found = OsMemory.env(text)
+
+    Runtime.c_done(text, name)
+    cond do
+      none?(found) -> false
+
+      first == 0 -> true
+
+      true ->
+        let byte: Int = found[0]
+
+        byte == first
+    end
+  end
+
+  fn none?(block: Pointer(UInt8)) :: Bool do
+    let at: Int = block
+
+    at == 0
+  end
+
+  fn counted(bytes: Int) :: :ok do
+    allocated_total = allocated_total + bytes
+    live_bytes = live_bytes + bytes
+    live_blocks = live_blocks + 1
+    total_blocks = total_blocks + 1
+    if (live_bytes > peak_bytes) do
+      peak_bytes = live_bytes
+    end
+    :ok
+  end
+
+  fn small_limit() :: Int, do: 262144
+
+  fn class_of(bytes: Int) :: Int do
+    cond do
+      bytes <= 16 ->
+        0
+
+      bytes <= 128 ->
+        (bytes + 7) / 8 - 2
+
+      true ->
+        let top = 63 - Intrinsics.leading_zeros(bytes - 1)
+
+        15 + (top - 7) * 4 + (((bytes - 1) >>> (top - 2)) &&& 3)
+    end
+  end
+
+  fn class_size(class: Int) :: Int do
+    if (class < 15) do
+      (class + 2) * 8
+    else
+      let top = (class - 15) / 4 + 7
+      let step = (class - 15) &&& 3
+
+      (1 <<< top) + (step + 1) * (1 <<< (top - 2))
+    end
+  end
+
+  fn paged(bytes: Int) :: Int do
+    let page = OsMemory.page_size()
+
+    (bytes + page - 1) / page * page
+  end
+
+  fn from_class(class: Int) :: Pointer(UInt8) do
+    let d = queues[class]
+
+    if (not none?(d)) do
+      taken(d, class)
+    else
+      let made = new_page(class)
+
+      if (none?(made)) do
+        nil
+      else
+        queued(made, class)
+        from_class(class)
+      end
+    end
+  end
+
+  fn taken(d: Pointer(UInt8), class: Int) :: Pointer(UInt8) do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let head = slots[2]
+
+    if (not none?(head)) do
+      let links: Pointer(Pointer(UInt8)) = head
+
+      slots[2] = links[1]
+      ints[5] = ints[5] + 1
+      if (checking) do
+        marked(d, head)
+      end
+      head
+    else
+      let size = ints[1]
+      let bump = slots[3]
+      let limit = slots[4]
+      let at: Int = bump
+      let end_at: Int = limit
+
+      if (at + size <= end_at) do
+        slots[3] = bump + size
+        ints[5] = ints[5] + 1
+        if (checking) do
+          marked(d, bump)
+        end
+        bump
+      else
+        unqueued(d, class)
+        from_class(class)
+      end
+    end
+  end
+
+  fn returned(block: Pointer(UInt8), class: Int) :: :ok do
+    let d = owner(block)
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+
+    if (checking) do
+      checked(d, block, class)
+      Intrinsics.fill(block, 223, ints[1])
+      let marks: Pointer(Int) = block
+
+      marks[0] = 0 - events
+    end
+    let links: Pointer(Pointer(UInt8)) = block
+
+    links[1] = slots[2]
+    slots[2] = block
+    ints[5] = ints[5] - 1
+    if (ints[9] == 0) do
+      queued(d, class)
+    end
+    if (ints[5] == 0 and not alone?(d, class)) do
+      unqueued(d, class)
+      retired(d)
+    end
+    :ok
+  end
+
+  fn alone?(d: Pointer(UInt8), class: Int) :: Bool do
+    let slots: Pointer(Pointer(UInt8)) = d
+    let first: Int = queues[class]
+    let here: Int = d
+
+    first == here and none?(slots[7])
+  end
+
+  fn owner(block: Pointer(UInt8)) :: Pointer(UInt8) do
+    let at: Int = block
+    let offset = at &&& 4194303
+    let base = block + (0 - offset)
+    let page = base + (offset >>> 16) * 640
+    let ints: Pointer(Int) = page
+
+    base + ints[6] * 640
+  end
+
+  fn marked(d: Pointer(UInt8), block: Pointer(UInt8)) :: :ok do
+    let {bits, byte, bit} = place_of(d, block)
+
+    if ((bits[byte] &&& bit) != 0) do
+      Runtime.output_direct(2, "zysu memcheck: block handed out twice\n")
+      Runtime.stop(70)
+    end
+    bits[byte] = bits[byte] ||| bit
+    :ok
+  end
+
+  fn checked(d: Pointer(UInt8), block: Pointer(UInt8), class: Int) :: :ok do
+    let ints: Pointer(Int) = d
+
+    if (ints[0] != class + 1) do
+      Runtime.output_direct(
+        2,
+        "zysu memcheck: block released with the wrong size (class #{class}, page class #{ints[0] - 1})\n"
+      )
+      Runtime.stop(70)
+    end
+    let {bits, byte, bit} = place_of(d, block)
+
+    if ((bits[byte] &&& bit) == 0) do
+      let marks: Pointer(Int) = block
+
+      Runtime.output_direct(
+        2,
+        "zysu memcheck: block released twice or never allocated (event #{events}, earlier release event #{0 - marks[0]})\n"
+      )
+      Runtime.stop(70)
+    end
+    bits[byte] = bits[byte] ^^^ bit
+    :ok
+  end
+
+  fn place_of(d: Pointer(UInt8), block: Pointer(UInt8)) :: {Pointer(UInt8), Int, UInt8} do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let base: Int = slots[11]
+    let at: Int = block
+    let index = (at - base) / ints[1]
+    let bit: UInt8 = 1 <<< (index &&& 7)
+
+    {d + 128, index >>> 3, bit}
+  end
+
+  fn queued(d: Pointer(UInt8), class: Int) :: :ok do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let first = queues[class]
+
+    slots[7] = first
+    slots[8] = nil
+    if (not none?(first)) do
+      let others: Pointer(Pointer(UInt8)) = first
+
+      others[8] = d
+    end
+    queues[class] = d
+    ints[9] = 1
+    :ok
+  end
+
+  fn unqueued(d: Pointer(UInt8), class: Int) :: :ok do
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let before = slots[8]
+    let behind = slots[7]
+
+    if (none?(before)) do
+      queues[class] = behind
+    else
+      let links: Pointer(Pointer(UInt8)) = before
+
+      links[7] = behind
+    end
+    if (not none?(behind)) do
+      let links: Pointer(Pointer(UInt8)) = behind
+
+      links[8] = before
+    end
+    slots[7] = nil
+    slots[8] = nil
+    ints[9] = 0
+    :ok
+  end
+
+  fn new_page(class: Int) :: Pointer(UInt8) do
+    let size = class_size(class)
+    let pages = if (size > 8192), do: 8, else: 1
+    let d = pages_taken(pages)
+
+    if (none?(d)), do: nil, else: page_opened(d, class, pages)
+  end
+
+  fn page_opened(d: Pointer(UInt8), class: Int, pages: Int) :: Pointer(UInt8) do
+    let size = class_size(class)
+    let ints: Pointer(Int) = d
+    let slots: Pointer(Pointer(UInt8)) = d
+    let base = slots[11]
+    let room = pages * 65536 / size * size
+
+    ints[0] = class + 1
+    ints[1] = size
+    let main: Int = queues
+
+    ints[12] = main
+    ints[13] = 0
+    ints[14] = 0
+    slots[2] = nil
+    slots[3] = base
+    slots[4] = base + room
+    ints[5] = 0
+    ints[9] = 0
+    if (checking) do
+      Intrinsics.fill(d + 128, 0, 512)
+    end
+    d
+  end
+
+  fn pages_taken(pages: Int) :: Pointer(UInt8) do
+    let spare = if (pages == 1), do: spare_pages, else: spare_spans
+
+    if (none?(spare) and not segment_open?(pages)) do
+      nil
+    else
+      pages_busy = pages_busy + pages
+      if (pages_busy > pages_peak) do
+        pages_peak = pages_busy
+      end
+      page_found(spare, pages)
+    end
+  end
+
+  fn page_found(spare: Pointer(UInt8), pages: Int) :: Pointer(UInt8) do
+    if (none?(spare)) do
+      carved(pages)
+    else
+      spare_removed(spare, pages)
+      let counts = segment_counts(spare)
+
+      if (counts[0] == 63) do
+        empty_segments = empty_segments - 1
+      end
+      counts[0] = counts[0] - pages
+      spare
+    end
+  end
+
+  fn segment_counts(d: Pointer(UInt8)) :: Pointer(Int) do
+    let at: Int = d
+    let counts: Pointer(Int) = d + (0 - (at &&& 4194303))
+
+    counts
+  end
+
+  fn spare_pushed(d: Pointer(UInt8), pages: Int) :: :ok do
+    let slots: Pointer(Pointer(UInt8)) = d
+    let first = if (pages == 1), do: spare_pages, else: spare_spans
+
+    slots[7] = first
+    slots[8] = nil
+    if (not none?(first)) do
+      let others: Pointer(Pointer(UInt8)) = first
+
+      others[8] = d
+    end
+    if (pages == 1) do
+      spare_pages = d
+    else
+      spare_spans = d
+    end
+    :ok
+  end
+
+  fn spare_removed(d: Pointer(UInt8), pages: Int) :: :ok do
+    let slots: Pointer(Pointer(UInt8)) = d
+    let before = slots[8]
+    let behind = slots[7]
+
+    if (none?(before)) do
+      if (pages == 1) do
+        spare_pages = behind
+      else
+        spare_spans = behind
+      end
+    else
+      let links: Pointer(Pointer(UInt8)) = before
+
+      links[7] = behind
+    end
+    if (not none?(behind)) do
+      let links: Pointer(Pointer(UInt8)) = behind
+
+      links[8] = before
+    end
+    slots[7] = nil
+    slots[8] = nil
+    :ok
+  end
+
+  fn segment_open?(pages: Int) :: Bool do
+    if (not none?(segment) and segment_next + pages <= 64) do
+      true
+    else
+      let made = new_segment()
+
+      if (not none?(made)) do
+        leftover(segment_next)
+        segment = made
+        segment_next = 1
+      end
+      not none?(made)
+    end
+  end
+
+  fn carved(pages: Int) :: Pointer(UInt8) do
+    let index = segment_next
+
+    segment_next = segment_next + pages
+    described(segment, index, pages, 0)
+  end
+
+  fn described(base: Pointer(UInt8), index: Int, pages: Int, i: Int) :: Pointer(UInt8) do
+    let d = base + (index + i) * 640
+    let ints: Pointer(Int) = d
+
+    ints[6] = index
+    if (i + 1 < pages) do
+      described(base, index, pages, i + 1)
+    else
+      let head = base + index * 640
+      let heads: Pointer(Int) = head
+      let slots: Pointer(Pointer(UInt8)) = head
+
+      heads[10] = pages
+      slots[11] = base + index * 65536
+      head
+    end
+  end
+
+  fn leftover(index: Int) :: :ok do
+    if (none?(segment) or index >= 64) do
+      :ok
+    else
+      pages_busy = pages_busy + 1
+      retired(described(segment, index, 1, 0))
+      leftover(index + 1)
+    end
+  end
+
+  fn retired(d: Pointer(UInt8)) :: :ok do
+    let ints: Pointer(Int) = d
+    let pages = ints[10]
+
+    ints[0] = 0
+    pages_busy = pages_busy - pages
+    spare_pushed(d, pages)
+    let counts = segment_counts(d)
+
+    counts[0] = counts[0] + pages
+    if (counts[0] == 63) do
+      empty_segments = empty_segments + 1
+      if (empty_segments > pages_peak / 126 + 1) do
+        let base: Pointer(UInt8) = counts
+        let at: Int = base
+        let current: Int = segment
+
+        if (at != current) do
+          unspared(base, 1)
+          empty_segments = empty_segments - 1
+          unmapped(base, 4194304)
+        end
+      end
+    end
+    :ok
+  end
+
+  fn unspared(base: Pointer(UInt8), index: Int) :: :ok do
+    if (index < 64) do
+      let d = base + index * 640
+      let ints: Pointer(Int) = d
+      let pages = ints[10]
+
+      spare_removed(d, pages)
+      unspared(base, index + (if (pages < 1), do: 1, else: pages))
+    end
+    :ok
+  end
+
+  # Maps twice the size to keep the aligned half.
+  fn new_segment() :: Pointer(UInt8) do
+    HeapSync.maps_locked()
+    HeapSync.maps_unlocked(segment_mapped())
+  end
+
+  fn segment_mapped() :: Pointer(UInt8) do
+    let raw = OsMemory.map_once(8388608)
+    let at: Int = raw
+
+    if (at == -1), do: nil, else: segment_aligned(raw)
+  end
+
+  fn segment_aligned(raw: Pointer(UInt8)) :: Pointer(UInt8) do
+    let at: Int = raw
+    let offset = at &&& 4194303
+    let lead = if (offset == 0), do: 0, else: 4194304 - offset
+    let aligned = raw + lead
+
+    if (lead > 0) do
+      OsMemory.unmap(raw, lead)
+    end
+    if (4194304 - lead > 0) do
+      OsMemory.unmap(aligned + 4194304, 4194304 - lead)
+    end
+    if (system_bytes < small_program()) do
+      OsMemory.small_pages(aligned, 4194304)
+    end
+    system_bytes = system_bytes + 4194304
+    aligned
+  end
+
+  # Below this size the heap avoids 2 MB pages: Linux commits a whole one for its first byte.
+  fn small_program() :: Int, do: 67108864
+
+  # nil when the system refuses. Does not ask for 2 MB pages: the kernel stalls to build them, and reads are no faster.
+  fn fresh(size: Int) :: Pointer(UInt8) do
+    let block = OsMemory.map(size)
+    let at: Int = block
+
+    if (at == -1) do
+      nil
+    else
+      system_bytes = system_bytes + size
+      block
+    end
+  end
+
+  fn kept_limit() :: Int, do: 16777216
+
+  fn large_block(size: Int) :: Pointer(UInt8) do
+    asked_fourth = asked_third
+    asked_third = asked_second
+    asked_second = asked_first
+    asked_first = size
+    let found = if (debugging), do: nil, else: kept_taken(size, nil, kept_large)
+
+    if (none?(found)), do: fresh(size), else: found
+  end
+
+  fn kept_taken(size: Int, before: Pointer(UInt8), at: Pointer(UInt8)) :: Pointer(UInt8) do
+    if (none?(at)) do
+      nil
+    else
+      let links: Pointer(Pointer(UInt8)) = at
+      let sizes: Pointer(Int) = at
+
+      if (sizes[1] == size) do
+        if (none?(before)) do
+          kept_large = links[0]
+        else
+          let earlier: Pointer(Pointer(UInt8)) = before
+
+          earlier[0] = links[0]
+        end
+        kept_bytes = kept_bytes - size
+        kept_blocks = kept_blocks - 1
+        at
+      else
+        kept_taken(size, at, links[0])
+      end
+    end
+  end
+
+  fn large_returned(block: Pointer(UInt8), size: Int) :: :ok do
+    if (debugging or size > kept_limit() or not repeated?(size)) do
+      unmapped(block, size)
+    else
+      kept_room(size)
+      let links: Pointer(Pointer(UInt8)) = block
+      let sizes: Pointer(Int) = block
+
+      links[0] = kept_large
+      sizes[1] = size
+      kept_large = block
+      kept_bytes = kept_bytes + size
+      kept_blocks = kept_blocks + 1
+    end
+    :ok
+  end
+
+  fn repeated?(size: Int) :: Bool do
+    let seen = (if (asked_first == size), do: 1, else: 0) + (
+      if (asked_second == size), do: 1, else: 0
+    ) + (if (asked_third == size), do: 1, else: 0) + (if (asked_fourth == size), do: 1, else: 0)
+
+    seen >= 2
+  end
+
+  fn kept_room(size: Int) :: :ok do
+    if (kept_blocks >= 8 or kept_bytes + size > kept_limit()) do
+      kept_oldest_dropped(nil, kept_large)
+      kept_room(size)
+    end
+    :ok
+  end
+
+  fn kept_oldest_dropped(before: Pointer(UInt8), at: Pointer(UInt8)) :: :ok do
+    let links: Pointer(Pointer(UInt8)) = at
+
+    if (none?(links[0])) do
+      let sizes: Pointer(Int) = at
+
+      if (none?(before)) do
+        kept_large = nil
+      else
+        let earlier: Pointer(Pointer(UInt8)) = before
+
+        earlier[0] = nil
+      end
+      kept_bytes = kept_bytes - sizes[1]
+      kept_blocks = kept_blocks - 1
+      unmapped(at, sizes[1])
+    else
+      kept_oldest_dropped(at, links[0])
+    end
+    :ok
+  end
+
+  fn unmapped(block: Pointer(UInt8), size: Int) :: :ok do
+    OsMemory.unmap(block, size)
+    system_bytes = system_bytes - size
+    :ok
+  end
+
+  fn compared(first: Pointer(UInt8), second: Pointer(UInt8), i: Int, count: Int) :: Bool do
+    cond do
+      i >= count -> true
+      first[i] != second[i] -> false
+      true -> compared(first, second, i + 1, count)
+    end
+  end
+
+  fn measured(text: Pointer(UInt8), i: Int) :: Int, do: if (text[i] == 0), do: i, else: measured(text, i + 1)
+end

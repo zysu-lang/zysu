@@ -1,0 +1,190 @@
+from std.io import { ByteSource, File }
+
+mod Form do
+  # `:memory` takes up to `field_bytes`. The text of `:file` is a folder.
+  pub type Place = :memory | {:file, String} | :skip
+
+  pub type Value = {:bytes, Binary} | {:file, Upload}
+
+  pub struct Field do
+    part: FormPart
+    value: Value
+  end
+
+  # The field being read. The pieces in memory are in reverse order.
+  type Open = :nothing | :skipped | {:memory, FormPart, [Binary], Int} | {:disk, FormPart, Upload}
+
+  struct Reading do
+    form: Multipart
+    open: Open = :nothing
+    fields: [Field] = []
+  end
+
+  # Files belong to the calling process, and are deleted when it ends unless `Upload.keep` names them. On an error they
+  # are already deleted.
+  pub fn read(
+    inout source: s,
+    content_type: String,
+    limits: FormLimits,
+    place: (FormPart) -> Place
+  ) :: Result([Field], FormError) when s: ByteSource do
+    with {:ok, form} <- Multipart.new(content_type, limits: limits) do
+      var r = %Reading{form: form}
+      var buffer = Binary.new(65536)
+      let done = pieces(&source, &r, &buffer, place)
+
+      case done do
+        {:ok, _} ->
+          {:ok, List.reverse(r.fields)}
+
+        {:error, why} ->
+          dropped(r)
+          {:error, why}
+      end
+    end
+  end
+
+  pub fn find(fields: [Field], name: String) :: Value? do
+    case fields do
+      [] -> nil
+      [first | rest] -> if (first.part.name == name), do: first.value, else: find(rest, name)
+    end
+  end
+
+  # Deletes the files that were not kept. Call it after each request.
+  pub fn drop(fields: [Field]) :: :ok do
+    List.each(fields, fn field ->
+      case field.value do
+        {:file, upload} ->
+          let _ = Upload.drop(upload)
+
+          :ok
+
+        _ -> :ok
+      end
+    end)
+  end
+
+  fn pieces(
+    inout source: s,
+    inout r: Reading,
+    inout buffer: Binary,
+    place: (FormPart) -> Place
+  ) :: Result(:ok, FormError) when s: ByteSource do
+    if (Multipart.done?(r.form)) do
+      {:ok, :ok}
+    else
+      case ByteSource.read_into(&source, &buffer, 0, Binary.size(buffer)) do
+        {:error, why} ->
+          {:error, {:source, why}}
+
+        {:ok, 0} ->
+          Multipart.finish(r.form)
+
+        {:ok, count} ->
+          with {:ok, events} <- added(&r, Binary.copy(Binary.slice(buffer, 0, count))),
+               {:ok, _} <- happened(&r, events, place) do
+            pieces(&source, &r, &buffer, place)
+          end
+      end
+    end
+  end
+
+  fn added(inout r: Reading, part: Binary) :: Result([Multipart.Event], FormError) do
+    var form = r.form
+    let events = Multipart.add(&form, part)
+
+    r.form = form
+    events
+  end
+
+  fn happened(inout r: Reading, events: [Multipart.Event], place: (FormPart) -> Place) :: Result(:ok, FormError) do
+    case events do
+      [] ->
+        {:ok, :ok}
+
+      [event | rest] ->
+        with {:ok, open} <- after_event(&r, event, place) do
+          r.open = open
+          happened(&r, rest, place)
+        end
+    end
+  end
+
+  fn after_event(inout r: Reading, event: Multipart.Event, place: (FormPart) -> Place) :: Result(Open, FormError) do
+    case {event, r.open} do
+      {{:field, part}, _} -> opened(part, place(part))
+
+      {{:bytes, bytes}, {:memory, part, made, size}} ->
+        let all = size + Binary.size(bytes)
+
+        if (all > r.form.limits.field_bytes) do
+          {:error, {:too_large, {:field, part.name}}}
+        else
+          {:ok, {:memory, part, [bytes | made], all}}
+        end
+
+      {{:bytes, bytes}, {:disk, part, upload}} ->
+        var file = upload
+
+        with {:ok, _} <- on_disk(Upload.write(&file, bytes)) do
+          {:ok, {:disk, part, file}}
+        end
+
+      {:end, {:memory, part, made, size}} ->
+        r.fields = [%Field{part: part, value: {:bytes, joined(made, Binary.new(size), size)}} | r.fields]
+        {:ok, :nothing}
+
+      {:end, {:disk, part, upload}} ->
+        r.fields = [%Field{part: part, value: {:file, upload}} | r.fields]
+        {:ok, :nothing}
+
+      {_, open} -> {:ok, open}
+    end
+  end
+
+  fn opened(part: FormPart, place: Place) :: Result(Open, FormError) do
+    case place do
+      :memory ->
+        {:ok, {:memory, part, [], 0}}
+
+      {:file, folder} ->
+        with {:ok, upload} <- on_disk(Upload.new(folder, filename: part.filename, content_type: part.content_type)) do
+          {:ok, {:disk, part, upload}}
+        end
+
+      :skip -> {:ok, :skipped}
+    end
+  end
+
+  fn on_disk(done: File.Result(t)) :: Result(t, FormError) do
+    case done do
+      {:ok, value} -> {:ok, value}
+      {:error, why} -> {:error, {:file, why}}
+    end
+  end
+
+  fn joined(pieces: [Binary], sink made: Binary, stop: Int) :: Binary do
+    case pieces do
+      [] ->
+        made
+
+      [piece | before] ->
+        let at = stop - Binary.size(piece)
+
+        joined(before, Binary.put_from(made, at, source: piece), at)
+    end
+  end
+
+  fn dropped(r: Reading) :: :ok do
+    case r.open do
+      {:disk, _, upload} ->
+        let _ = Upload.drop(upload)
+
+        :ok
+
+      _ -> :ok
+    end
+    drop(r.fields)
+  end
+end

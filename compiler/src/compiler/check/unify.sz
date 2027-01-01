@@ -1,0 +1,202 @@
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Assignable, Named, Program, TypeVariables, Types }
+
+mod Unify do
+  pub type Env = [{String, Type.T}]
+
+  pub fn run(program: Program, param: Type.T, arg: Type.T, env: Env) :: Env?, do: unify(program, param, arg, env, 0)
+
+  pub fn all(program: Program, params: [Type.T], args: [Type.T], env: Env) :: Env? do
+    pairs(program, params, args, env, 0)
+  end
+
+  # Binds variables from the expected result, which may widen what the arguments said. Not for parameters that cannot be
+  # converted, as `Task(t)`: there the result is widened after the call.
+  pub fn answering(program: Program, signature: {[Type.T], Type.T}, want: Type.T, env: Env) :: Env do
+    let {params, ret} = signature
+
+    case run(program, ret, want, env) do
+      nil -> env
+
+      found when List.all?(env, fn bound -> List.member?(found, bound) end) -> found
+
+      found ->
+        let fixed = List.filter(params, fn param ->
+          let given = subst(param, env)
+
+          TypeVariables.open?(param) and not empty?(given) and
+            not Assignable.made_again?(program, given, subst(param, found))
+        end)
+
+        if (fixed == []), do: found, else: with_fixed(found, env, TypeVariables.vars_of(fixed, []))
+    end
+  end
+
+  fn with_fixed(found: Env, env: Env, names: [String]) :: Env do
+    List.map(found, fn bound ->
+      let {name, t} = bound
+
+      case Named.find(env, name) do
+        given when given != nil and List.member?(names, name) -> {name, given}
+        _ -> {name, t}
+      end
+    end)
+  end
+
+  pub fn subst(t: Type.T, env: Env) :: Type.T do
+    if (TypeVariables.open?(t)), do: substituted(t, env), else: t
+  end
+
+  fn substituted(t: Type.T, env: Env) :: Type.T do
+    case t do
+      {:var, name} ->
+        case Named.find(env, name) do
+          nil -> :never
+          found -> found
+        end
+
+      _ -> TypeParts.mapped(t, fn part -> subst(part, env) end)
+    end
+  end
+
+  pub fn unbound?(t: Type.T, env: Env) :: Bool do
+    case t do
+      {:var, name} -> not Named.has?(env, name)
+      _ -> List.any?(TypeParts.of(t), fn part -> unbound?(part, env) end)
+    end
+  end
+
+  pub fn empty?(t: Type.T) :: Bool, do: t == :never or List.any?(TypeParts.of(t), fn part -> empty?(part) end)
+
+  fn unify(program: Program, param: Type.T, arg: Type.T, env: Env, depth: Int) :: Env? do
+    cond do
+      not TypeVariables.open?(param) -> if (Assignable.assignable?(program, arg, param)), do: env, else: nil
+      arg == :never or TypeParts.too_deep?(depth) -> env
+      true -> open(program, param, arg, env, depth + 1)
+    end
+  end
+
+  fn open(program: Program, param: Type.T, arg: Type.T, env: Env, depth: Int) :: Env? do
+    case {param, arg} do
+      {{:named, module, name, params}, {:named, other, other_name, args}} ->
+        if (module == other and name == other_name) do
+          pairs(program, params, args, env, depth)
+        else
+          shapes(program, Types.resolve(program, param), arg, env, depth)
+        end
+
+      {{:named, _, _, _}, _} -> shapes(program, Types.resolve(program, param), arg, env, depth)
+
+      _ -> shapes(program, param, arg, env, depth)
+    end
+  end
+
+  fn variable(program: Program, name: String, arg: Type.T, env: Env) :: Env? do
+    case Named.find(env, name) do
+      nil -> [{name, arg} | env]
+
+      bound ->
+        cond do
+          Assignable.assignable?(program, arg, bound) -> env
+          Assignable.assignable?(program, bound, arg) -> rebound(env, name, arg)
+          true -> nil
+        end
+    end
+  end
+
+  fn rebound(env: Env, name: String, t: Type.T) :: Env do
+    List.map(env, fn pair ->
+      let {found, _} = pair
+
+      if (found == name), do: {name, t}, else: pair
+    end)
+  end
+
+  fn pairs(program: Program, params: [Type.T], args: [Type.T], env: Env, depth: Int) :: Env? do
+    case {params, args} do
+      {[], []} -> env
+
+      {[param | more], [arg | others]} ->
+        case unify(program, param, arg, env, depth) do
+          nil -> nil
+          next -> pairs(program, more, others, next, depth)
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn first(program: Program, alternatives: [Type.T], arg: Type.T, env: Env, depth: Int) :: Env? do
+    case alternatives do
+      [] -> nil
+
+      [alternative | rest] ->
+        case unify(program, alternative, arg, env, depth) do
+          nil -> first(program, rest, arg, env, depth)
+          next -> next
+        end
+    end
+  end
+
+  fn shapes(program: Program, param: Type.T, arg: Type.T, env: Env, depth: Int) :: Env? do
+    case {param, Types.resolve(program, arg)} do
+      {{:var, name}, _} -> variable(program, name, arg, env)
+
+      {_, :never} -> env
+
+      {{:opt, _}, :nothing} -> env
+
+      {{:opt, inner}, {:opt, mine}} -> unify(program, inner, mine, env, depth)
+
+      {{:opt, inner}, _} -> unify(program, inner, arg, env, depth)
+
+      {{:union, _}, {:union, mine}} -> pairs(program, List.repeat(param, List.length(mine)), mine, env, depth)
+
+      {{:union, alternatives}, _} -> first(program, alternatives, arg, env, depth)
+
+      {{:tuple, params}, {:tuple, args}} -> pairs(program, params, args, env, depth)
+
+      {{:record, name, params}, {:record, other, args}} ->
+        if (name == other), do: pairs(program, params, args, env, depth), else: nil
+
+      {{:list, item}, {:list, mine}} -> unify(program, item, mine, env, depth)
+
+      {{:array, item}, {:array, mine}} -> unify(program, item, mine, env, depth)
+
+      {{:map, item}, {:map, mine}} -> unify(program, item, mine, env, depth)
+
+      {{:pointer, item}, {:pointer, mine}} -> unify(program, item, mine, env, depth)
+
+      {{:reply, item}, {:reply, mine}} -> unify(program, item, mine, env, depth)
+
+      {{:pid, :nothing}, {:pid, _}} -> env
+
+      {{:pid, item}, {:pid, mine}} ->
+        if (mine == :nothing or mine == Assignable.own_message()), do: env, else: unify(program, item, mine, env, depth)
+
+      {{:fn, params, ret}, {:fn, args, returned}} ->
+        pairs(program, params ++ [ret], args ++ [returned], env, depth)
+
+      {_, found} -> if (handle?(param, found)), do: env, else: closed(program, param, arg, env)
+    end
+  end
+
+  fn handle?(param: Type.T, arg: Type.T) :: Bool do
+    case {param, arg} do
+      {{:pointer, _}, {:pid, _}} -> true
+      {{:pointer, _}, {:reply, _}} -> true
+      {{:pid, _}, {:pointer, _}} -> true
+      {{:reply, _}, {:pointer, _}} -> true
+      _ -> false
+    end
+  end
+
+  fn closed(program: Program, param: Type.T, arg: Type.T, env: Env) :: Env? do
+    let whole = case param do
+      {:named, _, _, _} -> true
+      _ -> TypeParts.of(param) == []
+    end
+
+    if (whole and Assignable.assignable?(program, arg, param)), do: env, else: nil
+  end
+end

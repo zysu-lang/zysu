@@ -1,0 +1,9 @@
+from compiler.messages import { Msg }
+
+mod Problem do
+  pub type T = {String, Msg.Fault}
+
+  pub fn of(file: String, at: Int, message: Msg.T) :: [T] do
+    List.map(Msg.faults(at, message), fn fault -> {file, fault} end)
+  end
+end

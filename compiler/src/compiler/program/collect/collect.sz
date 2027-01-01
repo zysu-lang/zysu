@@ -1,0 +1,86 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.program import { Mod, Program }
+
+mod Collect do
+  pub type Files = [{String, String, [Ast.Item]}]
+  pub type Result = {Program, [Problem]}
+  pub type Marked = {Mod, [Msg.Fault]}
+
+  pub fn run(files: Files, texts: %{String => String}) :: Result, do: run_homed(files, texts, Map.new())
+
+  # Modules and types without functions, which is what `derive` needs to generate code.
+  pub fn types(files: Files, texts: %{String => String}) :: Program do
+    let {p, _} = typed(files, %Program{Program.empty() | texts: texts})
+
+    p
+  end
+
+  pub fn run_homed(files: Files, texts: %{String => String}, homes: %{String => String}) :: Result do
+    let {p1, typed} = typed(files, %Program{Program.empty() | texts: texts, homes: homes})
+    let {p2, checked} = each_module(
+      p1,
+      p1.names,
+      fn p, m -> {m, EndlessType.faults(p, m) ++ DeclaredType.unions(p, m)} end,
+      typed
+    )
+    let {p3, implemented} = ImplTable.filled(p2, checked)
+    let {p4, declared} = with_functions(p3, implemented)
+    let {p5, linked} = each_module(p4, p4.names, fn p, m -> {m, ImportLink.unoffered(p, m)} end, declared)
+
+    {Program.indexed(p5), linked}
+  end
+
+  pub fn imports(files: Files) :: Result, do: imported(files, Program.empty())
+
+  fn imported(files: Files, sink start: Program) :: Result do
+    let {p1, registered} = ModuleRegistry.all(files, start, [])
+    let {p2, _} = each_module(p1, p1.names, fn p, m -> {ImportForm.settled(p, m), []} end, [])
+    let p3 = %Program{p2 | prelude: Prelude.modules(p2)}
+    let {p4, linked} = each_module(p3, p3.names, fn p, m -> ImportLink.linked(p, m) end, registered)
+
+    each_module(p4, p4.names, fn p, m -> ImplBinding.bound(p, m) end, linked)
+  end
+
+  fn typed(files: Files, sink start: Program) :: Result do
+    let {p, imported} = imported(files, start)
+
+    each_module(p, p.names, fn p, m -> DeclaredType.all(p, m) end, imported)
+  end
+
+  # Functions do not depend on other modules, so this runs in parallel.
+  fn with_functions(sink p: Program, found: [Problem]) :: Result do
+    let modules = Parallel.map(Program.modules(p, p.names), 24, fn m -> DeclaredFunction.all(p, m) end)
+    let problems = List.flat_map(modules, fn marked ->
+      let {m, faults} = marked
+
+      Problem.all(m.file, faults)
+    end)
+    let declared = List.reduce(modules, p, fn marked, all ->
+      let {m, _} = marked
+
+      Program.put(all, m)
+    end)
+
+    {declared, found ++ problems}
+  end
+
+  fn each_module(sink p: Program, names: [String], change: (Program, Mod) -> Marked, found: [Problem]) :: Result do
+    case names do
+      [] ->
+        {p, found}
+
+      [name | rest] ->
+        case Program.get(p, name) do
+          nil -> each_module(p, rest, change, found)
+
+          m ->
+            let {changed, faults} = change(p, m)
+            let problems = Problem.all(changed.file, faults)
+
+            each_module(Program.put(p, changed), rest, change, found ++ problems)
+        end
+    end
+  end
+end

@@ -1,0 +1,240 @@
+from std.io import { ByteSource }
+from std.internal.os import { Sockets }
+from std.internal.runtime import { Descriptor, Descriptors, Memory, ProcessIo }
+
+mod TcpSocket do
+  pub struct
+    handle: Descriptor,
+    read_ms: Int,
+    write_ms: Int
+
+  pub fn fd(socket: TcpSocket) :: Int, do: Descriptors.fd(socket.handle)
+
+  pub fn timeouts(socket: TcpSocket, read_ms: Int, write_ms: Int) :: Result(TcpSocket, NetError) do
+    let reading = if (read_ms < 0), do: 0, else: read_ms
+    let writing = if (write_ms < 0), do: 0, else: write_ms
+    let set = Sockets.timeouts(fd(socket), reading, writing)
+
+    if (set < 0), do: {:error, NetError.of(set)}, else: {:ok, %TcpSocket{socket | read_ms: reading, write_ms: writing}}
+  end
+
+  pub fn write(socket: TcpSocket, text: String) :: Result(Int, NetError) do
+    sending(socket, text.bytes, text.size, 0)
+  end
+
+  pub fn write_bytes(socket: TcpSocket, bytes: Binary) :: Result(Int, NetError) do
+    sending(socket, bytes.bytes, bytes.size, 0)
+  end
+
+  fn sending(socket: TcpSocket, bytes: Pointer(UInt8), total: Int, sent: Int) :: Result(Int, NetError) do
+    if (sent >= total) do
+      {:ok, sent}
+    else
+      let count = sent_once(socket, bytes + sent, total - sent)
+
+      cond do
+        count > 0 -> sending(socket, bytes, total, sent + count)
+        count == 0 -> {:error, :closed}
+        true -> {:error, NetError.of(count)}
+      end
+    end
+  end
+
+  # Writes from `at` without waiting, and returns the new position.
+  pub fn write_now(socket: TcpSocket, bytes: Binary, at: Int = 0) :: Result(Int, NetError) do
+    if (at >= bytes.size) do
+      {:ok, at}
+    else
+      let entry = Descriptors.entered(socket.handle)
+      let start = bytes.bytes + at
+      let count = Descriptors.left(entry, ProcessIo.io_send_now(Descriptors.number(entry), start, bytes.size - at))
+
+      cond do
+        count > 0 -> write_now(socket, bytes, at: at + count)
+        count == Sockets.timed_out() -> {:ok, at}
+        count == 0 -> {:error, :closed}
+        true -> {:error, NetError.of(count)}
+      end
+    end
+  end
+
+  fn sent_once(socket: TcpSocket, start: Pointer(UInt8), left: Int) :: Int do
+    let entry = Descriptors.entered(socket.handle)
+    let fd = Descriptors.number(entry)
+    let got = if (socket.write_ms > 0) do
+      ProcessIo.io_within(fd, socket.write_ms, fn d -> ProcessIo.io_send_until(fd, start, left, d) end)
+    else
+      ProcessIo.io_send(fd, start, left)
+    end
+
+    Descriptors.left(entry, got)
+  end
+
+  pub fn read(socket: TcpSocket, max: Int) :: Result(Binary, NetError) do
+    read_for(socket, max, if (socket.read_ms > 0), do: socket.read_ms, else: -1)
+  end
+
+  # As `read`, but waits `ms` at most instead of the limit of the socket; 0 does not wait. `:timeout` when nothing came.
+  pub fn read_within(socket: TcpSocket, max: Int, ms: Int) :: Result(Binary, NetError) do
+    read_for(socket, max, if (ms < 0), do: 0, else: ms)
+  end
+
+  fn read_for(socket: TcpSocket, max: Int, wait: Int) :: Result(Binary, NetError) do
+    let entry = Descriptors.entered(socket.handle)
+    let fd = Descriptors.number(entry)
+    let {buffer, got} = if (wait == 0) do
+      read_now(fd, max)
+    else
+      read_arriving(fd, max, if (wait < 0), do: 0, else: ProcessIo.io_limit(wait))
+    end
+    let count = Descriptors.left(entry, got)
+
+    cond do
+      count > 0 -> {:ok, received(buffer, count)}
+      count == 0 -> {:error, :closed}
+      true -> {:error, NetError.of(count)}
+    end
+  end
+
+  fn read_now(fd: Int, max: Int) :: {Binary, Int} do
+    let buffer = unfilled(max)
+    let got = ProcessIo.io_recv_now(fd, buffer.bytes, max)
+
+    {buffer, got}
+  end
+
+  # Waits without a buffer and allocates it once data comes: most connections of a server are waiting.
+  fn read_arriving(fd: Int, max: Int, limit: Int) :: {Binary, Int} do
+    let heard = ProcessIo.io_heard(fd)
+    let {buffer, got} = read_now(fd, max)
+
+    if (got != Sockets.timed_out()) do
+      {buffer, got}
+    else
+      dropped(buffer)
+      let waited = ProcessIo.io_arrived(fd, limit, heard)
+
+      cond do
+        waited > 0 -> read_arriving(fd, max, limit)
+        waited < 0 -> {Binary.new(0), got}
+        true -> read_waiting(fd, max, limit)
+      end
+    end
+  end
+
+  fn dropped(sink _buffer: Binary) :: :ok, do: :ok
+
+  fn read_waiting(fd: Int, max: Int, limit: Int) :: {Binary, Int} do
+    let buffer = unfilled(max)
+    let got = ProcessIo.io_recv_until(fd, buffer.bytes, max, limit)
+
+    {buffer, got}
+  end
+
+  pub fn readable(socket: TcpSocket) :: Result(:ok, NetError) do
+    let entry = Descriptors.entered(socket.handle)
+
+    told(Descriptors.left(entry, ProcessIo.io_readable(Descriptors.number(entry))))
+  end
+
+  # For a sleeping connection. Returns at once where the system can only wait with a buffer; the next read then waits.
+  pub fn rested(socket: TcpSocket) :: Result(:ok, NetError) do
+    let entry = Descriptors.entered(socket.handle)
+
+    told(Descriptors.left(entry, ProcessIo.io_rested(Descriptors.number(entry))))
+  end
+
+  fn told(ready: Int) :: Result(:ok, NetError) do
+    cond do
+      ready >= 0 -> {:ok, :ok}
+      ready == -1 -> {:error, :timeout}
+      true -> {:error, NetError.of(ready)}
+    end
+  end
+
+  fn unfilled(max: Int) :: Binary do
+    let room = if (max < 0), do: 1, else: max + 1
+    let made: Binary = %String{bytes: Memory.allocate(room), size: room - 1, capacity: room}
+
+    made
+  end
+
+  fn received(sink buffer: Binary, count: Int) :: Binary do
+    if (count * 4 < buffer.size) do
+      Binary.slice(buffer, 0, count)
+    else
+      let bytes = buffer.bytes
+
+      bytes[count] = 0
+      let kept: Binary = %String{bytes: bytes, size: count, capacity: buffer.capacity}
+
+      Memory.forget(buffer)
+      kept
+    end
+  end
+
+  pub fn close(socket: TcpSocket) :: :ok do
+    let _ = Descriptors.closed_as(socket.handle, 1)
+
+    :ok
+  end
+
+  pub fn shutdown(socket: TcpSocket) :: :ok do
+    let entry = Descriptors.entered(socket.handle)
+    let done = Sockets.shutdown(Descriptors.number(entry))
+    let _ = Descriptors.left(entry, done)
+
+    :ok
+  end
+
+  pub fn shutdown_read(socket: TcpSocket) :: :ok do
+    let entry = Descriptors.entered(socket.handle)
+    let done = Sockets.shutdown_read(Descriptors.number(entry))
+    let _ = Descriptors.left(entry, done)
+
+    :ok
+  end
+
+  pub fn shutdown_write(socket: TcpSocket) :: :ok do
+    let entry = Descriptors.entered(socket.handle)
+    let done = Sockets.shutdown_write(Descriptors.number(entry))
+    let _ = Descriptors.left(entry, done)
+
+    :ok
+  end
+
+  pub fn abort(socket: TcpSocket) :: :ok do
+    let _ = Descriptors.closed_as(socket.handle, 2)
+
+    :ok
+  end
+end
+
+impl ByteSource, for: TcpSocket do
+  fn read_into(inout s, inout buffer, at, room) do
+    if (at < 0 or room < 1 or at + room > buffer.size) do
+      {:error, {:failed, "no room to read into"}}
+    else
+      let entry = Descriptors.entered(s.handle)
+      let fd = Descriptors.number(entry)
+      let into = buffer.bytes + at
+      let got = if (s.read_ms > 0) do
+        ProcessIo.io_within(fd, s.read_ms, fn d -> ProcessIo.io_recv_until(fd, into, room, d) end)
+      else
+        ProcessIo.io_recv(fd, into, room)
+      end
+      let count = Descriptors.left(entry, got)
+
+      if (count >= 0) do
+        {:ok, count}
+      else
+        case NetError.of(count) do
+          :closed -> {:ok, 0}
+          :timeout -> {:error, :timeout}
+          :connection_reset -> {:error, :reset}
+          why -> {:error, {:failed, "#{why}"}}
+        end
+      end
+    end
+  end
+end

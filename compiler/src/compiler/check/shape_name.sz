@@ -1,0 +1,175 @@
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Instances, Mod, Program, Types }
+
+mod ShapeName do
+  pub type Shaped = {Mod, String, [Type.T]}
+
+  pub fn of(p: Program, t: Type.T) :: Constant.T do
+    case shaped(p, t) do
+      nil ->
+        plain(p, t)
+
+      {m, name, args} ->
+        if (public?(m, name)) do
+          Constant.tagged("named", [{:text, full({m, name, args}, p)}])
+        else
+          other(t)
+        end
+    end
+  end
+
+  pub fn shaped(p: Program, t: Type.T) :: Shaped? do
+    case Types.canonical(p, t) do
+      {:record, name, args} ->
+        case Program.get(p, name) do
+          nil -> nil
+          m -> {m, "", args}
+        end
+
+      {:named, module, name, args} ->
+        case {Program.get(p, module), Types.definition(p, module, name)} do
+          {m, d} when m != nil and d != nil -> if (alternatives?(d.body)), do: {m, name, args}, else: nil
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  fn alternatives?(body: Type.T) :: Bool do
+    case body do
+      {:union, _} -> true
+      {:atom, _} -> true
+      {:tuple, [{:atom, _} | _]} -> true
+      _ -> false
+    end
+  end
+
+  pub fn full(shaped: Shaped, p: Program) :: String do
+    let {m, name, args} = shaped
+    let own = if (name == ""), do: m.name, else: m.name <> "." <> name
+
+    if (args == []), do: own, else: own <> "(" <> Type.shown(List.map(args, fn t -> in_full(p, t) end), ", ") <> ")"
+  end
+
+  fn in_full(p: Program, t: Type.T) :: Type.T do
+    case shaped(p, t) do
+      nil -> TypeParts.mapped(t, fn part -> in_full(p, part) end)
+      found -> {:record, full(found, p), []}
+    end
+  end
+
+  pub fn public?(m: Mod, type_name: String) :: Bool do
+    not List.any?(m.items, fn item ->
+      case item do
+        {:struct, _, private, _, _, _} -> type_name == "" and private
+        {:type, _, private, name, _, _, _} -> name == type_name and private
+        _ -> false
+      end
+    end)
+  end
+
+  fn plain(p: Program, t: Type.T) :: Constant.T do
+    case Types.resolve(p, t) do
+      :int -> simple(t, p)
+      :float -> simple(t, p)
+      :bool -> simple(t, p)
+      :string -> simple(t, p)
+      :binary -> simple(t, p)
+      {:sized, _, _} -> simple(t, p)
+      {:opt, inner} -> Constant.tagged("optional", [of(p, inner)])
+      {:list, item} -> Constant.tagged("list", [of(p, item)])
+      {:array, item} -> Constant.tagged("list", [of(p, item)])
+      {:map, item} -> Constant.tagged("map", [of(p, item)])
+      {:atom, name} -> choice(p, [{:atom, name}])
+      {:tuple, [{:atom, tag} | rest]} -> choice(p, [{:tuple, [{:atom, tag} | rest]}])
+      {:tuple, items} -> Constant.tagged("tuple", [{:list, List.map(items, fn item -> of(p, item) end)}])
+      {:union, alternatives} -> choice(p, alternatives)
+      _ -> other(t)
+    end
+  end
+
+  fn simple(t: Type.T, p: Program) :: Constant.T do
+    Constant.tagged("simple", [{:text, Type.show(Types.resolve(p, t))}])
+  end
+
+  fn other(t: Type.T) :: Constant.T, do: Constant.tagged("other", [{:text, Type.show(t)}])
+
+  fn choice(p: Program, alternatives: [Type.T]) :: Constant.T do
+    Constant.tagged("choice", [{:list, List.map(unfolded(p, alternatives), fn one ->
+      let {tag, payloads} = parts(one)
+      let held = {:list, List.map(payloads, fn t -> of(p, t) end)}
+
+      {:tuple, [{:string, {:text, tag}}, {{:list, :int}, held}]}
+    end)}])
+  end
+
+  pub fn parts(alternative: Type.T) :: {String, [Type.T]} do
+    case alternative do
+      {:atom, name} -> {name, []}
+      {:tuple, [{:atom, name} | rest]} -> {name, rest}
+      other -> {Type.show(other), []}
+    end
+  end
+
+  # Flattens named unions inside a union written in place, as `:sold | Database.Failure`.
+  pub fn unfolded(p: Program, types: [Type.T]) :: [Type.T] do
+    List.uniq(List.flat_map(types, fn t ->
+      case Types.resolve(p, t) do
+        {:union, inner} -> unfolded(p, inner)
+        {:atom, name} -> [{:atom, name}]
+        {:tuple, items} -> [{:tuple, items}]
+        _ -> [t]
+      end
+    end))
+  end
+
+  pub type Alternative = {Mod, String, Int, Type.T}
+
+  # With nested unions flattened. Each alternative keeps its origin, where its comment and annotations are.
+  pub fn alternatives(p: Program, union: Shaped) :: [Alternative] do
+    let {m, name, _} = union
+    let all = List.flat_map(List.with_index(inside(p, union)), fn one ->
+      let {t, index} = one
+
+      case shaped(p, t) do
+        {home, inner, args} when inner != "" -> alternatives(p, {home, inner, args})
+        _ -> [{m, name, index, t}]
+      end
+    end)
+
+    let none: [Alternative] = []
+
+    List.reverse(List.reduce(all, none, fn one, done ->
+      let {_, _, _, t} = one
+      let known = List.any?(done, fn other ->
+        let {_, _, _, before} = other
+
+        before == t
+      end)
+
+      if (known), do: done, else: [one | done]
+    end))
+  end
+
+  pub fn inside(p: Program, shaped: Shaped) :: [Type.T] do
+    let {m, name, args} = shaped
+
+    if (name == "") do
+      let {_, types} = List.unzip(Types.instance_fields(m, Declaration.fields(m), args))
+
+      types
+    else
+      case Types.definition(p, m.name, name) do
+        nil -> []
+
+        d ->
+          case Instances.body(p, m.name, name, d, args) do
+            {:union, items} -> items
+            one -> [one]
+          end
+      end
+    end
+  end
+end

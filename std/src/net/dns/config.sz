@@ -1,0 +1,178 @@
+mod DnsConfig do
+  pub struct
+    nameservers: [String],
+    search: [String],
+    ndots: Int,
+    timeout_ms: Int,
+    attempts: Int,
+    rotate: Bool,
+    edns: Bool,
+    tcp_only: Bool,
+    no_aaaa: Bool,
+    routes: [DnsRoute],
+    # The system files could not be read now, as when out of descriptors: the configuration is not final.
+    unread: Bool = false
+
+  pub fn defaults() :: DnsConfig do
+    %DnsConfig{
+      nameservers: [],
+      search: [],
+      ndots: 1,
+      timeout_ms: 5000,
+      attempts: 2,
+      rotate: false,
+      edns: false,
+      tcp_only: false,
+      no_aaaa: false,
+      routes: []
+    }
+  end
+
+  pub fn parsed(text: String) :: DnsConfig do
+    let done = List.reduce(String.lines(text), defaults(), fn line, config -> line_applied(config, line) end)
+
+    if (done.nameservers == []), do: %DnsConfig{done | nameservers: ["127.0.0.1"]}, else: done
+  end
+
+  pub fn with_environment(config: DnsConfig, options: String, local_domain: String) :: DnsConfig do
+    let optioned = options_applied(config, words_of(options))
+
+    if (String.trim(local_domain) == ""), do: optioned, else: %DnsConfig{optioned | search: words_of(local_domain)}
+  end
+
+  pub fn with_options(config: DnsConfig, options: String) :: DnsConfig, do: options_applied(config, words_of(options))
+
+  pub fn route_file(domain: String, text: String) :: DnsRoute do
+    let parsed_file = parsed(text)
+    let port = List.reduce(String.lines(text), 53, fn line, acc -> port_line(line, acc) end)
+    let servers = if (port == 53) do
+      parsed_file.nameservers
+    else
+      List.map(parsed_file.nameservers, fn n -> n <> "#" <> "#{port}" end)
+    end
+
+    %DnsRoute{domain: domain, nameservers: servers, mdns: false, timeout_ms: parsed_file.timeout_ms}
+  end
+
+  fn port_line(line: String, acc: Int) :: Int do
+    case words_of(comment_free(line)) do
+      ["port", p | _] ->
+        case String.to_int(p) do
+          nil -> acc
+          n -> n
+        end
+
+      _ -> acc
+    end
+  end
+
+  fn words_of(text: String) :: [String] do
+    List.filter(String.words(String.replace(String.replace(text, "\t", " "), "\r", " ")), fn w -> w != "" end)
+  end
+
+  fn line_applied(config: DnsConfig, raw: String) :: DnsConfig do
+    let line = comment_free(raw)
+
+    case words_of(line) do
+      [] -> config
+
+      ["nameserver", address | _] ->
+        if (List.length(config.nameservers) >= 3) do
+          config
+        else
+          %DnsConfig{config | nameservers: config.nameservers ++ [address]}
+        end
+
+      ["domain", name | _] -> %DnsConfig{config | search: [name]}
+
+      ["search" | names] -> %DnsConfig{config | search: names}
+
+      ["options" | options] -> options_applied(config, options)
+
+      _ -> config
+    end
+  end
+
+  fn comment_free(line: String) :: String do
+    let hash = case String.index_of(line, "#") do
+      nil -> line
+      at -> String.slice(line, 0, at)
+    end
+
+    case String.index_of(hash, ";") do
+      nil -> hash
+      at -> String.slice(hash, 0, at)
+    end
+  end
+
+  fn options_applied(config: DnsConfig, options: [String]) :: DnsConfig do
+    case options do
+      [] -> config
+      [option | rest] -> options_applied(option_applied(config, option), rest)
+    end
+  end
+
+  fn option_applied(config: DnsConfig, option: String) :: DnsConfig do
+    cond do
+      String.starts_with?(option, "ndots:") ->
+        %DnsConfig{config | ndots: clamped(value_of(option, 6), 0, 15, config.ndots)}
+
+      String.starts_with?(option, "timeout:") ->
+        %DnsConfig{config | timeout_ms: clamped(value_of(option, 8), 1, 30, config.timeout_ms / 1000) * 1000}
+
+      String.starts_with?(option, "attempts:") ->
+        %DnsConfig{config | attempts: clamped(value_of(option, 9), 1, 5, config.attempts)}
+
+      option == "rotate" -> %DnsConfig{config | rotate: true}
+
+      option == "edns0" -> %DnsConfig{config | edns: true}
+
+      option == "use-vc" or option == "usevc" or option == "tcp" -> %DnsConfig{config | tcp_only: true}
+
+      option == "no-aaaa" -> %DnsConfig{config | no_aaaa: true}
+
+      true -> config
+    end
+  end
+
+  fn value_of(option: String, start: Int) :: Int? do
+    String.to_int(String.slice(option, start, String.byte_size(option) - start))
+  end
+
+  fn clamped(value: Int?, low: Int, high: Int, fallback: Int) :: Int do
+    case value do
+      nil -> fallback
+      n -> if (n < low), do: low, else: if (n > high), do: high, else: n
+    end
+  end
+
+  pub fn hosts(text: String) :: [HostEntry] do
+    List.reverse(List.reduce(String.lines(text), [], fn line, acc -> host_line(line, acc) end))
+  end
+
+  fn host_line(raw: String, sink acc: [HostEntry]) :: [HostEntry] do
+    let line = case String.index_of(raw, "#") do
+      nil -> raw
+      at -> String.slice(raw, 0, at)
+    end
+
+    case words_of(line) do
+      [address, first | rest] -> [%HostEntry{address: address, names: [first | rest]} | acc]
+      _ -> acc
+    end
+  end
+end
+
+mod DnsRoute do
+  pub struct
+    domain: String,
+    nameservers: [String],
+    mdns: Bool,
+    timeout_ms: Int
+end
+
+mod HostEntry do
+  pub struct
+    address: String,
+    names: [String]
+end

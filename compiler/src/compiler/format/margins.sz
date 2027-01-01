@@ -1,0 +1,174 @@
+# The original indentation is only used for comments, to tell if they belong above or below.
+
+mod Margins do
+  pub fn settled(lines: [Line]) :: [Line], do: settled(lines, [Open.file()], nil, [])
+
+  fn settled(lines: [Line], open: [Open], last: Piece?, sink done: [Line]) :: [Line] do
+    case lines do
+      [] -> List.reverse(done)
+
+      [line | rest] ->
+        cond do
+          Line.blank?(line) -> settled(rest, open, last, [line | done])
+
+          Line.comment?(line) ->
+            settled(rest, open, last, [%Line{line | indent: of_comment(line, rest, open, last)} | done])
+
+          true ->
+            let around = after_statement(lines, left(lines, open, last), last)
+            let indent = of_code(line, around, last)
+
+            settled(
+              rest,
+              Open.found_at(Walk.line(line, indent, around), line.indent),
+              last_code(line.pieces, last),
+              [%Line{line | indent: indent} | done]
+            )
+        end
+    end
+  end
+
+  fn last_code(pieces: [Piece], last: Piece?) :: Piece? do
+    case pieces do
+      [] -> last
+      [piece | rest] -> last_code(rest, if (Piece.comment?(piece)), do: last, else: piece)
+    end
+  end
+
+  # Closes the arm, fields or type that ended before this line.
+  fn left(lines: [Line], open: [Open], last: Piece?) :: [Open] do
+    let around = Open.top(open)
+    let ended = case around.kind do
+      :arm -> not around.fresh and starts_arm?(lines)
+      :field -> true
+      :type -> not alternative?(lines)
+      _ -> false
+    end
+
+    if (ended and starts?(lines, last)), do: left(lines, List.drop(open, 1), last), else: open
+  end
+
+  fn after_statement(lines: [Line], open: [Open], last: Piece?) :: [Open] do
+    if (starts?(lines, last)), do: Open.naming(open, false), else: open
+  end
+
+  # `@note(name: "a") | :a`.
+  fn alternative?(lines: [Line]) :: Bool do
+    case lines do
+      [%Line{pieces: [first | rest]} | _] ->
+        Piece.is?(first, :at) and List.any?(rest, fn piece -> Piece.is?(piece, :bar) end)
+
+      _ -> false
+    end
+  end
+
+  fn starts?(lines: [Line], last: Piece?) :: Bool do
+    case lines do
+      [%Line{pieces: [first | _]} | _] -> Piece.parted?(last, first)
+      _ -> false
+    end
+  end
+
+  fn of_code(line: Line, open: [Open], last: Piece?) :: Int do
+    let around = Open.top(open)
+
+    cond do
+      Line.ends_block?(line) ->
+        Open.top(Open.block(open)).closer
+
+      Line.closes?(line) -> around.closer
+
+      around.fresh or around.kind == :type or starts?([line], last) or next_item?(line, around, last) -> around.inside
+
+      around.kind == :rows and joined?(last) -> around.inside
+
+      Line.starts?(line, :pipe) and not around.names -> around.inside
+
+      true -> around.inside + 2
+    end
+  end
+
+  fn joined?(last: Piece?) :: Bool do
+    case last do
+      nil -> false
+      piece -> Piece.joins?(piece)
+    end
+  end
+
+  fn next_item?(line: Line, around: Open, last: Piece?) :: Bool do
+    let listed = Open.list?(around.kind) or around.kind == :steps or around.kind == :fields
+
+    case {line.pieces, last} do
+      _ when not listed -> false
+
+      {_, nil} -> false
+
+      {[first | _], %Piece{token: {:sym, _, :comma}}} ->
+        not Piece.short?(first, "do") and not Piece.short?(first, "else")
+
+      _ -> false
+    end
+  end
+
+  # The head of an arm: it has an arrow that is not part of a lambda.
+  fn starts_arm?(lines: [Line]) :: Bool do
+    case lines do
+      [first | rest] when not Line.starts?(first, :let) and not Line.starts?(first, :var) ->
+        arrow_ahead?(first.pieces, rest, nil, 0)
+
+      _ -> false
+    end
+  end
+
+  fn arrow_ahead?(pieces: [Piece], lines: [Line], last: Piece?, depth: Int) :: Bool do
+    case {pieces, lines} do
+      {[], []} -> false
+
+      {[], [line | rest]} ->
+        if (depth == 0 and not Line.blank?(line) and not Line.comment?(line) and starts?([line], last)) do
+          false
+        else
+          arrow_ahead?(line.pieces, rest, last, depth)
+        end
+
+      {[piece | rest], _} ->
+        cond do
+          Piece.comment?(piece) -> arrow_ahead?(rest, lines, last, depth)
+          Piece.is?(piece, :arrow) and depth == 0 -> true
+          depth == 0 and stops_arm?(piece) -> false
+          true -> arrow_ahead?(rest, lines, piece, depth + Piece.block_depth(piece))
+        end
+    end
+  end
+
+  fn stops_arm?(piece: Piece) :: Bool do
+    Piece.closes?(piece) or Piece.is?(piece, :end) or Piece.is?(piece, :else) or Piece.is?(piece, :after)
+  end
+
+  fn deeper?(line: Line, around: Open) :: Bool do
+    case around.was do
+      nil -> false
+      was -> line.indent > was
+    end
+  end
+
+  # A comment belongs to what is below, or to the last arm if it was indented like the arm's body.
+  fn of_comment(line: Line, rest: [Line], open: [Open], last: Piece?) :: Int do
+    let around = Open.top(open)
+    let in_arm = around.kind == :arm and not around.fresh
+    let below = List.drop_while(rest, fn next -> Line.blank?(next) or Line.comment?(next) end)
+
+    case below do
+      [] -> 0
+
+      [next | _] ->
+        let ended = Line.closes?(next) or Line.ends_block?(next)
+
+        cond do
+          ended and in_arm and not deeper?(line, around) -> around.closer
+          ended or (in_arm and line.indent > next.indent) -> around.inside
+          true -> of_code(next, left(below, open, last), last)
+        end
+    end
+  end
+end

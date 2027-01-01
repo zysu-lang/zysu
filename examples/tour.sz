@@ -1,0 +1,172 @@
+# A tour of zysu syntax. Build and run:
+#   zysu examples/tour.sz -o tour && ./tour
+
+# A module groups types and functions. `pub` makes a name visible outside.
+mod Shape do
+  # A union of tuples tagged by atoms.
+  pub type T = {:circle, Float} | {:rect, Float, Float} | :empty
+
+  pub fn area(s: T) :: Float do
+    case s do
+      {:circle, r} -> 3.14159 * r * r
+      {:rect, w, h} -> w * h
+      :empty -> 0.0
+    end
+  end
+end
+
+# A module with `struct` defines a record with the name of the module.
+mod User do
+  pub struct
+    name: String,
+    age: Int,
+    email: String?
+
+  pub fn adult?(u: User) :: Bool, do: u.age >= 18
+
+  pub fn label(u: User) :: String do
+    case u do
+      %User{name: n, email: nil} -> "#{n} (no email)"
+      %User{name: n, email: e} -> "#{n} <#{e}>"
+    end
+  end
+end
+
+# Recursive and generic types.
+mod Tree do
+  pub type T(t) = :leaf | {:node, T(t), t, T(t)}
+
+  pub fn insert(tree: T(Int), x: Int) :: T(Int) do
+    case tree do
+      :leaf -> {:node, :leaf, x, :leaf}
+      {:node, l, v, r} when x < v -> {:node, insert(l, x), v, r}
+      {:node, l, v, r} -> {:node, l, v, insert(r, x)}
+    end
+  end
+
+  pub fn items(tree: T(t)) :: [t] do
+    case tree do
+      :leaf -> []
+      {:node, l, v, r} -> items(l) ++ [v] ++ items(r)
+    end
+  end
+end
+
+mod Tour do
+  pub type Parsed = {:ok, Int} | {:error, String}
+
+  fn double(n: Int) :: Int, do: n * 2
+
+  fn first(items: [t]) :: t? do
+    case items do
+      [] -> nil
+      [x | _] -> x
+    end
+  end
+
+  # `T?` is a T or nil.
+  fn or_zero(n: Int?) :: Int do
+    case n do
+      nil -> 0
+      found -> found
+    end
+  end
+
+  fn parse(text: String) :: Parsed do
+    case String.to_int(text) do
+      nil -> {:error, "not a number: #{text}"}
+      n -> {:ok, n}
+    end
+  end
+
+  # `with` chains steps and stops at the first value that does not match.
+  fn sum(a: String, b: String) :: String do
+    with {:ok, x} <- parse(a), {:ok, y} <- parse(b) do
+      "sum = #{x + y}"
+    else
+      {:error, why} -> "error: #{why}"
+    end
+  end
+
+  fn size(n: Int) :: :small | :medium | :big do
+    cond do
+      n < 10 -> :small
+      n < 1000 -> :medium
+      true -> :big
+    end
+  end
+
+  fn count_to(n: Int, acc: Int) :: Int, do: if (n == 0), do: acc, else: count_to(n - 1, acc + n)
+
+  # `inout` changes the `var` of the caller, which passes it with `&`.
+  fn bump(inout n: Int) :: :ok do
+    n = n + 1
+    :ok
+  end
+
+  fn adder(k: Int) :: (Int) -> Int, do: fn x -> x + k end
+
+  pub fn main(args: [String]) :: :ok do
+    # `let` is immutable, and `var` can be reassigned.
+    let name = "zysu"
+    var total = 0
+
+    total = total + String.byte_size(name)
+    print("hello, #{name}! #{total}")
+
+    # Widening is automatic, narrowing gives a `T?`.
+    let small: Int = 42
+    let big = small * 10
+    let byte: UInt8? = big
+    let fits: UInt8? = small
+
+    print("#{small} #{byte} #{fits} #{UInt8.wrap(300)}")
+
+    let numbers = [5, 3, 8, 1]
+    let evens = List.filter(List.map(numbers, fn n -> double(n) end), fn n -> n > 5 end)
+
+    print("#{evens} #{List.reverse(numbers)} #{List.reduce(numbers, 0, fn n, acc -> n + acc end)}")
+    print("#{first(numbers)} #{first([])} #{or_zero(nil)}")
+
+    let shapes = [{:circle, 1.0}, {:rect, 2.0, 3.0}, :empty]
+
+    print("#{List.map(shapes, fn s -> Shape.area(s) end)}")
+
+    let ana = %User{name: "Ana", age: 31, email: "ana@example.com"}
+    let bia = %User{ana | name: "Bia", age: 12, email: nil}
+
+    print("#{User.label(ana)} | #{User.label(bia)} | #{User.adult?(bia)}")
+
+    print("#{sum("2", "40")} / #{sum("2", "x")} / #{size(5)} #{size(50000)}")
+    print(if (total > 3), do: "long name", else: "short name")
+    var steps = 0
+
+    while (steps < 3) do
+      steps = steps + 1
+    end
+    for (_n in [1, 2, 3]) do
+      bump(&steps)
+    end
+    print("#{steps} #{count_to(100000, 0)}")
+
+    let add10 = adder(10)
+
+    print("#{add10(5)}")
+
+    let empty: Tree.T(Int) = :leaf
+    let tree = List.reduce([7, 2, 9, 4], empty, fn x, t -> Tree.insert(t, x) end)
+
+    print("#{Tree.items(tree)}")
+
+    var ages = Map.put(Map.new(), "ana", 31)
+
+    Map.put(&ages, "bia", 12)
+    var cells = Array.from_list([1, 2, 3])
+
+    Array.push(&cells, 4)
+    print("#{Map.get(ages, "bia")} #{Map.get(ages, "zé")} #{cells} #{Array.length(cells)}")
+
+    print("#{12 &&& 10} #{12 ||| 3} #{1 <<< 10} #{7.0 / 2.0} #{0.1 + 0.2}")
+    :ok
+  end
+end

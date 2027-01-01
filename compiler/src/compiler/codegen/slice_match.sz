@@ -1,0 +1,48 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Flow, Value }
+
+mod SliceMatch do
+  pub struct
+    pats: [Typed.Pat],
+    rest: Typed.Pat?,
+    item: Type.T
+
+  pub fn of(pat: Typed.Pat, item: Type.T) :: SliceMatch do
+    case pat do
+      {:list, pats, rest} -> %SliceMatch{pats: pats, rest: rest, item: item}
+      _ -> %SliceMatch{pats: [], rest: nil, item: item}
+    end
+  end
+
+  pub fn matched(context: Context, inout code: Code, slice: SliceMatch, subject: Operand, off: String) :: :ok do
+    let count = List.length(slice.pats)
+    let start = Code.extract(&code, subject.value, 2)
+    let size = Code.extract(&code, subject.value, 3)
+    let test = if (slice.rest == nil), do: "eq", else: "sge"
+
+    Flow.required(&code, Code.set(&code, "icmp #{test} i64 #{size}, #{count}"), off)
+    let array = %Value{kind: "%zy.array", ref: Code.extract(&code, subject.value, 1)}
+    let data = Code.extract(&code, array, 0)
+    let kind = Context.held(context, slice.item)
+
+    for (pair in List.with_index(slice.pats)) do
+      let {pat, position} = pair
+      let index = Code.set(&code, "add i64 #{start}, #{position}")
+      let value = Code.loaded(&code, kind, Code.item(&code, kind, data, index))
+
+      PatternMatch.matched(context, &code, pat, %Operand{value: value, holds: slice.item}, off)
+    end
+    case slice.rest do
+      nil ->
+        :ok
+
+      rest ->
+        let origin = Code.value(&code, "i64", "add i64 #{start}, #{count}")
+        let left = Code.value(&code, "i64", "sub i64 #{size}, #{count}")
+        let remaining = Code.insert(&code, Code.insert(&code, subject.value, origin, 2), left, 3)
+
+        PatternMatch.matched(context, &code, rest, %Operand{subject | value: remaining}, off)
+    end
+  end
+end

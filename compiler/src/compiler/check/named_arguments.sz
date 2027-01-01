@@ -1,0 +1,69 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Named, Try }
+from compiler.program.collect import { DefaultValue }
+
+mod NamedArguments do
+  pub fn split(args: [Ast.Expr]) :: {[Ast.Expr], [Ast.Field]} do
+    case List.last(args) do
+      {:record, _, "", nil, fields} -> {List.take(args, List.length(args) - 1), fields}
+      _ -> {args, []}
+    end
+  end
+
+  pub fn in_order(f: Fun, at: Int, given: [Ast.Field]) :: Try.T([Ast.Expr]) do
+    let declared = defaults(f)
+    let names = Named.names(declared)
+
+    case stray(f.name, given, names, []) do
+      nil -> {:ok, List.map(declared, fn field -> chosen(field, given, at) end)}
+      message -> {:error, at, message}
+    end
+  end
+
+  fn defaults(f: Fun) :: [Ast.Field] do
+    case f.decl do
+      nil -> []
+      decl -> decl.defaults
+    end
+  end
+
+  fn chosen(field: Ast.Field, given: [Ast.Field], at: Int) :: Ast.Expr do
+    let {name, default} = field
+
+    case Named.find(given, name) do
+      nil -> DefaultValue.used(default, at)
+      value -> value
+    end
+  end
+
+  fn stray(function: String, given: [Ast.Field], names: [String], seen: [String]) :: Msg.T? do
+    case given do
+      [] -> nil
+
+      [{name, _} | rest] ->
+        cond do
+          names == [] -> Msg.of(:named_none, [function, name])
+          not List.member?(names, name) -> Msg.of(:named_unknown, [function, name, String.join(names, ", ")])
+          List.member?(seen, name) -> Msg.of(:named_twice, [name])
+          true -> stray(function, rest, names, [name | seen])
+        end
+    end
+  end
+
+  pub fn only_by_name(candidates: [Fun], count: Int, message: Msg.T) :: Msg.T do
+    let exceeded = List.find(candidates, fn f ->
+      f.named > 0 and count > List.length(f.params) - f.named and count <= List.length(f.params)
+    end)
+
+    case exceeded do
+      nil -> message
+
+      f ->
+        let name = List.at(Named.names(defaults(f)), count - (List.length(f.params) - f.named) - 1)
+
+        Msg.of(:named_only_by_name, [Text.or_empty(name)])
+    end
+  end
+end

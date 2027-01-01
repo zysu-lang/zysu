@@ -1,0 +1,96 @@
+from compiler.check import { Tree, Typed }
+
+# Copies an expression with renamed bindings, so that every name is still bound once.
+mod FreshNames do
+  pub struct
+    bound: Ids.T,
+    moved_by: Int
+
+  pub fn copied(e: Typed.E, next: Int) :: {Typed.E, Int} do
+    let bound = bound_in(e, Ids.none())
+
+    case Ids.lowest(bound) do
+      nil -> {e, next}
+
+      first ->
+        let fresh = %FreshNames{bound: bound, moved_by: next - first}
+        let last = List.reduce(Ids.to_list(bound), first, fn id, top -> if (id > top), do: id, else: top end)
+
+        {renamed(e, fresh), last + fresh.moved_by + 1}
+    end
+  end
+
+  fn bound_in(e: Typed.E, sink found: Ids.T) :: Ids.T do
+    let {_, _, x} = e
+
+    case x do
+      {:lambda, ids, _, code} -> bound_in(code, Ids.added_all(ids, found))
+
+      _ ->
+        Tree.fold_children(x, FreeNames.bound_by(x, found), fn child, inner -> bound_in(child, inner) end)
+    end
+  end
+
+  fn renamed(e: Typed.E, fresh: FreshNames) :: Typed.E do
+    let {at, t, x} = e
+    let inside = Tree.mapped(x, fn child -> renamed(child, fresh) end)
+    let made = case inside do
+      {:var, id} -> {:var, name(id, fresh)}
+      {:let, id, value} -> {:let, name(id, fresh), value}
+      {:assign, id, value} -> {:assign, name(id, fresh), value}
+      {:for, id, array, items, body} -> {:for, name(id, fresh), array, items, body}
+      {:for_range, id, range, body} -> {:for_range, name(id, fresh), range, body}
+      {:match, pattern, value} -> {:match, pattern_renamed(pattern, fresh), value}
+      {:case, subject, arms} -> {:case, subject, List.map(arms, fn arm -> arm_renamed(arm, fresh) end)}
+      {:call_io, symbol, args, outs} -> {:call_io, symbol, args, names(outs, fresh)}
+      {:lambda, ids, captured, code} -> {:lambda, names(ids, fresh), names(captured, fresh), code}
+      other -> other
+    end
+
+    {at, t, made}
+  end
+
+  fn name(id: Int, fresh: FreshNames) :: Int, do: if (Ids.has?(fresh.bound, id)), do: id + fresh.moved_by, else: id
+
+  fn names(ids: [Int], fresh: FreshNames) :: [Int], do: List.map(ids, fn id -> name(id, fresh) end)
+
+  fn arm_renamed(arm: Typed.Arm, fresh: FreshNames) :: Typed.Arm do
+    let {pattern, guard, body} = arm
+
+    {pattern_renamed(pattern, fresh), guard, body}
+  end
+
+  fn pattern_renamed(pattern: Typed.Pat, fresh: FreshNames) :: Typed.Pat do
+    case pattern do
+      {:bind, id, t} -> {:bind, name(id, fresh), t}
+
+      {:text_starts, text, rest} -> {:text_starts, text, pattern_renamed(rest, fresh)}
+
+      {:tuple, flag, n, given} -> {:tuple, flag, n, placed_renamed(given, fresh)}
+
+      {:record, flag, t, given} -> {:record, flag, t, placed_renamed(given, fresh)}
+
+      {:list, items, rest} ->
+        let more = case rest do
+          nil -> nil
+          found -> pattern_renamed(found, fresh)
+        end
+
+        {:list, patterns_renamed(items, fresh), more}
+
+      _ -> pattern
+    end
+  end
+
+  fn patterns_renamed(patterns: [Typed.Pat], fresh: FreshNames) :: [Typed.Pat] do
+    List.map(patterns, fn pattern -> pattern_renamed(pattern, fresh) end)
+  end
+
+  fn placed_renamed(given: [Typed.PatPlaced], fresh: FreshNames) :: [Typed.PatPlaced] do
+    List.map(given, fn slot ->
+      let {place, pattern} = slot
+
+      {place, pattern_renamed(pattern, fresh)}
+    end)
+  end
+end

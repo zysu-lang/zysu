@@ -1,0 +1,164 @@
+from compiler.check import { BoundNames, Tree, Typed }
+
+mod Exposure do
+  pub type E = Typed.E
+
+  pub fn unexposed(code: E, params: [Int]) :: [Int] do
+    let assigned = ParameterHomes.assigned(code, [])
+    let found = List.filter(params, fn id -> gone?(code, id) end) ++ inside(code, [])
+
+    List.filter(found, fn id -> not List.member?(assigned, id) end)
+  end
+
+  fn inside(e: E, acc: [Int]) :: [Int] do
+    let {_, _, x} = e
+    let here = case x do
+      {:block, items} -> of_items(items, acc)
+      {:case, _, arms} -> List.reduce(arms, acc, fn arm, found -> of_arm(arm) ++ found end)
+      _ -> acc
+    end
+
+    Tree.fold_children(x, here, fn child, found -> inside(child, found) end)
+  end
+
+  fn of_items(items: [E], acc: [Int]) :: [Int] do
+    case items do
+      [] -> acc
+      [item | rest] -> of_items(rest, List.filter(named(item), fn id -> gone_in?(rest, id) end) ++ acc)
+    end
+  end
+
+  fn of_arm(arm: Typed.Arm) :: [Int] do
+    let {pat, _, body} = arm
+
+    List.filter(BoundNames.of(pat), fn id -> gone?(body, id) end)
+  end
+
+  fn named(item: E) :: [Int] do
+    case item do
+      {_, _, {:let, id, _}} -> [id]
+      {_, _, {:match, pat, _}} -> BoundNames.of(pat)
+      _ -> []
+    end
+  end
+
+  fn gone_in?(items: [E], id: Int) :: Bool do
+    case items do
+      [] -> false
+      [item | rest] -> gone?(item, id) or (quiet?(item) and gone_in?(rest, id))
+    end
+  end
+
+  fn gone?(e: E, id: Int) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:drop, found, _} -> found == id
+      {:release_rest, found, _, _} -> found == id
+      {:block, items} -> gone_in?(items, id)
+      {:let, _, inner} -> gone?(inner, id)
+      {:cast, inner} -> gone?(inner, id)
+      {:if, test, yes, no} -> quiet?(test) and gone?(yes, id) and gone_otherwise?(no, id)
+      {:case, subject, arms} -> quiet?(subject) and List.all?(arms, fn arm -> gone_arm?(arm, id) end)
+      _ -> (hands_over?(x) and quiet_within?(x) or quiet?(e)) and takes?(e, id)
+    end
+  end
+
+  fn gone_otherwise?(no: E?, id: Int) :: Bool do
+    case no do
+      nil -> false
+      other -> gone?(other, id)
+    end
+  end
+
+  fn gone_arm?(arm: Typed.Arm, id: Int) :: Bool do
+    let {_, guard, body} = arm
+    let tested = case guard do
+      nil -> true
+      test -> quiet?(test)
+    end
+
+    tested and gone?(body, id)
+  end
+
+  fn takes?(e: E, id: Int) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:take_var, found} -> found == id
+      {:lambda, _, captured, _} -> List.member?(captured, id)
+      _ -> Tree.fold_children(x, false, fn child, found -> found or takes?(child, id) end)
+    end
+  end
+
+  pub fn compares?(symbol: String) :: Bool do
+    String.starts_with?(symbol, "zy_d_eq.") or String.starts_with?(symbol, "zy_f_std_internal_runtime_Runtime.text_eq.")
+  end
+
+  pub fn quiet?(e: E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:lambda, _, _, _} -> true
+      {:lambda_lent, _, _, _} -> true
+      {:call, symbol, _} -> compares?(symbol) and quiet_within?(x)
+      _ -> never_fails?(x) and quiet_within?(x)
+    end
+  end
+
+  fn quiet_within?(x: Typed.X) :: Bool do
+    Tree.fold_children(x, true, fn child, quiet -> quiet and quiet?(child) end)
+  end
+
+  fn hands_over?(x: Typed.X) :: Bool do
+    case x do
+      {:call, _, _} -> true
+      {:call_io, _, _, _} -> true
+      {:apply, _, _} -> true
+      {:concat, _, _} -> true
+      {:again, _} -> true
+      _ -> false
+    end
+  end
+
+  fn never_fails?(x: Typed.X) :: Bool do
+    case x do
+      {:int, _, _} -> true
+      {:float, _} -> true
+      {:bool, _} -> true
+      {:atom, _} -> true
+      {:text, _} -> true
+      {:nothing} -> true
+      {:unit} -> true
+      {:var, _} -> true
+      {:take_var, _} -> true
+      {:take_field, _, _, _} -> true
+      {:drop, _, _} -> true
+      {:release_rest, _, _, _} -> true
+      {:let, _, _} -> true
+      {:match, _, _} -> true
+      {:block, _} -> true
+      {:if, _, _, _} -> true
+      {:case, _, _} -> true
+      {:cast, _} -> true
+      {:copy, _} -> true
+      {:field, _, _} -> true
+      {:item, _, _} -> true
+      {:tuple, _, _} -> true
+      {:record, _, _, _, _} -> true
+      {:list, _, _} -> true
+      {:map_data, _} -> true
+      {:list_concat, _, _} -> true
+      {:array, _} -> true
+      {:update, _, _, _} -> true
+      {:update_lent, _, _, _} -> true
+      {:fun_ref, _, _} -> true
+      {:int_cmp, _, _, _} -> true
+      {:sized_cmp, _, _, _, _, _} -> true
+      {:float_cmp, _, _, _} -> true
+      {:same, _, _, _} -> true
+      {:not, _} -> true
+      _ -> false
+    end
+  end
+end

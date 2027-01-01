@@ -1,0 +1,60 @@
+from std.io import { Console }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.project import { Options }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from builder.packages import { LibraryStore, Registry, RegistryEntry }
+
+mod Search do
+  struct
+    name: String,
+    label: String,
+    description: String
+
+  pub fn run(args: [String]) :: Shell.Done do
+    with {:ok, o} <- Command.library_options(args),
+         :ok <- (if (o.files == []), do: {:error, Msg.text(:search_text, [])}, else: :ok),
+         {:ok, {libraries, malformed}} <- registry(o) do
+      let text = String.lower(String.join(o.files, " "))
+      let found = List.flat_map(libraries, fn library -> matching(library, text) end)
+
+      if (not o.quiet) do
+        List.each(malformed, fn path -> Console.error(Msg.text(:registry_skipped, [Screen.line(path)])) end)
+      end
+      show(List.sort(found, fn a, b -> String.before?(a.name, b.name) end))
+      if (found == [] and not o.quiet) do
+        Console.error(Msg.text(:search_nothing, [Screen.line(text)]))
+      end
+      :ok
+    end
+  end
+
+  fn registry(o: Options) :: Compile.Result({[RegistryEntry], [String]}) do
+    let store = LibraryStore.opened(o.offline, o.quiet, false)
+
+    LibraryStore.used(store, fn -> Registry.everything(store) end)
+  end
+
+  fn matching(library: RegistryEntry, text: String) :: [Search] do
+    let {name, description} = {library.name, library.description}
+    let matches = String.contains?(name, text) or String.contains?(String.lower(description), text)
+
+    case RegistryEntry.newest(library) do
+      nil -> []
+      _ when not matches -> []
+      version -> [%Search{name: name, label: "#{name} #{Version.show(version)}", description: description}]
+    end
+  end
+
+  fn show(found: [Search]) :: :ok do
+    let width = List.fold(found, 0, fn row, widest -> Int.max(String.byte_size(row.label), widest) end)
+
+    List.each(found, fn row ->
+      let line = "#{String.pad_end(row.label, width, " ")}  #{Screen.line(row.description)}"
+
+      Console.print(String.trim_end(line))
+    end)
+  end
+end

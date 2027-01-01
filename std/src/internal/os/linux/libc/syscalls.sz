@@ -1,0 +1,215 @@
+mod Syscalls do
+  pub type Operation =
+    | :read | :close | :socket | :bind | :listen | :getsockname | :setsockopt | :accept | :connect | :send_to
+    | :recv_from | :send_message | :recv_message | :send_messages | :recv_messages | :shutdown | :io_uring_setup
+    | :io_uring_enter | :io_uring_register | :fcntl | :getsockopt | :limits | :open_at | :read_at | :link_text | :statx
+    | :open_beneath | :getpeername
+
+  extern "C" do
+    fn read(fd: Int32, buffer: Pointer(UInt8), size: Int) :: Int
+    fn close(fd: Int32) :: Int32
+    fn socket(domain: Int32, kind: Int32, proto: Int32) :: Int32
+    fn bind(fd: Int32, address: Pointer(UInt8), length: Int32) :: Int32
+    fn listen(fd: Int32, backlog: Int32) :: Int32
+    fn getsockname(fd: Int32, address: Pointer(UInt8), length: Pointer(UInt32)) :: Int32
+    fn getpeername(fd: Int32, address: Pointer(UInt8), length: Pointer(UInt32)) :: Int32
+    fn setsockopt(fd: Int32, level: Int32, option: Int32, value: Pointer(UInt8), length: UInt32) :: Int32
+    fn getsockopt(fd: Int32, level: Int32, option: Int32, value: Pointer(UInt8), length: Pointer(UInt32)) :: Int32
+    fn accept4(fd: Int32, address: Pointer(UInt8), length: Pointer(UInt32), flags: Int32) :: Int32
+    fn connect(fd: Int32, address: Pointer(UInt8), length: Int32) :: Int32
+    fn c_send(fd: Int32, buffer: Pointer(UInt8), size: Int, flags: Int32) :: Int as "send"
+    fn recv(fd: Int32, buffer: Pointer(UInt8), size: Int, flags: Int32) :: Int
+    fn sendmsg(fd: Int32, message: Pointer(UInt8), flags: Int32) :: Int
+    fn recvmsg(fd: Int32, message: Pointer(UInt8), flags: Int32) :: Int
+    fn sendmmsg(fd: Int32, messages: Pointer(UInt8), count: UInt32, flags: Int32) :: Int32
+    fn recvmmsg(fd: Int32, messages: Pointer(UInt8), count: UInt32, flags: Int32, timeout: Pointer(UInt8)) :: Int32
+    fn shutdown(fd: Int32, how: Int32) :: Int32
+    fn epoll_create1(flags: Int32) :: Int32
+    fn epoll_ctl(poller: Int32, op: Int32, fd: Int32, event: Pointer(UInt8)) :: Int32
+    fn epoll_wait(poller: Int32, events: Pointer(UInt8), count: Int32, timeout: Int32) :: Int32
+    fn eventfd(initial: UInt32, flags: Int32) :: Int32
+    fn c_write(fd: Int32, buffer: Pointer(UInt8), size: Int) :: Int as "write"
+    fn dup(fd: Int32) :: Int32
+    fn poll(records: Pointer(UInt8), count: UInt64, timeout: Int32) :: Int32
+    fn openat(parent: Int32, path: Pointer(UInt8), flags: Int32, permissions: Int32) :: Int32
+    fn pread(fd: Int32, buffer: Pointer(UInt8), size: Int, offset: Int) :: Int
+    fn readlinkat(parent: Int32, path: Pointer(UInt8), text: Pointer(UInt8), room: Int) :: Int
+    fn statx(parent: Int32, path: Pointer(UInt8), flags: Int32, wanted: UInt32, status: Pointer(UInt8)) :: Int32
+  end
+
+  pub fn poller_create() :: Int, do: signed(epoll_create1(524288))
+
+  pub fn signal_create() :: Int, do: signed(eventfd(0, 526336))
+
+  pub fn poller_control(poller: Int, op: Int, fd: Int, event: Pointer(UInt8)) :: Int do
+    let watched: Int32 = poller
+    let action: Int32 = op
+    let target: Int32 = fd
+
+    failed(signed(epoll_ctl(watched, action, target, event)))
+  end
+
+  pub fn poller_poll(poller: Int, events: Pointer(UInt8), count: Int, timeout: Int) :: Int do
+    let watched: Int32 = poller
+    let most: Int32 = count
+    let limit: Int32 = timeout
+
+    failed(signed(epoll_wait(watched, events, most, limit)))
+  end
+
+  pub fn semaphore_create() :: Int, do: failed(signed(eventfd(0, 526337)))
+
+  pub fn counter_add(fd: Int, word: Pointer(UInt8)) :: Int do
+    let target: Int32 = fd
+
+    failed(c_write(target, word, 8))
+  end
+
+  pub fn counter_take(fd: Int, word: Pointer(UInt8)) :: Int do
+    let target: Int32 = fd
+
+    failed(read(target, word, 8))
+  end
+
+  pub fn fd_wait(record: Pointer(UInt8)) :: Int, do: fd_wait_for(record, -1)
+
+  pub fn fd_wait_for(record: Pointer(UInt8), timeout: Int) :: Int do
+    let one: UInt64 = 1
+    let limit: Int32 = timeout
+
+    failed(signed(poll(record, one, limit)))
+  end
+
+  pub fn fd_wait_pair(record: Pointer(UInt8), timeout: Int) :: Int do
+    let two: UInt64 = 2
+    let limit: Int32 = timeout
+
+    failed(signed(poll(record, two, limit)))
+  end
+
+  pub fn wake_open() :: Int do
+    let fd = failed(signed(eventfd(0, 526336)))
+
+    if (fd < 0), do: fd, else: fd ||| (fd <<< 32)
+  end
+
+  pub fn wake_raise(fd: Int, one: Pointer(UInt8)) :: :ok do
+    let _ = counter_add(fd, one)
+
+    :ok
+  end
+
+  pub fn wake_drain(fd: Int, room: Pointer(UInt8)) :: :ok do
+    let _ = counter_take(fd, room)
+
+    :ok
+  end
+
+  pub fn duplicate(fd: Int) :: Int do
+    let target: Int32 = fd
+
+    failed(signed(dup(target)))
+  end
+
+  pub fn invoke_kernel(operation: Operation, a: Int, b: Int, c: Int, d: Int, e: Int) :: Int do
+    let address: Pointer(UInt8) = address_pointer(b)
+    let length: Pointer(UInt32) = address_pointer(c)
+    let fd: Int32 = a
+    let second: Int32 = b
+    let third: Int32 = c
+    let fourth: Int32 = d
+    let fifth: UInt32 = e
+
+    case operation do
+      :read -> failed(read(fd, address, c))
+
+      :close -> failed(signed(close(fd)))
+
+      :socket -> failed(signed(socket(fd, second, third)))
+
+      :connect -> failed(signed(connect(fd, address, third)))
+
+      :accept -> failed(signed(accept4(fd, nil, nil, 524288)))
+
+      :send_to -> failed(c_send(fd, address, c, fourth))
+
+      :recv_from -> failed(recv(fd, address, c, fourth))
+
+      :send_message -> failed(sendmsg(fd, address, third))
+
+      :recv_message -> failed(recvmsg(fd, address, third))
+
+      :send_messages -> failed(signed(sendmmsg(fd, address, UInt32.wrap(c), fourth)))
+
+      :recv_messages -> failed(signed(recvmmsg(fd, address, UInt32.wrap(c), fourth, nil)))
+
+      :bind -> failed(signed(bind(fd, address, third)))
+
+      :listen -> failed(signed(listen(fd, second)))
+
+      :getsockname -> failed(signed(getsockname(fd, address, length)))
+
+      :getpeername -> failed(signed(getpeername(fd, address, length)))
+
+      :setsockopt -> failed(signed(setsockopt(fd, second, third, address_pointer(d), fifth)))
+
+      :shutdown -> failed(signed(shutdown(fd, second)))
+
+      :getsockopt -> failed(signed(getsockopt(fd, second, third, address_pointer(d), length_at(e))))
+
+      :open_at -> failed(signed(openat(fd, address, third, fourth)))
+
+      :read_at -> failed(pread(fd, address, c, d))
+
+      :link_text -> failed(readlinkat(fd, address, address_pointer(c), d))
+
+      :statx -> failed(signed(statx(fd, address, third, UInt32.wrap(d), address_pointer(e))))
+
+      # openat2. The same number on every processor; glibc has no wrapper before 2.43.
+      :open_beneath -> failed(OsWait.raw_syscall(437, a, b, c, d))
+
+      :limits -> failed(OsWait.raw_syscall(LinuxNumbers.limits(), a, b, c, d))
+
+      :fcntl -> failed(OsWait.raw_syscall(LinuxNumbers.fcntl(), a, b, c, 0))
+
+      :io_uring_setup -> failed(OsWait.raw_syscall(LinuxNumbers.io_uring_setup(), a, b, 0, 0))
+
+      :io_uring_enter -> failed(OsWait.raw_syscall(LinuxNumbers.io_uring_enter(), a, b, c, d))
+
+      :io_uring_register -> failed(OsWait.raw_syscall(LinuxNumbers.io_uring_register(), a, b, c, d))
+    end
+  end
+
+  pub fn map(
+    address: Pointer(UInt8),
+    size: Int,
+    protection: Int32,
+    flags: Int32,
+    fd: Int32,
+    offset: Int
+  ) :: Pointer(UInt8) do
+    OsMemory.file_map(address, size, protection, flags, fd, offset)
+  end
+
+  pub fn mapped?(address: Pointer(UInt8)) :: Bool do
+    let at: Int = address
+
+    at != -1 and at != 0
+  end
+
+  pub fn unmap(address: Pointer(UInt8), size: Int) :: Int, do: signed(OsMemory.unmap(address, size))
+
+  fn failed(result: Int) :: Int, do: if (result == -1), do: 0 - System.error_number(), else: result
+
+  fn length_at(address: Int) :: Pointer(UInt32) do
+    let place: Pointer(UInt32) = address_pointer(address)
+
+    place
+  end
+
+  fn signed(value: Int32) :: Int do
+    let widened: Int = value
+
+    widened
+  end
+end

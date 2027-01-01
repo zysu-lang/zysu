@@ -1,0 +1,38 @@
+mod UInt64 do
+  pub fn from_int(number: Int) :: UInt64? do
+    if (number < 0) do
+      nil
+    else
+      let word: UInt64 = number
+
+      word
+    end
+  end
+
+  pub fn wrap(number: Int) :: UInt64 do
+    let word: UInt64 = number
+
+    word
+  end
+
+  pub fn to_int(number: UInt64) :: Int? do
+    let whole: Int = number
+
+    if (whole < 0), do: nil, else: whole
+  end
+
+  pub fn show(number: UInt64) :: String do
+    let whole: Int = number
+
+    if (whole >= 0) do
+      "#{whole}"
+    else
+      let half: Int = number >>> 1
+      let low: Int = number &&& 1
+      let tens = half / 5
+      let last = (half - tens * 5) * 2 + low
+
+      "#{tens}#{last}"
+    end
+  end
+end

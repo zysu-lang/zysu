@@ -1,0 +1,140 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Asserted, Ast, Token }
+
+# `assert E`. A comparison evaluates each side once and shows both when it fails.
+mod Assertion do
+  # `assert` is a normal name, except before a value that does not touch it.
+  pub fn starts?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:name, at, "assert"}, next | rest] -> Token.off(next) > at + 6 and value?(next, rest)
+      _ -> false
+    end
+  end
+
+  fn value?(token: Token.T, rest: Tokens) :: Bool do
+    case token do
+      {:str_text, _, _} -> true
+      {:name, _, _} -> true
+      {:module, _, _} -> true
+      {:atom, _, _} -> true
+      {:int, _, _} -> true
+      {:float, _, _} -> true
+      {:str_start, _} -> true
+      {:kw, _, word} -> List.member?([:kw_true, :kw_false, :kw_nil, :not, :if, :case, :cond, :fn], word)
+      {:sym, at, :minus} -> Tokens.here(rest) == at + 1
+      {:sym, _, symbol} -> List.member?([:lparen, :lbracket, :lbrace, :percent, :map_open, :amp], symbol)
+      _ -> false
+    end
+  end
+
+  pub fn parse(tokens: Tokens) :: Parsed(Ast.Expr) do
+    let at = Tokens.here(tokens)
+    let {source, given} = written(Tokens.drop(tokens))
+    let start = Tokens.here(given)
+
+    if (source == Asserted.outside()) do
+      {:error, at, Msg.of(:assert_outside, [])}
+    else
+      read(at, source, start, given)
+    end
+  end
+
+  fn read(at: Int, source: String, start: Int, given: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, e, rest} <- Expression.parse(given) do
+      let size = Tokens.here(rest) - start
+      let left = case e do
+        {:binary, place, _, _, _} -> place - start
+        _ -> size
+      end
+
+      {:ok, checked(at, e, [literal(at, cut(source, size)), literal(at, cut(source, left))]), rest}
+    end
+  end
+
+  fn literal(at: Int, text: String) :: Ast.Expr, do: {:string, at, [{:text, at, text}]}
+
+  # Reads what `Asserted` put there: the place, and the source of the value.
+  fn written(tokens: Tokens) :: {String, Tokens} do
+    case tokens do
+      [{:str_text, _, text} | rest] -> {text, rest}
+      _ -> {"", tokens}
+    end
+  end
+
+  fn cut(source: String, size: Int) :: String do
+    case String.split_once(source, "\n") do
+      nil -> ""
+      {place, text} -> place <> "\n" <> String.trim(String.slice(text, 0, Int.min(size, String.byte_size(text))))
+    end
+  end
+
+  fn checked(at: Int, e: Ast.Expr, said: [Ast.Expr]) :: Ast.Expr do
+    case e do
+      {:binary, place, op, left, right} when List.member?([:eq, :ne, :lt, :le, :gt, :ge], op) ->
+        let {before_left, a} = once(at, left, "left@assert")
+        let {before_right, b} = once(at, right, "right@assert")
+        let same: Ast.Expr = {:binary, place, op, a, b}
+
+        {
+          :block,
+          at,
+          before_left ++ before_right ++
+            [answer(at, same, "refuted", said ++ [literal(at, sign(op)), shown(at, a), shown(at, b)])]
+        }
+
+      _ ->
+        answer(at, e, "untrue", List.take(said, 1))
+    end
+  end
+
+  fn sign(op: Ast.Op) :: String do
+    case op do
+      :eq -> "=="
+      :ne -> "!="
+      :lt -> "<"
+      :le -> "<="
+      :gt -> ">"
+      _ -> ">="
+    end
+  end
+
+  fn answer(at: Int, good: Ast.Expr, told: String, args: [Ast.Expr]) :: Ast.Expr do
+    {:if, at, good, {:atom, at, "ok"}, {:remote, at, "std.test.Test", told, args}}
+  end
+
+  fn shown(at: Int, e: Ast.Expr) :: Ast.Expr, do: {:string, at, [e]}
+
+  # An operand that calls nothing is repeated in place, so that it takes the type of the other side.
+  fn once(at: Int, e: Ast.Expr, name: String) :: {[Ast.Expr], Ast.Expr} do
+    if (plain?(e)) do
+      {[], e}
+    else
+      {[{:bind, at, :let, {:p_name, at, name}, e}], {:name, at, name}}
+    end
+  end
+
+  fn plain?(e: Ast.Expr) :: Bool do
+    case e do
+      {:int, _, _, _} -> true
+      {:float, _, _} -> true
+      {:atom, _, _} -> true
+      {:bool, _, _} -> true
+      {:nothing, _} -> true
+      {:name, _, _} -> true
+      {:text, _, _} -> true
+      {:string, _, parts} -> List.all?(parts, &plain?/1)
+      {:tuple, _, items} -> List.all?(items, &plain?/1)
+      {:list, _, items, nil} -> List.all?(items, &plain?/1)
+      {:unary, _, _, value} -> plain?(value)
+      {:field, _, value, _} -> plain?(value)
+      {:record, _, _, nil, fields} -> List.all?(fields, fn field -> plain_field?(field) end)
+      _ -> false
+    end
+  end
+
+  fn plain_field?(field: Ast.Field) :: Bool do
+    let {_, value} = field
+
+    plain?(value)
+  end
+end

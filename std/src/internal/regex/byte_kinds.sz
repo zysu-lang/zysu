@@ -1,0 +1,67 @@
+# Groups bytes that the pattern does not distinguish, so that tables are about ten times smaller.
+mod ByteKinds do
+  # `classes` maps bytes to classes and `samples` has one byte of each. One more class stands for the end of the text.
+  pub struct
+    classes: Binary,
+    samples: Array(Int),
+    looks: Int
+
+  pub fn of(code: StepCode, inout pace: Pace) :: ByteKinds do
+    let edges = edges(code, &pace)
+    var classes = Binary.new(256)
+    var samples = Array.from_list([0])
+    var byte = 1
+
+    while (byte < 256) do
+      if (Array.at(edges, byte)) do
+        Array.push(&samples, byte)
+      end
+      Binary.set(&classes, byte, UInt8.wrap(Array.length(samples) - 1))
+      byte = byte + 1
+    end
+    Array.push(&samples, -1)
+    %ByteKinds{classes: classes, samples: samples, looks: code.looks}
+  end
+
+  pub fn width(kinds: ByteKinds) :: Int, do: Array.length(kinds.samples)
+
+  pub fn class(kinds: ByteKinds, byte: Int) :: Int do
+    if (byte < 0), do: Array.length(kinds.samples) - 1, else: UInt8.to_int(Binary.at(kinds.classes, byte))
+  end
+
+  # Marks where a class starts: where steps, conditions or valid character starts change.
+  fn edges(code: StepCode, inout pace: Pace) :: Array(Bool) do
+    var edges = Array.fill(257, false)
+    let lines = if ((code.looks &&& 1) != 0), do: [10, 11], else: []
+    let words = if ((code.looks &&& 2) != 0), do: [48, 58, 65, 91, 95, 96, 97, 123], else: []
+
+    for (byte in [128, 192] ++ lines ++ words) do
+      Array.set(&edges, byte, true)
+    end
+    for (range in StepCode.ranges(code, &pace)) do
+      Array.set(&edges, range &&& 255, true)
+      Array.set(&edges, (range >>> 8) + 1, true)
+    end
+    edges
+  end
+
+  # What conditions see: 0 end of text, 1 line break, 2 word character, 3 other, or a kind that the pattern does not
+  # use.
+  pub fn side(kinds: ByteKinds, byte: Int) :: Int do
+    cond do
+      byte < 0 -> 0
+      byte == 10 and (kinds.looks &&& 1) != 0 -> 1
+      TextEdge.word?(byte) and (kinds.looks &&& 2) != 0 -> 2
+      true -> 3
+    end
+  end
+
+  pub fn seen_as(side: Int) :: Int do
+    case side do
+      0 -> -1
+      1 -> 10
+      2 -> 97
+      _ -> 32
+    end
+  end
+end

@@ -1,0 +1,174 @@
+from std.internal.os.LinuxKernel import { Error }
+from std.internal.os.Syscalls import { FileMode }
+from std.internal.runtime import { Memory, Runtime }
+
+mod OsFiles do
+  pub fn read_all(path: String) :: {:ok, String} | {:error, Int} do
+    let file = opened(path, :read_only, 0)
+
+    if (file < 0) do
+      {:error, -file}
+    else
+      let ends = Syscalls.invoke_kernel(:seek, file, 0, 2, 0, 0)
+      let back = Syscalls.invoke_kernel(:seek, file, 0, 0, 0, 0)
+      let room = if (ends < 1 or back != 0), do: 65536, else: ends + 1
+      let found = gathered(file, Memory.allocate(room), 0, room)
+
+      Syscalls.invoke_kernel(:close, file, 0, 0, 0, 0)
+      found
+    end
+  end
+
+  pub fn write_all(path: String, text: String) :: Int, do: written(opened(path, :replace, 420), text)
+
+  pub fn append_all(path: String, text: String) :: Int, do: written(opened(path, :append, 420), text)
+
+  pub fn size(path: String) :: {:ok, Int} | {:error, Int} do
+    case LinuxKernel.file_info(path) do
+      {:ok, {:file_info, length, _}} -> {:ok, length}
+      {:error, why} -> {:error, error_code(why)}
+    end
+  end
+
+  pub fn kind(path: String) :: :missing | :directory | :file do
+    case LinuxKernel.file_info(path) do
+      {:ok, {:file_info, _, :directory}} -> :directory
+      {:ok, _} -> :file
+      {:error, _} -> :missing
+    end
+  end
+
+  pub fn make_dir(path: String) :: Int, do: code_of(LinuxKernel.make_directory(path))
+
+  pub fn remove(path: String) :: Int do
+    case code_of(LinuxKernel.remove_file(path)) do
+      21 -> code_of(LinuxKernel.remove_directory(path))
+      found -> found
+    end
+  end
+
+  pub fn rename(source: String, target: String) :: Int, do: code_of(LinuxKernel.rename_path(source, target))
+
+  pub fn list(path: String) :: {:ok, [String]} | {:error, Int}, do: listed(LinuxKernel.list_directory(path))
+
+  # Closes `file`, an open folder.
+  pub fn list_of(file: Int) :: {:ok, [String]} | {:error, Int} do
+    let names = listed(LinuxKernel.names_of(file))
+
+    OsFolders.close(file)
+    names
+  end
+
+  fn listed(found: LinuxKernel.Result([Binary])) :: {:ok, [String]} | {:error, Int} do
+    case found do
+      {:ok, names} -> {:ok, List.map(names, fn name -> texted(name) end)}
+      {:error, why} -> {:error, error_code(why)}
+    end
+  end
+
+  pub fn error_text(code: Int) :: String do
+    case code do
+      1 -> "Operation not permitted"
+      2 -> "No such file or directory"
+      4 -> "Interrupted system call"
+      5 -> "Input/output error"
+      9 -> "Bad file descriptor"
+      12 -> "Cannot allocate memory"
+      13 -> "Permission denied"
+      16 -> "Device or resource busy"
+      17 -> "File exists"
+      18 -> "Invalid cross-device link"
+      20 -> "Not a directory"
+      21 -> "Is a directory"
+      22 -> "Invalid argument"
+      24 -> "Too many open files"
+      27 -> "File too large"
+      28 -> "No space left on device"
+      30 -> "Read-only file system"
+      36 -> "File name too long"
+      39 -> "Directory not empty"
+      40 -> "Too many levels of symbolic links"
+      _ -> "Unknown error #{code}"
+    end
+  end
+
+  fn texted(name: Binary) :: String do
+    let text: String = name
+
+    text
+  end
+
+  fn code_of(result: {:ok, :ok} | {:error, Error}) :: Int do
+    case result do
+      {:ok, _} -> 0
+      {:error, why} -> error_code(why)
+    end
+  end
+
+  fn error_code(why: Error) :: Int do
+    case why do
+      {:os_error, code} -> code
+      :invalid_path -> 2
+      :invalid_argument -> 22
+    end
+  end
+
+  fn opened(path: String, mode: FileMode, permissions: Int) :: Int do
+    let raw = Runtime.c_text(path)
+    let address: Int = raw
+    let file = Syscalls.open_file(address, mode, permissions)
+
+    Runtime.c_done(raw, path)
+    file
+  end
+
+  fn written(file: Int, text: String) :: Int do
+    if (file < 0) do
+      -file
+    else
+      let sent = sent_all(file, text.bytes, text.size)
+      let closed = Syscalls.invoke_kernel(:close, file, 0, 0, 0, 0)
+
+      cond do
+        sent != 0 -> sent
+        closed < 0 -> -closed
+        true -> 0
+      end
+    end
+  end
+
+  fn sent_all(file: Int, at: Pointer(UInt8), left: Int) :: Int do
+    if (left <= 0) do
+      0
+    else
+      let sent = Syscalls.write(file, at, left)
+
+      cond do
+        sent == -4 -> sent_all(file, at, left)
+        sent < 0 -> -sent
+        sent == 0 -> 5
+        true -> sent_all(file, at + sent, left - sent)
+      end
+    end
+  end
+
+  fn gathered(file: Int, buffer: Pointer(UInt8), count: Int, capacity: Int) :: {:ok, String} | {:error, Int} do
+    if (count == capacity) do
+      gathered(file, Memory.resized(buffer, count, capacity * 2), count, capacity * 2)
+    else
+      let got = Syscalls.read(file, buffer + count, capacity - count)
+
+      cond do
+        got == -4 -> gathered(file, buffer, count, capacity)
+        got < 0 -> failed_read(buffer, capacity, -got)
+        got == 0 -> {:ok, %String{bytes: buffer, size: count, capacity: capacity}}
+        true -> gathered(file, buffer, count + got, capacity)
+      end
+    end
+  end
+
+  fn failed_read(buffer: Pointer(UInt8), capacity: Int, code: Int) :: {:ok, String} | {:error, Int} do
+    Memory.release(buffer, capacity)
+    {:error, code}
+  end
+end

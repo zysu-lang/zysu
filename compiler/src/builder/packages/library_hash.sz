@@ -1,0 +1,72 @@
+from std.io import { File }
+from builder.system import { Blake3, Folder }
+
+# Covers the path and content of each file. It is in zysu.lock and in the registry, so the format cannot change.
+mod LibraryHash do
+  pub type Listing = [{String, String}]
+
+  pub fn of(files: [LibraryFile]) :: String do
+    of_listing(List.map(files, fn file -> {file.path, Blake3.hex(file.text)} end))
+  end
+
+  pub fn of_listing(listing: Listing) :: String do
+    let lines = List.map(listing, fn file ->
+      let {path, hash} = file
+
+      "#{path}#{String.from_byte(0)}#{hash}\n"
+    end)
+
+    Blake3.hex("zysu library 1\n" <> String.concat(lines))
+  end
+
+  pub fn listing(folder: String) :: Listing do
+    List.sort(below(folder, "", []), fn a, b ->
+      let {left, _} = a
+      let {right, _} = b
+
+      String.before?(left, right)
+    end)
+  end
+
+  # Skips links that lead back to a folder above.
+  fn below(folder: String, before: String, around: [String]) :: Listing do
+    case {Folder.entered(around, folder), File.ls(folder)} do
+      {inside, {:ok, names}} when inside != nil ->
+        List.flat_map(names, fn name -> listed("#{folder}/#{name}", before <> name, inside) end)
+
+      _ -> []
+    end
+  end
+
+  fn listed(place: String, path: String, around: [String]) :: Listing do
+    cond do
+      File.dir?(place) -> below(place, path <> "/", around)
+      LibraryFile.ignored?(path) -> []
+      true -> [{path, hash_of(place)}]
+    end
+  end
+
+  fn hash_of(place: String) :: String do
+    case File.read(place) do
+      {:ok, text} -> Blake3.hex(text)
+      {:error, _} -> ""
+    end
+  end
+
+  pub fn first_difference(here: Listing, there: Listing) :: String do
+    case {here, there} do
+      {[], []} -> ""
+
+      {[{path, _} | _], []} -> path
+
+      {[], [{path, _} | _]} -> path
+
+      {[{path, hash} | rest], [{other, wanted} | more]} ->
+        cond do
+          path == other and hash == wanted -> first_difference(rest, more)
+          String.before?(other, path) -> other
+          true -> path
+        end
+    end
+  end
+end

@@ -1,0 +1,283 @@
+from std.internal.os import { OsMemory }
+from std.internal.runtime import { Intrinsics, Memory }
+
+mod QuicCrypto do
+  extern "C", library: "boringssl" do
+    fn evp_sha256() :: Pointer(UInt8) as "EVP_sha256"
+    fn evp_sha384() :: Pointer(UInt8) as "EVP_sha384"
+    fn hkdf_extract(
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      md: Pointer(UInt8),
+      secret: Pointer(UInt8),
+      secret_size: Int,
+      salt: Pointer(UInt8),
+      salt_size: Int
+    ) :: Int32 as "HKDF_extract"
+    fn hkdf_expand(
+      out: Pointer(UInt8),
+      out_size: Int,
+      md: Pointer(UInt8),
+      prk: Pointer(UInt8),
+      prk_size: Int,
+      info: Pointer(UInt8),
+      info_size: Int
+    ) :: Int32 as "HKDF_expand"
+    fn aead_aes_128_gcm() :: Pointer(UInt8) as "EVP_aead_aes_128_gcm"
+    fn aead_aes_256_gcm() :: Pointer(UInt8) as "EVP_aead_aes_256_gcm"
+    fn aead_chacha20_poly1305() :: Pointer(UInt8) as "EVP_aead_chacha20_poly1305"
+    fn aead_ctx_new(
+      aead: Pointer(UInt8),
+      key: Pointer(UInt8),
+      key_size: Int,
+      tag_size: Int
+    ) :: Pointer(UInt8) as "EVP_AEAD_CTX_new"
+    fn aead_ctx_free(ctx: Pointer(UInt8)) :: :ok as "EVP_AEAD_CTX_free"
+    fn aead_seal(
+      ctx: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int,
+      nonce: Pointer(UInt8),
+      nonce_size: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_AEAD_CTX_seal"
+    fn aead_open(
+      ctx: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int,
+      nonce: Pointer(UInt8),
+      nonce_size: Int,
+      input: Pointer(UInt8),
+      input_size: Int,
+      ad: Pointer(UInt8),
+      ad_size: Int
+    ) :: Int32 as "EVP_AEAD_CTX_open"
+    fn aes_set_encrypt_key(key: Pointer(UInt8), bits: UInt32, out: Pointer(UInt8)) :: Int32 as "AES_set_encrypt_key"
+    fn aes_encrypt(input: Pointer(UInt8), out: Pointer(UInt8), key: Pointer(UInt8)) :: :ok as "AES_encrypt"
+    fn chacha_20(
+      out: Pointer(UInt8),
+      input: Pointer(UInt8),
+      size: Int,
+      key: Pointer(UInt8),
+      nonce: Pointer(UInt8),
+      counter: UInt32
+    ) :: :ok as "CRYPTO_chacha_20"
+  end
+
+  pub fn available?() :: Bool, do: true
+
+  pub fn hash_size(suite: Int) :: Int, do: if (suite == 2), do: 48, else: 32
+
+  pub fn key_size(suite: Int) :: Int, do: if (suite == 1), do: 16, else: 32
+
+  fn md_of(suite: Int) :: Pointer(UInt8), do: if (suite == 2), do: evp_sha384(), else: evp_sha256()
+
+  fn int_of(value: Int32) :: Int do
+    let n: Int = value
+
+    n
+  end
+
+  pub fn extract(suite: Int, salt: Binary, secret: Binary) :: Binary do
+    let out = Binary.new(64)
+    let cell = OsMemory.allocate(8)
+    let size: Pointer(Int) = cell
+
+    size[0] = 0
+    let ok = int_of(hkdf_extract(out.bytes, cell, md_of(suite), secret.bytes, secret.size, salt.bytes, salt.size))
+    let n = size[0]
+
+    OsMemory.release(cell)
+    if (ok == 1), do: Binary.slice(out, 0, n), else: Binary.new(0)
+  end
+
+  pub fn expand(suite: Int, prk: Binary, info: Binary, size: Int) :: Binary do
+    let out = Binary.new(size)
+    let ok = int_of(hkdf_expand(out.bytes, size, md_of(suite), prk.bytes, prk.size, info.bytes, info.size))
+
+    if (ok == 1), do: out, else: Binary.new(0)
+  end
+
+  pub fn aead(suite: Int, key: Binary) :: Int do
+    let kind = cond do
+      suite == 1 -> aead_aes_128_gcm()
+      suite == 2 -> aead_aes_256_gcm()
+      true -> aead_chacha20_poly1305()
+    end
+    let ctx = aead_ctx_new(kind, key.bytes, key.size, 16)
+    let handle: Int = ctx
+
+    handle
+  end
+
+  pub fn aead_released(handle: Int) :: :ok do
+    if (handle != 0) do
+      let ctx: Pointer(UInt8) = address_pointer(handle)
+
+      aead_ctx_free(ctx)
+    end
+    :ok
+  end
+
+  pub fn sealed(handle: Int, nonce: Binary, plain: Binary, ad: Binary) :: Binary? do
+    let ctx: Pointer(UInt8) = address_pointer(handle)
+    let out = Binary.new(plain.size + 16)
+    let cell = OsMemory.allocate(8)
+    let size: Pointer(Int) = cell
+
+    size[0] = 0
+    let ok = int_of(
+      aead_seal(
+        ctx,
+        out.bytes,
+        cell,
+        plain.size + 16,
+        nonce.bytes,
+        nonce.size,
+        plain.bytes,
+        plain.size,
+        ad.bytes,
+        ad.size
+      )
+    )
+    let n = size[0]
+
+    OsMemory.release(cell)
+    if (ok == 1 and n == plain.size + 16), do: out, else: nil
+  end
+
+  pub fn opened(handle: Int, nonce: Binary, sealed: Binary, ad: Binary) :: Binary? do
+    if (sealed.size < 16) do
+      nil
+    else
+      let ctx: Pointer(UInt8) = address_pointer(handle)
+      let out = Binary.new(sealed.size - 16)
+      let cell = OsMemory.allocate(8)
+      let size: Pointer(Int) = cell
+
+      size[0] = 0
+      let ok = int_of(
+        aead_open(
+          ctx,
+          out.bytes,
+          cell,
+          sealed.size - 16,
+          nonce.bytes,
+          nonce.size,
+          sealed.bytes,
+          sealed.size,
+          ad.bytes,
+          ad.size
+        )
+      )
+      let n = size[0]
+
+      OsMemory.release(cell)
+      if (ok == 1 and n == sealed.size - 16), do: out, else: nil
+    end
+  end
+
+  pub fn open(handle: Int, nonce: Binary, sink data: Binary, ad: Binary) :: {Bool, Binary} do
+    if (data.size < 16) do
+      {false, data}
+    else
+      let mine = Binary.shrink(data, data.size)
+      let ctx: Pointer(UInt8) = address_pointer(handle)
+      let cell = OsMemory.allocate(8)
+      let size: Pointer(Int) = cell
+
+      size[0] = 0
+      let ok = int_of(
+        aead_open(
+          ctx,
+          mine.bytes,
+          cell,
+          mine.size - 16,
+          nonce.bytes,
+          nonce.size,
+          mine.bytes,
+          mine.size,
+          ad.bytes,
+          ad.size
+        )
+      )
+      let n = size[0]
+
+      OsMemory.release(cell)
+      if (ok == 1 and n == mine.size - 16), do: {true, Binary.shrink(mine, n)}, else: {false, mine}
+    end
+  end
+
+  pub fn seal(handle: Int, nonce: Binary, sink data: Binary, ad: Binary) :: {Bool, Binary} do
+    let grown = widened(data, data.size + 16)
+    let ctx: Pointer(UInt8) = address_pointer(handle)
+    let plain = grown.size - 16
+    let cell = OsMemory.allocate(8)
+    let size: Pointer(Int) = cell
+
+    size[0] = 0
+    let ok = int_of(
+      aead_seal(ctx, grown.bytes, cell, grown.size, nonce.bytes, nonce.size, grown.bytes, plain, ad.bytes, ad.size)
+    )
+    let n = size[0]
+
+    OsMemory.release(cell)
+    {ok == 1 and n == grown.size, grown}
+  end
+
+  fn widened(sink data: Binary, wanted: Int) :: Binary do
+    let mine = Binary.shrink(data, data.size)
+    let room = if (mine.capacity < 0), do: 0 - mine.capacity - 1, else: mine.capacity - 1
+
+    if (room >= wanted) do
+      let wide: Binary = %String{bytes: mine.bytes, size: wanted, capacity: mine.capacity}
+
+      Memory.forget(mine)
+      if (wide.capacity > 0) do
+        let ends = wide.bytes
+
+        ends[wanted] = 0
+      end
+      wide
+    else
+      let made = Binary.new(wanted)
+
+      Binary.put_from(made, 0, source: mine)
+    end
+  end
+
+  pub fn mask(suite: Int, key: Binary, sample: Binary) :: Binary do
+    if (sample.size < 16 or key.size != key_size(suite)) do
+      Binary.new(0)
+    else
+      if (suite == 3) do
+        let zeros = Binary.new(5)
+        let out = Binary.new(5)
+        let c0: Int = sample.bytes[0]
+        let c1: Int = sample.bytes[1]
+        let c2: Int = sample.bytes[2]
+        let c3: Int = sample.bytes[3]
+        let counter = c0 ||| (c1 <<< 8) ||| (c2 <<< 16) ||| (c3 <<< 24)
+
+        chacha_20(out.bytes, zeros.bytes, 5, key.bytes, sample.bytes + 4, UInt32.wrap(counter))
+        out
+      else
+        let schedule = OsMemory.allocate(256)
+        let block = Binary.new(16)
+        let set = int_of(aes_set_encrypt_key(key.bytes, UInt32.wrap(key.size * 8), schedule))
+
+        if (set == 0) do
+          aes_encrypt(sample.bytes, block.bytes, schedule)
+        end
+        Intrinsics.fill_volatile(schedule, 0, 256)
+        OsMemory.release(schedule)
+        Binary.slice(block, 0, 5)
+      end
+    end
+  end
+end

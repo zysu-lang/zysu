@@ -1,0 +1,28 @@
+from std.internal.crypto import { CipherCrypto }
+from std.internal.runtime import { Descriptors }
+
+# Authenticated encryption for your own data.
+#
+#   let closed = Cipher.seal(key, card, context: Binary.from_string("user:7"))
+#   let opened = Cipher.open(key, closed, context: Binary.from_string("user:7"))
+#
+# `context` is what the data belongs to. It is not stored, and must be the same to open. If it joins several parts, mark
+# where each one ends: "ab" + "c" equals "a" + "bc".
+#
+# The format is XAES-256-GCM (c2sp.org/XAES-256-GCM): a random 24-byte nonce, the data, and a 16-byte tag. One key is
+# good for 2^80 messages. The data size is visible, and replays are not detected. It is not key-committing: someone who
+# knows two keys can make a message that opens with both, so never use a key that a stranger chose.
+mod Cipher do
+  # Raises on more than 2^36 - 32 bytes.
+  pub fn seal(key: CipherKey, data: Binary, context: Binary? = nil) :: Binary do
+    CipherCrypto.long_sealed(Descriptors.value(key.held), Binary.new(0), data, context)
+  end
+
+  # Every failure gives the same error.
+  pub fn open(key: CipherKey, sealed: Binary, context: Binary? = nil) :: {:ok, Binary} | {:error, :refused} do
+    case CipherCrypto.long_opened(Descriptors.value(key.held), sealed, 0, context) do
+      nil -> {:error, :refused}
+      data -> {:ok, data}
+    end
+  end
+end

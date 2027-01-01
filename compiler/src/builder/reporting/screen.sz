@@ -1,0 +1,81 @@
+from compiler.text import { Text }
+
+mod Screen do
+  pub type Lines = :one | :many
+
+  pub fn safe(text: String) :: String, do: masked(plain(text, :many))
+
+  pub fn line(text: String) :: String, do: masked(plain(text, :one))
+
+  pub fn clean?(text: String) :: Bool, do: List.all?(String.chars(text), fn char -> shown?(char, :one) end)
+
+  fn plain(text: String, lines: Lines) :: String do
+    String.concat(List.map(String.chars(text), fn char -> if (shown?(char, lines)), do: char, else: "?" end))
+  end
+
+  fn shown?(char: String, lines: Lines) :: Bool do
+    let first = String.byte_at(char, 0)
+    let breaks = first == 10 or first == 9
+
+    if (String.byte_size(char) == 1) do
+      (first >= 32 and first < 127) or (lines == :many and breaks)
+    else
+      well_formed?(char, first) and not hidden?(first, String.byte_at(char, 1), third_byte(char))
+    end
+  end
+
+  fn well_formed?(char: String, first: Int) :: Bool do
+    let size = cond do
+      first < 194 or first > 244 -> 0
+      first >= 240 -> 4
+      first >= 224 -> 3
+      true -> 2
+    end
+
+    String.byte_size(char) == size and Text.only?(char, 1, fn byte -> byte >= 128 and byte < 192 end)
+  end
+
+  fn third_byte(char: String) :: Int, do: if (String.byte_size(char) > 2), do: String.byte_at(char, 2), else: 0
+
+  # Control characters, zero-width ones, and those that change the text direction (UTF-8 bytes).
+  fn hidden?(first: Int, second: Int, third: Int) :: Bool do
+    case {first, second} do
+      {194, _} -> second < 160
+      {226, 128} -> (third >= 139 and third <= 143) or (third >= 168 and third <= 174)
+      {226, 129} -> third >= 160 and third <= 175
+      {239, 187} -> third == 191
+      {243, _} -> second >= 160
+      _ -> false
+    end
+  end
+
+  fn masked(text: String) :: String do
+    case String.split(text, "://") do
+      [] -> text
+      [first | rest] -> String.concat([first | hosts(rest, first)])
+    end
+  end
+
+  fn hosts(parts: [String], before: String) :: [String] do
+    case parts do
+      [] -> []
+      [part | rest] -> ["://", without_password(part, before) | hosts(rest, part)]
+    end
+  end
+
+  fn without_password(part: String, before: String) :: String do
+    let place = String.slice(part, 0, place_end(part, 0))
+
+    case String.last_index_of(place, "@") do
+      nil -> part
+      at when String.ends_with?(before, "ssh") and not String.contains?(String.slice(place, 0, at), ":") -> part
+      at -> "***" <> String.slice(part, at, String.byte_size(part) - at)
+    end
+  end
+
+  fn place_end(text: String, at: Int) :: Int do
+    if (at >= String.byte_size(text) or ends_place?(String.byte_at(text, at))), do: at, else: place_end(text, at + 1)
+  end
+
+  fn ends_place?(byte: Int) :: Bool, do: byte <= 32 or byte == 47
+end

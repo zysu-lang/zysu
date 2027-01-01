@@ -1,0 +1,155 @@
+from std.io import { Console, File }
+from compiler.messages import { Msg }
+from compiler.syntax import { Lines }
+from builder.driver import { Sources }
+from compiler.notices import { Notices }
+from builder.system import { Folder, Shell }
+from compiler.format import { Format, SameProgram }
+from compiler.pipeline import { Compile, Diagnostics }
+from builder.project import { Attempt, Discover, Project }
+
+mod Fmt do
+  # `:done` has the notices, which only a person can fix. `:waiting` is a file that `--check` would change; it has no
+  # notices, because their line numbers would be wrong after the change.
+  type Outcome = {:done, [String]} | :waiting | {:error, String}
+
+  pub fn run(args: [String]) :: Shell.Done do
+    let {options, places} = List.partition(args, fn arg -> String.starts_with?(arg, "-") end)
+    let check = options == ["--check"]
+
+    with :ok <- known(if (check), do: [], else: options),
+         {:ok, chosen} <- chosen(places),
+         {:ok, files} <- Attempt.flat_map(chosen, &files_in/1) do
+      let outcomes = List.map(List.uniq(files), fn file -> {file, arranged(file, check)} end)
+
+      finished(outcomes)
+    end
+  end
+
+  fn known(options: [String]) :: Shell.Done do
+    case options do
+      [] -> :ok
+      [first | _] -> {:error, Msg.text(:option_unknown, [first])}
+    end
+  end
+
+  fn chosen(places: [String]) :: Compile.Result([String]) do
+    cond do
+      places != [] -> {:ok, places}
+
+      not Project.here?() -> {:error, Msg.text(:project_absent, ["fmt"])}
+
+      true ->
+        with {:ok, project} <- Project.read() do
+          {:ok, [project.root]}
+        end
+    end
+  end
+
+  # A file is taken as given; in a folder only sources count.
+  fn files_in(place: String) :: Compile.Result([String]) do
+    cond do
+      File.dir?(place) -> {:ok, below(place, [])}
+      Discover.source?(place) -> {:ok, [place]}
+      File.exists?(place) -> {:error, Msg.text(:file_not_source, [place])}
+      true -> {:error, Msg.text(:cannot_read_file, [place])}
+    end
+  end
+
+  fn below(folder: String, around: [String]) :: [String] do
+    let inside = Folder.entered(around, folder)
+
+    if (inside == nil), do: [], else: files_below(folder, inside)
+  end
+
+  fn files_below(folder: String, around: [String]) :: [String] do
+    let names = case File.ls(folder) do
+      {:ok, found} -> found
+      {:error, _} -> []
+    end
+    let made = if (List.member?(names, "zysu.toml")), do: ["build", "lib"], else: []
+    let own = List.filter(names, fn name -> not String.starts_with?(name, ".") and not List.member?(made, name) end)
+
+    List.flat_map(own, fn name ->
+      let path = if (folder == "."), do: name, else: "#{folder}/#{name}"
+
+      cond do
+        File.dir?(path) -> below(path, around)
+        Discover.source?(name) -> [path]
+        true -> []
+      end
+    end)
+  end
+
+  fn arranged(path: String, check: Bool) :: Outcome do
+    case Sources.read(path) do
+      {:error, why} -> {:error, why}
+
+      {:ok, text} ->
+        case Format.run(text) do
+          {:faults, faults} ->
+            {:error, Diagnostics.rendered([{path, text}], List.map(faults, fn fault -> {path, fault} end))}
+
+          :unsafe -> {:error, Msg.text(:format_unsafe, [path])}
+
+          {:ok, made, program} ->
+            if (made == text), do: noticed(path, program), else: changed(path, made, program, check)
+        end
+    end
+  end
+
+  fn changed(path: String, made: String, program: SameProgram.Parsed, check: Bool) :: Outcome do
+    let written = if (check), do: :ok, else: Shell.replaced(path, made)
+
+    case written do
+      :ok ->
+        Console.print(path)
+        if (check), do: :waiting, else: noticed(path, program)
+
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  fn noticed(path: String, program: SameProgram.Parsed) :: Outcome do
+    let {lines, _, _} = program
+
+    {:done, List.map(Notices.of(program), fn notice ->
+      let {at, _, _} = notice
+
+      "#{path}:#{Lines.line_at(lines, at)}: #{Msg.shown(notice)}"
+    end)}
+  end
+
+  fn finished(outcomes: [{String, Outcome}]) :: Shell.Done do
+    let {_, all} = List.unzip(outcomes)
+    let errors = List.flat_map(all, fn outcome ->
+      case outcome do
+        {:error, why} -> [why]
+        _ -> []
+      end
+    end)
+    let waiting = List.count(all, fn outcome -> outcome == :waiting end)
+    let needed = if (waiting > 0), do: [Msg.text(:format_needed, ["#{waiting}"])], else: []
+
+    show(List.flat_map(all, fn outcome ->
+      case outcome do
+        {:done, [first | rest]} -> [[first | rest]]
+        _ -> []
+      end
+    end))
+
+    case errors ++ needed do
+      [] -> :ok
+      found -> {:error, String.join(found, "\n")}
+    end
+  end
+
+  # To stderr: stdout has the names of the changed files, which a program may read.
+  fn show(files: [[String]]) :: :ok do
+    let count = List.length(List.flatten(files))
+
+    List.each(files, fn found -> Console.error(String.join(found, "\n") <> "\n") end)
+
+    if (count == 0), do: :ok, else: Console.error(Msg.text(:notices_counted, ["#{count}", "#{List.length(files)}"]))
+  end
+end

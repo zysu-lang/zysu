@@ -1,0 +1,694 @@
+from compiler.syntax import { Ast }
+from std.text.Json import { Value }
+from compiler.messages import { Msg }
+from compiler.pipeline import { DeepStack }
+from compiler.syntax.lexer import { Lexer }
+from std.os import { Clock, Mailbox, Process }
+from std.io.Console import { read, read_line, write }
+
+mod State do
+  # `:checked` has the project folder, its errors, and what to keep for the next check.
+  pub type Event = {:wire, String} | :closed | {:checked, String, Workspace.Faults, Kept}
+
+  pub struct
+    docs: %{String => String},
+    fast: %{String => [Diagnostic]},
+    # Projects to check, last touched first, and the earliest time to start, in ms.
+    waiting: [String] = [],
+    due: Int = 0,
+    debounce: Bool = false,
+    # The project being checked, and whether it changed since the check began.
+    running: String? = nil,
+    stale: Bool = false,
+    # For each project: the file where its check starts, the last errors, and what to reuse.
+    targets: %{String => String},
+    told: %{String => Workspace.Faults},
+    kept: %{String => Kept},
+    watches: Bool = false,
+    own: OwnProgram?,
+    old: Bool = false
+end
+
+mod Server do
+  pub type Docs = %{String => String}
+
+  pub fn main(args: [String]) :: :ok do
+    case DeepStack.run(fn -> serve() end) do
+      {:ok, _} -> :ok
+      {:error, _} -> Process.exit(1)
+    end
+  end
+
+  fn serve() :: :ok do
+    let box: Mailbox(State.Event) = Mailbox.open()
+    let pid = Mailbox.pid(box)
+    let _ = spawn fn -> reader(pid) end
+    let start = %State{
+      docs: Map.new(),
+      fast: Map.new(),
+      targets: Map.new(),
+      told: Map.new(),
+      kept: Map.new(),
+      own: OwnProgram.now()
+    }
+
+    loop(box, start)
+  end
+
+  fn reader(pid: Pid(State.Event)) :: :ok do
+    case message(0) do
+      nil ->
+        send pid, :closed
+        :ok
+
+      body ->
+        send pid, {:wire, body}
+        reader(pid)
+    end
+  end
+
+  fn message(size: Int) :: String? do
+    case read_line() do
+      nil -> nil
+      "" -> if (size <= 0), do: message(0), else: read(size)
+      line -> message(length_of(line, size))
+    end
+  end
+
+  fn length_of(line: String, size: Int) :: Int do
+    let prefix = "Content-Length: "
+    let count = String.byte_size(prefix)
+
+    if (String.byte_size(line) > count and String.slice(line, 0, count) == prefix) do
+      case String.to_int(String.slice(line, count, String.byte_size(line) - count)) do
+        nil -> size
+        found -> found
+      end
+    else
+      size
+    end
+  end
+
+  fn send_text(body: String) :: :ok do
+    write("Content-Length: #{String.byte_size(body)}\r\n\r\n" <> body)
+  end
+
+  fn capabilities() :: InitializeResult do
+    %InitializeResult{
+      capabilities: %ServerCapabilities{
+        textDocumentSync: %TextDocumentSync{openClose: true, change: 1, save: %SaveOptions{includeText: true}},
+        inlayHintProvider: true,
+        definitionProvider: true,
+        hoverProvider: true,
+        referencesProvider: true,
+        completionProvider: %CompletionOptions{triggerCharacters: ["{", ",", ".", " "]},
+        codeActionProvider: true,
+        documentFormattingProvider: true,
+        documentSymbolProvider: true,
+        semanticTokensProvider: %SemanticTokensOptions{
+          legend: %TokenLegend{tokenTypes: token_types(), tokenModifiers: []},
+          full: true
+        }
+      },
+      serverInfo: %ServerInfo{name: "zysu-lsp"}
+    }
+  end
+
+  fn token_types() :: [String] do
+    [
+      "parameter",
+      "variable",
+      "function",
+      "type",
+      "asmMemory",
+      "asmArithmetic",
+      "asmFlow",
+      "asmSystem",
+      "asmRegister",
+      "asmNumber",
+      "asmSymbol",
+      "asmDirective",
+      "asmText",
+      "asmComment"
+    ]
+  end
+
+  fn now_ms() :: Int, do: Clock.monotonic_ns() / 1000000
+
+  fn quiet_ms() :: Int, do: 300
+
+  fn loop(box: Mailbox(State.Event), state: State) :: :ok do
+    let ready = started(box, state)
+
+    case Mailbox.take(box, wait_ms(ready)) do
+      :empty -> loop(box, ready)
+      {:value, event} -> arrive(box, ready, event)
+    end
+  end
+
+  fn started(box: Mailbox(State.Event), given: State) :: State do
+    let due = given.running == nil and given.waiting != [] and now_ms() >= given.due
+    let state = if (due and OwnProgram.replaced?(given.own)), do: aged(given), else: given
+
+    case state.waiting do
+      [project | others] when due and not state.old ->
+        let docs = state.docs
+        let uri = Map.get_or(state.targets, project, "")
+        let kept = Map.get_or(state.kept, project, Kept.none())
+        let pid = Mailbox.pid(box)
+        let _ = spawn fn -> checked_elsewhere(pid, project, {docs, uri}, kept) end
+
+        %State{state | running: project, stale: false, waiting: others}
+
+      _ -> state
+    end
+  end
+
+  # After an update this server may report errors that the new version does not have, so it clears them and warns once.
+  fn aged(state: State) :: State do
+    if (not state.old) do
+      List.each(List.uniq(all_flagged(state) ++ Map.keys(state.fast)), fn uri -> publish(uri, []) end)
+      send_text(Protocol.warned(Msg.text(:editor_is_old, [])))
+    end
+    %State{state | old: true, waiting: [], told: Map.new()}
+  end
+
+  fn all_flagged(state: State) :: [String] do
+    List.flat_map(Map.values(state.told), fn found -> List.map(found, fn pair -> pair_uri(pair) end) end)
+  end
+
+  fn checked_elsewhere(pid: Pid(State.Event), project: String, asked: {Docs, String}, kept: Kept) :: :ok do
+    let {docs, uri} = asked
+    let {found, next} = case DeepStack.run(fn -> Workspace.check(docs, uri, kept) end) do
+      {:ok, checked} -> checked
+      {:error, _} -> {[], kept}
+    end
+
+    send pid, {:checked, project, found, next}
+    :ok
+  end
+
+  fn wait_ms(state: State) :: Int do
+    cond do
+      state.running != nil or state.waiting == [] -> -1
+      true -> Int.max(0, state.due - now_ms())
+    end
+  end
+
+  fn arrive(box: Mailbox(State.Event), state: State, event: State.Event) :: :ok do
+    case event do
+      :closed ->
+        :ok
+
+      {:wire, body} ->
+        let waiting = deferred(state)
+
+        case Messages.read(body) do
+          :ignore ->
+            loop(box, waiting)
+
+          {:unknown, id} ->
+            refused(id, -32601, Msg.text(:method_not_supported, []))
+            loop(box, waiting)
+
+          {:incoming, message} ->
+            loop(box, handle(waiting, message))
+        end
+
+      {:checked, project, found, kept} ->
+        let idle = %State{state | running: nil, kept: Map.put(copy state.kept, project, kept)}
+
+        # If the project changed meanwhile, these errors are stale; it is already waiting again.
+        if (state.stale or state.old), do: loop(box, idle), else: loop(box, published(idle, project, found))
+    end
+  end
+
+  fn deferred(state: State) :: State do
+    if (state.waiting != [] and state.debounce) do
+      %State{state | due: now_ms() + quiet_ms()}
+    else
+      state
+    end
+  end
+
+  fn handle(state: State, message: Messages.Incoming) :: State do
+    case notification(state, message) do
+      nil -> request(state, message)
+      next -> next
+    end
+  end
+
+  fn notification(state: State, message: Messages.Incoming) :: State? do
+    case message do
+      :initialized -> watching(state)
+      {:didChangeWatchedFiles, _} -> moved(state)
+      :exit -> Process.exit(0)
+      {:didOpen, m} -> opened(state, m.params.textDocument.uri, m.params.textDocument.text)
+      {:didChange, m} -> changed(state, m.params.textDocument.uri, m.params.contentChanges)
+      {:didSave, m} -> saved(state, m.params.textDocument.uri, m.params.text)
+      {:didClose, m} -> closed(state, m.params.textDocument.uri)
+      _ -> nil
+    end
+  end
+
+  # A file added or removed changes the packages that annotations name, without any document change.
+  fn watching(state: State) :: State do
+    if (state.watches) do
+      send_text(Protocol.watched_files())
+    end
+    state
+  end
+
+  # Any project may depend on the changed file through a path dependency.
+  fn moved(state: State) :: State do
+    let known = List.uniq(Map.keys(state.told) ++ List.map(Map.keys(state.docs), &Workspace.project_of/1))
+
+    List.fold(known, state, fn project, all ->
+      let next = retargeted(all, project, quiet_ms())
+      let uri = Map.get_or(next.targets, project, "")
+
+      if (Map.has?(next.docs, uri)), do: reported(next, uri), else: next
+    end)
+  end
+
+  # Marks the running check as stale. With no file left to check, the errors are cleared.
+  fn retargeted(state: State, project: String, delay: Int) :: State do
+    let target = Workspace.aimed(state.docs, Map.get_or(state.targets, project, ""))
+
+    if (target != nil) do
+      changed_in(state, project, target, delay)
+    else
+      published(
+        %State{
+          state | stale: state.stale or state.running == project,
+          targets: Map.delete(copy state.targets, project),
+          waiting: List.filter(state.waiting, fn other -> other != project end)
+        },
+        project,
+        []
+      )
+    end
+  end
+
+  fn changed_in(state: State, project: String, uri: String, delay: Int) :: State do
+    let next = asked_for(state, project, uri, delay)
+
+    %State{next | stale: state.stale or state.running == project}
+  end
+
+  fn asked_for(state: State, project: String, uri: String, delay: Int) :: State do
+    %State{
+      state | targets: Map.put(copy state.targets, project, uri),
+      waiting: [project | List.filter(state.waiting, fn other -> other != project end)],
+      due: now_ms() + delay,
+      debounce: delay > 0
+    }
+  end
+
+  fn request(state: State, message: Messages.Incoming) :: State do
+    case message do
+      {:initialize, m} ->
+        answered(%State{state | watches: InitializeParams.watches?(m.params)}, m.id, {:initialize, capabilities()})
+
+      {:shutdown, m} -> answered(state, m.id, :nothing)
+
+      {:semanticTokens, m} -> asked(state, colors(state.docs, m.id, m.params))
+
+      {:inlayHint, m} -> asked(state, inlay_hints(state.docs, m.id, m.params))
+
+      {:definition, m} -> asked(state, navigation(state.docs, m.id, m.params, :definition))
+
+      {:hover, m} -> asked(state, navigation(state.docs, m.id, m.params, :hover))
+
+      {:completion, m} -> asked(state, completion(state.docs, m.id, m.params))
+
+      {:codeAction, m} -> asked(state, code_actions(state.docs, m.id, m.params))
+
+      {:references, m} -> asked(state, references(state.docs, m.id, m.params))
+
+      {:formatting, m} -> asked(state, formatting(state.docs, m.id, m.params))
+
+      {:documentSymbol, m} -> asked(state, document_symbols(state.docs, m.id, m.params))
+
+      _ -> state
+    end
+  end
+
+  fn asked(state: State, _sent: :ok) :: State, do: state
+
+  fn answered(state: State, id: Value, answer: Protocol.Answer) :: State do
+    send_text(Protocol.respond(id, answer))
+    state
+  end
+
+  fn refused(id: Value, code: Int, text: String) :: :ok do
+    send_text(Protocol.failure(id, code, text))
+  end
+
+  fn colors(docs: Docs, id: Value, params: TextDocumentParams) :: :ok do
+    let uri = params.textDocument.uri
+
+    case Map.get(docs, uri) do
+      nil ->
+        refused(id, -32602, Msg.text(:file_not_open, []))
+
+      src ->
+        case Document.parse(src) do
+          {:ok, items, toks} ->
+            let data = Document.tokens(src, Names.sorted(Names.run(items) ++ Assembly.marks(toks)))
+
+            send_text(Protocol.respond(id, {:tokens, %SemanticTokens{data: data}}))
+
+          {:errors, _} ->
+            refused(id, -32803, Msg.text(:file_has_syntax_error, []))
+        end
+    end
+  end
+
+  fn inlay_hints(docs: Docs, id: Value, params: InlayHintParams) :: :ok do
+    case Inlays.requested(params.range) do
+      nil -> refused(id, -32602, "Invalid text document range")
+      range -> inlay_in(docs, id, params.textDocument.uri, range)
+    end
+  end
+
+  fn inlay_in(docs: Docs, id: Value, uri: String, range: Inlays.Window) :: :ok do
+    case Map.get(docs, uri) do
+      nil -> send_text(Protocol.respond(id, {:inlays, []}))
+      src -> inlay_src(docs, id, uri, src, range)
+    end
+  end
+
+  fn inlay_src(docs: Docs, id: Value, uri: String, src: String, range: Inlays.Window) :: :ok do
+    case Lexer.run(src) do
+      {:error, _, _} ->
+        send_text(Protocol.respond(id, {:inlays, []}))
+
+      {:ok, toks} ->
+        let found = Inlays.render(src, toks, Workspace.hints(docs, uri), range)
+
+        send_text(Protocol.respond(id, {:inlays, found}))
+    end
+  end
+
+  fn navigation(docs: Docs, id: Value, params: PositionParams, action: Document.Navigation) :: :ok do
+    let position = params.position
+
+    if (position.line < 0 or position.character < 0) do
+      refused(id, -32602, "Invalid text document position")
+    else
+      let uri = params.textDocument.uri
+
+      case Map.get(docs, uri) do
+        nil ->
+          send_text(Protocol.respond(id, :nothing))
+
+        src ->
+          case Document.parse(src) do
+            {:errors, _} ->
+              send_text(Protocol.respond(id, :nothing))
+
+            {:ok, items, toks} ->
+              let found = Document.navigate(docs, src, uri, items, toks, position.line, position.character, action)
+
+              send_text(Protocol.respond(id, found))
+          end
+      end
+    end
+  end
+
+  fn references(docs: Docs, id: Value, params: ReferencesParams) :: :ok do
+    let include = case params.context do
+      nil -> false
+      context -> context.includeDeclaration
+    end
+    let position = params.position
+    let uri = params.textDocument.uri
+
+    if (position.line < 0 or position.character < 0) do
+      refused(id, -32602, "Invalid text document position")
+    else
+      case Map.get(docs, uri) do
+        nil ->
+          send_text(Protocol.respond(id, :nothing))
+
+        src ->
+          case Document.parse(src) do
+            {:errors, _} ->
+              send_text(Protocol.respond(id, :nothing))
+
+            {:ok, items, toks} ->
+              let found = Document.navigate(
+                docs,
+                src,
+                uri,
+                items,
+                toks,
+                position.line,
+                position.character,
+                {:references, include}
+              )
+
+              send_text(Protocol.respond(id, found))
+          end
+      end
+    end
+  end
+
+  fn completion(docs: Docs, id: Value, params: PositionParams) :: :ok do
+    let position = params.position
+
+    if (position.line < 0 or position.character < 0) do
+      refused(id, -32602, "Invalid text document position")
+    else
+      let uri = params.textDocument.uri
+
+      case Map.get(docs, uri) do
+        nil ->
+          send_text(Protocol.respond(id, {:completion, []}))
+
+        src ->
+          case Workspace.program(docs, uri) do
+            nil ->
+              send_text(Protocol.respond(id, {:completion, []}))
+
+            {p, _} ->
+              let at = Place.offset(src, Place.start(), position.line, position.character)
+              let found = case Imports.completion(p, src, position.line, position.character) do
+                [] -> Imports.items(OptionModules.completion(docs, uri, src, at))
+                names -> names
+              end
+
+              send_text(Protocol.respond(id, {:completion, found}))
+          end
+      end
+    end
+  end
+
+  fn document_symbols(docs: Docs, id: Value, params: OutlineParams) :: :ok do
+    case Map.get(docs, params.textDocument.uri) do
+      nil ->
+        refused(id, -32602, Msg.text(:file_not_open, []))
+
+      src ->
+        case Document.parse(src) do
+          {:ok, items, toks} -> send_text(Protocol.respond(id, {:symbols, Outline.of(src, items, toks)}))
+          {:errors, _} -> send_text(Protocol.respond(id, {:symbols, []}))
+        end
+    end
+  end
+
+  fn formatting(docs: Docs, id: Value, params: FormattingParams) :: :ok do
+    case Map.get(docs, params.textDocument.uri) do
+      nil -> refused(id, -32602, Msg.text(:file_not_open, []))
+      src -> send_text(Protocol.respond(id, {:edits, Formatting.edits(src)}))
+    end
+  end
+
+  fn code_actions(docs: Docs, id: Value, params: CodeActionParams) :: :ok do
+    case params.range do
+      nil ->
+        refused(id, -32602, "Invalid text document position")
+
+      range ->
+        action_in(docs, id, params.textDocument.uri, range)
+    end
+  end
+
+  fn action_in(docs: Docs, id: Value, uri: String, range: Protocol.Range) :: :ok do
+    let position = range.start
+
+    if (position.line < 0 or position.character < 0) do
+      refused(id, -32602, "Invalid text document position")
+    else
+      case Map.get(docs, uri) do
+        nil ->
+          send_text(Protocol.respond(id, {:actions, []}))
+
+        src ->
+          case Workspace.program(docs, uri) do
+            nil ->
+              send_text(Protocol.respond(id, {:actions, []}))
+
+            {p, package} ->
+              let found = Imports.actions(p, package, uri, src, position.line, position.character)
+
+              send_text(Protocol.respond(id, {:actions, found}))
+          end
+      end
+    end
+  end
+
+  fn opened(state: State, uri: String, text: String) :: State do
+    reset(state, uri, text, 0)
+  end
+
+  fn changed(state: State, uri: String, changes: [ContentChange]) :: State do
+    case changes do
+      [] ->
+        state
+
+      [first | _] ->
+        reset(state, uri, first.text, quiet_ms())
+    end
+  end
+
+  fn reset(state: State, uri: String, src: String, delay: Int) :: State do
+    let next = %State{state | docs: Map.put(copy state.docs, uri, src)}
+
+    reported(changed_in(next, Workspace.project_of(uri), uri, delay), uri)
+  end
+
+  fn saved(state: State, uri: String, text: String?) :: State do
+    let project = Workspace.project_of(uri)
+
+    case Map.get(state.docs, uri) do
+      nil -> state
+
+      src when text == nil or text == src ->
+        # A check of this same text is already running.
+        if (state.running == project and not state.stale), do: state, else: asked_for(state, project, uri, 0)
+
+      _ ->
+        let given = if (text == nil), do: "", else: text
+
+        changed_in(%State{state | docs: Map.put(copy state.docs, uri, given)}, project, uri, 0)
+    end
+  end
+
+  fn closed(state: State, uri: String) :: State do
+    let project = Workspace.project_of(uri)
+    let flagged = List.member?(all_flagged(state), uri)
+    let shown = flagged or Map.get_or(state.fast, uri, []) != []
+    let next = %State{
+      state | docs: Map.delete(copy state.docs, uri),
+      fast: Map.delete(copy state.fast, uri),
+      told: Map.map_values(state.told, fn found -> List.filter(found, fn pair -> pair_uri(pair) != uri end) end)
+    }
+
+    if (shown), do: publish(uri, [])
+    # Other files now see this one as it is on disk.
+    if (state.old), do: next, else: retargeted(next, project, 0)
+  end
+
+  fn publish(uri: String, found: [Diagnostic]) :: :ok do
+    send_text(Protocol.published(uri, found))
+  end
+
+  # Also the open files in the same folder: naming a module here can make the functions of another file used.
+  fn reported(state: State, uri: String) :: State do
+    if (state.old), do: state, else: reported_now(state, uri)
+  end
+
+  fn reported_now(state: State, uri: String) :: State do
+    let docs = state.docs
+    let beside = List.filter(Map.pairs(docs), fn doc ->
+      let {other, src} = doc
+
+      other == uri or (Workspace.folder(other) == Workspace.folder(uri) and annotated?(src))
+    end)
+    let asked = List.any?(beside, fn doc ->
+      let {_, src} = doc
+
+      annotated?(src)
+    end)
+    let forgotten = if (asked), do: Workspace.forgotten(docs, uri), else: []
+
+    List.fold(beside, state, fn doc, acc ->
+      let {other, src} = doc
+      let found = fast_list(src, Workspace.of_file(forgotten, other))
+
+      # Errors from the last full check stay until the next one, or they would blink at each key.
+      if (Map.get(acc.fast, other) != found) do
+        publish(other, found)
+      end
+      %State{acc | fast: Map.put(copy acc.fast, other, found)}
+    end)
+  end
+
+  fn fast_list(src: String, forgotten: [{Int, String}]) :: [Diagnostic] do
+    case Document.parse(src) do
+      {:ok, items, _} -> Document.warning_list(src, items, forgotten)
+      {:errors, errors} -> Document.error_list(src, errors)
+    end
+  end
+
+  # Only functions with annotations can be reported as never used.
+  fn annotated?(src: String) :: Bool do
+    case Document.parse(src) do
+      {:ok, items, _} ->
+        List.any?(items, fn item ->
+          case item do
+            {:module, _, _, inner, _} -> List.any?(Ast.functions(inner), fn d -> d.notes != [] end)
+            _ -> false
+          end
+        end)
+
+      _ -> false
+    end
+  end
+
+  fn published(state: State, project: String, found: Workspace.Faults) :: State do
+    let before = List.map(Map.get_or(state.told, project, []), fn pair -> pair_uri(pair) end)
+    let fresh = List.map(found, fn pair -> pair_uri(pair) end)
+    let next = %State{state | told: Map.put(copy state.told, project, found)}
+
+    List.each(List.uniq(before ++ fresh), fn uri -> publish(uri, final_list(next, uri)) end)
+    next
+  end
+
+  fn pair_uri(pair: {String, [Diagnostic]}) :: String do
+    let {uri, _} = pair
+
+    uri
+  end
+
+  fn final_list(state: State, uri: String) :: [Diagnostic] do
+    let compiler = List.uniq(List.flat_map(Map.values(state.told), fn found -> faults_of(found, uri) end))
+
+    case Map.get(state.docs, uri) do
+      nil -> compiler
+
+      src ->
+        let fast = Map.get_or(state.fast, uri, [])
+
+        case Document.parse(src) do
+          {:errors, _} -> fast
+          {:ok, _, _} -> fast ++ compiler
+        end
+    end
+  end
+
+  fn faults_of(found: Workspace.Faults, uri: String) :: [Diagnostic] do
+    case List.find(found, fn pair -> pair_uri(pair) == uri end) do
+      nil -> []
+      pair -> second(pair)
+    end
+  end
+
+  fn second(pair: {String, [Diagnostic]}) :: [Diagnostic] do
+    let {_, items} = pair
+
+    items
+  end
+end

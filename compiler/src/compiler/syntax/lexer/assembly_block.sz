@@ -1,0 +1,84 @@
+from compiler.messages import { Msg }
+
+mod AssemblyBlock do
+  fn opening() :: String, do: "asm(@"
+
+  pub fn starts?(lexer: Lexer, at: Int) :: Bool, do: String.matches_at?(lexer.text, at, opening())
+
+  pub fn read(lexer: Lexer, sink reading: Reading) :: Lexer.Checked(Reading) do
+    let at = reading.at
+    let arch = at + String.byte_size(opening())
+    let arch_end = word_end(lexer, arch)
+    let dialect_end = word_end(lexer, arch_end + 1)
+    let dotted = arch_end > arch and byte_at(lexer, arch_end) == 46
+
+    if (dotted and dialect_end > arch_end + 1 and byte_at(lexer, dialect_end) == 41) do
+      let token = {:asm, at, Lexer.part(lexer, arch, arch_end), Lexer.part(lexer, arch_end + 1, dialect_end)}
+
+      header(lexer, at, Reading.push(reading, token, dialect_end + 1))
+    else
+      {:error, at, Msg.of(:asm_header_form, [])}
+    end
+  end
+
+  fn header(lexer: Lexer, start: Int, sink reading: Reading) :: Lexer.Checked(Reading) do
+    let strings = reading.strings
+    let stop = line_end(lexer, reading.at)
+
+    with {:ok, found} <- Lexer.scan(%Lexer{lexer | size: stop}, reading) do
+      let {tokens, _} = Array.pop(found)
+
+      case Array.last(tokens) do
+        {:kw, _, :do} -> body(lexer, start, %Reading{at: stop + 1, mode: :code, strings: strings, found: tokens})
+        _ -> {:error, start, Msg.of(:asm_header_do, [])}
+      end
+    end
+  end
+
+  fn body(lexer: Lexer, start: Int, sink reading: Reading) :: Lexer.Checked(Reading) do
+    if (reading.at >= lexer.size) do
+      {:error, start, Msg.of(:asm_unclosed, [])}
+    else
+      let stop = line_end(lexer, reading.at)
+      let first = text_start(lexer, reading.at, stop)
+      let last = text_end(lexer, first, stop)
+      let text = Lexer.part(lexer, first, last)
+
+      case text do
+        "" -> body(lexer, start, %Reading{reading | at: stop + 1})
+        "end" -> {:ok, Reading.push(reading, {:kw, first, :end}, last)}
+        _ -> body(lexer, start, Reading.push(reading, {:asm_line, first, text}, stop + 1))
+      end
+    end
+  end
+
+  fn byte_at(lexer: Lexer, at: Int) :: Int, do: if (at < lexer.size), do: String.byte_at(lexer.text, at), else: -1
+
+  fn word_end(lexer: Lexer, at: Int) :: Int do
+    if (Character.word?(Lexer.class_at(lexer, at, lexer.size))), do: word_end(lexer, at + 1), else: at
+  end
+
+  fn line_end(lexer: Lexer, at: Int) :: Int do
+    let class = Lexer.class_at(lexer, at, lexer.size)
+
+    if (class == :eof or class == :newline), do: at, else: line_end(lexer, at + 1)
+  end
+
+  fn text_start(lexer: Lexer, at: Int, stop: Int) :: Int do
+    if (at < stop and blank?(lexer, at)), do: text_start(lexer, at + 1, stop), else: at
+  end
+
+  fn text_end(lexer: Lexer, first: Int, stop: Int) :: Int do
+    if (stop > first and (blank?(lexer, stop - 1) or String.byte_at(lexer.text, stop - 1) == 13)) do
+      text_end(lexer, first, stop - 1)
+    else
+      stop
+    end
+  end
+
+  fn blank?(lexer: Lexer, at: Int) :: Bool do
+    let byte = String.byte_at(lexer.text, at)
+
+    byte == 32 or byte == 9
+  end
+end

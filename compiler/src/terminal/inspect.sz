@@ -1,0 +1,40 @@
+from std.io import { Console }
+from builder.system import { Shell }
+from std.collections import { Slice }
+from builder.driver import { Sources }
+from compiler.syntax.show import { Show }
+from compiler.syntax.lexer import { Lexer }
+from compiler.syntax import { Lines, Token }
+from compiler.syntax.parser import { Parser }
+from compiler.pipeline import { Compile, Diagnostics }
+
+mod Inspect do
+  pub fn tokens(path: String) :: Shell.Done do
+    with {:ok, source} <- Sources.read(path), {:ok, tokens} <- lexed(path, source) do
+      let lines = Lines.new(source)
+
+      Slice.each(tokens, fn token -> Console.print(located(lines, token)) end)
+    end
+  end
+
+  pub fn tree(path: String) :: Shell.Done do
+    with {:ok, source} <- Sources.read(path), {:ok, tokens} <- lexed(path, source) do
+      case Parser.run(Lines.new(source), tokens) do
+        {items, []} -> Console.print(Show.file(items))
+        {_, faults} -> {:error, Diagnostics.rendered([{path, source}], List.map(faults, fn fault -> {path, fault} end))}
+      end
+    end
+  end
+
+  fn lexed(path: String, source: String) :: Compile.Result(Lexer.Tokens) do
+    with {:error, at, message} <- Lexer.run(source) do
+      {:error, Diagnostics.rendered([{path, source}], Diagnostics.problems(path, at, message))}
+    end
+  end
+
+  fn located(lines: Lines, token: Token.T) :: String do
+    let {line, column} = Lines.locate(lines, Token.off(token))
+
+    "#{line}:#{column}\t#{Token.show(token)}"
+  end
+end

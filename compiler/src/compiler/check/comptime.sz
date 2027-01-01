@@ -1,0 +1,199 @@
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.program import { Fun, Mod, Program }
+
+mod Comptime do
+  # A cache of types accepted by library checks, keyed by everything that the check sees. The owner must drop it when a
+  # library changes.
+  pub type Known = {(String) -> Bool, (String) -> :ok}
+
+  pub struct
+    program: Program,
+    noted: %{String => [Noted]},
+    files: [String],
+    known: Known? = nil
+
+  type Ready = {Format, CallGraph}
+
+  pub fn run(program: Program, noted: [Noted], known: Known? = nil) :: [Problem.T] do
+    let compiled = List.filter(Map.values(program.functions), fn f -> f.decl != nil and f.decl.compile end)
+    let outside = List.uniq(List.flatten(Parallel.map(compiled, 8, fn f -> subset_problems(program, f) end)))
+    let refused = outside ++ Format.problems(program) ++ ProgramSignature.problems(program)
+
+    if (refused == []) do
+      let formats = Format.all(program, program.names)
+
+      problems(program, {noted, known}, formats, has_format(formats, FormatTarget.all(program, noted)))
+    else
+      refused
+    end
+  end
+
+  pub fn instanced(program: Program, noted: [Noted], instances: [Need.T]) :: [Problem.T] do
+    let asked = List.uniq(List.flat_map(instances, fn instance -> FormatTarget.of(program, instance) end))
+    let formats = Format.all(program, List.uniq(List.map(asked, fn target -> target.format end)))
+    let done = FormatTarget.all(program, noted)
+
+    problems(
+      program,
+      {noted, nil},
+      formats,
+      List.filter(has_format(formats, asked), fn target -> not List.member?(done, target) end)
+    )
+  end
+
+  pub fn derives?(program: Program, owner: String) :: Bool, do: FormatTarget.derives?(program, owner)
+
+  fn has_format(formats: [Format], targets: [FormatTarget]) :: [FormatTarget] do
+    List.filter(targets, fn target -> List.any?(formats, fn format -> format.module == target.format end) end)
+  end
+
+  fn subset_problems(program: Program, f: Fun) :: [Problem.T] do
+    case f.decl do
+      nil -> []
+
+      decl ->
+        if (not decl.compile or f.generic or decl.body == nil) do
+          []
+        else
+          case CallGraph.reach(program, f) do
+            {:ok, _} -> []
+
+            {:error, _, {:instance_endless, _, _}} -> CallGraph.endless(program, f)
+
+            {:error, chain, reason} ->
+              let why = String.join(chain, " -> ") <> " " <> Msg.text(reason)
+
+              Problem.of(
+                file(program, f.module),
+                decl.at,
+                Msg.of(:compile_fn_subset, [CallGraph.shown(program, f), why])
+              )
+          end
+        end
+    end
+  end
+
+  fn file(program: Program, module: String) :: String do
+    case Program.get(program, module) do
+      nil -> ""
+      m -> m.file
+    end
+  end
+
+  fn problems(program: Program, given: {[Noted], Known?}, formats: [Format], targets: [FormatTarget]) :: [Problem.T] do
+    let {noted, known} = given
+
+    if (targets == []) do
+      []
+    else
+      let files = List.uniq(List.map(Program.modules(program, program.names), fn m -> m.file end))
+      let by_owner = List.group_by(noted, fn one -> one.owner end)
+      let comptime = %Comptime{program: program, noted: by_owner, files: files, known: known}
+
+      let ready: [Ready] = List.flat_map(formats, fn format ->
+        case CallGraph.reach(program, format.check) do
+          {:ok, graph} -> [{format, graph}]
+          _ -> []
+        end
+      end)
+
+      List.flatten(Parallel.map(targets, 8, fn target -> target_problems(comptime, ready, target) end))
+    end
+  end
+
+  fn target_problems(comptime: Comptime, formats: [Ready], target: FormatTarget) :: [Problem.T] do
+    let format = List.find(formats, fn ready ->
+      let {format, _} = ready
+
+      format.module == target.format
+    end)
+
+    case {format, Program.get(comptime.program, target.owner)} do
+      {found, m} when found != nil and m != nil -> checked(comptime, found, m, target.member)
+      _ -> []
+    end
+  end
+
+  fn checked(comptime: Comptime, ready: Ready, m: Mod, type_name: String) :: [Problem.T] do
+    let {format, graph} = ready
+    var budget = %Budget{}
+    let evaluator = %Evaluator{program: comptime.program, graph: graph}
+    let shape = %TypeShape{evaluator: evaluator, noted: comptime.noted, notes: format.notes, files: comptime.files}
+    let value = TypeShape.of(shape, &budget, m, type_name)
+    let seen = if (comptime.known == nil), do: "", else: seen(comptime.program, format, value)
+    let result = if (seen != "" and right?(comptime.known, seen)) do
+      {:ok, {:list, []}}
+    else
+      with {:ok, made} <- value do
+        Evaluator.invoke(evaluator, &budget, format.check.symbol, [made])
+      end
+    end
+
+    case result do
+      {:ok, {:list, []}} ->
+        if (seen != ""), do: keep(comptime.known, seen)
+        []
+
+      {:ok, errors} -> List.flat_map(Value.items(errors), fn error ->
+        reported(comptime.program, comptime.files, {m.file, format.key}, error)
+      end)
+
+      {:stop, {:silent, _, faults}} -> List.map(faults, fn fault -> {m.file, fault} end)
+
+      {:stop, why} -> stopped(comptime.program, format, m, type_name, why)
+    end
+  end
+
+  # The cache key, or "" for checks of the project, whose code may change. Library checks cannot call project code.
+  fn seen(program: Program, format: Format, value: Value.Result) :: String do
+    let own = case Program.get(program, format.module) do
+      nil -> true
+      m -> Program.own?(program, m.package)
+    end
+
+    case value do
+      {:ok, made} when not own -> "#{format.module}\n#{made}"
+      _ -> ""
+    end
+  end
+
+  fn right?(known: Known?, seen: String) :: Bool do
+    case known do
+      nil -> false
+      {right?, _} -> right?(seen)
+    end
+  end
+
+  fn keep(known: Known?, seen: String) :: :ok do
+    case known do
+      nil -> :ok
+      {_, keep} -> keep(seen)
+    end
+  end
+
+  fn stopped(program: Program, format: Format, m: Mod, type_name: String, why: Msg.T) :: [Problem.T] do
+    let checker = Declaration.short_name(program, format.module)
+    let shown = if (type_name == ""), do: m.short, else: type_name
+    let message = Msg.of(:compile_check_stopped, [checker, shown, Msg.text(why)])
+
+    Problem.of(m.file, Declaration.position(m, type_name), message)
+  end
+
+  pub fn reported(program: Program, files: [String], otherwise: {String, String}, error: Value.T) :: [Problem.T] do
+    let {own, key} = otherwise
+    let message = Value.text(AnnotationValue.field(program, "CompileError", error, "message"))
+    let place = AnnotationValue.field(program, "CompileError", error, "at")
+    let file = case List.at(files, Value.int(AnnotationValue.field(program, "SourceAt", place, "file"))) do
+      nil -> own
+      found -> found
+    end
+    let full = case AnnotationValue.field(program, "CompileError", error, "note") do
+      {:text, note} -> message <> "; " <> note
+      _ -> message
+    end
+    let at = Value.int(AnnotationValue.field(program, "SourceAt", place, "offset"))
+
+    Problem.of(file, at, Msg.of(:compile_check_error, [key, full]))
+  end
+end

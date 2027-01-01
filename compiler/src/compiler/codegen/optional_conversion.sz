@@ -1,0 +1,79 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.llvm import { Code, FieldKinds, Flow, Value }
+
+mod OptionalConversion do
+  pub fn optional?(context: Context, t: Type.T) :: Bool, do: Types.head(context.program, t) == :opt
+
+  pub fn inner(context: Context, t: Type.T) :: Type.T do
+    case Types.resolve(context.program, t) do
+      {:opt, wrapped} -> wrapped
+      _ -> t
+    end
+  end
+
+  fn content(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    let kind = Context.kind(context, inner(context, t))
+
+    cond do
+      not Value.pointer?(value) -> Code.part(&code, value, 1)
+      kind == "ptr" -> copy value
+      true -> Address.inline(&code, value, kind)
+    end
+  end
+
+  pub fn present(context: Context, inout code: Code, given: Operand) :: Operand do
+    %Operand{value: content(context, &code, given.value, given.holds), holds: inner(context, given.holds)}
+  end
+
+  pub fn unwrapped(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let found = content(context, &code, value, source)
+
+    Conversion.converted(context, &code, found, inner(context, source), target)
+  end
+
+  pub fn wrapped(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    let wanted = inner(context, change.target)
+
+    cond do
+      Types.head(context.program, change.source) == :nothing -> empty(change.kind)
+
+      optional?(context, change.source) -> between(context, &code, value, change, wanted)
+
+      change.kind == "ptr" ->
+        let made = Conversion.converted(context, &code, value, change.source, wanted)
+
+        Boxing.in_box(context, &code, made, wanted)
+
+      true ->
+        let whole = %Value{kind: change.kind, ref: "undef"}
+        let made = Conversion.converted(context, &code, value, change.source, wanted)
+        let part = Address.inlined(context, &code, made, wanted, FieldKinds.at(change.kind, 1))
+
+        Code.insert(&code, Code.insert(&code, whole, Value.flag(true), 0), part, 1)
+    end
+  end
+
+  fn empty(kind: String) :: Value, do: if (kind == "ptr"), do: Value.pointer("null"), else: Code.zero(kind)
+
+  fn between(context: Context, inout code: Code, value: Value, change: Change, wanted: Type.T) :: Value do
+    let place = Code.temporary(&code, change.kind)
+    let fork = Flow.fork(&code, present?(&code, value))
+    let found = unwrapped(context, &code, value, change.source, wanted)
+    let made = wrapped(context, &code, found, %Change{change | source: wanted})
+
+    Code.store(&code, made, place)
+    Flow.otherwise(&code, fork)
+    Code.store(&code, empty(change.kind), place)
+    Flow.meet(&code, fork)
+    Code.loaded(&code, change.kind, place)
+  end
+
+  pub fn present?(inout code: Code, value: Value) :: String do
+    if (Value.pointer?(value)) do
+      Code.set(&code, "icmp ne ptr #{value.ref}, null")
+    else
+      Code.extract(&code, value, 0)
+    end
+  end
+end

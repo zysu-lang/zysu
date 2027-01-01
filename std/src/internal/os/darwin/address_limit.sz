@@ -1,0 +1,6 @@
+# macOS has no address space limit.
+mod AddressLimit do
+  pub fn none() :: Int, do: 9223372036854775807
+
+  pub fn bytes() :: Int, do: none()
+end

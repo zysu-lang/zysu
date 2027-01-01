@@ -1,0 +1,9 @@
+mod ConstDecl do
+  pub struct
+    at: Int,
+    name: String,
+    written: Ast.Type?,
+    value: Ast.Expr,
+    private: Bool = false,
+    notes: [Ast.Note] = []
+end

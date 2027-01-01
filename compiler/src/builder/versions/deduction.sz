@@ -1,0 +1,124 @@
+# PubGrub: https://github.com/dart-lang/pub/blob/master/doc/solver.md
+mod Deduction do
+  pub type Judged = :broken | :open | {:almost, Term}
+
+  pub struct
+    rules: Array(Rule),
+    about: %{String => [Int]},
+    choices: Choices,
+    broken: Int? = nil
+
+  pub fn blank() :: Deduction, do: %Deduction{rules: Array.new(), about: Map.new(), choices: Choices.none()}
+
+  pub fn ruled(sink state: Deduction, rule: Rule) :: Deduction do
+    let id = Array.length(state.rules)
+
+    if (Rule.idle?(rule)), do: state, else: indexed(kept(state, rule), id)
+  end
+
+  fn kept(sink state: Deduction, rule: Rule) :: Deduction, do: %Deduction{state | rules: Array.push(state.rules, rule)}
+
+  fn indexed(sink state: Deduction, id: Int) :: Deduction do
+    let about = List.fold(terms(state, id), state.about, fn term, acc ->
+      Map.put(acc, term.library, [id | Map.get_or(acc, term.library, [])])
+    end)
+
+    %Deduction{state | about: about}
+  end
+
+  fn terms(state: Deduction, id: Int) :: [Term], do: Array.at(state.rules, id).terms
+
+  pub fn chosen(sink state: Deduction, library: String, version: Version) :: Deduction do
+    %Deduction{state | choices: Choices.chosen(state.choices, library, version)}
+  end
+
+  pub fn followed(sink state: Deduction, changed: [String]) :: Deduction do
+    case changed do
+      [] -> state
+      [library | rest] -> applied(state, Map.get_or(state.about, library, []), rest)
+    end
+  end
+
+  fn applied(sink state: Deduction, rules: [Int], changed: [String]) :: Deduction do
+    case rules do
+      [] ->
+        followed(state, changed)
+
+      [id | rest] ->
+        case judged(state, id) do
+          :open -> applied(state, rest, changed)
+          :broken -> corrected(state, id)
+          {:almost, term} -> applied(refused(state, term, id), rest, with_one(changed, term.library))
+        end
+    end
+  end
+
+  fn with_one(names: [String], name: String) :: [String] do
+    if (List.member?(names, name)), do: names, else: names ++ [name]
+  end
+
+  fn refused(sink state: Deduction, term: Term, id: Int) :: Deduction do
+    %Deduction{state | choices: Choices.followed(state.choices, Term.opposite(term), id)}
+  end
+
+  fn judged(state: Deduction, id: Int) :: Judged do
+    case List.filter(terms(state, id), fn term -> not Choices.imply?(state.choices, term) end) do
+      [] -> :broken
+      [term] -> if (possible?(state, term)), do: {:almost, term}, else: :open
+      _ -> :open
+    end
+  end
+
+  fn possible?(state: Deduction, term: Term) :: Bool do
+    not Term.impossible?(Term.both(Choices.known(state.choices, term.library), term))
+  end
+
+  fn corrected(sink state: Deduction, id: Int) :: Deduction do
+    let {back, learned} = learned_from(state, id, id)
+
+    case judged(back, learned) do
+      {:almost, term} -> followed(refused(back, term, learned), [term.library])
+      _ -> %Deduction{back | broken: learned}
+    end
+  end
+
+  fn learned_from(sink state: Deduction, id: Int, first: Int) :: {Deduction, Int} do
+    let entries = terms(state, id)
+
+    case Choices.last_met(state.choices, entries) do
+      nil ->
+        {state, id}
+
+      {term, step} ->
+        let missing = uncovered(term, step)
+        let before = missing ++ Rule.without(entries, term.library)
+        let level = List.fold(before, 0, fn other, most -> Int.max(most, Choices.level_met(state.choices, other)) end)
+
+        case step.origin do
+          {:follows, source} when level == step.level ->
+            let left = missing ++ Rule.without(entries ++ terms(state, source), term.library)
+            let learned = %Rule{terms: Rule.merged(left), cause: {:learned, id, source}}
+            let next = Array.length(state.rules)
+
+            learned_from(kept(state, learned), next, first)
+
+          _ ->
+            let back = %Deduction{state | choices: Choices.undone(state.choices, level)}
+
+            {if (id == first), do: back, else: indexed(back, id), id}
+        end
+    end
+  end
+
+  fn uncovered(term: Term, step: Step) :: [Term] do
+    let left = Term.both(step.term, Term.opposite(term))
+
+    if (Term.impossible?(left)), do: [], else: [Term.opposite(left)]
+  end
+
+  pub fn barred?(state: Deduction, library: String, since: Int) :: Bool do
+    List.any?(List.range(since, Array.length(state.rules)), fn id ->
+      List.all?(Rule.without(terms(state, id), library), fn term -> Choices.imply?(state.choices, term) end)
+    end)
+  end
+end

@@ -1,0 +1,14 @@
+from compiler.types import { Type }
+
+mod Impl do
+  pub type Constraint = {String, String}
+
+  pub struct
+    proto_name: String,
+    target: Type.T,
+    module: String,
+    file: String,
+    at: Int,
+    constraints: [Constraint],
+    fills: [{String, Type.T}]
+end

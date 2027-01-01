@@ -1,0 +1,63 @@
+from compiler.types import { Type }
+from compiler.check import { BoundNames, Typed }
+from compiler.llvm import { Code, Flow, SpareBlock, Value }
+
+mod BoxShell do
+  pub struct
+    block: String,
+    absent: String,
+    fork: Flow
+
+  pub fn open(inout code: Code, block: String) :: BoxShell do
+    let absent = Flow.present(&code, block)
+
+    %BoxShell{block: block, absent: absent, fork: HeapBlock.alone(&code, block)}
+  end
+
+  pub fn close(context: Context, inout code: Code, shell: BoxShell, t: Type.T, pats: [Typed.Pat]) :: :ok do
+    SpareBlock.keep(&code, HeapBlock.spare_box(context, t), shell.block)
+    let last = shared(context, &code, shell, pats)
+
+    Drop.box(context, &code, shell.block, t)
+    left(&code, shell, last)
+  end
+
+  pub fn close_cell(context: Context, inout code: Code, shell: BoxShell, t: Type.T, pats: [Typed.Pat]) :: :ok do
+    let last = shared(context, &code, shell, pats)
+
+    Drop.drop(context, &code, Value.pointer(shell.block), t)
+    left(&code, shell, last)
+  end
+
+  fn shared(context: Context, inout code: Code, shell: BoxShell, pats: [Typed.Pat]) :: Flow do
+    Flow.otherwise(&code, shell.fork)
+    for (id in List.flat_map(pats, fn pat -> BoundNames.of(pat) end)) do
+      kept(context, &code, id)
+    end
+    HeapBlock.one_owner_less(&code, shell.block)
+  end
+
+  fn left(inout code: Code, shell: BoxShell, last: Flow) :: :ok do
+    Flow.meet(&code, last)
+    Flow.meet(&code, shell.fork)
+    Flow.meet(&code, shell.absent)
+  end
+
+  pub fn kept(context: Context, inout code: Code, id: Int) :: :ok do
+    if (not List.member?(code.frame.fresh_binds, id)) do
+      case Code.lookup(code, id) do
+        nil -> :ok
+        variable -> renewed(context, &code, id, copy variable.place)
+      end
+    end
+    :ok
+  end
+
+  # A copy usually just adds an owner, but text owned by the system gets its own bytes.
+  fn renewed(context: Context, inout code: Code, id: Int, place: String) :: :ok do
+    case Code.bound_type(code, id) do
+      nil -> :ok
+      t -> Code.store(&code, Copy.copy(context, &code, Variables.load(&code, id), t), place)
+    end
+  end
+end

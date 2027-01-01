@@ -1,0 +1,146 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.program.collect import { TypeReference }
+from compiler.program import { Mod, Named, Program, TypeVariables }
+
+# The type variables of an annotation where it is used: the first is the function's result, the others come from the
+# functions named in its options.
+mod AnnotationVariables do
+  pub struct
+    program: Program,
+    module: Mod
+
+  # A variable that no option determines becomes `:none`, which has no use at run time.
+  pub fn types(of: AnnotationVariables, annotation: Mod, fields: [Ast.Field], value: Type.T) :: [Type.T] do
+    case annotation.vars do
+      [] -> []
+
+      [_] -> [value]
+
+      [first | others] ->
+        let env = List.reduce(Declaration.fields(annotation), [{first, value}], fn field, known ->
+          let {name, t} = field
+
+          case Named.find(fields, name) do
+            nil -> known
+            written -> learned(of, t, written, known)
+          end
+        end)
+
+        [value | List.map(others, fn name -> known(env, name) end)]
+    end
+  end
+
+  fn known(env: Unify.Env, name: String) :: Type.T do
+    case Named.find(env, name) do
+      nil -> {:atom, "none"}
+      :never -> {:atom, "none"}
+      found -> found
+    end
+  end
+
+  pub fn unknown(annotation: Mod) :: [String] do
+    let types = List.flat_map(Declaration.fields(annotation), fn field ->
+      let {_, t} = field
+
+      functions(t)
+    end)
+
+    List.filter(List.drop(annotation.vars, 1), fn name ->
+      not List.any?(types, fn t -> List.member?(TypeVariables.vars_of([t], []), name) end)
+    end)
+  end
+
+  fn functions(t: Type.T) :: [Type.T] do
+    case t do
+      {:fn, _, _} -> [t]
+      {:opt, inner} -> functions(inner)
+      {:list, inner} -> functions(inner)
+      {:tuple, items} -> List.flat_map(items, &functions/1)
+      _ -> []
+    end
+  end
+
+  fn learned(of: AnnotationVariables, t: Type.T, written: Ast.Expr, env: Unify.Env) :: Unify.Env do
+    case {written, t} do
+      {_, {:opt, inner}} -> learned(of, inner, written, env)
+
+      {{:list, _, items, nil}, {:list, inner}} ->
+        List.reduce(items, env, fn item, known -> learned(of, inner, item, known) end)
+
+      {{:tuple, _, items}, {:tuple, types}} ->
+        List.reduce(List.zip(items, types), env, fn pair, known ->
+          let {item, one} = pair
+
+          learned(of, one, item, known)
+        end)
+
+      {{:capture, _, name, function, count}, {:fn, _, _}} -> from_function(of, t, {name, function, count}, env)
+
+      _ -> env
+    end
+  end
+
+  fn from_function(
+    of: AnnotationVariables,
+    t: Type.T,
+    reference: {String, String, String},
+    env: Unify.Env
+  ) :: Unify.Env do
+    let {name, function, count} = reference
+
+    case Program.find(of.program, of.module, name) do
+      nil -> env
+
+      owner ->
+        let same = List.filter(Ast.functions(owner.items), fn d ->
+          d.name == function and "#{Decl.arity(d)}" == count
+        end)
+        let found = List.flat_map(same, fn d ->
+          case Unify.run(of.program, t, settled(of, type_of(of, owner, d), t, env), env) do
+            nil -> []
+            known -> [known]
+          end
+        end)
+
+        case found do
+          [] -> env
+          [known | _] -> known
+        end
+    end
+  end
+
+  fn settled(of: AnnotationVariables, function: Type.T, t: Type.T, env: Unify.Env) :: Type.T do
+    case {function, t} do
+      {{:fn, params, _}, {:fn, wanted, _}} when TypeVariables.open?(function) ->
+        case Unify.all(of.program, params, List.map(wanted, fn one -> Unify.subst(one, env) end), []) do
+          nil -> function
+          own -> Unify.subst(function, own)
+        end
+
+      _ -> function
+    end
+  end
+
+  fn type_of(of: AnnotationVariables, owner: Mod, d: Decl) :: Type.T do
+    let params = List.map(d.params, fn param ->
+      let {:param, _, _, _, written} = param
+
+      opened(of, owner, written)
+    end)
+
+    {:fn, params, opened(of, owner, d.ret)}
+  end
+
+  fn opened(of: AnnotationVariables, owner: Mod, written: Ast.Type?) :: Type.T do
+    case written do
+      nil -> :never
+
+      t ->
+        case TypeReference.open(of.program, owner, t) do
+          {:ok, found} -> found
+          _ -> :never
+        end
+    end
+  end
+end

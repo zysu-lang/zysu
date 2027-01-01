@@ -1,0 +1,189 @@
+from std.internal.runtime import { Memory }
+
+mod Environment do
+  var table: Pointer(Pointer(UInt8)) = nil
+  var slots: Int = 0
+  var guard: Int = 0
+
+  pub fn current() :: Pointer(Pointer(UInt8)) do
+    let own: Int = table
+
+    if (own == 0), do: CpuEntry.environment(), else: table
+  end
+
+  pub fn get(name: Pointer(UInt8)) :: Pointer(UInt8) do
+    let size = Memory.c_length(name)
+
+    if (size == 0) do
+      nil
+    else
+      locked()
+      let found = value_in(current(), name, size)
+
+      unlocked()
+      found
+    end
+  end
+
+  pub fn set(name: Pointer(UInt8), value: Pointer(UInt8)) :: Int do
+    let size = Memory.c_length(name)
+
+    if (size == 0 or has_equals?(name, size, 0)) do
+      22
+    else
+      let length = Memory.c_length(value)
+      let entry = mapped(size + length + 2)
+      let at: Int = entry
+
+      if (at < 0 and at >= -4095) do
+        -at
+      else
+        Memory.copy_bytes(entry, name, size)
+        entry[size] = 61
+        Memory.copy_bytes(entry + size + 1, value, length)
+        entry[size + length + 1] = 0
+        locked()
+        let result = placed(entry, name, size)
+
+        unlocked()
+        result
+      end
+    end
+  end
+
+  fn placed(entry: Pointer(UInt8), name: Pointer(UInt8), size: Int) :: Int do
+    let ready = if (slots == 0), do: grown(count(current(), 0) + 16), else: 0
+
+    if (ready != 0) do
+      ready
+    else
+      let index = position(table, name, size, 0)
+
+      cond do
+        index >= 0 ->
+          table[index] = entry
+          0
+
+        count(table, 0) + 1 < slots ->
+          let last = count(table, 0)
+
+          table[last] = entry
+          table[last + 1] = nil
+          0
+
+        true ->
+          let more = grown(slots * 2)
+
+          if (more != 0), do: more, else: placed(entry, name, size)
+      end
+    end
+  end
+
+  fn grown(wanted: Int) :: Int do
+    let source = current()
+    let raw = mapped(wanted * 8)
+    let at: Int = raw
+
+    if (at < 0 and at >= -4095) do
+      -at
+    else
+      let made: Pointer(Pointer(UInt8)) = raw
+      let total = count(source, 0)
+
+      copied(source, made, 0, total)
+      made[total] = nil
+      table = made
+      slots = wanted
+      0
+    end
+  end
+
+  fn copied(source: Pointer(Pointer(UInt8)), target: Pointer(Pointer(UInt8)), i: Int, total: Int) :: :ok do
+    if (i < total) do
+      target[i] = source[i]
+      copied(source, target, i + 1, total)
+    else
+      :ok
+    end
+  end
+
+  fn count(entries: Pointer(Pointer(UInt8)), i: Int) :: Int do
+    let address: Int = entries
+
+    cond do
+      address == 0 -> 0
+      present?(entries[i]) -> count(entries, i + 1)
+      true -> i
+    end
+  end
+
+  fn position(entries: Pointer(Pointer(UInt8)), name: Pointer(UInt8), size: Int, i: Int) :: Int do
+    let entry = entries[i]
+
+    cond do
+      not present?(entry) -> -1
+      named?(entry, name, size) -> i
+      true -> position(entries, name, size, i + 1)
+    end
+  end
+
+  fn value_in(entries: Pointer(Pointer(UInt8)), name: Pointer(UInt8), size: Int) :: Pointer(UInt8) do
+    let address: Int = entries
+
+    if (address == 0) do
+      nil
+    else
+      let index = position(entries, name, size, 0)
+
+      if (index < 0), do: nil, else: entries[index] + size + 1
+    end
+  end
+
+  fn named?(entry: Pointer(UInt8), name: Pointer(UInt8), size: Int) :: Bool do
+    same_prefix?(entry, name, size, 0) and entry[size] == 61
+  end
+
+  fn same_prefix?(entry: Pointer(UInt8), name: Pointer(UInt8), size: Int, i: Int) :: Bool do
+    cond do
+      i == size -> true
+      entry[i] != name[i] -> false
+      true -> same_prefix?(entry, name, size, i + 1)
+    end
+  end
+
+  fn has_equals?(name: Pointer(UInt8), size: Int, i: Int) :: Bool do
+    cond do
+      i == size -> false
+      name[i] == 61 -> true
+      true -> has_equals?(name, size, i + 1)
+    end
+  end
+
+  fn present?(entry: Pointer(UInt8)) :: Bool do
+    let address: Int = entry
+
+    address != 0
+  end
+
+  fn mapped(bytes: Int) :: Pointer(UInt8) do
+    let size = (bytes + 4095) &&& -4096
+
+    Syscalls.map(nil, size, 3, 34, -1, 0)
+  end
+
+  fn locked() :: :ok do
+    let word: Pointer(Int) = static_word_address(guard)
+
+    while (atomic_compare_exchange(word, 0, 1) != 0) do
+      Syscalls.invoke_kernel(:sched_yield, 0, 0, 0, 0, 0)
+    end
+    :ok
+  end
+
+  fn unlocked() :: :ok do
+    let word: Pointer(Int) = static_word_address(guard)
+
+    atomic_exchange(word, 0)
+    :ok
+  end
+end

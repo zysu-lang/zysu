@@ -1,0 +1,138 @@
+from std.internal.runtime import { Intrinsics, Memory }
+
+mod OsPoller do
+  extern "C" do
+    fn kqueue() :: Int32
+    fn kevent(
+      kq: Int32,
+      changes: Pointer(UInt8),
+      nchanges: Int32,
+      events: Pointer(UInt8),
+      nevents: Int32,
+      timeout: Pointer(UInt8)
+    ) :: Int32
+    fn dup(fd: Int32) :: Int32
+  end
+
+  fn event_size() :: Int, do: 32
+
+  pub fn create() :: Int do
+    let made: Int = kqueue()
+
+    made
+  end
+
+  pub fn close(fd: Int) :: :ok do
+    let _ = Syscalls.invoke_kernel(:close, fd, 0, 0, 0, 0)
+
+    :ok
+  end
+
+  pub fn signal_create() :: Int, do: 1
+
+  pub fn signal_close(_signal: Int) :: :ok, do: :ok
+
+  pub fn signal_watch(poller: Int, signal: Int) :: Int, do: changed(poller, signal, -10, 33, 0, 0)
+
+  pub fn signal_add(poller: Int, signal: Int) :: :ok do
+    let _ = changed(poller, signal, -10, 33, 16777216, 0)
+
+    :ok
+  end
+
+  pub fn signal_take(_poller: Int, _signal: Int) :: :ok, do: :ok
+
+  pub fn watch_shared(_poller: Int, _fd: Int, _data: Int) :: Int, do: 0
+
+  pub fn watch_level(poller: Int, fd: Int, data: Int) :: Int, do: changed(poller, fd, -1, 1, 0, data)
+
+  # Reads only: kqueue would also report each time that sent data is received. Writers ask with `watch_writing`.
+  pub fn watch_edge(poller: Int, fd: Int, data: Int) :: Int, do: changed(poller, fd, -1, 33, 0, data)
+
+  # One-shot. kqueue checks the socket when asked, so room that appeared since the failed write is not missed.
+  pub fn watch_writing(poller: Int, fd: Int, data: Int) :: Int, do: changed(poller, fd, -2, 17, 0, data)
+
+  pub fn watch_once(poller: Int, fd: Int, writing: Bool, data: Int) :: Int do
+    changed(poller, fd, if (writing), do: -2, else: -1, 17, 0, data)
+  end
+
+  pub fn unwatch(_poller: Int, _fd: Int) :: :ok, do: :ok
+
+  pub fn duplicate(fd: Int) :: Int do
+    let made: Int = dup(Int32.wrap(fd))
+
+    made
+  end
+
+  pub fn events_bytes() :: Int, do: 64 * event_size()
+
+  pub fn poll(poller: Int, events: Pointer(UInt8), timeout: Int) :: Int do
+    let many: Int32 = 64
+    let none: Int32 = 0
+
+    if (timeout < 0) do
+      let count: Int = kevent(Int32.wrap(poller), nil, none, events, many, nil)
+
+      count
+    else
+      let limit = Memory.allocate(16)
+      let words: Pointer(Int) = limit
+
+      words[0] = timeout / 1000
+      words[1] = (timeout - timeout / 1000 * 1000) * 1000000
+      let count: Int = kevent(Int32.wrap(poller), nil, none, events, many, limit)
+
+      Memory.release(limit, 16)
+      count
+    end
+  end
+
+  pub fn event_data(events: Pointer(UInt8), i: Int) :: Int do
+    let user: Pointer(Int) = events + i * event_size() + 24
+
+    user[0]
+  end
+
+  pub fn event_reads?(events: Pointer(UInt8), i: Int) :: Bool, do: filter_of(events, i) == -1 or ended?(events, i)
+
+  pub fn event_writes?(events: Pointer(UInt8), i: Int) :: Bool, do: filter_of(events, i) == -2 or ended?(events, i)
+
+  fn filter_of(events: Pointer(UInt8), i: Int) :: Int do
+    let filter: Pointer(Int16) = events + i * event_size() + 8
+
+    Int16.to_int(filter[0])
+  end
+
+  fn ended?(events: Pointer(UInt8), i: Int) :: Bool do
+    let flags: Pointer(UInt16) = events + i * event_size() + 10
+
+    (UInt16.to_int(flags[0]) &&& 49152) != 0
+  end
+
+  fn changed(poller: Int, ident: Int, filter: Int, flags: Int, fflags: Int, data: Int) :: Int do
+    let change = Memory.allocate(event_size())
+
+    Intrinsics.fill(change, 0, event_size())
+    let first: Pointer(Int) = change
+
+    first[0] = ident
+    let kind: Pointer(Int16) = change + 8
+
+    kind[0] = Int16.wrap(filter)
+    let how: Pointer(UInt16) = change + 10
+
+    how[0] = UInt16.wrap(flags)
+    let notes: Pointer(Int32) = change + 12
+
+    notes[0] = Int32.wrap(fflags)
+    let user: Pointer(Int) = change + 24
+
+    user[0] = data
+    let one: Int32 = 1
+    let none: Int32 = 0
+    let made: Int = kevent(Int32.wrap(poller), change, one, nil, none, nil)
+
+    Memory.release(change, event_size())
+    made
+  end
+end

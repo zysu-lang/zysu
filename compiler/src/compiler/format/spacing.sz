@@ -1,0 +1,124 @@
+from compiler.syntax import { Token }
+from compiler.syntax.parser import { ProcessWord }
+
+mod Spacing do
+  # `before` has the earlier pieces, last first. `importing` adds a space inside the braces of an import.
+  pub fn before?(piece: Piece, before: [Piece], importing: Bool) :: Bool do
+    case before do
+      [] -> true
+
+      [last | earlier] ->
+        cond do
+          Piece.comment?(piece) or Piece.comment?(last) -> true
+          Piece.is?(last, :lbrace) or Piece.is?(piece, :rbrace) -> importing
+          asserted_minus?(piece, last, earlier) -> false
+          tight_before?(piece, before) or tight_after?(last, earlier) -> false
+          Piece.is?(piece, :slash) -> not captured?(before)
+          Piece.is?(last, :slash) -> not captured?(earlier)
+          Piece.is?(piece, :lparen) or Piece.is?(piece, :lbracket) -> not called?(piece, last, earlier)
+          Piece.is?(piece, :lbrace) -> not record?(before)
+          true -> true
+        end
+    end
+  end
+
+  # In `assert -1 < x` the minus belongs to the number.
+  fn asserted_minus?(piece: Piece, last: Piece, earlier: [Piece]) :: Bool do
+    case earlier do
+      [word | _] when Piece.is?(last, :minus) ->
+        asserts?(word, Token.off(Piece.token_of(last)), Token.off(Piece.token_of(piece)))
+
+      _ -> false
+    end
+  end
+
+  fn asserts?(word: Piece, minus: Int, next: Int) :: Bool do
+    case word.token do
+      {:name, at, "assert"} -> minus > at + 6 and next == minus + 1
+      _ -> false
+    end
+  end
+
+  fn tight_before?(piece: Piece, before: [Piece]) :: Bool do
+    case piece.token do
+      {:semi, _} -> true
+      {:sym, _, :range} -> value?(before)
+      {:sym, _, :range_open} -> value?(before)
+      {:sym, _, s} -> s == :comma or s == :dot or s == :qmark or s == :colon or Piece.closes?(piece)
+      _ -> false
+    end
+  end
+
+  fn tight_after?(last: Piece, earlier: [Piece]) :: Bool do
+    case last.token do
+      {:sym, _, :minus} -> not value?(earlier)
+
+      {:sym, _, s} ->
+        s == :dot or s == :at or s == :percent or s == :amp or s == :bnot or s == :range or s == :range_open or
+          Piece.opens?(last)
+
+      _ -> false
+    end
+  end
+
+  # Whether a value ends here, so that a minus after it is a subtraction.
+  fn value?(before: [Piece]) :: Bool do
+    case before do
+      [] -> false
+
+      [last | _] ->
+        case last.token do
+          {:kw, _, word} -> word == :end or word == :kw_true or word == :kw_false or word == :kw_nil
+          {:sym, _, s} -> s == :qmark or Piece.closes?(last)
+          {:key, _, _} -> false
+          {:kw_key, _, _} -> false
+          {:semi, _} -> false
+          _ -> true
+        end
+    end
+  end
+
+  fn captured?(before: [Piece]) :: Bool do
+    case before do
+      [_, mark | _] when Piece.is?(mark, :amp) -> true
+      [_, dot | rest] when Piece.is?(dot, :dot) -> captured?(rest)
+      _ -> false
+    end
+  end
+
+  fn record?(before: [Piece]) :: Bool do
+    case before do
+      [_, mark | _] when Piece.is?(mark, :percent) -> true
+      [_, dot | rest] when Piece.is?(dot, :dot) -> record?(rest)
+      _ -> false
+    end
+  end
+
+  # `copy(x)` is a call; `copy (x)` is the operator.
+  fn called?(piece: Piece, last: Piece, earlier: [Piece]) :: Bool do
+    case last.token do
+      {:name, at, "copy"} -> at + 4 == Token.off(Piece.token_of(piece))
+
+      {:name, at, "assert"} -> at + 6 == Token.off(Piece.token_of(piece))
+
+      # `send [a], b` is a call without parentheses: the space is kept.
+      {:name, at, name} when Piece.is?(piece, :lbracket) and ProcessWord.is?(name) and not after_dot?(earlier) ->
+        at + String.byte_size(name) == Token.off(Piece.token_of(piece))
+
+      {:name, _, _} -> true
+
+      {:module, _, _} -> true
+
+      {:kw, _, _} -> Piece.is?(piece, :lparen) and after_dot?(earlier)
+
+      _ -> Piece.closes?(last)
+    end
+  end
+
+  fn after_dot?(before: [Piece]) :: Bool do
+    case before do
+      [last | _] -> Piece.is?(last, :dot)
+      [] -> false
+    end
+  end
+end

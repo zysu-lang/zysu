@@ -1,0 +1,101 @@
+# The rule after the last recorded change: one offset, or standard and summer time with their starting days.
+mod ZoneRule do
+  pub type Span = {Int, Int, ZoneKind}
+
+  # `inside`: the changes of a year are enough to know its offsets.
+  pub struct
+    usual: ZoneKind,
+    summer: ZoneKind,
+    starts: ZoneDay,
+    ends: ZoneDay,
+    changes: Bool,
+    inside: Bool
+
+  fn day() :: Int, do: 86400000000
+
+  pub fn never() :: Int, do: 9223372036854775807
+
+  pub fn steady(kind: ZoneKind) :: ZoneRule do
+    let none = ZoneDay.counted(0)
+
+    %ZoneRule{usual: kind, summer: kind, starts: none, ends: none, changes: false, inside: true}
+  end
+
+  pub fn yearly(usual: ZoneKind, summer: ZoneKind, starts: ZoneDay, ends: ZoneDay) :: ZoneRule do
+    %ZoneRule{
+      usual: usual,
+      summer: summer,
+      starts: starts,
+      ends: ends,
+      changes: true,
+      inside: inside?(ZoneDay.reach(starts), ZoneDay.reach(ends))
+    }
+  end
+
+  # Both changes are 3 days or more from the ends of the year and from each other, so offsets cannot swap them.
+  fn inside?(starts: {Int, Int}, ends: {Int, Int}) :: Bool do
+    let {first_on, last_on} = starts
+    let {first_off, last_off} = ends
+    let apart = 3 * day()
+    let in_year = Int.min(first_on, first_off) >= apart and Int.max(last_on, last_off) <= 361 * day()
+
+    in_year and (last_on + apart <= first_off or last_off + apart <= first_on)
+  end
+
+  pub fn changes_of(rule: ZoneRule, at: Int) :: {Int, Int} do
+    let local = at + rule.usual.offset
+    let {year, _, _} = Civil.date((local - Int.modulo(local, day())) / day() + 10957)
+
+    changes_in(rule, year)
+  end
+
+  fn changes_in(rule: ZoneRule, year: Int) :: {Int, Int} do
+    let start = Civil.days(year, 1, 1)
+    let leap = Int.rem(year, 4) == 0 and (Int.rem(year, 100) != 0 or Int.rem(year, 400) == 0)
+
+    {
+      ZoneDay.moment(rule.starts, start, leap) - rule.usual.offset,
+      ZoneDay.moment(rule.ends, start, leap) - rule.summer.offset
+    }
+  end
+
+  pub fn summer?(at: Int, on: Int, off: Int) :: Bool do
+    if (on < off), do: at >= on and at < off, else: at >= on or at < off
+  end
+
+  # A change can fall about 8 days outside its year, so near the ends the neighbours two years away matter.
+  pub fn span(rule: ZoneRule, at: Int) :: Span do
+    let always = {-1 - never(), never(), rule.usual}
+
+    if (rule.changes) do
+      let {year, _, _} = Civil.date((at - Int.modulo(at, day())) / day() + 10957)
+
+      around(rule, at, year - 2, 5, always)
+    else
+      always
+    end
+  end
+
+  fn around(rule: ZoneRule, at: Int, year: Int, left: Int, found: Span) :: Span do
+    if (left == 0) do
+      found
+    else
+      let {on, off} = changes_in(rule, year)
+      let {next, _} = changes_in(rule, year + 1)
+      let started = narrowed(found, at, on, rule.summer)
+
+      # Summer time that ends when the next one starts lasts all year.
+      around(rule, at, year + 1, left - 1, if (off == next), do: started, else: narrowed(started, at, off, rule.usual))
+    end
+  end
+
+  fn narrowed(found: Span, at: Int, change: Int, kind: ZoneKind) :: Span do
+    let {start, stop, now} = found
+
+    cond do
+      change > at -> {start, Int.min(stop, change), now}
+      change > start or (change == start and kind.summer) -> {change, stop, kind}
+      true -> found
+    end
+  end
+end

@@ -1,0 +1,104 @@
+from compiler.work import { Parallel }
+from compiler.llvm import { Code, GroupFunction, Helper, ModulePart, Numbers }
+
+# Helpers used by any part. Writing one may need more, so this repeats until none is missing.
+
+mod SharedFunctions do
+  type Job = {:helper, Helper} | {:group, GroupFunction, [GroupFunction]}
+
+  # The key, the text and how many blocks it handles. Names may clash, keys never do.
+  type Written = {String, String, Int}
+
+  struct
+    made: ModulePart,
+    texts: %{String => String},
+    sizes: %{String => Int}
+
+  pub fn asked(context: Context, numbers: Numbers, parts: ModulePart) :: ModulePart do
+    let start = %ModulePart{ModulePart.new() | helpers: copy parts.helpers, blocks: copy parts.blocks}
+    let empty = %SharedFunctions{made: start, texts: Map.new(), sizes: Map.new()}
+    let %SharedFunctions{made: made, texts: texts} = settled(context, numbers, empty)
+    let pushes = pushes(context, numbers, Map.values(made.blocks))
+
+    ModulePart.joined(%ModulePart{made | texts: Map.values(texts)}, [pushes])
+  end
+
+  fn pushes(context: Context, numbers: Numbers, blocks: [GroupFunction]) :: ModulePart do
+    var code = Code.new(numbers, 0, context.spawning)
+
+    for (action in List.uniq(List.map(blocks, fn member -> member.action end))) do
+      Code.define(&code, GroupBody.push(context, &code, action))
+    end
+    code.made
+  end
+
+  fn settled(context: Context, numbers: Numbers, sink shared: SharedFunctions) :: SharedFunctions do
+    case jobs(shared) do
+      [] ->
+        shared
+
+      found ->
+        let parts = Parallel.parts(found, 64, fn some -> written(context, numbers, some) end)
+
+        settled(context, numbers, with_parts(shared, parts))
+    end
+  end
+
+  fn jobs(shared: SharedFunctions) :: [Job] do
+    let helpers = List.filter(Map.values(shared.made.helpers), fn helper -> not Map.has?(shared.texts, helper.key) end)
+
+    if (helpers != []) do
+      List.map(helpers, fn helper -> {:helper, helper} end)
+    else
+      let groups = List.group_by(Map.values(shared.made.blocks), fn member -> GroupFunction.name(member) end)
+      let grown = Map.filter(groups, fn name, members ->
+        List.length(members) != Map.get_or(shared.sizes, name, 0)
+      end)
+
+      List.flat_map(Map.values(grown), fn members -> group(members) end)
+    end
+  end
+
+  fn group(members: [GroupFunction]) :: [Job] do
+    case members do
+      [] -> []
+      [first | _] -> [{:group, first, members}]
+    end
+  end
+
+  fn with_parts(sink shared: SharedFunctions, parts: [{[Written], ModulePart}]) :: SharedFunctions do
+    let %SharedFunctions{made: made, texts: texts, sizes: sizes} = shared
+    let written = List.flat_map(parts, fn part -> Pair.first(part) end)
+
+    %SharedFunctions{
+      made: ModulePart.joined(made, List.map(parts, fn part -> Pair.second(part) end)),
+      texts: List.reduce(written, texts, fn function, table ->
+        let {key, text, _} = function
+
+        Map.put(table, key, text)
+      end),
+      sizes: List.reduce(written, sizes, fn function, table ->
+        let {key, _, size} = function
+
+        Map.put(table, key, size)
+      end)
+    }
+  end
+
+  fn written(context: Context, numbers: Numbers, jobs: [Job]) :: {[Written], ModulePart} do
+    var code = Code.new(numbers, 0, context.spawning)
+    var done: [Written] = []
+
+    for (job in jobs) do
+      done = case job do
+        {:helper, helper} -> [{copy helper.key, HelperFunction.text(context, &code, helper), 0} | done]
+
+        {:group, group, members} ->
+          let {text, size} = GroupBody.text(context, &code, group, members)
+
+          [{GroupFunction.name(group), text, size} | done]
+      end
+    end
+    {done, code.made}
+  end
+end

@@ -1,0 +1,340 @@
+from std.internal.runtime import { Intrinsics }
+
+mod Ring do
+  pub struct
+    fd: Int,
+    sq_base: Pointer(UInt8),
+    sq_size: Int,
+    cq_base: Pointer(UInt8),
+    cq_size: Int,
+    sqes: Pointer(UInt8),
+    sqe_size: Int,
+    sq_tail: Pointer(UInt32),
+    sq_mask: Int,
+    sq_array: Pointer(UInt32),
+    cq_head: Pointer(UInt32),
+    cq_tail: Pointer(UInt32),
+    cq_mask: Int,
+    cqes: Pointer(UInt8),
+    sq_head: Pointer(UInt32),
+    sq_entries: Int
+end
+
+mod IoUring do
+  pub fn create(entries: Int) :: Ring? do
+    let params = OsMemory.allocate(120)
+
+    if (empty?(params)) do
+      nil
+    else
+      Intrinsics.fill(params, 0, 120)
+      let address: Int = params
+      let fd = Syscalls.invoke_kernel(:io_uring_setup, entries, address, 0, 0, 0)
+
+      if (fd < 0) do
+        OsMemory.release(params)
+        nil
+      else
+        opened(params, fd)
+      end
+    end
+  end
+
+  fn opened(params: Pointer(UInt8), fd: Int) :: Ring? do
+    let fields: Pointer(UInt32) = params
+    let sq_entries: Int = UInt32.to_int(fields[0])
+    let cq_entries: Int = UInt32.to_int(fields[1])
+    let sq_array_at: Int = UInt32.to_int(fields[16])
+    let cq_cqes_at: Int = UInt32.to_int(fields[25])
+    let sq_size = sq_array_at + sq_entries * 4
+    let cq_size = cq_cqes_at + cq_entries * 16
+    let sqe_size = sq_entries * 64
+    let file: Int32 = Int32.wrap(fd)
+    let sq_base = Syscalls.map(nil, sq_size, 3, 32769, file, 0)
+    let cq_base = Syscalls.map(nil, cq_size, 3, 32769, file, 134217728)
+    let sqes = Syscalls.map(nil, sqe_size, 3, 32769, file, 268435456)
+
+    cond do
+      not Syscalls.mapped?(sq_base) ->
+        rejected(params, fd)
+
+      not Syscalls.mapped?(cq_base) ->
+        rejected(params, fd)
+
+      not Syscalls.mapped?(sqes) ->
+        rejected(params, fd)
+
+      true ->
+        let ring = %Ring{
+          fd: fd,
+          sq_base: sq_base,
+          sq_size: sq_size,
+          cq_base: cq_base,
+          cq_size: cq_size,
+          sqes: sqes,
+          sqe_size: sqe_size,
+          sq_tail: at(sq_base, fields[11]),
+          sq_mask: UInt32.to_int(at(sq_base, fields[12])[0]),
+          sq_array: at(sq_base, fields[16]),
+          cq_head: at(cq_base, fields[20]),
+          cq_tail: at(cq_base, fields[21]),
+          cq_mask: UInt32.to_int(at(cq_base, fields[22])[0]),
+          cqes: bytes_at(cq_base, fields[25]),
+          sq_head: at(sq_base, fields[10]),
+          sq_entries: sq_entries
+        }
+
+        OsMemory.release(params)
+        seeded(ring.sq_array, 0, sq_entries)
+        ring
+    end
+  end
+
+  fn rejected(params: Pointer(UInt8), fd: Int) :: Ring? do
+    let _ = Syscalls.invoke_kernel(:close, fd, 0, 0, 0, 0)
+
+    OsMemory.release(params)
+    nil
+  end
+
+  fn at(base: Pointer(UInt8), offset: UInt32) :: Pointer(UInt32) do
+    let spot = bytes_at(base, offset)
+    let typed: Pointer(UInt32) = spot
+
+    typed
+  end
+
+  fn bytes_at(base: Pointer(UInt8), offset: UInt32) :: Pointer(UInt8) do
+    let step: Int = UInt32.to_int(offset)
+
+    base + step
+  end
+
+  fn seeded(array: Pointer(UInt32), i: Int, entries: Int) :: :ok do
+    if (i >= entries) do
+      :ok
+    else
+      array[i] = UInt32.wrap(i)
+      seeded(array, i + 1, entries)
+    end
+  end
+
+  fn entry(ring: Ring) :: Pointer(Int) do
+    let tail: UInt32 = ring.sq_tail[0]
+    let index = UInt32.to_int(tail) &&& ring.sq_mask
+    let slot = index
+
+    ring.sq_array[slot] = UInt32.wrap(slot)
+    let spot: Pointer(UInt8) = ring.sqes + slot * 64
+
+    Intrinsics.fill(spot, 0, 64)
+    let words: Pointer(Int) = spot
+
+    words
+  end
+
+  fn advance(ring: Ring) :: :ok do
+    let tail: UInt32 = ring.sq_tail[0]
+
+    atomic_store_release_u32(ring.sq_tail, tail + 1)
+  end
+
+  pub fn room(ring: Ring) :: Int do
+    let tail: UInt32 = ring.sq_tail[0]
+    let head = atomic_load_u32(ring.sq_head)
+    let used = tail - head
+    let free = ring.sq_entries - UInt32.to_int(used)
+
+    if (free < 0) do 0 else free end
+  end
+
+  pub fn prepare(ring: Ring, op: Int, fd: Int, buffer: Pointer(UInt8), count: Int, data: Int) :: :ok do
+    let words = entry(ring)
+    let at: Int = buffer
+
+    cond do
+      op == 3 ->
+        words[0] = 16 + (fd <<< 32)
+        words[1] = count
+        words[2] = at
+
+      op == 4 ->
+        words[0] = 26 + (fd <<< 32)
+        words[2] = at
+        words[3] = count + (16384 <<< 32)
+
+      op == 5 ->
+        words[0] = 27 + (fd <<< 32)
+        words[2] = at
+        words[3] = count
+
+      op == 2 ->
+        words[0] = 13 + (fd <<< 32)
+        words[3] = 524288 <<< 32
+
+      op == 6 ->
+        words[0] = 9 + (fd <<< 32)
+        words[2] = at
+        words[3] = 1 + (16384 <<< 32)
+
+      op == 7 ->
+        words[0] = 10 + (fd <<< 32)
+        words[2] = at
+        words[3] = 1
+
+      op == 8 ->
+        words[0] = 23 + (fd <<< 32)
+        words[1] = -1
+        words[2] = at
+        words[3] = count
+
+      true ->
+        words[0] = 22 + (fd <<< 32)
+        words[2] = at
+        words[3] = count
+    end
+    words[4] = data
+    advance(ring)
+    :ok
+  end
+
+  pub fn prepare_linked(ring: Ring, op: Int, fd: Int, buffer: Pointer(UInt8), count: Int, data: Int) :: :ok do
+    let tail: UInt32 = ring.sq_tail[0]
+    let slot = UInt32.to_int(tail) &&& ring.sq_mask
+
+    prepare(ring, op, fd, buffer, count, data)
+    let spot: Pointer(UInt8) = ring.sqes + slot * 64
+    let words: Pointer(Int) = spot
+
+    words[0] = words[0] ||| (4 <<< 8)
+    :ok
+  end
+
+  pub fn link_timeout(ring: Ring, timespec: Pointer(UInt8)) :: :ok do
+    let words = entry(ring)
+    let at: Int = timespec
+
+    words[0] = 15 - (1 <<< 32)
+    words[2] = at
+    words[3] = 1
+    words[4] = 0
+    advance(ring)
+    :ok
+  end
+
+  pub fn cancel(ring: Ring, target: Int) :: :ok do
+    let words = entry(ring)
+
+    words[0] = 14 - (1 <<< 32)
+    words[2] = target
+    words[4] = 0
+    advance(ring)
+    :ok
+  end
+
+  pub fn cancel_fd(ring: Ring, fd: Int) :: :ok do
+    let words = entry(ring)
+
+    words[0] = 14 + (fd <<< 32)
+    words[3] = 3 <<< 32
+    words[4] = 0
+    advance(ring)
+    :ok
+  end
+
+  pub fn nop(ring: Ring, data: Int) :: :ok do
+    let words = entry(ring)
+
+    words[4] = data
+    advance(ring)
+    :ok
+  end
+
+  pub fn prepare_words(ring: Ring, head: Int, offset: Int, address: Int, length: Int, data: Int, group: Int) :: :ok do
+    let words = entry(ring)
+
+    words[0] = head
+    words[1] = offset
+    words[2] = address
+    words[3] = length
+    words[4] = data
+    words[5] = group
+    advance(ring)
+    :ok
+  end
+
+  pub fn register(ring: Ring, op: Int, argument: Pointer(UInt8), count: Int) :: Int do
+    let at: Int = argument
+
+    Syscalls.invoke_kernel(:io_uring_register, ring.fd, op, at, count, 0)
+  end
+
+  pub fn pending(ring: Ring) :: Int do
+    let tail: UInt32 = ring.sq_tail[0]
+    let head = atomic_load_u32(ring.sq_head)
+
+    UInt32.to_int(tail - head)
+  end
+
+  pub fn submit(ring: Ring, count: Int, wait: Int) :: Int do
+    let flags = if (wait > 0), do: 1, else: 0
+
+    Syscalls.invoke_kernel(:io_uring_enter, ring.fd, count, wait, flags, 0)
+  end
+
+  pub fn peek_flagged(ring: Ring) :: {Int, Int, Int}? do
+    let tail = atomic_load_u32(ring.cq_tail)
+    let here: UInt32 = ring.cq_head[0]
+
+    if (here == tail) do
+      nil
+    else
+      let index = UInt32.to_int(here) &&& ring.cq_mask
+      let spot: Pointer(UInt8) = ring.cqes + index * 16
+      let words: Pointer(Int) = spot
+      let data = words[0]
+      let packed = words[1]
+      let low = packed &&& 4294967295
+      let result = if (low >= 2147483648) do low - 4294967296 else low end
+      let _ = atomic_store_release_u32(ring.cq_head, here + 1)
+
+      {result, data, (packed >>> 32) &&& 4294967295}
+    end
+  end
+
+  pub fn peek(ring: Ring) :: {Int, Int}? do
+    let tail = atomic_load_u32(ring.cq_tail)
+    let here: UInt32 = ring.cq_head[0]
+
+    if (here == tail) do
+      nil
+    else
+      let index = UInt32.to_int(here) &&& ring.cq_mask
+      let slot = index
+      let spot: Pointer(UInt8) = ring.cqes + slot * 16
+      let words: Pointer(Int) = spot
+      let data = words[0]
+      let packed = words[1]
+      let low = packed &&& 4294967295
+      let result = if (low >= 2147483648) do low - 4294967296 else low end
+      let _ = atomic_store_release_u32(ring.cq_head, here + 1)
+
+      {result, data}
+    end
+  end
+
+  pub fn close(ring: Ring) :: :ok do
+    let _ = Syscalls.invoke_kernel(:close, ring.fd, 0, 0, 0, 0)
+    let _ = Syscalls.unmap(ring.sq_base, ring.sq_size)
+    let _ = Syscalls.unmap(ring.cq_base, ring.cq_size)
+    let _ = Syscalls.unmap(ring.sqes, ring.sqe_size)
+
+    :ok
+  end
+
+  fn empty?(given: Pointer(UInt8)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+end

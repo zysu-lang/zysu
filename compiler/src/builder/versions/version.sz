@@ -1,0 +1,115 @@
+from compiler.text import { Text }
+
+mod Version do
+  pub struct
+    major: Int = 0,
+    minor: Int = 0,
+    patch: Int = 0,
+    suffix: String = ""
+
+  # Keep equal to the version in zysu.toml.
+  pub fn of_zysu() :: String, do: "0.5.5"
+
+  pub fn full(text: String) :: Version? do
+    let {numbers, suffix} = halves(text)
+
+    if (List.length(numbers) == 3), do: read(numbers, suffix), else: nil
+  end
+
+  pub fn short(text: String) :: Version? do
+    let {numbers, suffix} = halves(text)
+
+    read(numbers, suffix)
+  end
+
+  fn halves(text: String) :: {[String], String?} do
+    case String.split_once(text, "-") do
+      nil -> {String.split(text, "."), nil}
+      {numbers, suffix} -> {String.split(numbers, "."), suffix}
+    end
+  end
+
+  fn read(numbers: [String], suffix: String?) :: Version? do
+    if (List.all?(numbers, fn part -> number?(part) end) and suffix?(suffix)) do
+      made(List.map(numbers, fn part -> value(part) end), Text.or_empty(suffix))
+    else
+      nil
+    end
+  end
+
+  fn made(numbers: [Int], suffix: String) :: Version? do
+    case numbers do
+      [major] -> %Version{major: major, suffix: suffix}
+      [major, minor] -> %Version{major: major, minor: minor, suffix: suffix}
+      [major, minor, patch] -> %Version{major: major, minor: minor, patch: patch, suffix: suffix}
+      _ -> nil
+    end
+  end
+
+  fn number?(part: String) :: Bool do
+    let size = String.byte_size(part)
+    let padded = size > 1 and String.starts_with?(part, "0")
+
+    size > 0 and size <= 9 and not padded and Text.digits?(part)
+  end
+
+  fn value(part: String) :: Int do
+    case String.to_int(part) do
+      nil -> 0
+      number -> number
+    end
+  end
+
+  fn suffix?(suffix: String?) :: Bool do
+    case suffix do
+      nil -> true
+      text -> List.all?(String.split(text, "."), fn part -> part != "" and Text.words?(part) end)
+    end
+  end
+
+  pub fn show(v: Version) :: String do
+    let numbers = "#{v.major}.#{v.minor}.#{v.patch}"
+
+    if (v.suffix == ""), do: numbers, else: "#{numbers}-#{v.suffix}"
+  end
+
+  pub fn before?(a: Version, b: Version) :: Bool, do: order(a, b) < 0
+
+  pub fn order(a: Version, b: Version) :: Int do
+    case {a.major - b.major, a.minor - b.minor, a.patch - b.patch} do
+      {0, 0, 0} -> suffix_order(a.suffix, b.suffix)
+      {0, 0, patch} -> patch
+      {0, minor, _} -> minor
+      {major, _, _} -> major
+    end
+  end
+
+  fn suffix_order(a: String, b: String) :: Int do
+    case {a, b} do
+      {"", ""} -> 0
+      {"", _} -> 1
+      {_, ""} -> -1
+      _ -> order(String.split(a, "."), String.split(b, "."))
+    end
+  end
+
+  fn order(a: [String], b: [String]) :: Int do
+    case {a, b} do
+      {[], []} -> 0
+      {[], _} -> -1
+      {_, []} -> 1
+      {[x | more], [y | others]} -> if (x == y), do: order(more, others), else: order(x, y)
+    end
+  end
+
+  fn order(a: String, b: String) :: Int do
+    let longer = String.byte_size(a) - String.byte_size(b)
+
+    case {Text.digits?(a), Text.digits?(b)} do
+      {true, false} -> -1
+      {false, true} -> 1
+      {true, true} when longer != 0 -> longer
+      _ -> String.compare(a, b)
+    end
+  end
+end

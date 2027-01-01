@@ -1,0 +1,7 @@
+from std.internal.crypto import { Sha512Block }
+
+mod Sha384 do
+  pub fn digest(bytes: Binary) :: Binary, do: Sha512Block.digest(Sha512Block.initial_384(), bytes, 48)
+
+  pub fn digest(text: String) :: Binary, do: digest(Binary.from_string(text))
+end

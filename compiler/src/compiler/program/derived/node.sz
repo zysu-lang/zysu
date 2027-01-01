@@ -1,0 +1,131 @@
+from compiler.syntax import { Ast }
+
+mod Node do
+  # A field or variant by index, or -1 for the type itself.
+  pub type Spot = {String, Int}
+
+  pub fn name(c: Codec, written: String) :: Ast.Expr, do: {:name, c.at, written}
+
+  pub fn changed(c: Codec, written: String) :: Ast.Expr, do: {:inout, c.at, written}
+
+  pub fn atom(c: Codec, written: String) :: Ast.Expr, do: {:atom, c.at, written}
+
+  pub fn text(c: Codec, written: String) :: Ast.Expr, do: {:string, c.at, [{:text, c.at, written}]}
+
+  pub fn int(c: Codec, value: Int) :: Ast.Expr do
+    if (value < 0), do: {:unary, c.at, :neg, int(c, 0 - value)}, else: {:int, c.at, false, "#{value}"}
+  end
+
+  pub fn nothing(c: Codec) :: Ast.Expr, do: {:nothing, c.at}
+
+  pub fn bool(c: Codec, value: Bool) :: Ast.Expr, do: {:bool, c.at, value}
+
+  pub fn field(c: Codec, value: Ast.Expr, written: String) :: Ast.Expr, do: {:field, c.at, value, written}
+
+  pub fn binary(c: Codec, op: Ast.Op, left: Ast.Expr, right: Ast.Expr) :: Ast.Expr, do: {:binary, c.at, op, left, right}
+
+  pub fn block(c: Codec, items: [Ast.Expr]) :: Ast.Expr, do: {:block, c.at, items}
+
+  pub fn bound(c: Codec, written: String, value: Ast.Expr) :: Ast.Expr do
+    {:bind, c.at, :let, {:p_name, c.at, written}, value}
+  end
+
+  pub fn helped(c: Codec, function: String, args: [Ast.Expr]) :: Ast.Expr do
+    {:remote, c.at, c.helper, function, args}
+  end
+
+  pub fn local(c: Codec, function: String, args: [Ast.Expr]) :: Ast.Expr, do: {:call, c.at, name(c, function), args}
+
+  pub fn note(c: Codec, type_name: String, spot: Spot) :: Ast.Expr, do: site(c, "note", type_name, spot, [])
+
+  pub fn key(c: Codec, type_name: String, spot: Spot) :: Ast.Expr, do: site(c, "key", type_name, spot, [])
+
+  pub fn key_test(c: Codec, type_name: String, spot: Spot) :: Ast.Expr do
+    site(c, "key_test", type_name, spot, [name(c, "n"), name(c, "d")])
+  end
+
+  fn site(c: Codec, kind: String, type_name: String, spot: Spot, args: [Ast.Expr]) :: Ast.Expr do
+    let {place, index} = spot
+
+    {:derived, c.at, {:site, kind, c.variable, c.helper, c.m.name, type_name, place, index}, args}
+  end
+
+  pub fn tagged(c: Codec, tag: String, values: [Ast.Expr]) :: Ast.Expr, do: {:tuple, c.at, [atom(c, tag) | values]}
+
+  pub fn ok(c: Codec, value: Ast.Expr) :: Ast.Expr, do: tagged(c, "ok", [value])
+
+  pub fn failed(c: Codec, error: Ast.Expr) :: Ast.Expr, do: tagged(c, "error", [error])
+
+  pub fn refused(c: Codec, reason: String, values: [Ast.Expr]) :: Ast.Expr do
+    failed(c, helped(c, "error_for", [name(c, "d"), tagged(c, reason, values)]))
+  end
+
+  pub fn under(c: Codec, error: Ast.Expr, step: String, place: Ast.Expr) :: Ast.Expr do
+    {:remote, c.at, c.failure, "under", [error, tagged(c, step, [place])]}
+  end
+
+  pub fn clause(c: Codec, pattern: Ast.Pat, body: Ast.Expr) :: Ast.Clause do
+    {:clause, c.at, pattern, nil, [body]}
+  end
+
+  pub fn named(c: Codec, written: String) :: Ast.Pat, do: {:p_name, c.at, written}
+
+  pub fn nothing_pattern(c: Codec) :: Ast.Pat, do: {:p_nothing, c.at}
+
+  pub fn atom_pattern(c: Codec, tag: String) :: Ast.Pat, do: {:p_atom, c.at, tag}
+
+  pub fn number(c: Codec, value: Int) :: Ast.Pat, do: {:p_int, c.at, false, "#{value}"}
+
+  pub fn ok_pattern(c: Codec, value: Ast.Pat) :: Ast.Pat do
+    {:p_tuple, c.at, [atom_pattern(c, "ok"), value]}
+  end
+
+  pub fn error_pattern(c: Codec) :: Ast.Pat do
+    {:p_tuple, c.at, [atom_pattern(c, "error"), named(c, "e")]}
+  end
+
+  fn error_back(c: Codec) :: Ast.Clause, do: clause(c, error_pattern(c), failed(c, name(c, "e")))
+
+  pub fn then(c: Codec, step: Ast.Expr, body: [Ast.Expr]) :: Ast.Expr do
+    {:case, c.at, step, [error_back(c), {:clause, c.at, ok_pattern(c, named(c, "_")), nil, body}]}
+  end
+
+  pub fn then(c: Codec, step: Ast.Expr, no: Ast.Expr, yes: Ast.Expr) :: Ast.Expr do
+    {
+      :case,
+      c.at,
+      step,
+      [
+        error_back(c),
+        clause(c, ok_pattern(c, {:p_bool, c.at, false}), no),
+        clause(c, ok_pattern(c, {:p_bool, c.at, true}), yes)
+      ]
+    }
+  end
+
+  pub fn done(c: Codec) :: Ast.Type do
+    {
+      :t_union,
+      c.at,
+      [{:t_atom, c.at, "ok"}, {:t_tuple, c.at, [{:t_atom, c.at, "error"}, type_named(c, c.failure, [])]}]
+    }
+  end
+
+  pub fn after_done(c: Codec, step: Ast.Expr, body: Ast.Expr) :: Ast.Expr do
+    {:case, c.at, step, [error_back(c), clause(c, atom_pattern(c, "ok"), body)]}
+  end
+
+  pub fn result(c: Codec, t: Ast.Type) :: Ast.Type do
+    type_named(c, "Result", [t, type_named(c, c.failure, [])])
+  end
+
+  pub fn type_named(c: Codec, written: String, args: [Ast.Type]) :: Ast.Type, do: {:t_named, c.at, written, args}
+
+  pub fn variables(c: Codec, vars: [String]) :: [Ast.Type], do: List.map(vars, fn name -> variable(c, name) end)
+
+  pub fn variable(c: Codec, written: String) :: Ast.Type, do: {:t_var, c.at, written}
+
+  pub fn param(c: Codec, written: String, mode: Ast.Mode, t: Ast.Type?) :: Ast.Param do
+    {:param, c.at, written, mode, t}
+  end
+end

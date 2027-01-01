@@ -1,0 +1,101 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.layout import { Alternatives }
+from compiler.llvm import { Code, Constants, Flow, SpareBlock, Value }
+
+mod Boxing do
+  pub fn opened(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    if (Value.pointer?(value)), do: content(&code, value, Context.open(context, t)), else: copy value
+  end
+
+  pub fn boxed(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    let atoms = atom_tags(context, t)
+
+    if (atoms == [] or not String.starts_with?(value.kind, "{ i32,")) do
+      boxed(context, &code, value, HeapBlock.spare_box(context, t))
+    else
+      boxed_or_static(context, &code, value, t, atoms)
+    end
+  end
+
+  pub fn in_box(context: Context, inout code: Code, value: Value, t: Type.T) :: Value do
+    if (Value.pointer?(value)), do: copy value, else: boxed(context, &code, value, t)
+  end
+
+  # The content was moved out of the box. If the box has other owners it stays, and the content gets one more owner.
+  pub fn emptied(context: Context, inout code: Code, box: String, t: Type.T) :: :ok do
+    let absent = Flow.present(&code, box)
+    let fork = HeapBlock.alone(&code, box)
+
+    HeapBlock.freed(context, &code, box, HeapBlock.bytes(context, t))
+    Flow.otherwise(&code, fork)
+    Copy.copy(context, &code, Code.loaded(&code, Context.open(context, t), box), t)
+    Drop.box(context, &code, box, t)
+    Flow.meet(&code, fork)
+    Flow.meet(&code, absent)
+  end
+
+  fn content(inout code: Code, box: Value, layout: String) :: Value do
+    if (layout == "ptr" or layout == "{}"), do: copy box, else: Code.loaded(&code, layout, box.ref)
+  end
+
+  fn boxed(context: Context, inout code: Code, value: Value, spare: SpareBlock) :: Value do
+    let place = SpareBlock.reused(&code, spare.key, spare.size, Context.allocator(context))
+
+    Code.store(&code, value, place)
+    Value.pointer(place)
+  end
+
+  fn boxed_or_static(context: Context, inout code: Code, value: Value, t: Type.T, atoms: [Int]) :: Value do
+    let tag = Code.extract(&code, value, 0)
+    let fork = Flow.fork(&code, any_tag(&code, tag, atoms))
+    let fixed = static_box(&code, value.kind, tag, atoms)
+
+    Flow.otherwise(&code, fork)
+    let fresh = HeapBlock.allocated(context, &code, HeapBlock.bytes(context, t))
+
+    Code.store(&code, value, fresh)
+    Flow.meet(&code, fork)
+    Code.value(&code, "ptr", "phi ptr [ #{fixed}, %#{fork.first} ], [ #{fresh}, %#{fork.other} ]")
+  end
+
+  fn atom_tags(context: Context, t: Type.T) :: [Int] do
+    let alts = List.with_index(Alternatives.of(context.program, t))
+    let atoms = List.filter(alts, fn pair -> atom?(context, pair) end)
+
+    List.map(atoms, fn pair -> Pair.second(pair) end)
+  end
+
+  fn atom?(context: Context, pair: {Type.T, Int}) :: Bool do
+    let {alt, _} = pair
+
+    Types.head(context.program, alt) == :atom
+  end
+
+  fn any_tag(inout code: Code, tag: String, atoms: [Int]) :: String do
+    var any = "false"
+
+    for (atom in atoms) do
+      let same = Code.set(&code, "icmp eq i32 #{tag}, #{atom}")
+
+      any = Code.set(&code, "or i1 #{any}, #{same}")
+    end
+    any
+  end
+
+  fn static_box(inout code: Code, kind: String, tag: String, atoms: [Int]) :: String do
+    var chosen = "null"
+
+    for (atom in atoms) do
+      let at = static_box(&code, kind, atom)
+      let same = Code.set(&code, "icmp eq i32 #{tag}, #{atom}")
+
+      chosen = Code.set(&code, "select i1 #{same}, ptr #{at}, ptr #{chosen}")
+    end
+    chosen
+  end
+
+  pub fn static_box(inout code: Code, kind: String, tag: Int) :: String do
+    Code.field(&code, "{ i64, #{kind} }", Constants.static_box(&code, kind, tag), 1)
+  end
+end

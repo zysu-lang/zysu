@@ -1,0 +1,200 @@
+mod QuicCongestion do
+  pub struct
+    cubic: Bool,
+    datagram: Int,
+    window: Int,
+    in_flight: Int,
+    ssthresh: Int,
+    recovery_start: Int,
+    w_max: Int,
+    origin: Int,
+    k_ms: Int,
+    epoch: Int,
+    w_est: Int,
+    prior: Int,
+    budget: Int,
+    budget_at: Int,
+    full: Bool
+
+  fn huge() :: Int, do: 4611686018427387903
+
+  pub fn initial_window(datagram: Int) :: Int do
+    let ten = 10 * datagram
+    let cap = if (14720 > 2 * datagram), do: 14720, else: 2 * datagram
+
+    if (ten < cap), do: ten, else: cap
+  end
+
+  pub fn minimum_window(datagram: Int) :: Int, do: 2 * datagram
+
+  pub fn new(cubic: Bool, datagram: Int) :: QuicCongestion do
+    %QuicCongestion{
+      cubic: cubic,
+      datagram: datagram,
+      window: initial_window(datagram),
+      in_flight: 0,
+      ssthresh: huge(),
+      recovery_start: 0,
+      w_max: 0,
+      origin: 0,
+      k_ms: 0,
+      epoch: 0,
+      w_est: 0,
+      prior: 0,
+      budget: initial_window(datagram),
+      budget_at: 0,
+      full: false
+    }
+  end
+
+  pub fn room(c: QuicCongestion) :: Int, do: if (c.in_flight >= c.window), do: 0, else: c.window - c.in_flight
+
+  pub fn on_sent(sink c: QuicCongestion, size: Int) :: QuicCongestion do
+    let flying = c.in_flight + size
+    let full = c.window - flying < c.datagram or (c.window < c.ssthresh and flying * 2 > c.window)
+
+    %QuicCongestion{c | in_flight: flying, budget: c.budget - size, full: full}
+  end
+
+  pub fn on_discarded(sink c: QuicCongestion, size: Int) :: QuicCongestion do
+    %QuicCongestion{c | in_flight: if (c.in_flight > size), do: c.in_flight - size, else: 0}
+  end
+
+  pub fn on_acked(sink c: QuicCongestion, size: Int, sent_at: Int, now: Int, rtt: Int) :: QuicCongestion do
+    let left = %QuicCongestion{c | in_flight: if (c.in_flight > size), do: c.in_flight - size, else: 0}
+
+    cond do
+      sent_at <= left.recovery_start -> left
+      not left.full -> if (left.cubic), do: %QuicCongestion{left | epoch: 0}, else: left
+      left.window < left.ssthresh -> %QuicCongestion{left | window: left.window + size}
+      left.cubic -> cubic_grown(left, size, now, rtt)
+      true -> %QuicCongestion{left | window: left.window + left.datagram * size / left.window}
+    end
+  end
+
+  pub fn on_lost(
+    sink c: QuicCongestion,
+    lost_bytes: Int,
+    newest_at: Int,
+    now: Int,
+    persistent: Bool
+  ) :: QuicCongestion do
+    let left = %QuicCongestion{c | in_flight: if (c.in_flight > lost_bytes), do: c.in_flight - lost_bytes, else: 0}
+    let reduced = if (newest_at > 0), do: congestion_event(left, newest_at, now), else: left
+
+    if (persistent) do
+      %QuicCongestion{reduced | window: minimum_window(reduced.datagram), recovery_start: 0, epoch: 0}
+    else
+      reduced
+    end
+  end
+
+  pub fn congestion_event(sink c: QuicCongestion, sent_at: Int, now: Int) :: QuicCongestion do
+    if (sent_at <= c.recovery_start) do
+      c
+    else
+      let floor = minimum_window(c.datagram)
+
+      if (c.cubic) do
+        let w_max = if (c.window < c.w_max), do: c.window * 17 / 20, else: c.window
+        let cut = c.window * 7 / 10
+        let next = if (cut < floor), do: floor, else: cut
+
+        %QuicCongestion{c | recovery_start: now, ssthresh: next, window: next, w_max: w_max, prior: c.window, epoch: 0}
+      else
+        let half = c.window / 2
+        let next = if (half < floor), do: floor, else: half
+
+        %QuicCongestion{c | recovery_start: now, ssthresh: next, window: next}
+      end
+    end
+  end
+
+  pub fn cube_root(n: Int) :: Int, do: root_between(n, 0, 2097151)
+
+  fn root_between(n: Int, low: Int, high: Int) :: Int do
+    if (low >= high) do
+      low
+    else
+      let mid = (low + high + 1) / 2
+
+      if (mid * mid * mid <= n), do: root_between(n, mid, high), else: root_between(n, low, mid - 1)
+    end
+  end
+
+  pub fn w_cubic(c: QuicCongestion, t_ms: Int) :: Int do
+    let d = t_ms - c.k_ms
+    let bounded = if (d > 100000), do: 100000, else: (if (d < -100000), do: -100000, else: d)
+
+    c.origin + bounded * bounded * bounded * c.datagram / 2500000000
+  end
+
+  fn cubic_grown(sink c: QuicCongestion, size: Int, now: Int, rtt: Int) :: QuicCongestion do
+    let started = if (c.epoch == 0) do
+      if (c.window < c.w_max) do
+        %QuicCongestion{
+          c | epoch: now,
+          origin: c.w_max,
+          w_est: c.window,
+          k_ms: cube_root((c.w_max - c.window) * 2500000000 / c.datagram)
+        }
+      else
+        %QuicCongestion{c | epoch: now, origin: c.window, w_est: c.window, k_ms: 0}
+      end
+    else
+      c
+    end
+    let t_ms = (now - started.epoch) / 1000
+    let step = started.datagram * size / started.window
+    let w_est = started.w_est + (if (started.w_est >= started.prior), do: step, else: step * 9 / 17)
+    let now_at = w_cubic(started, t_ms)
+
+    if (now_at < w_est) do
+      %QuicCongestion{started | w_est: w_est, window: if (w_est > started.window), do: w_est, else: started.window}
+    else
+      let ahead = w_cubic(started, t_ms + rtt / 1000)
+      let ceiling = started.window * 3 / 2
+      let target = if (ahead < started.window) do
+        started.window
+      else
+        (if (ahead > ceiling), do: ceiling, else: ahead)
+      end
+
+      %QuicCongestion{
+        started | w_est: w_est,
+        window: started.window + (target - started.window) * size / started.window
+      }
+    end
+  end
+
+  fn bucket(c: QuicCongestion, rtt: Int) :: Int do
+    let burst = initial_window(c.datagram)
+    let two_ms = if (rtt <= 0), do: burst, else: c.window * 5 / 4 * 2000 / rtt
+
+    if (two_ms > burst), do: two_ms, else: burst
+  end
+
+  pub fn paced(sink c: QuicCongestion, now: Int, rtt: Int) :: QuicCongestion do
+    let most = bucket(c, rtt)
+    let passed = if (c.budget_at == 0), do: 0, else: now - c.budget_at
+    let bounded = if (passed > 1000000), do: 1000000, else: passed
+    let gained = if (rtt <= 0), do: most, else: c.window * 5 / 4 * bounded / rtt
+    let total = c.budget + gained
+    let stalled = c.budget_at > 0 and gained == 0 and c.budget < most
+
+    %QuicCongestion{
+      c | budget: if (total > most), do: most, else: total,
+      budget_at: if (stalled), do: c.budget_at, else: now
+    }
+  end
+
+  pub fn pacing_wait(c: QuicCongestion, size: Int, rtt: Int) :: Int do
+    if (c.budget >= size or rtt <= 0) do
+      0
+    else
+      let rate = c.window * 5 / 4
+
+      (size - c.budget) * rtt / rate + 1
+    end
+  end
+end

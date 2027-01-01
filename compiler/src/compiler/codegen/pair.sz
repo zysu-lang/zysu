@@ -1,0 +1,13 @@
+mod Pair do
+  pub fn first(pair: {a, b}) :: a do
+    let {found, _} = pair
+
+    found
+  end
+
+  pub fn second(pair: {a, b}) :: b do
+    let {_, found} = pair
+
+    found
+  end
+end

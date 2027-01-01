@@ -1,0 +1,631 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Program }
+
+mod Evaluator do
+  pub struct
+    program: Program,
+    graph: CallGraph
+
+  pub fn invoke(evaluator: Evaluator, inout budget: Budget, symbol: String, args: [Value.T]) :: Value.Result do
+    let first = called(evaluator, &budget, {symbol, []}, args, %Machine{})
+
+    run(evaluator, &budget, first)
+  end
+
+  pub fn evaluate(evaluator: Evaluator, inout budget: Budget, e: Typed.E) :: Value.Result do
+    evaluate(evaluator, &budget, e, [])
+  end
+
+  pub fn evaluate(evaluator: Evaluator, inout budget: Budget, e: Typed.E, known: Value.Bindings) :: Value.Result do
+    run(evaluator, &budget, {:evaluate, ValueCast.prepared(evaluator.program, e), %Machine{bindings: known}})
+  end
+
+  fn run(evaluator: Evaluator, inout budget: Budget, state: Machine.State) :: Value.Result do
+    case state do
+      {:ok, value} -> {:ok, value}
+
+      {:stop, why} -> {:stop, why}
+
+      {:evaluate, e, machine} ->
+        let next = started(evaluator, &budget, e, machine)
+
+        run(evaluator, &budget, next)
+
+      {:give, value, machine} ->
+        let next = resumed(evaluator, &budget, value, machine)
+
+        run(evaluator, &budget, next)
+    end
+  end
+
+  fn started(evaluator: Evaluator, inout budget: Budget, e: Typed.E, machine: Machine) :: Machine.State do
+    let {_, t, x} = e
+
+    case x do
+      {:var, id} -> {:give, Machine.lookup(machine.bindings, id), machine}
+
+      {:fun_ref, symbol, _} -> {:give, {:fun, symbol}, machine}
+
+      {:const, symbol} ->
+        case Map.get(evaluator.graph.consts, symbol) do
+          nil -> {:stop, Msg.of(:compile_stop_missing, [symbol])}
+          code -> entered(&budget, code, [], [], Machine.push(machine, {:closure, machine.bindings}))
+        end
+
+      {:lambda, ids, captured, code} ->
+        let kept = List.map(captured, fn id -> {id, Machine.lookup(machine.bindings, id)} end)
+
+        {:give, {:closure, ids, kept, code}, machine}
+
+      {:let, id, value} -> {:evaluate, value, Machine.push(machine, {:let, id})}
+
+      {:assign, id, value} -> {:evaluate, value, Machine.push(machine, {:assign, id})}
+
+      {:block, []} -> {:give, {:unit}, machine}
+
+      {:block, [first | rest]} -> {:evaluate, first, Machine.push(machine, {:block, rest})}
+
+      {:cast, inner} -> {:evaluate, inner, Machine.push(machine, {:cast, Typed.type_of(inner), t})}
+
+      {:copy, inner} -> {:evaluate, inner, machine}
+
+      {:both, a, b} -> Machine.decide(machine, a, {:both, b})
+
+      {:either, a, b} -> Machine.decide(machine, a, {:either, b})
+
+      {:if, test, yes, no} -> Machine.decide(machine, test, {:if, yes, no})
+
+      {:cond, tests} -> next_test(tests, machine)
+
+      {:case, subject, arms} -> {:evaluate, subject, Machine.push(machine, {:case, arms})}
+
+      {:match, pattern, value} -> {:evaluate, value, Machine.push(machine, {:match, pattern})}
+
+      {:list, items, rest} -> listed(&budget, rest, items, [], machine)
+
+      {:with, holder, steps, code, handler} ->
+        next_step({{holder, missed_type(handler, t)}, steps, code, handler}, machine)
+
+      {:while, test, code} -> Machine.decide(machine, test, {:while, test, code})
+
+      {:for, id, _, source, code} -> {:evaluate, source, Machine.push(machine, {:for, id, code})}
+
+      {:for_range, id, source, code} -> {:evaluate, source, Machine.push(machine, {:for_range, id, code})}
+
+      _ -> computed(evaluator, &budget, e, machine)
+    end
+  end
+
+  fn missed_type(handler: Typed.E?, t: Type.T) :: Type.T do
+    case handler do
+      {_, _, {:case, subject, _}} -> Typed.type_of(subject)
+      _ -> t
+    end
+  end
+
+  fn computed(evaluator: Evaluator, inout budget: Budget, e: Typed.E, machine: Machine) :: Machine.State do
+    let {_, t, x} = e
+
+    case Operation.of(evaluator.program, t, x) do
+      nil ->
+        case Value.literal(x) do
+          nil -> Value.unsupported(Type.show(t))
+          value -> {:give, value, machine}
+        end
+
+      operation -> gathered(evaluator, &budget, {operation, Tree.children(x), []}, machine)
+    end
+  end
+
+  fn gathered(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    pending: Machine.Pending,
+    machine: Machine
+  ) :: Machine.State do
+    case pending do
+      {operation, [], done} -> operated(evaluator, &budget, operation, List.reverse(done), machine)
+
+      {operation, [first | rest], done} ->
+        {:evaluate, first, Machine.push(machine, {:operands, {operation, rest, done}})}
+    end
+  end
+
+  fn operated(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    operation: Operation.T,
+    values: [Value.T],
+    machine: Machine
+  ) :: Machine.State do
+    let first = Value.or_nil(List.first(values))
+
+    case operation do
+      {:pair, kind, op} ->
+        case Budget.work(&budget, compared(kind, first, last(values))) do
+          nil -> paired(&budget, kind, Arithmetic.pair(kind, op, first, last(values)), machine)
+          why -> {:stop, why}
+        end
+
+      {:single, kind, t} -> Machine.given(Arithmetic.single(kind, t, first), machine)
+
+      {:field, place} -> {:give, Value.slot(first, place), machine}
+
+      {:call, symbol, outs} -> called(evaluator, &budget, {symbol, outs}, values, machine)
+
+      {:again} -> restarted(&budget, values, machine.frames)
+
+      {:tuple, places} -> built(&budget, {:tuple, List.zip(places, values)}, List.length(values), machine)
+
+      {:record, name, places} ->
+        built(&budget, {:record, name, List.zip(places, values)}, List.length(values), machine)
+
+      {:update, places} -> updated(&budget, first, List.zip(places, List.drop(values, 1)), machine)
+
+      {:apply} -> applied(evaluator, &budget, first, List.drop(values, 1), machine)
+
+      {:map} -> Machine.given(Primitive.run(&budget, Primitive.map_of_pairs(), values), machine)
+    end
+  end
+
+  # Cost of a comparison. Texts and maps of different sizes are not read.
+  fn compared(kind: Operation.Pair, a: Value.T, b: Value.T) :: Int do
+    case {a, b} do
+      {{:text, x}, {:text, y}} when kind != :concat and String.byte_size(x) == String.byte_size(y) ->
+        String.byte_size(x) / 64
+
+      {{:map, x}, {:map, y}} when Map.size(x) == Map.size(y) -> Value.weight(a) / 32
+
+      _ -> 0
+    end
+  end
+
+  fn last(values: [Value.T]) :: Value.T, do: Value.or_nil(List.last(values))
+
+  fn paired(inout budget: Budget, kind: Operation.Pair, result: Value.Result, machine: Machine) :: Machine.State do
+    case {kind, result} do
+      {:concat, {:ok, {:text, text}}} -> sized(&budget, {:text, text}, 24 + String.byte_size(text), machine)
+      {:lists, {:ok, {:list, items}}} -> sized(&budget, {:list, items}, 16 * List.length(items), machine)
+      _ -> Machine.given(result, machine)
+    end
+  end
+
+  fn built(inout budget: Budget, value: Value.T, slots: Int, machine: Machine) :: Machine.State do
+    sized(&budget, value, 16 + 8 * slots, machine)
+  end
+
+  # Charges the memory that the program would allocate: block header and slots.
+  fn sized(inout budget: Budget, value: Value.T, bytes: Int, machine: Machine) :: Machine.State do
+    case Budget.grow(&budget, bytes) do
+      nil -> {:give, value, machine}
+      why -> {:stop, why}
+    end
+  end
+
+  fn updated(inout budget: Budget, old: Value.T, given: [Value.Slot], machine: Machine) :: Machine.State do
+    case old do
+      {:record, name, slots} ->
+        built(&budget, {:record, name, Value.replaced(slots, given)}, List.length(slots), machine)
+
+      {:tuple, slots} -> built(&budget, {:tuple, Value.replaced(slots, given)}, List.length(slots), machine)
+
+      _ -> Value.unsupported("update")
+    end
+  end
+
+  fn listed(
+    inout budget: Budget,
+    rest: Typed.E?,
+    items: [Typed.E],
+    done: [Value.T],
+    machine: Machine
+  ) :: Machine.State do
+    case items do
+      [first | more] -> {:evaluate, first, Machine.push(machine, {:list, rest, more, done})}
+
+      [] ->
+        let list = {:list, List.reverse(done)}
+
+        case rest do
+          nil -> sized(&budget, list, 16 * List.length(done), machine)
+          tail -> sized(&budget, list, 16 * List.length(done), Machine.push(machine, {:list_rest, tail}))
+        end
+    end
+  end
+
+  fn called(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    target: {String, [Int]},
+    args: [Value.T],
+    machine: Machine
+  ) :: Machine.State do
+    let {symbol, outs} = target
+
+    case CallGraph.primitive(evaluator.program, evaluator.graph, symbol) do
+      nil ->
+        case Map.get(evaluator.graph.bodies, symbol) do
+          nil -> {:stop, Msg.of(:compile_stop_missing, [symbol])}
+
+          body ->
+            let inside = Machine.push(machine, {:return, machine.bindings, body, outs})
+
+            entered(&budget, body.code, List.zip(body.params, args), [], inside)
+        end
+
+      primitive ->
+        case Budget.step(&budget) do
+          nil -> Machine.given(Primitive.run(&budget, primitive, args), machine)
+          why -> {:stop, why}
+        end
+    end
+  end
+
+  fn applied(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    target: Value.T,
+    args: [Value.T],
+    machine: Machine
+  ) :: Machine.State do
+    case target do
+      {:fun, symbol} -> called(evaluator, &budget, {symbol, []}, args, machine)
+
+      {:closure, ids, kept, code} ->
+        entered(&budget, code, List.zip(ids, args), kept, Machine.push(machine, {:closure, machine.bindings}))
+
+      _ -> Value.unsupported("apply")
+    end
+  end
+
+  fn entered(
+    inout budget: Budget,
+    code: Typed.E,
+    given: Value.Bindings,
+    kept: Value.Bindings,
+    machine: Machine
+  ) :: Machine.State do
+    case Budget.enter(&budget) do
+      nil -> {:evaluate, code, rebound(machine, List.reverse(given) ++ kept)}
+      why -> {:stop, why}
+    end
+  end
+
+  fn restarted(inout budget: Budget, args: [Value.T], frames: [Machine.Frame]) :: Machine.State do
+    case frames do
+      [{:return, _, body, _} | _] ->
+        let given = List.reverse(List.zip(body.params, args))
+
+        counted(&budget, {:evaluate, body.code, %Machine{bindings: given, frames: frames}})
+
+      [] -> Value.unsupported("again")
+
+      [{:closure, _} | _] -> Value.unsupported("again")
+
+      [_ | rest] -> restarted(&budget, args, rest)
+    end
+  end
+
+  fn counted(inout budget: Budget, next: Machine.State) :: Machine.State do
+    case Budget.step(&budget) do
+      nil -> next
+      why -> {:stop, why}
+    end
+  end
+
+  fn resumed(evaluator: Evaluator, inout budget: Budget, value: Value.T, machine: Machine) :: Machine.State do
+    case machine.frames do
+      [] -> {:ok, value}
+      [frame | rest] -> continued(evaluator, &budget, value, frame, %Machine{machine | frames: rest})
+    end
+  end
+
+  fn continued(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    value: Value.T,
+    frame: Machine.Frame,
+    machine: Machine
+  ) :: Machine.State do
+    case frame do
+      {:let, id} -> {:give, value, Machine.bind(machine, id, value)}
+
+      {:cast, source, to} -> Machine.given(cast(evaluator, &budget, value, source, to), machine)
+
+      {:assign, id} -> {:give, {:unit}, Machine.bind(machine, id, value)}
+
+      {:block, []} -> {:give, value, machine}
+
+      {:block, [first | rest]} -> {:evaluate, first, Machine.push(machine, {:block, rest})}
+
+      {:operands, {operation, rest, done}} ->
+        gathered(evaluator, &budget, {operation, rest, [value | done]}, machine)
+
+      {:decide, decision} -> decided(evaluator, &budget, decision, Value.truth(value), machine)
+
+      {:case, arms} -> tried(evaluator, &budget, value, arms, machine)
+
+      {:match, pattern} -> required(evaluator, &budget, pattern, value, machine)
+
+      {:list, rest, items, done} -> listed(&budget, rest, items, [value | done], machine)
+
+      {:list_rest, tail} -> {:evaluate, tail, Machine.push(machine, {:onto, Value.items(value)})}
+
+      {:onto, items} -> {:give, {:list, items ++ Value.items(value)}, machine}
+
+      {:with, step, plan} -> stepped(evaluator, &budget, value, {step, plan}, machine)
+
+      {:repeat, test, code} -> counted(&budget, Machine.decide(machine, test, {:while, test, code}))
+
+      {:for, id, code} -> each(&budget, id, value, code, machine)
+
+      {:for_next, id, items, code} -> each(&budget, id, {:list, items}, code, machine)
+
+      {:for_range, id, code} -> ranged(&budget, id, value, code, machine)
+
+      {:for_number, _, {done, last}, _} when done == last -> {:give, {:atom, "ok"}, machine}
+
+      {:for_number, id, {done, last}, code} -> numbered(&budget, id, {done + 1, last}, code, machine)
+
+      {:return, caller, body, outs} ->
+        Budget.leave(&budget)
+        {:give, value, rebound(machine, written_back(body.params, outs, machine.bindings, caller))}
+
+      {:closure, caller} ->
+        Budget.leave(&budget)
+        {:give, value, rebound(machine, caller)}
+    end
+  end
+
+  fn required(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    pattern: Typed.Pat,
+    value: Value.T,
+    machine: Machine
+  ) :: Machine.State do
+    case looked(evaluator, &budget, pattern, value) do
+      nil ->
+        case ValueMatch.matched(evaluator.program, pattern, value, machine.bindings) do
+          nil -> Machine.stop(:compile_stop_match)
+          bound -> {:give, value, rebound(machine, bound)}
+        end
+
+      why -> {:stop, why}
+    end
+  end
+
+  fn cast(evaluator: Evaluator, inout budget: Budget, value: Value.T, source: Type.T, to: Type.T) :: Value.Result do
+    var cast = %ValueCast{program: evaluator.program}
+    let made = ValueCast.moved(&cast, value, source, to)
+
+    case if (cast.stopped == nil), do: Budget.work(&budget, cast.work / 32), else: cast.stopped do
+      nil -> {:ok, made}
+      why -> {:stop, why}
+    end
+  end
+
+  fn looked(evaluator: Evaluator, inout budget: Budget, pattern: Typed.Pat, value: Value.T) :: Msg.T? do
+    case ValueCast.undecided?(evaluator.program, value) do
+      nil ->
+        let bytes = ValueMatch.copied(pattern, value)
+
+        if (bytes == 0), do: nil, else: Budget.copy(&budget, bytes)
+
+      t -> ValueCast.undecided(t)
+    end
+  end
+
+  fn decided(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    decision: Machine.Decision,
+    holds: Bool,
+    machine: Machine
+  ) :: Machine.State do
+    case {decision, holds} do
+      {{:both, other}, true} -> {:evaluate, other, machine}
+
+      {{:both, _}, false} -> {:give, {:bool, false}, machine}
+
+      {{:either, _}, true} -> {:give, {:bool, true}, machine}
+
+      {{:either, other}, false} -> {:evaluate, other, machine}
+
+      {{:if, yes, _}, true} -> {:evaluate, yes, machine}
+
+      {{:if, _, no}, false} -> evaluated(no, {:nil}, machine)
+
+      {{:cond, code, _}, true} -> {:evaluate, code, machine}
+
+      {{:cond, _, tests}, false} -> next_test(tests, machine)
+
+      {{:guard, _, code, _, _}, true} -> {:evaluate, code, machine}
+
+      {{:guard, subject, _, arms, before}, false} ->
+        {:give, subject, Machine.push(rebound(machine, before), {:case, arms})}
+
+      {{:with_guard, _, plan, _}, true} -> next_step(plan, machine)
+
+      {{:with_guard, missed, plan, before}, false} ->
+        failed(evaluator, &budget, plan, missed, rebound(machine, before))
+
+      {{:while, test, code}, true} -> {:evaluate, code, Machine.push(machine, {:repeat, test, code})}
+
+      {{:while, _, _}, false} -> {:give, {:atom, "ok"}, machine}
+    end
+  end
+
+  fn evaluated(e: Typed.E?, missing: Value.T, machine: Machine) :: Machine.State do
+    case e do
+      nil -> {:give, missing, machine}
+      found -> {:evaluate, found, machine}
+    end
+  end
+
+  fn next_test(tests: [Typed.Test], machine: Machine) :: Machine.State do
+    case tests do
+      [] -> Machine.stop(:compile_stop_match)
+      [{test, code} | rest] -> Machine.decide(machine, test, {:cond, code, rest})
+    end
+  end
+
+  fn tried(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    subject: Value.T,
+    arms: [Typed.Arm],
+    machine: Machine
+  ) :: Machine.State do
+    case arms do
+      [] -> Machine.stop(:compile_stop_match)
+
+      [arm | rest] ->
+        let {pattern, _, _} = arm
+
+        case looked(evaluator, &budget, pattern, subject) do
+          nil -> arm_tried(evaluator, &budget, subject, {arm, rest}, machine)
+          why -> {:stop, why}
+        end
+    end
+  end
+
+  fn arm_tried(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    subject: Value.T,
+    arms: {Typed.Arm, [Typed.Arm]},
+    machine: Machine
+  ) :: Machine.State do
+    let {{pattern, guard, code}, rest} = arms
+    let next = case ValueMatch.arm_matched(evaluator.program, pattern, subject, machine.bindings) do
+      nil -> {:give, subject, Machine.push(machine, {:case, rest})}
+
+      bound ->
+        let decision: Machine.Decision = {:guard, subject, code, rest, machine.bindings}
+
+        guarded(evaluator, &budget, guard, decision, rebound(machine, bound))
+    end
+
+    counted(&budget, next)
+  end
+
+  fn guarded(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    guard: Typed.E?,
+    decision: Machine.Decision,
+    machine: Machine
+  ) :: Machine.State do
+    case guard do
+      nil -> decided(evaluator, &budget, decision, true, machine)
+      test -> Machine.decide(machine, test, decision)
+    end
+  end
+
+  fn rebound(machine: Machine, bindings: Value.Bindings) :: Machine, do: %Machine{machine | bindings: bindings}
+
+  fn next_step(plan: Machine.With, machine: Machine) :: Machine.State do
+    case plan do
+      {_, [], code, _} -> {:evaluate, code, machine}
+
+      {holder, [step | rest], code, handler} ->
+        let value = case step do
+          {:try, _, _, found} -> found
+          {:set, _, found} -> found
+        end
+
+        {:evaluate, value, Machine.push(machine, {:with, step, {holder, rest, code, handler}})}
+    end
+  end
+
+  fn stepped(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    value: Value.T,
+    planned: {Typed.Step, Machine.With},
+    machine: Machine
+  ) :: Machine.State do
+    let {step, plan} = planned
+    let {pattern, guard, source, required} = case step do
+      {:try, found, test, given} -> {found, test, Typed.type_of(given), false}
+      {:set, found, given} -> {found, nil, Typed.type_of(given), true}
+    end
+
+    case looked(evaluator, &budget, pattern, value) do
+      nil ->
+        case ValueMatch.matched(evaluator.program, pattern, value, machine.bindings) do
+          nil when required -> Machine.stop(:compile_stop_match)
+
+          nil -> failed(evaluator, &budget, plan, {value, source}, machine)
+
+          bound ->
+            let decision: Machine.Decision = {:with_guard, {value, source}, plan, machine.bindings}
+
+            guarded(evaluator, &budget, guard, decision, rebound(machine, bound))
+        end
+
+      why -> {:stop, why}
+    end
+  end
+
+  fn failed(
+    evaluator: Evaluator,
+    inout budget: Budget,
+    plan: Machine.With,
+    missed: {Value.T, Type.T},
+    machine: Machine
+  ) :: Machine.State do
+    let {{holder, t}, _, _, handler} = plan
+    let {value, source} = missed
+
+    case cast(evaluator, &budget, value, source, t) do
+      {:stop, why} -> {:stop, why}
+
+      {:ok, made} ->
+        case handler do
+          nil -> {:give, made, machine}
+          code -> {:evaluate, code, Machine.bind(machine, holder, made)}
+        end
+    end
+  end
+
+  fn each(inout budget: Budget, id: Int, source: Value.T, code: Typed.E, machine: Machine) :: Machine.State do
+    case source do
+      {:list, []} -> {:give, {:atom, "ok"}, machine}
+
+      {:list, [first | rest]} ->
+        let next = Machine.push(Machine.bind(machine, id, first), {:for_next, id, rest, code})
+
+        counted(&budget, {:evaluate, code, next})
+
+      _ -> Value.unsupported("for")
+    end
+  end
+
+  fn ranged(inout budget: Budget, id: Int, range: Value.T, code: Typed.E, machine: Machine) :: Machine.State do
+    case range do
+      {:tuple, [{_, {:int, first}}, {_, {:int, last}}]} when first <= last ->
+        numbered(&budget, id, {first, last}, code, machine)
+
+      _ -> {:give, {:atom, "ok"}, machine}
+    end
+  end
+
+  fn numbered(inout budget: Budget, id: Int, left: {Int, Int}, code: Typed.E, machine: Machine) :: Machine.State do
+    let {number, _} = left
+    let next = Machine.push(Machine.bind(machine, id, {:int, number}), {:for_number, id, left, code})
+
+    counted(&budget, {:evaluate, code, next})
+  end
+
+  # `outs` is aligned with the parameters, with -1 for arguments without &.
+  fn written_back(params: [Int], outs: [Int], inner: Value.Bindings, caller: Value.Bindings) :: Value.Bindings do
+    List.fold(List.zip(outs, params), caller, fn pair, bindings ->
+      let {target, source} = pair
+
+      if (target < 0), do: bindings, else: Value.bound(bindings, target, Machine.lookup(inner, source))
+    end)
+  end
+end

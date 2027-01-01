@@ -1,0 +1,30 @@
+from std.internal.os import { OsFolders }
+from std.internal.runtime import { Runtime }
+
+# Refuses names with the wrong case, which macOS would open, so that programs behave as on Linux.
+mod ZoneCase do
+  # `name` was already opened in `folder`. Checks each part, which needs no permission to list folders.
+  pub fn same?(folder: String, name: String) :: Bool, do: written?(folder, String.split(name, "/"))
+
+  fn written?(around: String, parts: [String]) :: Bool do
+    case parts do
+      [] ->
+        true
+
+      [part | rest] ->
+        let path = "#{around}/#{part}"
+        let name = name_of(path)
+
+        # Some disks do not report the name; then accept it.
+        (name == nil or name == part) and written?(path, rest)
+    end
+  end
+
+  fn name_of(path: String) :: String? do
+    let raw = Runtime.c_text(path)
+    let found = OsFolders.name_on_disk(raw)
+
+    Runtime.c_done(raw, path)
+    found
+  end
+end

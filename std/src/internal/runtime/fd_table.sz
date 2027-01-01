@@ -1,0 +1,118 @@
+from std.internal.os import { FileLimit, OsMemory, Syscalls }
+
+# Tables indexed by descriptor number. Each one is mapped once with room for every descriptor the program may ever open,
+# and pages only take memory when written. So an entry never moves while somebody waits on it.
+mod FdTable do
+  var known: Int = 65536
+  var counted: Bool = false
+
+  fn place_bytes() :: Int, do: 128
+
+  fn least() :: Int, do: 65536
+
+  fn largest() :: Int, do: 4194304
+
+  # Read at every wait. Fixed by `prepared`, before the first table is made.
+  pub fn places() :: Int, do: known
+
+  pub fn has?(fd: Int) :: Bool, do: fd >= 0 and fd < known
+
+  pub fn prepared() :: :ok do
+    if (not counted) do
+      let asked = requested()
+
+      counted = true
+      known = if (asked > 0), do: asked, else: fitted(clamped(FileLimit.most()))
+    end
+    :ok
+  end
+
+  fn clamped(limit: Int) :: Int do
+    cond do
+      limit < least() -> least()
+      limit > largest() -> largest()
+      true -> limit
+    end
+  end
+
+  # With an address space limit the tables take 1/64 of it at most. If the system refuses, try half, and so on.
+  fn fitted(count: Int) :: Int do
+    if (count <= least()) do
+      least()
+    else
+      let bytes = count * place_bytes()
+
+      if (bytes > StackSize.address_limit() / 64 or not free?(bytes)), do: fitted(clamped(count / 2)), else: count
+    end
+  end
+
+  fn free?(bytes: Int) :: Bool do
+    let tried = OsMemory.map_lazily(bytes)
+    let at: Int = tried
+
+    if (at == -1) do
+      false
+    else
+      let _ = OsMemory.unmap(tried, bytes)
+
+      true
+    end
+  end
+
+  # ZYSU_OPEN_FILES=N, for tests: only the first N descriptors have an entry.
+  fn requested() :: Int do
+    let name = Runtime.c_text("ZYSU_OPEN_FILES")
+    let found: Pointer(UInt8) = OsMemory.env(name)
+    let at: Int = found
+
+    Runtime.c_done(name, "ZYSU_OPEN_FILES")
+    if (at == 0), do: 0, else: number(found, 0, 0)
+  end
+
+  fn number(text: Pointer(UInt8), i: Int, sum: Int) :: Int do
+    let byte: Int = text[i]
+
+    if (byte < 48 or byte > 57 or i > 6), do: sum, else: number(text, i + 1, sum * 10 + byte - 48)
+  end
+
+  pub fn made(bytes: Int) :: Int do
+    if (not counted) do
+      counted = true
+    end
+    let table = OsMemory.map_lazily(places() * bytes)
+    let at: Int = table
+
+    if (at == -1), do: 0, else: at
+  end
+
+  pub fn made_once(word: Pointer(Int), bytes: Int) :: Int do
+    let table = made(bytes)
+    let before = if (table == 0), do: 0, else: atomic_compare_exchange(word, 0, table)
+
+    if (before == 0) do
+      table
+    else
+      released(table, bytes)
+      before
+    end
+  end
+
+  pub fn released(table: Int, bytes: Int) :: :ok do
+    let _ = OsMemory.unmap(address_pointer(table), places() * bytes)
+
+    :ok
+  end
+
+  # Rejects a descriptor without an entry: a connection without deadlines or shutdown would be worse than none.
+  pub fn placed(fd: Int) :: Int do
+    if (fd < 0 or has?(fd)) do
+      fd
+    else
+      let _ = Syscalls.invoke_kernel(:close, fd, 0, 0, 0, 0)
+
+      too_many()
+    end
+  end
+
+  fn too_many() :: Int, do: -24
+end

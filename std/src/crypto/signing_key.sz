@@ -1,0 +1,38 @@
+from std.internal.crypto import { KeyRules, SigningCrypto }
+from std.internal.runtime import { Descriptor, Descriptors }
+
+# A private key, which decides the algorithm: RSASSA-PKCS1-v1_5 with SHA-256 (RS256 in JWT, rsa-sha256 in DKIM) or
+# Ed25519. It is never printed or encoded, and is zeroed when its last copy is freed.
+mod SigningKey do
+  pub type Failure = KeyRules.Failure
+
+  pub struct held: Descriptor
+
+  # The first private key of a PEM text, in PKCS#8 or PKCS#1. `least_bits`, from 1024 to 8192, is only for RSA: JWT and
+  # FIPS 186-5 require 2048, and DKIM still allows 1024.
+  pub fn read(pem: Binary, least_bits: Int = 2048) :: Result(SigningKey, Failure) do
+    with {:ok, held} <- KeyRules.accepted(fn -> SigningCrypto.private_read(pem) end, least_bits) do
+      {:ok, %SigningKey{held: held}}
+    end
+  end
+
+  # A random Ed25519 key. `:unsupported` without a C library, as BoringSSL is missing.
+  pub fn generate() :: {:ok, SigningKey} | {:error, :unsupported} do
+    if (SigningCrypto.available?()) do
+      {:ok, %SigningKey{held: KeyRules.kept(SigningCrypto.ed25519_drawn())}}
+    else
+      {:error, :unsupported}
+    end
+  end
+
+  pub fn algorithm(key: SigningKey) :: :rsa_sha256 | :ed25519, do: KeyRules.algorithm(key.held)
+
+  # Takes the message, not its hash. RSA takes milliseconds, and runs on a separate thread.
+  pub fn sign(key: SigningKey, message: Binary) :: Binary do
+    SigningCrypto.signed(Descriptors.value(key.held), message)
+  end
+
+  pub fn public(key: SigningKey) :: VerifyingKey, do: VerifyingKey.of(key.held)
+
+  pub fn reveal(key: SigningKey) :: Binary, do: SigningCrypto.private_pem(Descriptors.value(key.held))
+end

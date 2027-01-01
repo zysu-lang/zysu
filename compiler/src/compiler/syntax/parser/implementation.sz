@@ -1,0 +1,76 @@
+from compiler.syntax import { Ast, Decl, Lines }
+
+mod Implementation do
+  struct
+    decls: [Decl] = [],
+    fills: [Ast.Fill] = [],
+    structs: [Ast.Item] = []
+
+  pub fn parse(lines: Lines, at: Int, tokens: Tokens) :: Parsed(Ast.Item) do
+    with {:ok, name, rest} <- Parsed.ended(ModulePath.qualified(tokens), :comma, :expected_for_key),
+         {:ok, rest} <- Parsed.expect_key(rest, "for"),
+         {:ok, target, rest} <- WrittenType.parse(rest),
+         {:ok, held, rest} <- Parsed.ended(Signature.constraints(rest), :do, :expected_do),
+         {:ok, found, rest} <- items(rest, %Implementation{}),
+         :ok <- Duplicate.none(lines, found.decls, :same_types) do
+      {:ok, {:impl, at, name, target, held, found.decls, found.fills, found.structs}, rest}
+    end
+  end
+
+  fn items(tokens: Tokens, found: Implementation) :: Parsed(Implementation) do
+    let next = Tokens.skip_lines(tokens)
+
+    case next do
+      [{:kw, _, :end} | rest] ->
+        {:ok, %Implementation{found | decls: List.reverse(found.decls), structs: List.reverse(found.structs)}, rest}
+
+      [{:name, _, "annotations"}, {:key, _, _} | _] ->
+        with {:ok, fills, rest} <- fills(Tokens.drop(next), []) do
+          items(rest, %Implementation{found | fills: found.fills ++ fills})
+        end
+
+      [{:kw, at, :struct}, {:module, _, name} | rest] ->
+        with {:ok, item, rest} <- StructDeclaration.named(at, name, rest, true, []) do
+          items(rest, %Implementation{found | structs: [item | found.structs]})
+        end
+
+      [{:kw, _, :pub} | rest] ->
+        function(rest, false, found)
+
+      _ ->
+        function(next, true, found)
+    end
+  end
+
+  fn function(tokens: Tokens, private: Bool, found: Implementation) :: Parsed(Implementation) do
+    let compile = compile?(tokens)
+
+    with {:ok, rest} <- Parsed.expect(if (compile), do: Tokens.drop(tokens), else: tokens, :fn, :expected_fn),
+         {:ok, d, rest} <- Function.parse(rest, private, true) do
+      items(rest, %Implementation{found | decls: [%Decl{d | compile: compile} | found.decls]})
+    end
+  end
+
+  fn compile?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:name, _, "compile"}, {:kw, _, :fn} | _] -> true
+      _ -> false
+    end
+  end
+
+  fn fills(tokens: Tokens, found: [Ast.Fill]) :: Parsed([Ast.Fill]) do
+    case tokens do
+      [{:key, at, name} | rest] ->
+        with {:ok, t, rest} <- WrittenType.without_arrow(rest) do
+          if (Tokens.at?(rest, :comma)) do
+            fills(Tokens.skip_lines(Tokens.drop(rest)), [{at, name, t} | found])
+          else
+            {:ok, List.reverse([{at, name, t} | found]), rest}
+          end
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_slot)
+    end
+  end
+end

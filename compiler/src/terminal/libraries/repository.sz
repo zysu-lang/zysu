@@ -1,0 +1,67 @@
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from builder.packages import { Git, LibraryStore }
+
+mod Repository do
+  pub struct
+    branch: String,
+    head: String
+
+  pub type Change = {String, String}
+
+  pub fn here(store: LibraryStore) :: Compile.Result(Repository) do
+    let folder = asked(store, "rev-parse --show-prefix")
+
+    case {folder, head(store), asked(store, "symbolic-ref -q --short HEAD")} do
+      {{:ok, ""}, {:ok, head}, {:ok, branch}} -> {:ok, %Repository{branch: branch, head: head}}
+      _ -> {:error, Msg.text(:publish_repository_here, [])}
+    end
+  end
+
+  pub fn asked(store: LibraryStore, arguments: String) :: Compile.Result(String) do
+    with {:ok, said} <- Git.asked(arguments, store.scratch) do
+      {:ok, String.trim(said)}
+    end
+  end
+
+  pub fn head(store: LibraryStore) :: Compile.Result(String), do: asked(store, "rev-parse --verify -q 'HEAD^{commit}'")
+
+  pub fn tagged(store: LibraryStore, version: Version) :: String? do
+    case asked(store, "rev-parse --verify -q #{Shell.quoted("refs/tags/v#{Version.show(version)}^{commit}")}") do
+      {:ok, commit} -> commit
+      {:error, _} -> nil
+    end
+  end
+
+  pub fn changes(store: LibraryStore) :: Compile.Result([Change]) do
+    with {:ok, said} <- Git.asked("status --porcelain=v1 -z --no-renames --untracked-files=normal", store.scratch) do
+      let entries = List.filter(String.split(said, String.from_byte(0)), fn entry -> entry != "" end)
+      let changes = List.map(entries, fn entry -> change(entry) end)
+
+      {:ok, List.filter(changes, fn change -> change != {"??", "build/"} and change != {"??", "lib/"} end)}
+    end
+  end
+
+  fn change(entry: String) :: Change do
+    {String.slice(entry, 0, 2), String.slice(entry, 3, String.byte_size(entry) - 3)}
+  end
+
+  pub fn path(change: Change) :: String do
+    let {_, path} = change
+
+    path
+  end
+
+  pub fn unchanged(changes: [Change]) :: Shell.Done do
+    if (changes == []) do
+      :ok
+    else
+      let paths = List.map(List.take(changes, 5), fn change -> Screen.line(path(change)) end)
+
+      {:error, Msg.text(:publish_dirty, [String.join(paths, ", ")])}
+    end
+  end
+end

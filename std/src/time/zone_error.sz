@@ -1,0 +1,44 @@
+from std.io import { IoError }
+from std.internal.time import { Tzif }
+
+mod ZoneError do
+  pub type Fault = Tzif.Fault
+  pub type ZoneError =
+    # Nothing was opened.
+    | :bad_name | :unknown_zone
+    # The folder of the zones does not exist, as in a container without the package tzdata.
+    | :no_folder
+    # A link leads out of it.
+    | :outside_folder | {:bad_file, Fault} | {:os_error, Int}
+    # ZYSU_ZONES is not system, embedded or an absolute path.
+    | {:bad_setting, String}
+
+  pub fn show(why: ZoneError) :: String do
+    case why do
+      :bad_name -> "it is not the name of a time zone, as America/Sao_Paulo"
+      :unknown_zone -> "there is no time zone with this name"
+      :no_folder -> "the folder with the time zones is not there; install the package tzdata"
+      :outside_folder -> "the time zone is a link that leads out of its folder"
+      {:bad_file, fault} -> "the file of the time zone is damaged: " <> damage(fault)
+      {:os_error, code} -> IoError.show({:os_error, code})
+      {:bad_setting, _} -> "ZYSU_ZONES has to be system, embedded or the path of a folder from / on"
+    end
+  end
+
+  fn damage(fault: Fault) :: String do
+    case fault do
+      :not_tzif -> "it is not a TZif file"
+      :truncated -> "it ends too soon"
+      :too_large -> "it is larger than the limit allows"
+      :bad_count -> "it has an impossible count"
+      :bad_order -> "its changes are not in order, or are out of the calendar"
+      :bad_index -> "it points to something that it does not have"
+      :bad_offset -> "an offset is more than a day from UTC"
+      :bad_short -> "a short name is not one"
+      :bad_rule -> "the rule at its end is wrong, or is another one than its last change has"
+      :no_rule -> "it does not say what comes after its last change"
+      :crowded -> "its changes are too near each other"
+      :leap_seconds -> "it counts leap seconds, and the times here do not"
+    end
+  end
+end

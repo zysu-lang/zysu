@@ -1,0 +1,170 @@
+from std.os import { Process }
+from compiler.text import { Text }
+from builder.system import { Shell }
+from std.io import { Console, File }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from builder.packages import { Git, GitFiles, LibraryHash, Registry, RegistryEntry, Release, Tag }
+
+mod Delivery do
+  struct
+    publication: Publication,
+    commit: String,
+    release: Release,
+    entry: RegistryEntry,
+    proposal: String
+
+  pub fn sent(p: Publication, sure: Bool) :: Compile.Result(:ok) do
+    with {:ok, commit} <- VersionCommit.made(p),
+         :ok <- VersionCommit.tagged(p, commit),
+         {:ok, release} <- release(p, commit) do
+      let entry = entry_with(p, release)
+      let text = RegistryEntry.shown(entry)
+
+      with {:ok, _} <- RegistryEntry.parsed(entry.name, text),
+           :ok <- kept(entry, text),
+           {:ok, proposal} <- Proposal.made(p, commit, text) do
+        let d = %Delivery{publication: p, commit: commit, release: release, entry: entry, proposal: proposal}
+
+        show(d)
+        if (sure or agreed?()), do: pushed(d), else: not_sent(d)
+      end
+    end
+  end
+
+  fn release(p: Publication, commit: String) :: Compile.Result(Release) do
+    with {:ok, files} <- GitFiles.library(Publication.name(p), ".", commit, p.store.scratch) do
+      {
+        :ok,
+        %Release{
+          version: p.version,
+          commit: commit,
+          hash: LibraryHash.of(files),
+          zysu: Version.of_zysu(),
+          needs: p.manifest.project.dependencies
+        }
+      }
+    end
+  end
+
+  fn entry_with(p: Publication, release: Release) :: RegistryEntry do
+    let project = p.manifest.project
+    let repository = case p.entry do
+      nil -> project.repository
+      entry -> entry.repository
+    end
+
+    %RegistryEntry{
+      name: project.name,
+      description: project.description,
+      repository: repository,
+      releases: Publication.releases(p) ++ [release]
+    }
+  end
+
+  fn saved(entry: RegistryEntry) :: String, do: "build/publish/#{entry.name}.toml"
+
+  fn kept(entry: RegistryEntry, text: String) :: Shell.Done do
+    if (Process.run("mkdir -p build/publish") == 0 and File.write(saved(entry), text) == {:ok, :ok}) do
+      :ok
+    else
+      {:error, Msg.text(:cannot_write_file, [saved(entry)])}
+    end
+  end
+
+  fn show(d: Delivery) :: :ok do
+    let {_, address} = remote(d)
+    let {name, version} = {d.entry.name, Version.show(d.release.version)}
+    let library = [name, version, Screen.line(address), Screen.line(d.publication.repository.branch), short(d.commit)]
+    let registry = [Screen.line(Registry.home()), branch(d), RegistryEntry.file(name)]
+
+    Console.error(Msg.text(:publish_shown, library ++ registry))
+    case VersionCommit.files(d.publication, d.commit) do
+      nil -> :ok
+      files -> Console.error(Msg.text(:publish_commit, [short(d.commit), files]) <> "\n")
+    end
+    let first = Publication.releases(d.publication) == []
+
+    Console.error(if (first), do: RegistryEntry.shown(d.entry), else: String.trim(Release.shown(d.release)) <> "\n")
+  end
+
+  fn short(commit: String) :: String, do: String.slice(commit, 0, 12)
+
+  fn branch(d: Delivery) :: String, do: "publish/#{d.entry.name}-#{Version.show(d.release.version)}"
+
+  fn remote(d: Delivery) :: {String, String} do
+    case Repository.asked(d.publication.store, "remote get-url --push origin") do
+      {:ok, address} -> {"origin", address}
+      {:error, _} -> {d.entry.repository, d.entry.repository}
+    end
+  end
+
+  fn on_terminal?() :: Bool, do: Process.run("test -t 0") == 0
+
+  fn agreed?() :: Bool do
+    if (not on_terminal?()) do
+      false
+    else
+      Console.error(Msg.text(:publish_question, []))
+      let answer = String.lower(String.trim(Text.or_empty(Console.read_line())))
+
+      List.member?(["y", "yes", "s", "sim"], answer)
+    end
+  end
+
+  fn not_sent(d: Delivery) :: Compile.Result(:ok) do
+    Console.error(Msg.text(:publish_not_sent, [Version.show(d.release.version)]))
+    if (on_terminal?()), do: {:ok, :ok}, else: {:error, Msg.text(:publish_no_terminal, [])}
+  end
+
+  fn pushed(d: Delivery) :: Compile.Result(:ok) do
+    with :ok <- library_pushed(d), :ok <- arrived(d), :ok <- proposal_pushed(d) do
+      Console.error(Msg.text(:publish_done, [d.entry.name, Version.show(d.release.version), branch(d)]))
+      {:ok, :ok}
+    end
+  end
+
+  fn library_pushed(d: Delivery) :: Shell.Done do
+    let {target, _} = remote(d)
+    let version = Version.show(d.release.version)
+    let branch = "#{d.commit}:refs/heads/#{d.publication.repository.branch}"
+    let tag = "refs/tags/v#{version}:refs/tags/v#{version}"
+
+    case Repository.asked(d.publication.store, "push -q --atomic -- #{Shell.quoted([target, branch, tag])}") do
+      {:ok, _} -> :ok
+      {:error, why} -> {:error, Msg.text(:publish_push, [why, version])}
+    end
+  end
+
+  fn arrived(d: Delivery) :: Shell.Done do
+    with {:ok, tags} <- Git.tags(d.entry.repository, d.publication.store.scratch) do
+      let published = %Tag{version: d.release.version, commit: d.commit}
+
+      if (List.any?(tags, fn tag -> tag == published end)) do
+        :ok
+      else
+        let tag = "v" <> Version.show(d.release.version)
+
+        {:error, Msg.text(:publish_elsewhere, [d.entry.repository, tag])}
+      end
+    end
+  end
+
+  fn proposal_pushed(d: Delivery) :: Shell.Done do
+    let registry = Shell.quoted(Registry.place(d.publication.store))
+    let change = Shell.quoted([Registry.home(), "#{d.proposal}:refs/heads/#{branch(d)}"])
+
+    case Repository.asked(d.publication.store, "-C #{registry} push -q -- #{change}") do
+      {:ok, _} ->
+        :ok
+
+      {:error, why} ->
+        let library = [d.entry.name, Version.show(d.release.version), why]
+        let by_hand = [saved(d.entry), RegistryEntry.file(d.entry.name), Screen.line(Registry.home())]
+
+        {:error, Msg.text(:publish_registry_refused, library ++ by_hand)}
+    end
+  end
+end

@@ -1,0 +1,90 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.syntax.show import { TypeText }
+from compiler.program import { Mod, Program, Try }
+
+mod AnnotationUse do
+  pub struct
+    annotation: Mod,
+    fields: [Ast.Field],
+    args: [Type.T] = []
+
+  pub fn on_function(program: Program, all: [Mod], m: Mod, d: Decl, note: Ast.Note) :: Try.T(AnnotationUse) do
+    with {:ok, use} <- of(program, all, m, "fn", note) do
+      let given = FunctionAnswer.value(FunctionAnswer.of(program, m, d))
+      let variables = %AnnotationVariables{program: program, module: m}
+
+      {:ok, %AnnotationUse{use | args: AnnotationVariables.types(variables, use.annotation, use.fields, given)}}
+    end
+  end
+
+  # A function that receives messages can only run in a process of its own.
+  pub fn heard(use: AnnotationUse, m: Mod, d: Decl, at: Int) :: Try.Done do
+    case d.inbox do
+      message when message != nil and AnnotationWord.starts(use.annotation) == nil ->
+        let key = Text.or_empty(Annotation.key(use.annotation))
+
+        {:error, at, Msg.of(:entry_receives, [m.short <> "." <> d.name, TypeText.short(message), key])}
+
+      _ -> :ok
+    end
+  end
+
+  pub fn type_of(use: AnnotationUse) :: Type.T, do: {:record, use.annotation.name, use.args}
+
+  pub fn of(program: Program, all: [Mod], m: Mod, place: String, note: Ast.Note) :: Try.T(AnnotationUse) do
+    let {:note, at, _, _, options} = note
+
+    with {:ok, {annotation, others}} <- declared(program, all, m, place, note),
+         {:ok, fields} <- AnnotationOption.fields(
+           %AnnotationOption{program: program, module: m, annotation: annotation, others: others},
+           options
+         ) do
+      case Declaration.unset(annotation, fields) do
+        [] -> {:ok, %AnnotationUse{annotation: annotation, fields: fields}}
+        missing -> {:error, at, Msg.of(:fields_missing, [annotation.short, String.join(missing, ", ")])}
+      end
+    end
+  end
+
+  pub fn named(program: Program, all: [Mod], m: Mod, place: String, note: Ast.Note) :: Mod? do
+    case declared(program, all, m, place, note) do
+      {:ok, {annotation, _}} -> annotation
+      _ -> nil
+    end
+  end
+
+  pub fn value(use: AnnotationUse, at: Int) :: Ast.Expr, do: {:record, at, use.annotation.name, nil, use.fields}
+
+  fn declared(program: Program, all: [Mod], m: Mod, place: String, note: Ast.Note) :: Try.T({Mod, [Mod]}) do
+    let {:note, at, qualifier, key, _} = note
+
+    case AnnotationName.found(program, m, all, qualifier, key) do
+      {:error, message} -> {:error, at, message}
+
+      {:ok, found} ->
+        let fitting = List.filter(found, fn annotation -> List.member?(Annotation.places(annotation), place) end)
+
+        case {fitting, List.uniq(List.map(fitting, fn annotation -> annotation.scope end))} do
+          {[], _} -> {:error, at, wrong_place(key, place, found)}
+
+          {_, [first, second | _]} ->
+            let shown = [key, first, second, Declaration.short_name(program, first)]
+
+            {:error, at, Msg.of(:annotation_ambiguous, shown)}
+
+          {[annotation | _], _} -> {:ok, {annotation, found}}
+        end
+    end
+  end
+
+  fn wrong_place(key: String, place: String, found: [Mod]) :: Msg.T do
+    let lines = List.map(found, fn annotation ->
+      Msg.text(:annotation_goes_before, [annotation.short, Annotation.places_text(annotation)])
+    end)
+
+    Msg.of(:annotation_wrong_place, [key, Annotation.place_text(place), String.join(lines, "; ")])
+  end
+end

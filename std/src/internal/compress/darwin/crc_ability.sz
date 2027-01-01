@@ -1,0 +1,4 @@
+# Every Apple processor has what `CrcFold` uses.
+mod CrcAbility do
+  pub fn found?() :: Bool, do: true
+end

@@ -1,0 +1,7 @@
+from builder.versions import { Version }
+
+mod Tag do
+  pub struct
+    version: Version,
+    commit: String
+end

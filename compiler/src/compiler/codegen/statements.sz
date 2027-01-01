@@ -1,0 +1,77 @@
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Flow, Value }
+
+mod Statements do
+  pub fn value(context: Context, inout code: Code, items: [Typed.E], destination: Destination?) :: Value do
+    remaining(context, &code, Value.unit(), items, destination)
+  end
+
+  pub fn matched(context: Context, inout code: Code, pat: Typed.Pat, e: Typed.E) :: Value do
+    let subject = Operand.of(context, &code, e)
+    let off = Code.label(&code)
+    let done = Code.label(&code)
+
+    PatternMatch.matched(context, &code, pat, subject, off)
+    ended(context, &code, off, done)
+    subject.value
+  end
+
+  fn remaining(context: Context, inout code: Code, last: Value, items: [Typed.E], destination: Destination?) :: Value do
+    case items do
+      [] ->
+        copy last
+
+      [only] ->
+        Expression.value(context, &code, only, destination)
+
+      [first | rest] ->
+        case ThreadedCall.held(context, first, rest) do
+          nil ->
+            remaining(context, &code, statement(context, &code, first), rest, destination)
+
+          found ->
+            remaining(context, &code, threaded(context, &code, found), List.drop(rest, 1), destination)
+        end
+    end
+  end
+
+  fn statement(context: Context, inout code: Code, e: Typed.E) :: Value do
+    case e do
+      {_, _, {:match, pat, subject}} ->
+        case ThreadedCall.of(context, pat, subject) do
+          nil -> matched(context, &code, pat, subject)
+          found -> threaded(context, &code, found)
+        end
+
+      _ ->
+        Expression.value(context, &code, e)
+    end
+  end
+
+  fn threaded(context: Context, inout code: Code, callee: ThreadedCall) :: Value do
+    let around = Code.moved_to(&code, callee.at)
+    let values = Calls.arguments(context, &code, callee.symbol, callee.args)
+    let home = ThreadedCall.home(context, callee.symbol, values)
+    let value = Calls.emitted(context, &code, Call.threaded(callee.symbol, callee.returns), values)
+
+    Code.moved_to(&code, around)
+    case callee.holder do
+      nil -> :ok
+      holder -> Variables.store(&code, holder, value, callee.returns)
+    end
+    let off = Code.label(&code)
+    let done = Code.label(&code)
+
+    PatternMatch.matched(context, &code, callee.pattern, %Operand{value: value, holds: callee.returns}, off)
+    Variables.store(&code, callee.id, Value.pointer(home), callee.holds)
+    ended(context, &code, off, done)
+    value
+  end
+
+  fn ended(context: Context, inout code: Code, off: String, done: String) :: :ok do
+    Code.jump(&code, done)
+    Code.start(&code, off)
+    Flow.uncovered(&code, Context.failure(context, "no_match"))
+    Code.start(&code, done)
+  end
+end

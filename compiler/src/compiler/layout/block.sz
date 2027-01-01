@@ -1,0 +1,62 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+# A heap block, by its content: the value in a box, or the items of a collection.
+
+mod Block do
+  pub type Kind = :box | :list | :array | :map | :closure
+
+  pub struct
+    kind: Kind,
+    holds: Type.T
+
+  pub fn key(p: Program, block: Block) :: String, do: "#{block.kind} #{Type.key(Types.canonical(p, block.holds))}"
+
+  # The block that a value of this type and LLVM kind points to, or nil when it has no pointer.
+  pub fn at(p: Program, t: Type.T, kind: String) :: Block? do
+    let content = if (kind == "ptr"), do: without_nil(p, t), else: t
+
+    case Types.resolve(p, content) do
+      {:list, item} when kind == "ptr" -> %Block{kind: :list, holds: item}
+      {:map, item} when kind == "ptr" -> %Block{kind: :map, holds: item}
+      {:array, item} -> %Block{kind: :array, holds: item}
+      {:fn, _, _} -> %Block{kind: :closure, holds: :unit}
+      _ -> if (kind == "ptr" and Shape.open(p, content) != "ptr"), do: %Block{kind: :box, holds: content}, else: nil
+    end
+  end
+
+  # The blocks reachable without going through another block.
+  pub fn within(p: Program, t: Type.T, kind: String) :: [Block] do
+    if (Trivial.type?(p, t)) do
+      []
+    else
+      case at(p, t, kind) do
+        nil -> List.flat_map(parts(p, t), fn part -> within(p, part, Shape.inner(p, part)) end)
+        block -> [block]
+      end
+    end
+  end
+
+  pub fn inside(p: Program, block: Block) :: [Block] do
+    case block.kind do
+      :box -> within(p, block.holds, Shape.open(p, block.holds))
+      :closure -> []
+      _ -> within(p, block.holds, Shape.held(p, block.holds))
+    end
+  end
+
+  fn parts(p: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(p, t) do
+      {:opt, wrapped} -> [wrapped]
+      {:union, _} -> Alternatives.of(p, t)
+      _ -> Shape.items(p, t)
+    end
+  end
+
+  fn without_nil(p: Program, t: Type.T) :: Type.T do
+    case Types.resolve(p, t) do
+      {:opt, wrapped} -> wrapped
+      _ -> t
+    end
+  end
+end

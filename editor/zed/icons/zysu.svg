@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1254" height="1254" viewBox="0 0 1254 1254" role="img" aria-labelledby="title desc">
+  <title id="title">Zy — mascote da Zysu</title>
+  <desc id="desc">Gatinha lilás e creme com um lambda dourado na orelha, pelagem em Z e cauda em forma de chave, abraçando uma tecla Z.</desc>
+  <defs>
+    <linearGradient id="lilas" x1="0" y1="0" x2=".25" y2="1">
+      <stop stop-color="#d9acf1"/><stop offset=".58" stop-color="#dbb2f5"/><stop offset="1" stop-color="#d7abf2"/>
+    </linearGradient>
+    <linearGradient id="ameixa" x1="0" y1="0" x2=".65" y2="1">
+      <stop stop-color="#73338c"/><stop offset="1" stop-color="#8e3baf"/>
+    </linearGradient>
+    <linearGradient id="violeta" x1="0" y1="0" x2=".18" y2="1">
+      <stop stop-color="#813daf"/><stop offset="1" stop-color="#7332a5"/>
+    </linearGradient>
+    <linearGradient id="ouro" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffdf6f"/><stop offset="1" stop-color="#ffdb63"/>
+    </linearGradient>
+  </defs>
+  <g id="zy" fill="#430e30" stroke-linecap="round" stroke-linejoin="round">
+    <g id="cauda">
+      <path d="M876 1150 L901 1063 C965 1105 1077 1056 1077 944 Q1077 913 1056 894 Q1048 887 1055 877 C1073 855 1083 804 1070 787 C1063 778 1059 779 1049 779 C999 779 1002 696 1069 690 C1142 683 1202 764 1165 868 L1211 908 Q1219 917 1210 925 L1172 963 C1165 1087 1086 1179 969 1179 Q909 1179 876 1150Z"/>
+      <path fill="url(#lilas)" d="M907 1145 L920 1091 C999 1123 1098 1053 1098 945 Q1098 910 1074 886 C1096 854 1106 795 1082 771 C1061 749 1037 771 1034 747 C1030 716 1074 696 1110 719 C1159 748 1169 811 1142 873 L1193 917 L1153 953 C1144 1109 1025 1191 907 1145Z"/>
+      <path fill="url(#ameixa)" d="M1087 777 C1065 747 1037 773 1034 747 C1030 716 1074 696 1110 719 Q1130 730 1142 752 Q1115 763 1087 777Z"/>
+    </g>
+    <g id="cabeca">
+      <path d="M178 414 C126 257 132 69 259 71 C322 71 410 139 458 187 C556 156 647 156 744 191 C812 129 892 68 955 73 C1092 83 1076 293 1016 429 C1098 583 1031 757 891 833 C763 893 414 903 266 834 C97 746 58 567 178 414Z"/>
+      <path id="orelha-esquerda" fill="url(#ameixa)" d="M197 382 C150 237 176 100 259 103 C309 104 381 148 438 213 C351 253 273 330 197 382Z"/>
+      <path id="pelagem-lilas" fill="url(#lilas)" d="M293 811 C199 767 138 691 138 595 C140 481 229 383 338 304 C468 190 599 160 753 223 C839 141 916 94 962 104 C1057 124 1041 310 979 430 C1034 568 987 743 875 811 C727 881 441 881 293 811Z"/>
+      <path id="pelagem-creme-z" fill="#fdf5e6" d="M329 757 C385 693 440 635 467 612 Q474 605 489 605 H701 C715 605 715 587 700 587 H505 Q502 587 505 584 L682 418 H550 C527 418 527 385 550 385 H779 C818 385 838 354 838 309 Q838 303 843 306 C962 389 1024 488 1024 580 C1024 679 963 751 875 811 C727 881 441 881 329 757Z"/>
+      <g id="presilha-lambda" fill="none">
+        <path stroke="#430e30" stroke-width="67" d="M249 245 Q277 237 285 265 L320 344 Q325 358 335 355 M288 278 L248 358"/>
+        <path stroke="url(#ouro)" stroke-width="31" d="M249 245 Q277 237 285 265 L320 344 Q325 358 335 355 M288 278 L248 358"/>
+      </g>
+      <g id="rosto">
+        <ellipse cx="430" cy="544" rx="36" ry="36.5"/>
+        <ellipse cx="755" cy="544" rx="37" ry="36.5"/>
+        <ellipse cx="345" cy="627" rx="55" ry="42.5" fill="#fda19d" transform="rotate(-4 345 627)"/>
+        <ellipse cx="833" cy="627" rx="55" ry="42.5" fill="#fda19d" transform="rotate(4 833 627)"/>
+        <path fill="none" stroke="#430e30" stroke-width="24" d="M538 632 C541 661 577 669 592 641 C608 671 644 662 649 629"/>
+      </g>
+    </g>
+    <g id="tecla">
+      <path d="M297 849 C324 779 416 739 578 739 C750 739 826 769 856 849 L878 1102 Q878 1208 716 1210 Q567 1212 417 1208 Q279 1204 277 1108Z"/>
+      <path fill="#581e82" d="M329 962 H828 L816 1127 Q804 1179 691 1182 Q579 1185 456 1182 Q344 1181 326 1125Z"/>
+      <path fill="url(#violeta)" d="M305 886 Q342 765 579 766 Q816 765 848 886 L828 1056 Q807 1124 700 1124 H450 Q341 1124 320 1054Z"/>
+      <path id="letra-z" fill="#fdf4e1" d="M510 841 Q590 839 653 841 C686 842 696 875 673 902 L569 1006 C601 1004 630 998 662 998 C711 998 703 1068 659 1069 L504 1069 C465 1069 453 1039 480 1009 L581 906 L510 906 C467 906 467 842 510 841Z"/>
+    </g>
+    <g id="patas-dianteiras" stroke="#430e30" stroke-width="29" fill="url(#lilas)">
+      <path d="M252 1148 C164 1084 180 957 256 843 C292 779 335 735 390 722 C435 713 467 728 480 762 C493 801 471 838 427 838 Q407 865 366 862 C337 941 330 1047 343 1104Z"/>
+      <path d="M896 1147 C988 1065 964 949 894 827 C855 763 821 737 766 722 C717 711 686 735 680 770 C674 809 695 839 729 843 Q751 873 789 864 C815 932 823 1041 816 1104Z"/>
+    </g>
+    <g id="patas-traseiras" stroke="#430e30" stroke-width="26" fill="url(#lilas)">
+      <path d="M259 1049 C300 1017 355 1030 386 1078 C423 1133 414 1183 376 1206 C335 1230 275 1213 247 1173 C220 1134 220 1080 259 1049Z"/>
+      <path d="M882 1047 C841 1014 792 1034 755 1082 C721 1130 734 1185 771 1207 C815 1233 871 1211 899 1171 C926 1132 922 1078 882 1047Z"/>
+    </g>
+  </g>
+</svg>

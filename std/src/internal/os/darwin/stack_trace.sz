@@ -1,0 +1,168 @@
+from std.internal.runtime import { FrameWalk, LineTable }
+
+mod StackTrace do
+  # `held` returns the text instead of writing it. nil when there was no memory for it.
+  pub fn print(target: Int, reason: String, held: Bool) :: String? do
+    cold()
+    let w = FrameWalk.opened()
+    let at: Int = w
+
+    if (at == 0) do
+      nil
+    else
+      if (located(w)) do
+        CpuUnwind.capture(w)
+        FrameWalk.walked(w)
+      end
+      FrameWalk.reason_written(w, reason)
+      if (not LineTable.written(w, loaded_after(CpuUnwind.lines()))) do
+        FrameWalk.frames_written(w, 0)
+      end
+      let text = FrameWalk.told(w, target, reason, held)
+
+      FrameWalk.closed(w)
+      text
+    end
+  end
+
+  fn loaded_after(address: Pointer(UInt8)) :: Int do
+    let header: Int = CpuUnwind.image()
+    let at: Int = address
+    let size = text_size(header + 32, FrameWalk.u32(header + 16))
+
+    cold()
+    if (at >= header and at < header + size), do: header + size - at, else: 0
+  end
+
+  fn text_size(at: Int, left: Int) :: Int do
+    cold()
+    cond do
+      left == 0 -> 0
+      FrameWalk.u32(at) == 25 and named?(at + 8, "__TEXT") -> FrameWalk.u64(at + 32)
+      true -> text_size(at + FrameWalk.u32(at + 4), left - 1)
+    end
+  end
+
+  pub fn prepared(w: Pointer(Int)) :: Bool, do: located(w)
+
+  pub fn released(_w: Pointer(Int)) :: :ok, do: :ok
+
+  fn located(w: Pointer(Int)) :: Bool do
+    cold()
+    let header: Int = CpuUnwind.image()
+    let commands = FrameWalk.u32(header + 16)
+
+    w[150] = 0
+    w[151] = 0
+    w[152] = 0
+    w[153] = 0
+    w[154] = -1
+    w[155] = 0
+    loaded_commands(w, header + 32, commands)
+    let text_vmaddr = w[154]
+
+    if (text_vmaddr < 0) do
+      false
+    else
+      let slide = header - text_vmaddr
+
+      w[135] = slide
+      symbols_found(w, slide)
+      let info = w[150]
+
+      if (info == 0) do
+        false
+      else
+        FrameWalk.unwind_info_found(w, info + slide, if (w[151] == 0), do: 0, else: w[151] + slide, header)
+      end
+    end
+  end
+
+  fn loaded_commands(w: Pointer(Int), at: Int, left: Int) :: :ok do
+    cold()
+    if (left > 0) do
+      let command = FrameWalk.u32(at)
+      let size = FrameWalk.u32(at + 4)
+
+      if (command == 25) do
+        segment(w, at)
+      end
+      if (command == 2) do
+        w[155] = FrameWalk.u32(at + 8)
+        w[156] = FrameWalk.u32(at + 12)
+        w[157] = FrameWalk.u32(at + 16)
+      end
+      loaded_commands(w, at + size, left - 1)
+    else
+      :ok
+    end
+  end
+
+  fn segment(w: Pointer(Int), at: Int) :: :ok do
+    cold()
+    let vmaddr = FrameWalk.u64(at + 24)
+    let fileoff = FrameWalk.u64(at + 40)
+    let sections = FrameWalk.u32(at + 64)
+
+    if (named?(at + 8, "__TEXT")) do
+      w[154] = vmaddr
+      sectioned(w, at + 72, sections)
+    end
+    if (named?(at + 8, "__LINKEDIT")) do
+      w[152] = vmaddr
+      w[153] = fileoff
+    end
+    :ok
+  end
+
+  fn sectioned(w: Pointer(Int), at: Int, left: Int) :: :ok do
+    cold()
+    if (left > 0) do
+      if (named?(at, "__unwind_info")) do
+        w[150] = FrameWalk.u64(at + 32)
+      end
+      if (named?(at, "__eh_frame")) do
+        w[151] = FrameWalk.u64(at + 32)
+      end
+      sectioned(w, at + 80, left - 1)
+    else
+      :ok
+    end
+  end
+
+  fn named?(at: Int, name: String) :: Bool, do: same(at, name.bytes, 0, name.size)
+
+  fn same(at: Int, text: Pointer(UInt8), index: Int, size: Int) :: Bool do
+    cold()
+    if (index >= 16) do
+      true
+    else
+      let expected = if (index < size), do: letter(text, index), else: 0
+
+      if (FrameWalk.byte(at + index) != expected), do: false, else: same(at, text, index + 1, size)
+    end
+  end
+
+  fn letter(text: Pointer(UInt8), index: Int) :: Int do
+    cold()
+    let value: Int = text[index]
+
+    value
+  end
+
+  fn symbols_found(w: Pointer(Int), slide: Int) :: :ok do
+    cold()
+    let symoff = w[155]
+    let linkedit = w[152]
+
+    if (symoff != 0 and linkedit != 0) do
+      let base = linkedit + slide - w[153]
+
+      w[139] = base + symoff
+      w[140] = w[156]
+      w[141] = base + w[157]
+      w[144] = 16
+    end
+    :ok
+  end
+end

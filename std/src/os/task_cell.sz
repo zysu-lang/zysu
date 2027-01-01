@@ -1,0 +1,55 @@
+from std.internal.runtime import { Memory, ProcessCore }
+
+mod TaskCell do
+  pub struct cell: Pointer(Int)
+
+  pub fn made(child: Int, box: Int) :: TaskCell do
+    let raw = Memory.allocate(32)
+    let words: Pointer(Int) = raw
+
+    words[0] = 1
+    words[1] = child
+    words[2] = box
+    words[3] = 0
+    %TaskCell{cell: words}
+  end
+
+  # For a mailbox without a task: there is nothing to cancel when it goes.
+  pub fn alone(box: Int) :: TaskCell do
+    let cell = made(0, box)
+
+    settle(cell)
+    cell
+  end
+
+  pub fn child(shared c: TaskCell) :: Int, do: ProcessCore.load(c.cell + 1)
+
+  pub fn settled?(shared c: TaskCell) :: Bool, do: ProcessCore.load(c.cell + 3) != 0
+
+  pub fn settle(shared c: TaskCell) :: Bool, do: ProcessCore.swap(c.cell + 3, 1) == 0
+
+  pub fn retained(cell: Pointer(Int)) :: :ok do
+    let seen = ProcessCore.load(cell)
+
+    if (ProcessCore.compare(cell, seen, seen + 1) != seen), do: retained(cell), else: :ok
+  end
+
+  pub fn released(cell: Pointer(Int)) :: :ok do
+    let seen = ProcessCore.load(cell)
+
+    if (ProcessCore.compare(cell, seen, seen - 1) != seen) do
+      released(cell)
+    else
+      if (seen == 1) do
+        if (ProcessCore.load(cell + 3) == 0) do
+          Processes.exit_signal(Processes.pid_from(ProcessCore.load(cell + 1)), :cancelled)
+        end
+        Processes.mailbox_closed(ProcessCore.load(cell + 2))
+        let raw: Pointer(UInt8) = cell
+
+        Memory.release(raw, 32)
+      end
+      :ok
+    end
+  end
+end

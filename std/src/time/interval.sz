@@ -1,0 +1,79 @@
+from std.internal.codec import { FromText }
+from std.internal.time import { IntervalText }
+from std.codec import { Decode, Encode, Encoder }
+
+# PostgreSQL keeps the three parts apart: 1 month and 30 days compare as equal, but move a date differently.
+mod Interval do
+  pub struct
+    months: Int = 0,
+    days: Int = 0,
+    micros: Int = 0
+
+  fn day() :: Int, do: 86400000000
+
+  pub fn years(count: Int) :: Interval, do: %Interval{months: count * 12}
+
+  pub fn months(count: Int) :: Interval, do: %Interval{months: count}
+
+  pub fn days(count: Int) :: Interval, do: %Interval{days: count}
+
+  pub fn hours(count: Int) :: Interval, do: %Interval{micros: count * 3600000000}
+
+  pub fn minutes(count: Int) :: Interval, do: %Interval{micros: count * 60000000}
+
+  pub fn seconds(count: Int) :: Interval, do: %Interval{micros: count * 1000000}
+
+  pub fn ms(count: Int) :: Interval, do: %Interval{micros: count * 1000}
+
+  pub fn add(a: Interval, b: Interval) :: Interval do
+    %Interval{months: a.months + b.months, days: a.days + b.days, micros: a.micros + b.micros}
+  end
+
+  pub fn negate(a: Interval) :: Interval, do: %Interval{months: 0 - a.months, days: 0 - a.days, micros: 0 - a.micros}
+
+  # Negative when `a` is shorter, zero when they are equal. A month counts as 30 days, and a day as 24 hours.
+  pub fn compare(a: Interval, b: Interval) :: Int do
+    let {days, rest} = whole_days(a)
+    let {others, left} = whole_days(b)
+
+    Int.sign(if (days == others), do: rest - left, else: days - others)
+  end
+
+  pub fn before?(a: Interval, b: Interval) :: Bool, do: compare(a, b) < 0
+
+  fn whole_days(a: Interval) :: {Int, Int} do
+    let rest = Int.modulo(a.micros, day())
+
+    {a.months * 30 + a.days + (a.micros - rest) / day(), rest}
+  end
+
+  # As `extract(epoch from ...)` of PostgreSQL: 12 months are 365.25 days, and each month left over is 30.
+  pub fn to_micros(a: Interval) :: Int do
+    let years = a.months / 12
+
+    years * 31557600000000 + (Int.rem(a.months, 12) * 30 + a.days) * day() + a.micros
+  end
+
+  # Reads ISO 8601, P1Y2M3DT4H5M6.5S, and the PostgreSQL form, 1 year 2 mons 3 days 04:05:06.5. Digits beyond
+  # microseconds are rounded. The infinite interval of PostgreSQL 17 is nil.
+  pub fn parse(text: String) :: Interval? do
+    let parts = if (String.starts_with?(text, "P")), do: IntervalText.iso(text), else: IntervalText.spoken(text)
+
+    case parts do
+      nil -> nil
+      {months, days, micros} -> %Interval{months: months, days: days, micros: micros}
+    end
+  end
+
+  pub fn show(a: Interval) :: String, do: IntervalText.show(a.months, a.days, a.micros)
+end
+
+impl Encode, for: Interval do
+  pub fn encode(value, inout e), do: Encoder.scalar(&e, :interval, Interval.show(value), true)
+end
+
+impl Decode, for: Interval do
+  pub fn decode(inout d) do
+    FromText.decoded(&d, "a duration as P1DT2H30M", fn text -> Interval.parse(text) end, fn _ -> true end)
+  end
+end

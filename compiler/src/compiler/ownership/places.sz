@@ -1,0 +1,69 @@
+mod Places do
+  pub fn of_name(k: ViewContext, id: Int) :: Int do
+    List.reduce(matching(k.body.places, id), -1, fn at, last -> if (at >= 0), do: at, else: last end)
+  end
+
+  pub fn reached(k: ViewContext, id: Int) :: ViewContext do
+    let at = first_after(matching(k.body.places, id), k.here)
+
+    if (at >= 0), do: %ViewContext{k | here: at}, else: k
+  end
+
+  pub fn of_use(k: ViewContext, id: Int, since: Int) :: Int, do: first_after(matching(k.body.places, -1 - id), since)
+
+  pub fn of_call(k: ViewContext, symbol: String) :: Int do
+    let calls = List.filter(k.body.calls, fn site -> called(site) == symbol end)
+    let near = first_after(List.map(calls, fn site -> place(site) end), k.here)
+
+    if (near >= 0), do: near, else: first_after(List.map(calls, fn site -> place(site) end), -1)
+  end
+
+  pub fn of_edit(k: ViewContext, symbol: String) :: Int do
+    let sites = List.filter(k.body.calls, fn site ->
+      let name = called(site)
+
+      ViewContext.edit?(k.context, name) or name == symbol or String.contains?(name, "Udp.edit.")
+    end)
+    let ahead = List.filter(sites, fn site -> place(site) > k.here end)
+
+    case ahead ++ sites do
+      [] -> -1
+      [site | _] -> place(site)
+    end
+  end
+
+  pub fn line(k: ViewContext, at: Int) :: String do
+    if (at < 0 or k.source == ""), do: "?", else: "#{lines_before(k.source, at, 0, 1)}"
+  end
+
+  fn called(site: {Int, String}) :: String do
+    let {_, symbol} = site
+
+    symbol
+  end
+
+  fn place(site: {Int, String}) :: Int do
+    let {at, _} = site
+
+    at
+  end
+
+  fn matching(places: [{Int, Int}], key: Int) :: [Int] do
+    case places do
+      [] -> []
+      [{found, at} | rest] -> if (found == key), do: [at | matching(rest, key)], else: matching(rest, key)
+    end
+  end
+
+  fn first_after(places: [Int], since: Int) :: Int do
+    List.reduce(places, -1, fn at, best -> if (at > since and (best < 0 or at < best)), do: at, else: best end)
+  end
+
+  fn lines_before(source: String, at: Int, i: Int, line: Int) :: Int do
+    if (i >= at or i >= String.byte_size(source)) do
+      line
+    else
+      lines_before(source, at, i + 1, if (String.byte_at(source, i) == 10), do: line + 1, else: line)
+    end
+  end
+end

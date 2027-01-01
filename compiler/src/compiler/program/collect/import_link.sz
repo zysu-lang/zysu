@@ -1,0 +1,155 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program import { Lookup, Mod, Program, StandardLibrary, Try, WrittenPackage }
+
+mod ImportLink do
+  type Aliases = %{String => String}
+
+  type Named = {String, String}
+
+  pub fn linked(p: Program, m: Mod) :: Collect.Marked do
+    let loads = ImportForm.single(m.loads)
+    let {aliases, unnamed} = named_by(p, m, loads, Map.new(), [])
+    let {picked, missing} = Try.split(List.map(loads, fn load -> picked(p, load) end))
+    let picks = List.flatten(picked)
+    let internal = if (StandardLibrary.in_std?(m.package)), do: [], else: InternalImport.faults(p, loads)
+
+    {
+      %Mod{m | aliases: Prelude.added(p, m, Map.pairs(p.prelude), aliases), picks: picks ++ Prelude.picks(p, m, picks)},
+      unnamed ++ missing ++ internal
+    }
+  end
+
+  fn named_by(
+    p: Program,
+    m: Mod,
+    loads: [Ast.Item],
+    sink aliases: Aliases,
+    faults: [Msg.Fault]
+  ) :: {Aliases, [Msg.Fault]} do
+    case loads do
+      [] -> {aliases, faults}
+
+      [load | rest] ->
+        case aliased(p, m, load, copy aliases) do
+          {:ok, more} -> named_by(p, m, rest, more, faults)
+          {:error, at, message} -> named_by(p, m, rest, aliases, faults ++ Msg.faults(at, message))
+        end
+    end
+  end
+
+  fn aliased(p: Program, m: Mod, load: Ast.Item, sink aliases: Aliases) :: Try.T(Aliases) do
+    case load do
+      {:load, at, package, nil, renamed} ->
+        case List.filter(Program.modules(p, p.names), fn m -> m.package == package end) do
+          [] -> if (any_below?(p, package)), do: {:ok, aliases}, else: {:error, at, Msg.of(:package_missing, [package])}
+          modules -> all_added(p, m, aliases, at, spaced(modules, chosen(renamed, Mod.short_of(package))))
+        end
+
+      {:load, at, package, module, renamed} ->
+        with {:ok, full} <- real(p, at, package, module) do
+          all_added(p, m, aliases, at, [{chosen(renamed, Mod.short_of(full)), full}])
+        end
+
+      {:pick, _, package, nil, [{at, name, local}]} ->
+        with {:ok, full} <- real(p, at, package, name) do
+          all_added(p, m, aliases, at, [{local, full}])
+        end
+
+      _ ->
+        {:ok, aliases}
+    end
+  end
+
+  # A package may contain only subpackages, which an annotation can name together.
+  fn any_below?(p: Program, package: String) :: Bool do
+    List.any?(Program.modules(p, p.names), fn m -> WrittenPackage.holds?(package, m.package) end)
+  end
+
+  fn chosen(renamed: String?, short: String) :: String do
+    case renamed do
+      nil -> short
+      local -> local
+    end
+  end
+
+  fn spaced(modules: [Mod], space: String) :: [Named] do
+    List.map(List.filter(modules, fn m -> m.scope == m.name end), fn m -> {space <> "." <> m.short, m.name} end)
+  end
+
+  fn all_added(p: Program, m: Mod, sink aliases: Aliases, at: Int, names: [Named]) :: Try.T(Aliases) do
+    case names do
+      [] -> {:ok, aliases}
+
+      [{short, full} | rest] ->
+        let known = case Program.neighbour(p, m, short) do
+          nil -> Map.get_or(aliases, short, full)
+          found -> found.name
+        end
+
+        if (known == full) do
+          all_added(p, m, Map.put(aliases, short, full), at, rest)
+        else
+          {:error, at, Msg.of(:import_name_clash, [short, known])}
+        end
+    end
+  end
+
+  fn real(p: Program, at: Int, package: String, module: String?) :: Try.T(String) do
+    case module do
+      nil -> {:error, at, Msg.of(:module_name_missing, [])}
+
+      short ->
+        let full = Mod.full(package, short)
+
+        if (Program.get(p, full) == nil), do: {:error, at, SimilarName.missing(p, package, short)}, else: {:ok, full}
+    end
+  end
+
+  fn picked(p: Program, load: Ast.Item) :: Try.T([Mod.Picked]) do
+    case load do
+      {:pick, _, _, nil, _} -> {:ok, []}
+
+      {:pick, at, package, module, picks} ->
+        with {:ok, full} <- real(p, at, package, module) do
+          {:ok, List.map(picks, fn pick ->
+            let {_, name, local} = pick
+
+            {local, full, name}
+          end)}
+        end
+
+      _ -> {:ok, []}
+    end
+  end
+
+  pub fn unoffered(p: Program, m: Mod) :: [Msg.Fault] do
+    List.flat_map(ImportForm.single(m.loads), fn load ->
+      case load do
+        {:pick, _, _, nil, _} -> []
+        {:pick, _, package, module, [{at, name, _}]} -> unoffered(p, Mod.full(package, Text.or_empty(module)), at, name)
+        _ -> []
+      end
+    end)
+  end
+
+  fn unoffered(p: Program, module: String, at: Int, name: String) :: [Msg.Fault] do
+    case Program.get(p, module) do
+      nil -> Msg.faults(at, Msg.of(:module_missing, [module]))
+
+      m ->
+        let funs = Lookup.functions(m, name)
+        let consts = Lookup.consts(m, name)
+
+        cond do
+          List.any?(funs, fn f -> not f.private end) or List.any?(consts, fn c -> not c.private end) -> []
+          consts != [] -> Msg.faults(at, Msg.of(:constant_private, [name, module]))
+          funs != [] -> Msg.faults(at, Msg.of(:function_private, [name, module]))
+          Mod.type_arity(m, name) == nil -> Msg.faults(at, Msg.of(:import_item_missing, [module, name]))
+          Mod.private_type?(m, name) -> Msg.faults(at, Msg.of(:type_private, [name, module]))
+          true -> []
+        end
+    end
+  end
+end

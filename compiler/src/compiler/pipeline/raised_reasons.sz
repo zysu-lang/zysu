@@ -1,0 +1,50 @@
+from compiler.syntax.lexer import { Lexer }
+
+# Writes the reasons used by `raise` and `exit` into the type that `exception` matches, so that a typo in a pattern does
+# not compile.
+mod RaisedReasons do
+  pub fn written(sources: [Compile.Source], library: [Compile.Source]) :: [Compile.Source] do
+    let known = List.reduce(sources ++ library, Map.new(), fn source, all ->
+      let {_, text} = source
+
+      if (String.contains?(text, "raise(") or String.contains?(text, "exit(")) do
+        case Lexer.run(text) do
+          {:ok, tokens} -> found(tokens, all)
+          _ -> all
+        end
+      else
+        all
+      end
+    end)
+    let names = List.sort(Map.keys(known), fn a, b -> String.before?(a, b) end)
+
+    List.map(library, fn source ->
+      let {path, text} = source
+
+      if (String.ends_with?(path, "os/raised.sz")), do: {path, with_reasons(text, names)}, else: source
+    end)
+  end
+
+  fn found(tokens: Lexer.Tokens, sink all: %{String => Bool}) :: %{String => Bool} do
+    case tokens do
+      [] -> all
+
+      [{:name, _, word}, {:sym, _, :lparen}, {:atom, _, name} | rest] when word == "raise" or word == "exit" ->
+        found(rest, Map.put(all, name, true))
+
+      [_ | rest] -> found(rest, all)
+    end
+  end
+
+  fn with_reasons(text: String, names: [String]) :: String do
+    let new = List.filter(names, fn name ->
+      not String.contains?(text, ":#{name}\n") and not String.contains?(text, ":#{name} ")
+    end)
+    let types = String.concat(List.map(new, fn name -> " | :#{name}" end))
+    let arms = String.concat(List.map(new, fn name -> "\"#{name}\" -> :#{name}\n      " end))
+
+    text
+    |> String.replace("| :unnamed\n", "| :unnamed#{types}\n")
+    |> String.replace("_ -> :unnamed", "#{arms}_ -> :unnamed")
+  end
+end

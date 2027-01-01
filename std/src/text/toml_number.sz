@@ -1,0 +1,54 @@
+from std.text.TomlCursor import { Read }
+from std.text.TomlNode import { Content }
+
+mod TomlNumber do
+  pub fn next?(c: TomlCursor) :: Bool, do: signed?(c) or TomlCursor.digit?(c)
+
+  pub fn read(inout c: TomlCursor) :: Read(Content) do
+    let sign = if (TomlCursor.next?(c, "-")), do: "-", else: ""
+
+    if (signed?(c)), do: TomlCursor.moved(&c, 1)
+    cond do
+      not TomlCursor.digit?(c) ->
+        {:error, c.line, :digit_expected}
+
+      TomlCursor.next?(c, "0x") or TomlCursor.next?(c, "0o") or TomlCursor.next?(c, "0b") ->
+        {:error, c.line, {:unsupported, :other_bases}}
+
+      true ->
+        let digits = TomlCursor.run(&c, fn byte -> JsonScan.digit?(byte) or byte == underscore() end)
+
+        integer(c, sign, digits)
+    end
+  end
+
+  fn signed?(c: TomlCursor) :: Bool, do: TomlCursor.next?(c, "-") or TomlCursor.next?(c, "+")
+
+  fn integer(c: TomlCursor, sign: String, digits: String) :: Read(Content) do
+    cond do
+      String.starts_with?(digits, "0") and String.byte_size(digits) > 1 ->
+        {:error, c.line, :leading_zeros}
+
+      TomlCursor.next?(c, ".") or TomlCursor.next?(c, "e") or TomlCursor.next?(c, "E") ->
+        {:error, c.line, {:unsupported, :floats}}
+
+      TomlCursor.next?(c, "-") or TomlCursor.next?(c, ":") ->
+        {:error, c.line, {:unsupported, :dates}}
+
+      TomlCursor.bare?(c) or String.ends_with?(digits, "_") or String.contains?(digits, "__") ->
+        {:error, c.line, :character_in_number}
+
+      true ->
+        in_range(c, String.to_int(sign <> String.replace(digits, "_", "")))
+    end
+  end
+
+  fn in_range(c: TomlCursor, found: Int?) :: Read(Content) do
+    case found do
+      nil -> {:error, c.line, :integer_range}
+      number -> {:ok, {:int, number}}
+    end
+  end
+
+  fn underscore() :: Int, do: 95
+end

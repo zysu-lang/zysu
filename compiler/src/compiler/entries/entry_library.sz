@@ -1,0 +1,89 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Mod, Program, Types }
+from compiler.program.collect import { TypeReference }
+
+mod EntryLibrary do
+  pub struct
+    module: Mod,
+    request: Type.T,
+    response: Type.T,
+    item: Type.T,
+    types: Bool
+
+  # Nil when `entry` is missing or does not fit; the annotation declaration reports it.
+  pub fn of(p: Program, annotation: Mod) :: EntryLibrary? do
+    case Program.get(p, annotation.scope) do
+      nil -> nil
+
+      owner ->
+        let found = List.flat_map(Ast.functions(owner.items), fn d ->
+          case {d.name, d.params, d.ret} do
+            {"entry", [_, {:param, _, _, _, note}, {:param, _, _, _, run} | more], item} when List.length(more) < 2 ->
+              typed(p, owner, annotation, [note, run, item], more != [])
+
+            _ -> []
+          end
+        end)
+
+        List.first(found)
+    end
+  end
+
+  fn typed(p: Program, owner: Mod, annotation: Mod, written: [Ast.Type?], types: Bool) :: [EntryLibrary] do
+    case List.flat_map(written, fn t -> known(p, owner, t) end) do
+      [note, run, item] ->
+        case {Types.resolve(p, note), Types.resolve(p, run)} do
+          {{:record, name, _}, {:fn, [request], response}} when name == annotation.name ->
+            [%EntryLibrary{module: owner, request: request, response: response, item: item, types: types}]
+
+          {{:var, _}, {:fn, [request], response}} ->
+            [%EntryLibrary{module: owner, request: request, response: response, item: item, types: types}]
+
+          _ -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  pub fn grouped(p: Program, annotation: Mod) :: Type.T? do
+    case Program.get(p, annotation.scope) do
+      nil -> nil
+
+      owner ->
+        let found = List.filter(Ast.functions(owner.items), fn d ->
+          case {d.name, d.params} do
+            {"grouped", [{:param, _, _, _, note}, _]} -> takes?(p, owner, annotation, note)
+            _ -> false
+          end
+        end)
+
+        List.first(List.flat_map(found, fn d -> known(p, owner, d.ret) end))
+    end
+  end
+
+  fn takes?(p: Program, owner: Mod, annotation: Mod, note: Ast.Type?) :: Bool do
+    case List.map(known(p, owner, note), fn t -> Types.resolve(p, t) end) do
+      [{:record, name, _}] -> name == annotation.name
+      [{:var, _}] -> true
+      _ -> false
+    end
+  end
+
+  fn known(p: Program, owner: Mod, written: Ast.Type?) :: [Type.T] do
+    case written do
+      nil -> []
+
+      found ->
+        case TypeReference.open(p, owner, found) do
+          {:ok, t} -> [t]
+          _ -> []
+        end
+    end
+  end
+
+  pub fn answers?(library: EntryLibrary, p: Program, t: Type.T) :: Bool do
+    Types.canonical(p, t) == Types.canonical(p, library.response)
+  end
+end

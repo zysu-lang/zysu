@@ -1,0 +1,4 @@
+protocol Catalog do
+  fn versions(catalog: self, library: String) :: {:ok, [Version]} | {:error, String}
+  fn needs(catalog: self, library: String, version: Version) :: {:ok, [Need]} | {:error, String}
+end

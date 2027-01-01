@@ -1,0 +1,137 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from compiler.pipeline import { Compile }
+from builder.versions import { Span, Version }
+from builder.project import { Dependency, GitName, Project }
+from builder.packages import { Git, LibraryManifest, LibraryStore, Registry, RegistryEntry, Revision, Tag }
+
+mod Candidate do
+  struct
+    store: LibraryStore,
+    project: Project,
+    place: String,
+    version: String?
+
+  pub type Found = Compile.Result(Dependency)
+
+  pub fn found(store: LibraryStore, project: Project, asked: String) :: Found do
+    let {place, version} = parts(asked)
+    let c = %Candidate{store: store, project: project, place: place, version: version}
+
+    cond do
+      GitName.address?(place) -> from_address(c)
+      Project.library_name?(place) and (version == nil or version?(Text.or_empty(version))) -> from_registry(c)
+      true -> {:error, Msg.text(:add_form, [Screen.line(asked)])}
+    end
+  end
+
+  fn parts(asked: String) :: {String, String?} do
+    case String.last_index_of(asked, "@") do
+      nil ->
+        {asked, nil}
+
+      at ->
+        let version = String.slice(asked, at + 1, String.byte_size(asked) - at - 1)
+        let user_of_address = GitName.address?(asked) and not version?(version)
+
+        if (user_of_address), do: {asked, nil}, else: {String.slice(asked, 0, at), version}
+    end
+  end
+
+  fn version?(text: String) :: Bool, do: Span.of(text) != nil and Screen.clean?(text)
+
+  fn from_registry(c: Candidate) :: Found do
+    with {:ok, _} <- allowed(c.project, c.place, {:registry, "0"}),
+         {:ok, entry} <- Registry.entry(c.store, c.place),
+         {:ok, version} <- registry_version(c, entry) do
+      allowed(c.project, c.place, {:registry, version})
+    end
+  end
+
+  fn registry_version(c: Candidate, entry: RegistryEntry) :: Compile.Result(String) do
+    case c.version do
+      nil -> newest_version(entry, c.place)
+      version -> {:ok, version}
+    end
+  end
+
+  fn newest_version(entry: RegistryEntry, name: String) :: Compile.Result(String) do
+    case RegistryEntry.newest(entry) do
+      nil -> {:error, Msg.text(:add_no_version, [name])}
+      version -> {:ok, Version.show(version)}
+    end
+  end
+
+  fn from_address(c: Candidate) :: Found do
+    cond do
+      Screen.line(c.place) != c.place -> {:error, Msg.text(:add_password, [Screen.line(c.place)])}
+
+      c.store.offline -> {:error, Msg.text(:address_offline, [c.place])}
+
+      true ->
+        with {:ok, tags} <- Git.tags(c.place, c.store.scratch), {:ok, tag} <- newest_tag(c, tags) do
+          from_tag(c, tag)
+        end
+    end
+  end
+
+  fn newest_tag(c: Candidate, tags: [Tag]) :: Compile.Result(Tag) do
+    let wanted = Span.of(Text.or_empty(c.version))
+    let fitting = List.filter(tags, fn tag -> fits?(tag.version, wanted) end)
+
+    case List.last(List.sort(fitting, fn a, b -> Version.before?(a.version, b.version) end)) do
+      nil -> {:error, Msg.text(:address_no_version, [c.place, or_other(c.version, "v1.2.0")])}
+      tag -> {:ok, tag}
+    end
+  end
+
+  fn or_other(version: String?, other: String) :: String do
+    case version do
+      nil -> other
+      found -> found
+    end
+  end
+
+  fn fits?(version: Version, wanted: Span?) :: Bool do
+    case wanted do
+      nil -> version.suffix == ""
+      span -> Span.has?(span, version)
+    end
+  end
+
+  fn from_tag(c: Candidate, tag: Tag) :: Found do
+    let shown = Version.show(tag.version)
+    let label = "#{c.place} v#{shown}: zysu.toml"
+    let revision = Revision.tagged(c.place, tag.commit, shown)
+
+    with {:ok, text} <- LibraryManifest.downloaded(c.store, c.place, revision, label),
+         {:ok, there} <- Project.parsed(label, text, "") do
+      if (Project.library_name?(there.name)) do
+        allowed(c.project, there.name, {:version, c.place, or_other(c.version, shown)})
+      else
+        {:error, Msg.text(:dependency_name_form, [label, Screen.line(there.name)])}
+      end
+    end
+  end
+
+  fn allowed(project: Project, name: String, origin: Dependency.Origin) :: Found do
+    let before: Dependency.Origin? = case Project.dependency(project, name) do
+      nil -> nil
+      declared -> declared.origin
+    end
+
+    case {before, origin} do
+      _ when name == project.name -> {:error, Msg.text(:add_itself, [name])}
+
+      {nil, _} -> {:ok, %Dependency{name: name, origin: origin}}
+
+      {{:registry, _}, {:registry, _}} -> {:ok, %Dependency{name: name, origin: origin}}
+
+      {{:version, address, _}, {:version, other, version}} when Git.same?(address, other) ->
+        {:ok, %Dependency{name: name, origin: {:version, address, version}}}
+
+      _ -> {:error, Msg.text(:add_other_origin, [name])}
+    end
+  end
+end

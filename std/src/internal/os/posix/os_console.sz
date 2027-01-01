@@ -1,0 +1,15 @@
+mod OsConsole do
+  extern "C" do
+    fn input(file: Int, bytes: Pointer(UInt8), count: Int) :: Int as "read"
+    fn output(file: Int, bytes: Pointer(UInt8), count: Int) :: Int as "write"
+  end
+
+  # Retries on EINTR, which is not the end of the input.
+  pub fn read(file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let got = input(file, bytes, count)
+
+    if (got < 0 and System.error_number() == 4), do: read(file, bytes, count), else: got
+  end
+
+  pub fn write(file: Int, bytes: Pointer(UInt8), count: Int) :: Int, do: output(file, bytes, count)
+end

@@ -1,0 +1,109 @@
+# The reference search, which all the others must agree with (Pike). It advances all possible steps together, in order
+# of preference and each at most once, so a byte costs at most one visit per step.
+mod Simulation do
+  type Way = {Int, Array(Int)}
+
+  # `ways` is in reverse. `cut`: a match was reached, so less preferred ways are dropped.
+  struct Reached do
+    ways: [Way] = []
+    found: Array(Int)? = nil
+    cut: Bool = false
+  end
+
+  pub fn find(span: Span, slots: Int, inout pace: Pace) :: Array(Int)? do
+    let none = Slots.none(slots)
+    var seen = Array.fill(span.code.count, -1)
+    var now = %Reached{}
+    var at = span.start
+    var going = true
+
+    while (going) do
+      Pace.spent(&pace, 1)
+      if (now.found == nil and Span.starts?(span, at)) do
+        reached(span, {at, {0, Array.set(copy none, 0, at)}}, &seen, &now, &pace)
+      end
+      going = at < span.stop and (now.ways != [] or (now.found == nil and not span.fixed))
+      if (going) do
+        now = taken(span, at, now, &seen, &pace)
+        at = at + 1
+      end
+    end
+    pace.far = at
+    now.found
+  end
+
+  fn taken(span: Span, at: Int, sink old: Reached, inout seen: Array(Int), inout pace: Pace) :: Reached do
+    let byte = TextEdge.byte(span.text.bytes, span.text.size, at)
+    var made = %Reached{found: old.found}
+
+    for (way in List.reverse(old.ways)) do
+      let {step, slots} = way
+
+      Pace.spent(&pace, 1)
+      let next = if (made.cut), do: -1, else: StepCode.after_byte(StepCode.numbers(span.code), step, byte)
+
+      if (next >= 0) do
+        reached(span, {at + 1, {next, slots}}, &seen, &made, &pace)
+      end
+    end
+    made
+  end
+
+  fn reached(
+    span: Span,
+    from_place: {Int, Way},
+    inout seen: Array(Int),
+    inout made: Reached,
+    inout pace: Pace
+  ) :: :ok do
+    let {at, first} = from_place
+    var left = [first]
+
+    while (left != [] and not made.cut) do
+      Pace.spent(&pace, 1)
+      left = case left do
+        [] ->
+          []
+
+        [{step, _} | rest] when Array.at(seen, step) == at ->
+          rest
+
+        [{step, slots} | rest] ->
+          Array.set(&seen, step, at)
+          passed(span, at, {step, slots}, rest, &made)
+      end
+    end
+    :ok
+  end
+
+  fn passed(span: Span, at: Int, way: Way, rest: [Way], inout made: Reached) :: [Way] do
+    let {step, slots} = way
+    let words = StepCode.numbers(span.code)
+    let kind: Int = words[step * 3]
+    let one: Int = words[step * 3 + 1]
+    let two: Int = words[step * 3 + 2]
+
+    cond do
+      StepCode.takes?(kind) ->
+        made.ways = [way | made.ways]
+        rest
+
+      kind == StepCode.split() ->
+        [{one, slots}, {two, slots} | rest]
+
+      kind == StepCode.keep() ->
+        [{two, Slots.kept(slots, one, at)} | rest]
+
+      kind == StepCode.look() ->
+        if (Span.holds?(span, one, at)), do: [{two, slots} | rest], else: rest
+
+      span.aim == :whole and at < span.stop ->
+        rest
+
+      true ->
+        made.found = Slots.kept(slots, 1, at)
+        made.cut = true
+        []
+    end
+  end
+end

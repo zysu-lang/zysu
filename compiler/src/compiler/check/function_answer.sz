@@ -1,0 +1,52 @@
+from compiler.types import { Type }
+from compiler.syntax import { Decl }
+from compiler.program import { Mod, Program, Types }
+from compiler.program.collect import { TypeReference }
+
+mod FunctionAnswer do
+  # The value is nil for a plain `:ok`.
+  pub type Answer = {:value, Type.T} | {:result, Type.T?, Type.T}
+
+  pub fn of(program: Program, m: Mod, d: Decl) :: Answer do
+    case d.ret do
+      nil -> {:value, :never}
+
+      written ->
+        case TypeReference.open(program, m, written) do
+          {:ok, t} -> of(program, t)
+          _ -> {:value, :never}
+        end
+    end
+  end
+
+  fn of(program: Program, t: Type.T) :: Answer do
+    case Types.resolve(program, t) do
+      {:union, [{:tuple, [{:atom, "ok"}, good]}, {:tuple, [{:atom, "error"}, bad]} | rest]} ->
+        if (List.all?(rest, &error?/1)), do: {:result, good, bad}, else: {:value, t}
+
+      {:union, [{:atom, "ok"}, {:tuple, [{:atom, "error"}, bad]} | rest]} ->
+        if (List.all?(rest, &error?/1)), do: {:result, nil, bad}, else: {:value, t}
+
+      _ -> {:value, t}
+    end
+  end
+
+  fn error?(t: Type.T) :: Bool do
+    case t do
+      {:tuple, [{:atom, "error"}, _]} -> true
+      _ -> false
+    end
+  end
+
+  pub fn value(answer: Answer) :: Type.T do
+    case answer do
+      {:value, t} -> t
+
+      {:result, good, _} ->
+        case good do
+          nil -> {:atom, "ok"}
+          t -> t
+        end
+    end
+  end
+end

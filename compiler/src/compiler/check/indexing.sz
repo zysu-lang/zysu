@@ -1,0 +1,91 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { StandardLibrary }
+
+mod Indexing do
+  type Holder = {:pointer, Typed.E, Type.T, Scope} | {:module, String} | {:error, Int, Msg.T}
+
+  fn holder(context: Context, scope: Scope, at: Int, target: Ast.Expr) :: Holder do
+    case Expression.value(context, scope, target) do
+      {:error, where, message} -> {:error, where, message}
+
+      {:ok, value, next} ->
+        case Context.resolve(context, value) do
+          {:pointer, item} -> {:pointer, value, item, next}
+          {:array, _} -> {:module, StandardLibrary.std_full(context.program, "Array")}
+          :binary -> {:module, StandardLibrary.std_full(context.program, "Binary")}
+          t -> {:error, at, Msg.of(:index_of_non_indexable, [Type.show(t)])}
+        end
+    end
+  end
+
+  pub fn indexed(context: Context, scope: Scope, at: Int, target: Ast.Expr, position: Ast.Expr) :: Scope.Value do
+    case holder(context, scope, at, target) do
+      {:error, where, message} -> {:error, where, message}
+
+      {:module, module} ->
+        Call.remote_call(Context.wanting(context, nil), scope, at, {module, "at"}, [target, position])
+
+      {:pointer, pointer, item, next} ->
+        with {:ok, index, last} <- Expression.fitting(context, next, position, :int, :where_parameter) do
+          {:ok, Typed.new(item, {:load, pointer, index}), last}
+        end
+    end
+  end
+
+  pub fn placed_value(context: Context, scope: Scope, at: Int, target: Ast.Expr, right: Ast.Expr) :: Scope.Value do
+    case target do
+      {:name, where, name} -> placed_name(context, scope, where, name, right)
+
+      {:field, where, inner, field} ->
+        with {:ok, value, _} <- Expression.value(context, scope, inner) do
+          case Context.resolve(context, value) do
+            {:record, name, _} ->
+              placed_value(context, scope, at, inner, {:record, where, name, inner, [{field, right}]})
+
+            t -> {:error, where, Msg.of(:field_of_non_record, [Type.show(t), Conversion.nil_hint(context, t)])}
+          end
+        end
+
+      {:index, where, inner, position} ->
+        case holder(context, scope, where, inner) do
+          {:error, found, message} -> {:error, found, message}
+
+          {:module, module} ->
+            placed_value(context, scope, at, inner, {:remote, where, module, "set", [inner, position, right]})
+
+          {:pointer, pointer, item, next} -> stored(context, next, {pointer, item}, position, right)
+        end
+
+      _ -> {:error, at, Msg.of(:not_assignable, [])}
+    end
+  end
+
+  fn placed_name(context: Context, scope: Scope, at: Int, name: String, right: Ast.Expr) :: Scope.Value do
+    let pattern = {:p_name, at, name}
+
+    cond do
+      Binding.variable(scope, pattern) != nil -> Binding.bind(context, scope, at, {:plain, pattern}, right)
+      GlobalVariable.exists?(context, name) -> NamedValue.global_store(context, scope, at, name, right)
+      true -> {:error, at, Msg.of(:assign_needs_variable, [name])}
+    end
+  end
+
+  fn stored(
+    context: Context,
+    scope: Scope,
+    pointer: {Typed.E, Type.T},
+    position: Ast.Expr,
+    right: Ast.Expr
+  ) :: Scope.Value do
+    let {address, item} = pointer
+
+    with {:ok, index, s1} <- Expression.fitting(context, scope, position, :int, :where_parameter),
+         {:ok, value, s2} <- Expression.fitting(context, s1, right, item, :where_variable) do
+      let made = {:store, address, index, Conversion.coerce(context, value, item)}
+
+      {:ok, Typed.new({:atom, "ok"}, made), s2}
+    end
+  end
+end

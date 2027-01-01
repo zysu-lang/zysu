@@ -1,0 +1,69 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod Conditional do
+  pub fn case_expression(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, subject, rest} <- Expression.parse(tokens),
+         {:ok, limit, rest} <- limit(rest),
+         {:ok, rest} <- Parsed.expect(rest, :do, :expected_do),
+         {:ok, clauses, rest} <- Parsed.ended(Clause.list(rest), :end, :expected_end) do
+      {:ok, ExceptionClause.case_of(at, subject, limit, clauses), rest}
+    end
+  end
+
+  fn limit(tokens: Tokens) :: Parsed(Ast.Expr?) do
+    case tokens do
+      [{:name, _, "with_timeout"} | _] ->
+        with {:ok, ms, rest} <- Expression.parse(Tokens.drop(tokens)) do
+          {:ok, ms, rest}
+        end
+
+      _ -> {:ok, nil, tokens}
+    end
+  end
+
+  pub fn cond_expression(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, rest} <- Parsed.expect(tokens, :do, :expected_do),
+         {:ok, tests, rest} <- Parsed.ended(Clause.tests(rest), :end, :expected_end) do
+      {:ok, {:cond, at, tests}, rest}
+    end
+  end
+
+  pub fn if_expression(at: Int, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, test, rest} <- condition("if", tokens) do
+      if (Tokens.at?(rest, :do)), do: if_block(at, test, Tokens.drop(rest)), else: if_short(at, test, rest)
+    end
+  end
+
+  pub fn condition(word: String, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, rest} <- Parsed.expect(tokens, :lparen, Msg.text(:expected_condition_parens, [word])),
+         {:ok, test, rest} <- Expression.parse(rest),
+         {:ok, rest} <- Parsed.expect(rest, :rparen, Msg.text(:expected_condition_close, [word])) do
+      {:ok, test, rest}
+    end
+  end
+
+  fn if_block(at: Int, test: Ast.Expr, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, yes, rest} <- Statement.block(tokens),
+         {:ok, no, rest} <- Parsed.optional(rest, :else, &Statement.block/1),
+         {:ok, rest} <- Parsed.expect(rest, :end, :expected_end) do
+      {:ok, {:if, at, test, yes, no}, rest}
+    end
+  end
+
+  fn if_short(at: Int, test: Ast.Expr, tokens: Tokens) :: Parsed(Ast.Expr) do
+    with {:ok, rest} <- Parsed.expect(tokens, :comma, :expected_do_or_short),
+         {:ok, rest} <- Parsed.expect_key(rest, "do"),
+         {:ok, yes, rest} <- Expression.parse(rest) do
+      case rest do
+        [{:sym, _, :comma}, {:kw_key, _, "else"} | more] ->
+          with {:ok, no, more} <- Expression.parse(more) do
+            {:ok, {:if, at, test, yes, no}, more}
+          end
+
+        _ ->
+          {:ok, {:if, at, test, yes, nil}, rest}
+      end
+    end
+  end
+end

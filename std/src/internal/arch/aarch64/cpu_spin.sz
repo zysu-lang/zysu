@@ -1,0 +1,7 @@
+mod CpuSpin do
+  pub asm(@aarch64.gnu) fn pause() :: :ok do
+    isb
+    mov w0, #0
+    ret
+  end
+end

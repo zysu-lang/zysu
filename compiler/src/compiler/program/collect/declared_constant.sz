@@ -1,0 +1,36 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { ConstDecl }
+from compiler.program import { Const, Mod, Program, Try }
+
+mod DeclaredConstant do
+  pub fn all(p: Program, m: Mod, items: [ConstDecl]) :: {[Const], [Msg.Fault]} do
+    Try.split(List.map(items, fn c -> declared(p, m, c) end))
+  end
+
+  fn declared(p: Program, m: Mod, c: ConstDecl) :: Try.T(Const) do
+    let written = case c.written do
+      # `ConstantValues` reports the missing type.
+      nil -> {:ok, :never}
+
+      t -> TypeReference.type_of(p, m, [], t)
+    end
+
+    with :ok <- without_notes(c), {:ok, t} <- written, :ok <- shown(p, m, c, t) do
+      {:ok, %Const{module: m.name, name: c.name, holds: t, symbol: symbol(m, c), private: c.private, decl: c}}
+    end
+  end
+
+  fn shown(p: Program, m: Mod, c: ConstDecl, t: Type.T) :: Try.Done do
+    if (c.private), do: :ok, else: Exposure.kept(p, m, c.at, Msg.text(:the_constant, [c.name]), [t])
+  end
+
+  fn without_notes(c: ConstDecl) :: Try.Done do
+    case c.notes do
+      [] -> :ok
+      [{:note, at, _, _, _} | _] -> {:error, at, Msg.of(:annotation_before, ["const"])}
+    end
+  end
+
+  fn symbol(m: Mod, c: ConstDecl) :: String, do: "zy.c." <> m.name <> "." <> c.name
+end

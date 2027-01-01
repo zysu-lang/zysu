@@ -1,0 +1,102 @@
+from std.net import { Ip }
+from std.net.tls import { Tls, TlsConfig }
+from std.internal.crypto import { Boringssl, Trust }
+from std.internal.runtime import { Blocking, Descriptor, Descriptors }
+
+mod QuicTls do
+  pub struct
+    conn: Descriptor,
+    name: String
+
+  pub type Step = :done | :more | {:failed, Int}
+
+  pub fn available?() :: Bool, do: true
+
+  pub fn client(config: TlsConfig, name: String, params: Binary) :: QuicTls? do
+    let asked = Tls.name_for(config, name)
+    let literal = case Ip.parse(asked) do
+      {:v4, a, b, c, d} -> [a, b, c, d]
+      {:v6, bytes, _} -> bytes_of(bytes, 15, [])
+      nil -> []
+    end
+
+    if (Tls.released?(config)) do
+      nil
+    else
+      held(Boringssl.quic_open(Tls.context(config), true, asked, literal, params), asked)
+    end
+  end
+
+  fn bytes_of(bytes: Binary, i: Int, acc: [Int]) :: [Int] do
+    if (i < 0) do
+      acc
+    else
+      let byte: Int = Binary.at(bytes, i)
+
+      bytes_of(bytes, i - 1, [byte | acc])
+    end
+  end
+
+  pub fn server(config: TlsConfig, params: Binary) :: QuicTls? do
+    if (Tls.released?(config)) do
+      nil
+    else
+      held(Boringssl.offer_protocols(Boringssl.quic_open(Tls.context(config), false, "", [], params), config.alpn), "")
+    end
+  end
+
+  fn held(conn: Int, name: String) :: QuicTls? do
+    if (conn == 0) do
+      nil
+    else
+      %QuicTls{conn: Descriptors.holding(conn, fn made -> Boringssl.quic_close(made) end), name: name}
+    end
+  end
+
+  fn conn_of(t: QuicTls) :: Int, do: Descriptors.value(t.conn)
+
+  pub fn provide(t: QuicTls, level: Int, data: Binary) :: Bool, do: Boringssl.quic_provide(conn_of(t), level, data)
+
+  pub fn advance(t: QuicTls) :: Step do
+    let step = Boringssl.step(conn_of(t))
+
+    cond do
+      step == 1 -> :done
+
+      step == 0 -> :more
+
+      step == 2 ->
+        let chain = Boringssl.peer_chain(conn_of(t))
+        let name = t.name
+        let code = Blocking.perform(fn -> Trust.evaluate(chain, name) end)
+
+        if (code == 0) do
+          Boringssl.set_verified(conn_of(t), 1, 0)
+        else
+          Boringssl.set_verified(conn_of(t), 2, 42)
+          Boringssl.set_verified_code(conn_of(t), code)
+        end
+        advance(t)
+
+      true ->
+        let alert = Boringssl.quic_alert(conn_of(t))
+
+        {:failed, if (alert < 0), do: 80, else: alert}
+    end
+  end
+
+  pub fn post(t: QuicTls) :: Bool, do: Boringssl.quic_post(conn_of(t))
+
+  pub fn taken(t: QuicTls, level: Int) :: Binary, do: Boringssl.quic_taken(conn_of(t), level)
+
+  pub fn secret(t: QuicTls, level: Int, writing: Bool) :: {Int, Binary}? do
+    case Boringssl.quic_secret(conn_of(t), level, writing) do
+      nil -> nil
+      {suite, value} -> if (suite < 1 or suite > 3), do: nil, else: {suite, value}
+    end
+  end
+
+  pub fn peer_params(t: QuicTls) :: Binary, do: Boringssl.quic_peer_params(conn_of(t))
+
+  pub fn alpn(t: QuicTls) :: String?, do: Boringssl.alpn(conn_of(t))
+end

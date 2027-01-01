@@ -1,0 +1,180 @@
+from std.os import { Process }
+from std.io import { Console, File }
+from compiler.messages import { Msg }
+from builder.system import { Shell, Target }
+from builder.driver import { Artifact, Plan }
+from compiler.syntax import { Ast, Decl, Lines }
+from builder.project import { Discover, Options }
+from compiler.pipeline import { Compile, Package }
+
+mod Test do
+  pub fn run(args: [String]) :: Shell.Done do
+    let {mine, picked} = parted(args, [], [])
+
+    with {:ok, given} <- Command.build_options(mine, "test"),
+         :ok <- Command.in_project("test"),
+         :ok <- (if (File.dir?(folder())), do: :ok, else: {:error, Msg.text(:tests_absent, [])}),
+         {:ok, target} <- Target.chosen(given.target, given.cpu) do
+      let o = %Options{
+        given | roots: given.roots ++ [folder()],
+        entry: "ZysuTests",
+        function: "main",
+        name: "#{given.name}-tests",
+        out: "build/test/#{given.name}"
+      }
+
+      with {:ok, {sources, parsed}} <- Discover.everything(o.roots, [folder()], o.dependencies) do
+        let cases = List.flat_map(sources, fn source -> cases(source, parsed, o.roots) end)
+
+        if (cases == []) do
+          {:error, Msg.text(:tests_none, [])}
+        else
+          with :ok <- Artifact.made(o, {[start(cases) | sources], parsed}) do
+            started([Plan.program(o, target)] ++ colors() ++ picked)
+          end
+        end
+      end
+    end
+  end
+
+  fn folder() :: String, do: "tests"
+
+  # Splits the build options from those of the test program: `-v`, `-k WORD`, FILE and FILE:LINE.
+  fn parted(args: [String], mine: [String], picked: [String]) :: {[String], [String]} do
+    case args do
+      [] -> {List.reverse(mine), List.reverse(picked)}
+
+      ["-v" | rest] -> parted(rest, mine, ["-v" | picked])
+
+      ["-k", word | rest] -> parted(rest, mine, [word, "-k" | picked])
+
+      ["--only", tag | rest] -> parted(rest, mine, [tag, "--only" | picked])
+
+      [place | rest] when place == folder() or String.starts_with?(place, folder() <> "/") ->
+        parted(rest, mine, [place | picked])
+
+      [one | rest] -> parted(rest, [one | mine], picked)
+    end
+  end
+
+  fn colors() :: [String] do
+    if (Process.env("NO_COLOR") == nil and Process.run("test -t 1") == 0), do: ["--terminal"], else: []
+  end
+
+  # Runs with the memory check on. stderr is shown after the report.
+  fn started(command: [String]) :: Shell.Done do
+    let errors = "build/test/errors"
+    let code = Process.run(Shell.outside("ZYSU_MEMCHECK=1 #{Shell.quoted(command)} 2>#{errors}"))
+    let lines = case File.read(errors) do
+      {:ok, text} -> String.lines(text)
+      {:error, _} -> []
+    end
+    let {counted, others} = List.partition(lines, fn line -> String.starts_with?(line, "zysu memcheck: ") end)
+
+    List.each(others, fn line -> Console.error(line) end)
+    cond do
+      code != 0 -> Process.exit(code)
+
+      List.all?(counted, fn line ->
+        not String.contains?(line, " still live") or String.starts_with?(line, clean())
+      end) ->
+        :ok
+
+      true -> {:error, Msg.text(:tests_memory, [String.join(List.map(counted, fn line -> left(line) end), "; ")])}
+    end
+  end
+
+  fn clean() :: String, do: "zysu memcheck: 0 bytes in 0 blocks"
+
+  fn left(line: String) :: String do
+    case String.split_once(String.replace(line, "zysu memcheck: ", ""), " still live") do
+      {found, _} -> found
+      nil -> copy line
+    end
+  end
+
+  fn cases(source: Compile.Source, parsed: [Compile.Parsed], roots: [String]) :: [String] do
+    let {path, text} = source
+
+    if (String.starts_with?(path, folder() <> "/")) do
+      let lines = Lines.new(text)
+
+      List.flat_map(items_of(path, parsed), fn item -> of_module(item, path, lines, Package.among(path, roots)) end)
+    else
+      []
+    end
+  end
+
+  fn items_of(path: String, parsed: [Compile.Parsed]) :: [Ast.Item] do
+    case List.find(parsed, fn file -> named?(file, path) end) do
+      {_, {:ok, items, _}} -> items
+      _ -> []
+    end
+  end
+
+  fn named?(file: Compile.Parsed, path: String) :: Bool do
+    let {found, _} = file
+
+    found == path
+  end
+
+  fn of_module(item: Ast.Item, path: String, lines: Lines, package: String) :: [String] do
+    case item do
+      {:module, _, name, items, _} ->
+        let whole = if (package == ""), do: name, else: "#{package}.#{name}"
+
+        List.flat_map(items, fn one -> of_function(one, path, lines, whole) end)
+
+      _ -> []
+    end
+  end
+
+  fn of_function(item: Ast.Item, path: String, lines: Lines, module: String) :: [String] do
+    case item do
+      {:function, %Decl{test: name, name: function, at: at, notes: notes}} when name != nil ->
+        let place = "file: #{quoted(path)}, line: #{Lines.line_at(lines, at)}"
+
+        ["%Runner.Case{name: #{quoted(name)}, #{place}, #{chosen(notes)}" <> "work: fn -> #{module}.#{function}() end}"]
+
+      _ -> []
+    end
+  end
+
+  fn chosen(notes: [Ast.Note]) :: String do
+    let tags = List.flat_map(notes, fn note -> option(note, "tag") end)
+    let limits = List.map(List.take(List.flat_map(notes, fn note -> option(note, "limit") end), 1), fn ms ->
+      "limit_ms: #{ms}, "
+    end)
+    let skips = List.map(List.take(List.flat_map(notes, fn note -> option(note, "skip") end), 1), fn why ->
+      "skip: #{why}, "
+    end)
+
+    String.concat(limits ++ skips ++ ["tags: [#{String.join(tags, ", ")}], "])
+  end
+
+  fn option(note: Ast.Note, key: String) :: [String] do
+    case note do
+      {:note, _, "Test", found, [{_, _, value} | _]} when found == key ->
+        case value do
+          {:string, _, [{:text, _, text}]} -> [quoted(text)]
+          {:int, _, _, digits} -> [copy digits]
+          _ -> []
+        end
+
+      _ -> []
+    end
+  end
+
+  fn quoted(text: String) :: String do
+    let safe = text |> String.replace("\\", "\\\\") |> String.replace("\"", "\\\"") |> String.replace("\#{", "\\\#{")
+
+    "\"#{String.replace(safe, "\n", "\\n")}\""
+  end
+
+  fn start(cases: [String]) :: Compile.Source do
+    let head = "from std.test import { Runner }\n\nmod ZysuTests do\n  pub fn main(args: [String]) :: :ok do\n"
+    let listed = String.join(cases, ",\n      ")
+
+    {"zysu-tests", head <> "    Runner.run([\n      " <> listed <> "\n    ], args)\n  end\nend\n"}
+  end
+end

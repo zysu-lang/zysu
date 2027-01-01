@@ -1,0 +1,26 @@
+from compiler.syntax import { Ast }
+
+mod PatternText do
+  pub fn show(p: Ast.Pat) :: String do
+    case p do
+      {:p_name, _, name} -> name
+      {:p_int, _, negative, digits} -> number(negative, digits)
+      {:p_atom, _, name} -> ":" <> name
+      {:p_bool, _, value} -> if (value), do: "true", else: "false"
+      {:p_nothing, _} -> "nil"
+      {:p_text, _, text} -> "\"" <> text <> "\""
+      {:p_prefix, _, text, rest} -> "(<> \"" <> text <> "\" " <> show(rest) <> ")"
+      {:p_tuple, _, items} -> "{" <> Show.joined(items, " ", &show/1) <> "}"
+      {:p_list, _, items, rest} -> "[" <> Show.joined(items, " ", &show/1) <> Show.prefixed(" | ", rest, &show/1) <> "]"
+      {:p_record, _, name, fields} -> "(%" <> name <> Show.spaced(fields, &field/1) <> ")"
+    end
+  end
+
+  fn field(field: Ast.PatField) :: String do
+    let {name, pattern} = field
+
+    name <> ": " <> show(pattern)
+  end
+
+  pub fn number(negative: Bool, digits: String) :: String, do: if (negative), do: "-" <> digits, else: digits
+end

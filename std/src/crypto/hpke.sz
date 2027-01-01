@@ -1,0 +1,34 @@
+from std.internal.crypto import { HpkeCrypto }
+from std.internal.runtime import { Descriptors }
+
+# Encrypts for a public key (RFC 9180, base mode, one message per encapsulated key).
+#
+#   let {enc, sealed} = Hpke.seal(public, data, info: Binary.from_string("backup v1"))
+#   let opened = Hpke.open(key, enc, sealed, info: Binary.from_string("backup v1"))
+#
+# It does not prove who sealed. `info` is the purpose of the message and `context` what it belongs to: neither is
+# stored, and both must be the same to open.
+#
+# The algorithms are those of the second MLS ciphersuite: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM.
+mod Hpke do
+  # Returns the encapsulated key, 65 bytes, and the data followed by a 16-byte tag. The other side needs both.
+  pub fn seal(key: HpkePublicKey, data: Binary, info: Binary? = nil, context: Binary? = nil) :: {Binary, Binary} do
+    HpkeCrypto.sealed(HpkePublicKey.to_bytes(key), data, octets_or_none(info), octets_or_none(context))
+  end
+
+  # Every failure gives the same error.
+  pub fn open(
+    key: HpkeKey,
+    enc: Binary,
+    sealed: Binary,
+    info: Binary? = nil,
+    context: Binary? = nil
+  ) :: {:ok, Binary} | {:error, :refused} do
+    case HpkeCrypto.opened(Descriptors.value(key.held), enc, sealed, octets_or_none(info), octets_or_none(context)) do
+      nil -> {:error, :refused}
+      data -> {:ok, data}
+    end
+  end
+
+  fn octets_or_none(octets: Binary?) :: Binary, do: if (octets == nil), do: Binary.new(0), else: octets
+end

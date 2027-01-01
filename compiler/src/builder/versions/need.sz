@@ -1,0 +1,6 @@
+mod Need do
+  pub struct
+    library: String,
+    accepted: Span,
+    written: String
+end

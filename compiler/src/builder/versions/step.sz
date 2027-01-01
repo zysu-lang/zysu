@@ -1,0 +1,10 @@
+mod Step do
+  pub type Origin = {:chosen, Version} | {:follows, Int}
+
+  pub struct
+    term: Term,
+    known: Term,
+    level: Int,
+    order: Int,
+    origin: Origin
+end

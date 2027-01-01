@@ -1,0 +1,345 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+mod Call do
+  pub fn local_call(context: Context, scope: Scope, at: Int, target: Ast.Expr, args: [Ast.Expr]) :: Scope.Value do
+    case target do
+      {:name, where, name} ->
+        if (Scope.find(scope, name) == nil) do
+          named_call(context, scope, at, name, args)
+        else
+          applied(context, NamedValue.local(context, scope, where, name), at, args)
+        end
+
+      _ -> applied(context, Expression.value(context, scope, target), at, args)
+    end
+  end
+
+  fn named_call(context: Context, scope: Scope, at: Int, name: String, args: [Ast.Expr]) :: Scope.Value do
+    case {name, args} do
+      {"exception line", _} -> {:error, at, Msg.of(:exception_only_case, [])}
+
+      {"raise", [reason]} -> CurrentProcess.raise_expr(context, scope, at, reason, nil)
+
+      {"raise", [reason, detail]} -> CurrentProcess.raise_expr(context, scope, at, reason, detail)
+
+      _ ->
+        invoked(context, scope, %Invocation{at: at, module: context.module, remote: false, name: name, written: args})
+    end
+  end
+
+  fn applied(context: Context, target: Scope.Value, at: Int, args: [Ast.Expr]) :: Scope.Value do
+    with {:ok, f, scope} <- target do
+      case Context.resolve(context, f) do
+        {:fn, params, ret} ->
+          let count = List.length(params)
+
+          if (count != List.length(args)) do
+            {:error, at, Msg.of(:argument_count, ["#{count}", "#{List.length(args)}", Type.shown(params, ", ")])}
+          else
+            with {:ok, values, next} <- Arguments.applied(context, scope, args, params) do
+              {:ok, Typed.new(ret, {:apply, f, values}), next}
+            end
+          end
+
+        t ->
+          let shown = Type.show(Typed.type_of(f))
+
+          {:error, at, Msg.of(:call_of_non_function, [shown, Conversion.nil_hint(context, t)])}
+      end
+    end
+  end
+
+  pub fn remote_call(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    name: {String, String},
+    args: [Ast.Expr]
+  ) :: Scope.Value do
+    let {module, short} = name
+    let full = module <> "." <> short
+    let own = %Invocation{at: at, module: context.module, remote: false, name: full, written: args}
+
+    case Program.find(context.program, context.module, module) do
+      nil ->
+        cond do
+          Candidate.picked?(context.module, full) -> invoked(context, scope, own)
+          Scope.find(scope, module) == nil -> {:error, at, module_missing(context, module)}
+          true -> {:error, at, Msg.of(:no_method_on_value, [])}
+        end
+
+      m -> invoked(context, scope, %Invocation{own | module: m, remote: true, name: short})
+    end
+  end
+
+  fn module_missing(context: Context, module: String) :: Msg.T do
+    case Map.get(context.program.library, module) do
+      nil -> Msg.of(:module_missing_here, [module])
+
+      full ->
+        let package = String.slice(full, 0, String.byte_size(full) - String.byte_size(module) - 1)
+        let key = if (StandardLibrary.internal?(full)), do: :module_missing_here, else: :module_in_package
+
+        Msg.of(key, [module, package])
+    end
+  end
+
+  fn invoked(context: Context, scope: Scope, invocation: Invocation) :: Scope.Value do
+    let watching = invocation.name == "monitor" or invocation.name == "trap_exits"
+    let processes = watching and invocation.module.name == StandardLibrary.std_full(context.program, "Processes")
+
+    case {processes, invocation.name, invocation.written} do
+      {true, "monitor", [target]} -> Monitoring.monitored_call(context, scope, invocation.at, target)
+
+      {true, "trap_exits", []} -> Monitoring.trapping_call(context, scope, invocation.at)
+
+      _ ->
+        let candidates = Candidate.all(context, invocation.module, invocation.remote, invocation.name)
+        let found = %Invocation{invocation | candidates: candidates}
+        let own = case ProcessCall.found(context, candidates) do
+          nil -> nil
+          f -> ProcessCall.called(context, scope, invocation.at, f, invocation.written)
+        end
+
+        if (own == nil) do
+          with :ok <- ConstantRead.called(context, found) do
+            if (invocation.remote or candidates != []) do
+              piped(context, scope, found)
+            else
+              native(context, scope, found)
+            end
+          end
+        else
+          own
+        end
+    end
+  end
+
+  fn native(context: Context, scope: Scope, invocation: Invocation) :: Scope.Value do
+    let args = case invocation.written do
+      [{:piped, _, inner} | rest] -> [inner | rest]
+      written -> written
+    end
+
+    if (invocation.name == "static_word_address" and Context.in_std?(context)) do
+      NativeCall.static_word_address(context, scope, invocation.at, args)
+    else
+      case NativeCall.operation(invocation.name) do
+        nil -> piped(context, scope, invocation)
+        operation -> NativeCall.native_call(context, scope, invocation.at, operation, args)
+      end
+    end
+  end
+
+  fn piped(context: Context, scope: Scope, invocation: Invocation) :: Scope.Value do
+    case invocation.written do
+      [{:piped, where, inner} | rest] ->
+        let candidates = invocation.candidates
+        let spread = List.map(candidates, fn f -> TypeArguments.spread(context, scope, f, inner, rest) end)
+        let only_types = List.any?(candidates, fn f ->
+          Fun.type_places(f) != [] and f.params == [] and Fun.arity(f) == List.length(rest) + 1
+        end)
+
+        case List.find(spread, fn args -> args != [] end) do
+          nil ->
+            if (only_types and List.all?(candidates, fn f -> Fun.type_places(f) != [] end)) do
+              {:error, where, Msg.of(:pipe_type_only, [Invocation.callee(invocation)])}
+            else
+              typed(context, scope, %Invocation{invocation | written: [inner | rest]})
+            end
+
+          args -> typed(context, scope, %Invocation{invocation | written: args})
+        end
+
+      _ -> typed(context, scope, invocation)
+    end
+  end
+
+  fn typed(context: Context, scope: Scope, invocation: Invocation) :: Scope.Value do
+    let {plain, _} = NamedArguments.split(invocation.written)
+    let {open, typed} = List.partition(invocation.candidates, fn f -> Fun.type_places(f) == [] end)
+    let placed = List.filter(typed, fn f -> TypeArguments.fits?(context, scope, Fun.type_places(f), plain) end)
+
+    case placed do
+      [] ->
+        let written = TypeArguments.first_type(plain)
+
+        if (written != nil or (open == [] and typed != [])) do
+          TypeArguments.refused(context, scope, invocation, plain, written)
+        else
+          chosen(context, scope, %Invocation{invocation | candidates: open})
+        end
+
+      [f | _] ->
+        let places = Fun.type_places(f)
+        let same = List.filter(placed, fn other ->
+          TypeArguments.indexes(Fun.type_places(other)) == TypeArguments.indexes(places)
+        end)
+
+        with {:ok, env} <- TypeArguments.env(context, scope, places, plain) do
+          let left = TypeArguments.without(invocation.written, places)
+
+          chosen(context, scope, %Invocation{invocation | written: left, candidates: same, env: env})
+        end
+    end
+  end
+
+  # If a call does not fit because an argument was typed too early, as `Id.of(5)` for `Id(User)`, types it again with
+  # the parameter type. Calls that fit at first are never retried, so their meaning cannot change.
+  fn chosen(context: Context, scope: Scope, invocation: Invocation) :: Scope.Value do
+    let strict = %Invocation{invocation | strict: context.turns > 0}
+
+    case called(context, scope, strict) do
+      {:error, at, message} when strict.strict ->
+        let open = List.any?(Msg.faults(at, message), &open?/1)
+
+        if (open), do: again(context, scope, strict, {at, message}), else: {:error, at, message}
+
+      made -> made
+    end
+  end
+
+  fn open?(fault: Msg.Fault) :: Bool do
+    let {_, key, _} = fault
+
+    List.member?(
+      [
+        :argument_open,
+        :no_definition_accepts,
+        :definition_takes,
+        :parameter_mismatch,
+        :constraint_type_unknown,
+        :result_type_unknown,
+        :lambda_parameter_type,
+        :capture_types_unknown
+      ],
+      key
+    )
+  end
+
+  fn again(context: Context, scope: Scope, invocation: Invocation, first: {Int, Msg.T}) :: Scope.Value do
+    let {at, message} = first
+    let inside = %Context{context | turns: context.turns - 1}
+    let {plain, by_name} = NamedArguments.split(invocation.written)
+    let only = List.length(invocation.candidates) == 1
+    let slots = case Arguments.waiting(inside, scope, plain, only) do
+      nil when by_name != [] -> {Arguments.slots(inside, scope, plain), true}
+      nil -> nil
+      {found, next} -> {{:ok, found, next}, true}
+    end
+
+    let made: Scope.Value = case slots do
+      {{:ok, found, next}, _} -> with_slots(inside, scope, invocation, {found, next}, true)
+      _ -> {:error, at, message}
+    end
+
+    case {made, message} do
+      {{:ok, value, next}, _} -> {:ok, value, next}
+      {_, {:argument_open, _, _}} -> called(context, scope, %Invocation{invocation | strict: false})
+      _ -> {:error, at, message}
+    end
+  end
+
+  fn called(context: Context, scope: Scope, invocation: Invocation) :: Scope.Value do
+    let {plain, _} = NamedArguments.split(invocation.written)
+
+    with {:ok, first, next} <- Arguments.slots(context, scope, plain) do
+      with_slots(context, scope, invocation, {first, next}, false)
+    end
+  end
+
+  fn with_slots(
+    context: Context,
+    scope: Scope,
+    invocation: Invocation,
+    read: {[Arguments.Slot], Scope},
+    again: Bool
+  ) :: Scope.Value do
+    let at = invocation.at
+    let {first, s1} = read
+    let {plain, by_name} = NamedArguments.split(invocation.written)
+    let starts = fn f: Fun -> %Context{context | starts: Inbox.starter?(context.program, f)} end
+
+    case Overload.pick(context, invocation, List.map(first, fn slot -> Arguments.hole(slot) end)) do
+      {:error, message} ->
+        {:error, at, NamedArguments.only_by_name(invocation.candidates, List.length(plain), message)}
+
+      {:ok, f} ->
+        let start = if (again), do: Dispatch.returning(context, f, invocation.env), else: invocation.env
+
+        with {:ok, later} <- NamedArguments.in_order(f, at, by_name),
+             {:ok, others, s2} <- Arguments.named(context, s1, later, again),
+             {:ok, filled, s3} <- Arguments.completed(
+               starts(f),
+               Scope.sourced(s2, scope),
+               f.params,
+               first ++ others,
+               {start, wanted(context, f)}
+             ) do
+          let known = Scope.unwritten(s3, s2, scope.present)
+
+          if (known == scope.present) do
+            made(context, s3, %Invocation{invocation | written: plain ++ later}, f, {first ++ others, filled})
+          else
+            called(context, %Scope{scope | present: known}, invocation)
+          end
+        end
+    end
+  end
+
+  fn wanted(context: Context, f: Fun) :: Unify.Env do
+    if (f.generic), do: Dispatch.returning(context, f, []), else: []
+  end
+
+  # A list, map, record or function argument is checked after the others. If it assigns with `&`, the others would miss
+  # that, so all are then checked in order.
+  fn made(
+    context: Context,
+    scope: Scope,
+    invocation: Invocation,
+    f: Fun,
+    given: {[Arguments.Slot], {[Typed.E], Unify.Env}}
+  ) :: Scope.Value do
+    let at = invocation.at
+    let {slots, {values, env}} = given
+
+    with :ok <- awaitable(context, at, f, values),
+         {:ok, target, bound} <- Dispatch.chosen(context, invocation, f, values, env),
+         {:ok, extra, next} <- Arguments.variadic(context, scope, after_fixed(slots, target)) do
+      let checked = %FunctionCall{
+        at: at,
+        function: target,
+        args: invocation.written,
+        values: values,
+        extra: extra,
+        strict: invocation.strict
+      }
+
+      let hidden = not invocation.remote and ProcessCall.hides?(context, target, invocation.name, values)
+      let told = if (hidden), do: ProcessCall.warning(context, target, invocation.name), else: ""
+
+      FunctionCall.checked(context, if (hidden), do: Scope.note(next, at, told), else: next, checked, bound)
+    end
+  end
+
+  fn after_fixed(slots: [Arguments.Slot], f: Fun) :: [Arguments.Slot], do: List.drop(slots, List.length(f.params))
+
+  fn awaitable(context: Context, at: Int, f: Fun, values: [Typed.E]) :: Scope.Passed do
+    let awaits = f.name == "take" or f.name == "await"
+
+    if (awaits and f.module == StandardLibrary.std_full(context.program, "Processes")) do
+      case List.map(List.take(values, 1), fn value -> Context.resolve(context, value) end) do
+        [{:pid, :nothing}] -> {:error, at, Msg.of(:await_any_pid, [])}
+        [{:pointer, :nothing}] -> {:error, at, Msg.of(:await_any_pid, [])}
+        [{:pid, :never}] -> {:error, at, Msg.of(:await_no_messages, [])}
+        [{:pointer, :never}] -> {:error, at, Msg.of(:await_no_messages, [])}
+        _ -> :ok
+      end
+    else
+      :ok
+    end
+  end
+end

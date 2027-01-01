@@ -1,0 +1,616 @@
+from std.internal.runtime import { Memory, Runtime }
+
+mod Array do
+  pub fn new() :: Array(t) do
+    let none: Pointer(t) = nil
+
+    %Array{data: none, size: 0, capacity: 0}
+  end
+
+  pub fn length(items: Array(t)) :: Int, do: items.size
+
+  pub fn at(items: Array(t), index: Int) :: t do
+    if (index < 0 or index >= items.size) do
+      Runtime.out_of_bounds()
+    else
+      let data = items.data
+
+      Memory.lent(items, data[index])
+    end
+  end
+
+  pub fn get(items: Array(t), index: Int) :: t? do
+    if (index < 0 or index >= items.size) do
+      nil
+    else
+      let data = items.data
+
+      Memory.lent(items, data[index])
+    end
+  end
+
+  pub fn set(sink items: Array(t), index: Int, item: t) :: Array(t) do
+    if (index < 0 or index >= items.size) do
+      Runtime.out_of_bounds()
+    else
+      let mine = own(items)
+      let data = mine.data
+
+      Memory.discard(data, index)
+      data[index] = item
+      mine
+    end
+  end
+
+  fn own(sink items: Array(t)) :: Array(t) do
+    let data = items.data
+    let raw: Pointer(UInt8) = data
+
+    if (Memory.shared?(raw)), do: unshared(items), else: items
+  end
+
+  fn unshared(sink items: Array(t)) :: Array(t) do
+    let data = items.data
+    let made: Pointer(t) = reserved(data, items.capacity)
+
+    copied_items(made, data, 0, 0, items.size)
+    let fresh = %Array{data: made, size: items.size, capacity: items.capacity}
+
+    Memory.retiring(items, fresh)
+  end
+
+  pub fn push(sink items: Array(t), item: t) :: Array(t) do
+    let grown = room(items, items.size + 1)
+    let data = grown.data
+
+    data[grown.size] = item
+    rebuilt(grown, data, grown.size + 1, grown.capacity)
+  end
+
+  pub fn from_owned_list(sink items: [t]) :: Array(t) do
+    let count = List.length(items)
+    let data: Pointer(t) = reserved(new_data(items), count)
+
+    drained(data, items, 0)
+    %Array{data: data, size: count, capacity: count}
+  end
+
+  pub fn sort_owned(sink items: Array(t), less: (t, t) -> Bool) :: Array(t) do
+    let mine = own(items)
+
+    if (mine.size < 2), do: mine, else: ordered(mine, less)
+  end
+
+  pub fn from_list(items: [t]) :: Array(t) do
+    let count = List.length(items)
+    let data: Pointer(t) = reserved(new_data(items), count)
+
+    filled(data, items, 0)
+    %Array{data: data, size: count, capacity: count}
+  end
+
+  pub fn copy(items: Array(t)) :: Array(t), do: items
+
+  pub fn view(items: Array(t), start: Int, count: Int) :: Slice(t), do: Slice.view(items, start, count)
+
+  pub fn last(items: Array(t)) :: t?, do: get(items, items.size - 1)
+
+  pub fn pop(sink items: Array(t)) :: {Array(t), t?} do
+    if (items.size == 0) do
+      {items, nil}
+    else
+      let mine = own(items)
+      let data = mine.data
+      let top = Memory.take(data, mine.size - 1)
+
+      {rebuilt(mine, data, mine.size - 1, mine.capacity), top}
+    end
+  end
+
+  pub fn slice(items: Array(t), start: Int, count: Int) :: Array(t) do
+    if (start < 0 or count < 0 or start + count > items.size) do
+      Runtime.out_of_bounds()
+    else
+      let data = items.data
+      let made: Pointer(t) = reserved(data, count)
+
+      copied_items(made, data, start, 0, count)
+      %Array{data: made, size: count, capacity: count}
+    end
+  end
+
+  pub fn insert(sink items: Array(t), index: Int, item: t) :: Array(t) do
+    if (index < 0 or index > items.size) do
+      Runtime.out_of_bounds()
+    else
+      let grown = room(items, items.size + 1)
+      let data = grown.data
+
+      shifted_up(data, grown.size, index)
+      data[index] = item
+      rebuilt(grown, data, grown.size + 1, grown.capacity)
+    end
+  end
+
+  pub fn remove(sink items: Array(t), index: Int) :: Array(t) do
+    if (index < 0 or index >= items.size) do
+      Runtime.out_of_bounds()
+    else
+      let mine = own(items)
+      let data = mine.data
+
+      Memory.discard(data, index)
+      shifted_down(data, index, mine.size)
+      rebuilt(mine, data, mine.size - 1, mine.capacity)
+    end
+  end
+
+  pub fn fill(count: Int, value: t) :: Array(t) do
+    let size = if (count < 0), do: 0, else: count
+    let none: Pointer(t) = nil
+    let data = reserved(none, size)
+
+    filled_with(data, value, 0, size)
+    %Array{data: data, size: size, capacity: size}
+  end
+
+  pub fn reverse(items: Array(t)) :: Array(t) do
+    let none: Pointer(t) = nil
+    let made = reserved(none, items.size)
+
+    reversed_into(made, items, 0)
+    %Array{data: made, size: items.size, capacity: items.size}
+  end
+
+  pub fn map(items: Array(a), change: (a) -> b) :: Array(b) do
+    let none: Pointer(b) = nil
+    let made = reserved(none, items.size)
+
+    mapped_into(made, items, change, 0)
+    %Array{data: made, size: items.size, capacity: items.size}
+  end
+
+  pub fn sort(items: Array(t), less: (t, t) -> Bool) :: Array(t) do
+    let mine = own(copy items)
+
+    if (mine.size < 2) do
+      mine
+    else
+      ordered(mine, less)
+    end
+  end
+
+  pub fn index_of(items: Array(t), value: t) :: Int?, do: position(items, value, 0)
+
+  fn peek(items: Array(t), index: Int) :: t do
+    let data = items.data
+
+    Memory.lent(items, data[index])
+  end
+
+  fn filled_with(data: Pointer(t), value: t, i: Int, count: Int) :: :ok do
+    if (i >= count) do
+      :ok
+    else
+      data[i] = value
+      filled_with(data, value, i + 1, count)
+    end
+  end
+
+  fn reversed_into(made: Pointer(t), items: Array(t), i: Int) :: :ok do
+    if (i >= items.size) do
+      :ok
+    else
+      made[i] = peek(items, items.size - 1 - i)
+      reversed_into(made, items, i + 1)
+    end
+  end
+
+  fn mapped_into(made: Pointer(b), items: Array(a), change: (a) -> b, i: Int) :: :ok do
+    if (i >= items.size) do
+      :ok
+    else
+      made[i] = change(peek(items, i))
+      mapped_into(made, items, change, i + 1)
+    end
+  end
+
+  fn kept_into(made: Pointer(t), items: Array(t), keep: (t) -> Bool, i: Int, n: Int) :: Int do
+    if (i >= items.size) do
+      n
+    else
+      let item = peek(items, i)
+
+      if (keep(item)) do
+        made[n] = item
+        kept_into(made, items, keep, i + 1, n + 1)
+      else
+        kept_into(made, items, keep, i + 1, n)
+      end
+    end
+  end
+
+  fn folded(items: Array(a), i: Int, acc: b, join: (a, b) -> b) :: b do
+    if (i >= items.size), do: acc, else: folded(items, i + 1, join(peek(items, i), acc), join)
+  end
+
+  fn combined(items: Array(t), i: Int, acc: t, combine: (t, t) -> t) :: t do
+    if (i >= items.size), do: acc, else: combined(items, i + 1, combine(peek(items, i), acc), combine)
+  end
+
+  fn visited(items: Array(t), visit: (t) -> a, i: Int) :: :ok do
+    if (i >= items.size) do
+      :ok
+    else
+      visit(peek(items, i))
+      visited(items, visit, i + 1)
+    end
+  end
+
+  fn first_match(items: Array(t), test: (t) -> Bool, i: Int) :: Int do
+    cond do
+      i >= items.size -> -1
+      test(peek(items, i)) -> i
+      true -> first_match(items, test, i + 1)
+    end
+  end
+
+  fn first_miss(items: Array(t), test: (t) -> Bool, i: Int) :: Int do
+    cond do
+      i >= items.size -> -1
+      test(peek(items, i)) -> first_miss(items, test, i + 1)
+      true -> i
+    end
+  end
+
+  fn matches(items: Array(t), test: (t) -> Bool, i: Int, n: Int) :: Int do
+    cond do
+      i >= items.size -> n
+      test(peek(items, i)) -> matches(items, test, i + 1, n + 1)
+      true -> matches(items, test, i + 1, n)
+    end
+  end
+
+  fn position(items: Array(t), value: t, i: Int) :: Int? do
+    cond do
+      i >= items.size -> nil
+      peek(items, i) == value -> i
+      true -> position(items, value, i + 1)
+    end
+  end
+
+  fn added_up(items: Array(Int), i: Int, acc: Int) :: Int do
+    if (i >= items.size), do: acc, else: added_up(items, i + 1, acc + peek(items, i))
+  end
+
+  fn extreme(items: Array(Int), i: Int, best: Int, greater: Bool) :: Int do
+    cond do
+      i >= items.size -> best
+      greater and peek(items, i) > best -> extreme(items, i + 1, peek(items, i), greater)
+      not greater and peek(items, i) < best -> extreme(items, i + 1, peek(items, i), greater)
+      true -> extreme(items, i + 1, best, greater)
+    end
+  end
+
+  fn ordered(sink mine: Array(t), less: (t, t) -> Bool) :: Array(t) do
+    let spare = scratch_for(mine)
+
+    runs_sorted(mine, less)
+    widths(mine, spare, 16, less)
+  end
+
+  fn widths(sink items: Array(t), sink spare: Array(UInt8), width: Int, less: (t, t) -> Bool) :: Array(t) do
+    if (width >= items.size) do
+      items
+    else
+      pass_into(items, spare, width, less)
+      let {moved, left} = swapped(items, spare)
+
+      widths(moved, left, width * 2, less)
+    end
+  end
+
+  fn scratch_for(items: Array(t)) :: Array(UInt8) do
+    let data = items.data
+    let bytes = items.capacity * data.stride
+    let raw = Memory.allocate(bytes)
+    let made: Pointer(UInt8) = raw
+
+    %Array{data: made, size: 0, capacity: bytes}
+  end
+
+  fn runs_sorted(items: Array(t), less: (t, t) -> Bool) :: :ok do
+    let data = items.data
+
+    swapped_runs(data, items.size, 0, less)
+  end
+
+  fn pass_into(items: Array(t), spare: Array(UInt8), width: Int, less: (t, t) -> Bool) :: :ok do
+    let scratch = spare.data
+    let target: Pointer(t) = scratch
+
+    merged_pairs(items.data, target, items.size, width, 0, less)
+  end
+
+  fn swapped(sink items: Array(t), sink spare: Array(UInt8)) :: {Array(t), Array(UInt8)} do
+    let scratch = spare.data
+    let target: Pointer(t) = scratch
+    let source = items.data
+    let old: Pointer(UInt8) = source
+    let n = items.size
+    let capacity = items.capacity
+    let bytes = spare.capacity
+
+    {rebuilt(items, target, n, capacity), rebuilt(spare, old, 0, bytes)}
+  end
+
+  fn swapped_runs(data: Pointer(t), n: Int, start: Int, less: (t, t) -> Bool) :: :ok do
+    if (start >= n) do
+      :ok
+    else
+      let stop = if (start + 16 < n), do: start + 16, else: n
+
+      run_inserted(data, start, start + 1, stop, less)
+      swapped_runs(data, n, stop, less)
+    end
+  end
+
+  fn run_inserted(data: Pointer(t), start: Int, i: Int, stop: Int, less: (t, t) -> Bool) :: :ok do
+    if (i >= stop) do
+      :ok
+    else
+      let at = place_found(data, start, i, i, less)
+
+      if (at < i) do
+        let item = Memory.take(data, i)
+
+        shifted(data, at, i)
+        data[at] = item
+      end
+      run_inserted(data, start, i + 1, stop, less)
+    end
+  end
+
+  fn place_found(data: Pointer(t), start: Int, i: Int, j: Int, less: (t, t) -> Bool) :: Int do
+    if (j > start and less(Memory.lent(data, data[i]), Memory.lent(data, data[j - 1]))) do
+      place_found(data, start, i, j - 1, less)
+    else
+      j
+    end
+  end
+
+  fn shifted(data: Pointer(t), at: Int, j: Int) :: :ok do
+    hot()
+    if (j > at) do
+      data[j] = Memory.take(data, j - 1)
+      shifted(data, at, j - 1)
+    end
+    :ok
+  end
+
+  fn merged_pairs(
+    source: Pointer(t),
+    target: Pointer(t),
+    n: Int,
+    width: Int,
+    start: Int,
+    less: (t, t) -> Bool
+  ) :: :ok do
+    if (start >= n) do
+      :ok
+    else
+      let mid = if (start + width < n), do: start + width, else: n
+      let stop = if (mid + width < n), do: mid + width, else: n
+
+      merged_run(source, target, start, mid, mid, stop, start, less)
+      merged_pairs(source, target, n, width, stop, less)
+    end
+  end
+
+  fn merged_run(
+    source: Pointer(t),
+    target: Pointer(t),
+    i: Int,
+    mid: Int,
+    j: Int,
+    stop: Int,
+    k: Int,
+    less: (t, t) -> Bool
+  ) :: :ok do
+    cond do
+      i >= mid -> rest_moved(source, target, j, stop, k)
+
+      j >= stop -> rest_moved(source, target, i, mid, k)
+
+      true ->
+        let right = less(Memory.lent(source, source[j]), Memory.lent(source, source[i]))
+        let step = if (right), do: 1, else: 0
+
+        target[k] = Memory.take(source, if (right), do: j, else: i)
+        merged_run(source, target, i +% (1 -% step), mid, j +% step, stop, k +% 1, less)
+    end
+  end
+
+  fn rest_moved(source: Pointer(t), target: Pointer(t), i: Int, stop: Int, k: Int) :: :ok do
+    hot()
+    if (i >= stop) do
+      :ok
+    else
+      target[k] = Memory.take(source, i)
+      rest_moved(source, target, i +% 1, stop, k +% 1)
+    end
+  end
+
+  fn new_data(_items: [t]) :: Pointer(t) do
+    let none: Pointer(t) = nil
+
+    none
+  end
+
+  fn reserved(data: Pointer(t), count: Int) :: Pointer(t) do
+    if (count < 1) do
+      let none: Pointer(t) = nil
+
+      none
+    else
+      let raw = Memory.allocate(count * data.stride)
+      let made: Pointer(t) = raw
+
+      made
+    end
+  end
+
+  fn rebuilt(sink old: Array(t), data: Pointer(t), size: Int, capacity: Int) :: Array(t) do
+    let made = %Array{data: data, size: size, capacity: capacity}
+
+    Memory.forget(old)
+    made
+  end
+
+  fn copied_items(made: Pointer(t), data: Pointer(t), start: Int, i: Int, count: Int) :: :ok do
+    if (i >= count) do
+      :ok
+    else
+      made[i] = data[start + i]
+      copied_items(made, data, start, i + 1, count)
+    end
+  end
+
+  fn drained(data: Pointer(t), sink items: [t], i: Int) :: :ok do
+    case items do
+      [] ->
+        :ok
+
+      [first | rest] ->
+        data[i] = first
+        drained(data, rest, i + 1)
+    end
+  end
+
+  fn filled(data: Pointer(t), items: [t], i: Int) :: :ok do
+    case items do
+      [] ->
+        :ok
+
+      [first | rest] ->
+        data[i] = first
+        filled(data, rest, i + 1)
+    end
+  end
+
+  fn room(sink items: Array(t), wanted: Int) :: Array(t) do
+    let mine = own(items)
+
+    if (wanted <= mine.capacity) do
+      mine
+    else
+      let capacity = if (mine.capacity * 2 > wanted), do: mine.capacity * 2, else: wanted + 3
+      let data = mine.data
+      let old: Pointer(UInt8) = data
+      let bigger = Memory.resized(old, mine.capacity * data.stride, capacity * data.stride)
+      let moved: Pointer(t) = bigger
+
+      rebuilt(mine, moved, mine.size, capacity)
+    end
+  end
+
+  fn shifted_up(data: Pointer(t), i: Int, index: Int) :: :ok do
+    if (i <= index) do
+      :ok
+    else
+      data[i] = Memory.take(data, i - 1)
+      shifted_up(data, i - 1, index)
+    end
+  end
+
+  fn shifted_down(data: Pointer(t), i: Int, size: Int) :: :ok do
+    if (i + 1 >= size) do
+      :ok
+    else
+      data[i] = Memory.take(data, i + 1)
+      shifted_down(data, i + 1, size)
+    end
+  end
+
+  pub fn to_list(items: Array(t)) :: [t], do: List.from_array(items)
+
+  pub fn empty?(items: Array(t)) :: Bool, do: items.size == 0
+
+  pub fn first(items: Array(t)) :: t?, do: get(items, 0)
+
+  pub fn filter(items: Array(t), keep: (t) -> Bool) :: Array(t) do
+    let none: Pointer(t) = nil
+    let made = reserved(none, items.size)
+    let size = kept_into(made, items, keep, 0, 0)
+
+    %Array{data: made, size: size, capacity: items.size}
+  end
+
+  pub fn reduce(items: Array(a), start: b, join: (a, b) -> b) :: b do
+    folded(items, 0, start, join)
+  end
+
+  pub fn reduce(items: Array(t), combine: (t, t) -> t) :: t? do
+    if (items.size == 0) do
+      nil
+    else
+      let found = combined(items, 1, peek(items, 0), combine)
+
+      found
+    end
+  end
+
+  pub fn fold(items: Array(a), start: b, join: (a, b) -> b) :: b, do: reduce(items, start, join)
+
+  pub fn each(items: Array(t), visit: (t) -> a) :: :ok do
+    visited(items, visit, 0)
+  end
+
+  pub fn any?(items: Array(t), test: (t) -> Bool) :: Bool do
+    first_match(items, test, 0) >= 0
+  end
+
+  pub fn all?(items: Array(t), test: (t) -> Bool) :: Bool do
+    first_miss(items, test, 0) < 0
+  end
+
+  pub fn find(items: Array(t), match: (t) -> Bool) :: t? do
+    let at = first_match(items, match, 0)
+
+    if (at < 0), do: nil, else: peek(items, at)
+  end
+
+  pub fn count(items: Array(t), test: (t) -> Bool) :: Int do
+    matches(items, test, 0, 0)
+  end
+
+  pub fn member?(items: Array(t), value: t) :: Bool, do: position(items, value, 0) != nil
+
+  pub fn sum(items: Array(Int)) :: Int, do: added_up(items, 0, 0)
+
+  pub fn max(items: Array(Int)) :: Int? do
+    if (items.size == 0), do: nil, else: extreme(items, 1, peek(items, 0), true)
+  end
+
+  pub fn min(items: Array(Int)) :: Int? do
+    if (items.size == 0), do: nil, else: extreme(items, 1, peek(items, 0), false)
+  end
+
+  pub fn swap(sink items: Array(t), first: Int, second: Int) :: Array(t) do
+    cond do
+      first < 0 or second < 0 or first >= items.size or second >= items.size -> Runtime.out_of_bounds()
+      first == second -> items
+      true -> swapped(items, first, second)
+    end
+  end
+
+  fn swapped(sink items: Array(t), first: Int, second: Int) :: Array(t) do
+    let mine = own(items)
+    let data = mine.data
+    let kept = Memory.take(data, first)
+
+    data[first] = Memory.take(data, second)
+    data[second] = kept
+    mine
+  end
+end

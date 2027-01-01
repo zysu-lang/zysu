@@ -1,0 +1,38 @@
+from compiler.types import { Type }
+from compiler.check import { Body, Typed }
+from compiler.program import { StandardLibrary }
+
+mod ViewContext do
+  pub struct
+    context: Context,
+    body: Body,
+    source: String,
+    types: [{Int, Type.T}],
+    here: Int,
+    bodies: %{String => Body},
+    soon: Ids.T
+
+  pub fn before(k: ViewContext, items: [Typed.E]) :: ViewContext do
+    %ViewContext{k | soon: LaterNames.in_any(items, k.soon)}
+  end
+
+  pub fn owner?(k: ViewContext, id: Int) :: Bool do
+    let found = List.find(k.types, fn pair ->
+      let {name, _} = pair
+
+      name == id
+    end)
+
+    case found do
+      nil -> false
+      {_, t} -> View.batch?(k.context.program, t)
+    end
+  end
+
+  pub fn edit?(context: Context, symbol: String) :: Bool do
+    case Map.get(context.functions, symbol) do
+      nil -> false
+      f -> f.name == "edit" and StandardLibrary.in_std?(f.module) and String.ends_with?(f.module, ".Udp")
+    end
+  end
+end

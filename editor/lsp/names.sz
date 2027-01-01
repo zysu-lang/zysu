@@ -1,0 +1,410 @@
+from compiler.syntax import { Ast, ConstDecl, Decl }
+from compiler.syntax.show import { DeclarationText, TypeText }
+
+mod Names do
+  pub type Kind =
+    | :parameter | :variable | :function | :type | :imported_call | :asm_memory | :asm_arithmetic | :asm_flow
+    | :asm_system | :asm_register | :asm_number | :asm_symbol | :asm_directive | :asm_text | :asm_comment
+  pub type Target = {Int, Int, String?} | {:call, String?, String, Int}
+  pub type Mark = {Int, Int, Kind, Target?}
+  pub type Known = {String, Kind, Target?}
+  pub type Env = [Known]
+  pub type Seen = {Env, [Mark]}
+
+  pub fn run(items: [Ast.Item]) :: [Mark], do: sorted(each_item(items, functions(items, []), []))
+
+  fn functions(items: [Ast.Item], env: Env) :: Env do
+    case items do
+      [] -> env
+      [{:function, d} | rest] -> functions(rest, [callable(d) | env])
+      [{:asm_function, d, _} | rest] -> functions(rest, [callable(d) | env])
+      [{:const, c} | rest] -> functions(rest, [{c.name, :variable, of_const(c)} | env])
+      [{:extern, _, _, _, decls} | rest] -> functions(rest, List.fold(decls, env, fn d, acc -> [callable(d) | acc] end))
+      [_ | rest] -> functions(rest, env)
+    end
+  end
+
+  fn callable(d: Decl) :: Known do
+    {"#{d.name}/#{List.length(d.params)}", :function, target(d.at, d.name, DeclarationText.signature(d))}
+  end
+
+  fn of_const(c: ConstDecl) :: Target, do: target(c.at, c.name, DeclarationText.signature(c))
+
+  fn each_item(items: [Ast.Item], env: Env, acc: [Mark]) :: [Mark] do
+    case items do
+      [] -> acc
+
+      [{:module, _, _, inner, _} | rest] -> each_item(rest, env, each_item(inner, functions(inner, []), acc))
+
+      [{:function, d} | rest] -> each_item(rest, env, defined(d, env, acc))
+
+      [{:asm_function, d, _} | rest] -> each_item(rest, env, defined(d, env, acc))
+
+      [{:const, c} | rest] ->
+        each_item(rest, env, inside(c.value, env, [mark(c.at, c.name, :variable, of_const(c)) | acc]))
+
+      [{:impl, _, _, _, _, decls, _, _} | rest] ->
+        each_item(rest, env, List.fold(decls, acc, fn d, found -> defined(d, env, found) end))
+
+      [{:protocol, _, _, decls, _} | rest] ->
+        each_item(rest, env, List.fold(decls, acc, fn d, found -> defined(d, env, found) end))
+
+      [{:extern, _, _, _, decls} | rest] ->
+        each_item(rest, env, List.fold(decls, acc, fn d, found -> defined(d, env, found) end))
+
+      [_ | rest] -> each_item(rest, env, acc)
+    end
+  end
+
+  fn defined(d: Decl, env: Env, acc: [Mark]) :: [Mark] do
+    let origin = target(d.at, d.name, DeclarationText.signature(d))
+    let {inner, marked} = params(d.params, env, [mark(d.at, d.name, :function, origin) | acc])
+
+    maybe(d.body, inner, marked)
+  end
+
+  fn params(found: [Ast.Param], env: Env, acc: [Mark]) :: Seen do
+    case found do
+      [] -> {env, acc}
+
+      [{:param, at, name, _, t} | rest] ->
+        let label = case t do
+          nil -> nil
+          found_type -> "#{name}: #{TypeText.short(found_type)}"
+        end
+        let origin = target(at, name, label)
+
+        params(rest, [{name, :parameter, origin} | env], [mark(at, name, :parameter, origin) | acc])
+    end
+  end
+
+  fn target(at: Int, name: String, label: String?) :: Target, do: {at, String.byte_size(name), label}
+
+  fn mark(at: Int, name: String, kind: Kind, origin: Target?) :: Mark, do: {at, String.byte_size(name), kind, origin}
+
+  fn lookup(env: Env, name: String) :: Known? do
+    case env do
+      [] -> nil
+
+      [entry | rest] ->
+        let {known, _, _} = entry
+
+        if (known == name), do: entry, else: lookup(rest, name)
+    end
+  end
+
+  fn used(at: Int, name: String, env: Env, acc: [Mark]) :: [Mark] do
+    case lookup(env, name) do
+      nil -> acc
+      {_, kind, origin} -> [mark(at, name, kind, origin) | acc]
+    end
+  end
+
+  fn local_call(at: Int, name: String, arity: Int, env: Env, acc: [Mark]) :: [Mark] do
+    let key = "#{name}/#{arity}"
+    let matches = List.fold(env, [], fn entry, found ->
+      let {known, _, origin} = entry
+
+      if (known == key), do: [origin | found], else: found
+    end)
+
+    case matches do
+      [] -> [mark(at, name, :imported_call, {:call, nil, name, arity}) | acc]
+      [origin] -> [mark(at, name, :function, origin) | acc]
+      _ -> acc
+    end
+  end
+
+  fn all(items: [Ast.Expr], env: Env, acc: [Mark]) :: [Mark] do
+    case items do
+      [] ->
+        acc
+
+      [e | rest] ->
+        let {_, done} = expr(e, env, acc)
+
+        all(rest, env, done)
+    end
+  end
+
+  fn sequence(items: [Ast.Expr], env: Env, acc: [Mark]) :: [Mark] do
+    case items do
+      [] ->
+        acc
+
+      [e | rest] ->
+        let {next, done} = expr(e, env, acc)
+
+        sequence(rest, next, done)
+    end
+  end
+
+  fn inside(e: Ast.Expr, env: Env, acc: [Mark]) :: [Mark] do
+    let {_, done} = expr(e, env, acc)
+
+    done
+  end
+
+  fn maybe(e: Ast.Expr?, env: Env, acc: [Mark]) :: [Mark] do
+    case e do
+      nil -> acc
+      found -> inside(found, env, acc)
+    end
+  end
+
+  fn expr(e: Ast.Expr, env: Env, acc: [Mark]) :: Seen do
+    case e do
+      {:name, at, name} -> {env, used(at, name, env, acc)}
+
+      {:string, _, parts} -> {env, all(parts, env, acc)}
+
+      {:tuple, _, items} -> {env, all(items, env, acc)}
+
+      {:list, _, items, rest} -> {env, maybe(rest, env, all(items, env, acc))}
+
+      {:record, _, _, base, fields} -> {env, fields_of(fields, env, maybe(base, env, acc))}
+
+      {:map, _, pairs} -> {env, all(Ast.in_pairs(pairs), env, acc)}
+
+      {:unary, _, _, inner} -> {env, inside(inner, env, acc)}
+
+      {:binary, _, _, left, right} -> {env, inside(right, env, inside(left, env, acc))}
+
+      {:call, _, {:name, at, name}, args} ->
+        let marked = case lookup(env, name) do
+          nil -> local_call(at, name, List.length(args), env, acc)
+          _ -> used(at, name, env, acc)
+        end
+
+        {env, all(args, env, marked)}
+
+      {:call, _, callee, args} -> {env, all(args, env, inside(callee, env, acc))}
+
+      {:remote, at, module, name, args} ->
+        let origin = {:call, module, name, List.length(args)}
+        let marked = [mark(at, name, :imported_call, origin), mark(at, module, :type, nil) | acc]
+
+        {env, all(args, env, marked)}
+
+      {:field, at, {:name, place, module}, name} when capital?(module) ->
+        {env, [mark(at, name, :variable, nil), mark(place, module, :type, nil) | acc]}
+
+      {:field, _, inner, _} -> {env, inside(inner, env, acc)}
+
+      {:index, _, value, index} -> {env, inside(index, env, inside(value, env, acc))}
+
+      {:assign, _, place, value} -> {env, inside(value, env, inside(place, env, acc))}
+
+      {:typed, _, value, _} -> {env, inside(value, env, acc)}
+
+      {:type_arg, _, _} -> {env, acc}
+
+      {:piped, _, inner} -> {env, inside(inner, env, acc)}
+
+      {:while, _, test, body} -> {env, inside(body, env, inside(test, env, acc))}
+
+      {:for, at, name, source, body} ->
+        let marked = inside(source, env, acc)
+
+        # A destructured parameter has no name in the source: its names are in the first line of the body.
+        let {inner, known} = if (name == Ast.item_name()) do
+          {env, marked}
+        else
+          pattern({:p_name, at, name}, env, marked)
+        end
+
+        {env, inside(body, inner, known)}
+
+      {:copy, _, inner} -> {env, inside(inner, env, acc)}
+
+      {:block, _, items} -> {env, sequence(items, env, acc)}
+
+      {:if, _, test, yes, no} -> {env, maybe(no, env, inside(yes, env, inside(test, env, acc)))}
+
+      {:cond, _, tests} -> {env, tests_of(tests, env, acc)}
+
+      {:case, _, subject, clauses} -> {env, clauses_of(clauses, env, inside(subject, env, acc))}
+
+      {:receive, _, clauses, timeout} -> {env, after_of(timeout, env, clauses_of(clauses, env, acc))}
+
+      {:with, _, steps, body, otherwise} -> {env, with_of(steps, body, otherwise, env, acc)}
+
+      {:lambda, _, found, body} ->
+        let {inner, marked} = params(found, env, acc)
+
+        {env, inside(body, inner, marked)}
+
+      {:bind, _, :plain, {:p_name, at, name}, value} ->
+        let marked = inside(value, env, acc)
+
+        case lookup(env, name) do
+          nil -> pattern({:p_name, at, name}, env, marked)
+          _ -> {env, used(at, name, env, marked)}
+        end
+
+      {:bind, _, _, pat, value} ->
+        pattern(pat, env, inside(value, env, acc))
+
+      _ ->
+        {env, acc}
+    end
+  end
+
+  fn capital?(name: String) :: Bool, do: String.byte_at(name, 0) >= 65 and String.byte_at(name, 0) <= 90
+
+  fn fields_of(fields: [Ast.Field], env: Env, acc: [Mark]) :: [Mark] do
+    case fields do
+      [] -> acc
+      [{_, value} | rest] -> fields_of(rest, env, inside(value, env, acc))
+    end
+  end
+
+  fn tests_of(tests: [Ast.Test], env: Env, acc: [Mark]) :: [Mark] do
+    case tests do
+      [] -> acc
+      [{:test, test, body} | rest] -> tests_of(rest, env, sequence(body, env, inside(test, env, acc)))
+    end
+  end
+
+  fn clauses_of(clauses: [Ast.Clause], env: Env, acc: [Mark]) :: [Mark] do
+    case clauses do
+      [] ->
+        acc
+
+      [{:clause, _, pat, guard, body} | rest] ->
+        let {inner, marked} = pattern(pat, env, acc)
+
+        clauses_of(rest, env, sequence(body, inner, maybe(guard, inner, marked)))
+    end
+  end
+
+  fn after_of(timeout: Ast.After?, env: Env, acc: [Mark]) :: [Mark] do
+    case timeout do
+      nil -> acc
+      {:timeout, wait, body} -> sequence(body, env, inside(wait, env, acc))
+    end
+  end
+
+  fn with_of(steps: [Ast.Step], body: Ast.Expr, otherwise: [Ast.Clause]?, env: Env, acc: [Mark]) :: [Mark] do
+    let {inner, marked} = steps_of(steps, env, acc)
+    let done = inside(body, inner, marked)
+
+    case otherwise do
+      nil -> done
+      clauses -> clauses_of(clauses, env, done)
+    end
+  end
+
+  fn steps_of(steps: [Ast.Step], env: Env, acc: [Mark]) :: Seen do
+    case steps do
+      [] ->
+        {env, acc}
+
+      [{:match, pat, guard, value} | rest] ->
+        let {next, marked} = pattern(pat, env, inside(value, env, acc))
+
+        steps_of(rest, next, maybe(guard, next, marked))
+
+      [{:let, pat, value} | rest] ->
+        let {next, marked} = pattern(pat, env, inside(value, env, acc))
+
+        steps_of(rest, next, marked)
+    end
+  end
+
+  fn pattern(pat: Ast.Pat, env: Env, acc: [Mark]) :: Seen do
+    case pat do
+      {:p_name, at, name} ->
+        if (name == "_") do
+          {env, acc}
+        else
+          let origin = target(at, name, nil)
+
+          {[{name, :variable, origin} | env], [mark(at, name, :variable, origin) | acc]}
+        end
+
+      {:p_prefix, _, _, rest} -> pattern(rest, env, acc)
+
+      {:p_tuple, _, items} -> patterns(items, env, acc)
+
+      {:p_list, _, items, rest} -> rest_of(rest, patterns(items, env, acc))
+
+      {:p_record, _, _, fields} -> patterns(List.map(fields, fn f -> field_pattern(f) end), env, acc)
+
+      _ -> {env, acc}
+    end
+  end
+
+  fn field_pattern(f: Ast.PatField) :: Ast.Pat do
+    let {_, pat} = f
+
+    pat
+  end
+
+  fn rest_of(rest: Ast.Pat?, seen: Seen) :: Seen do
+    let {env, acc} = seen
+
+    case rest do
+      nil -> seen
+      pat -> pattern(pat, env, acc)
+    end
+  end
+
+  fn patterns(items: [Ast.Pat], env: Env, acc: [Mark]) :: Seen do
+    case items do
+      [] ->
+        {env, acc}
+
+      [pat | rest] ->
+        let {next, marked} = pattern(pat, env, acc)
+
+        patterns(rest, next, marked)
+    end
+  end
+
+  fn position(m: Mark) :: Int do
+    let {at, _, _, _} = m
+
+    at
+  end
+
+  pub fn sorted(marks: [Mark]) :: [Mark] do
+    case marks do
+      [] -> []
+
+      [_] -> marks
+
+      _ ->
+        let {left, right} = halves(marks, [], [])
+
+        merged(sorted(left), sorted(right), [])
+    end
+  end
+
+  fn halves(marks: [Mark], left: [Mark], right: [Mark]) :: {[Mark], [Mark]} do
+    case marks do
+      [] -> {left, right}
+      [m] -> {[m | left], right}
+      [a, b | rest] -> halves(rest, [a | left], [b | right])
+    end
+  end
+
+  fn merged(left: [Mark], right: [Mark], acc: [Mark]) :: [Mark] do
+    case left do
+      [] ->
+        List.reverse(acc) ++ right
+
+      [a | more_left] ->
+        case right do
+          [] -> List.reverse(acc) ++ left
+
+          [b | more_right] ->
+            if (position(a) <= position(b)) do
+              merged(more_left, right, [a | acc])
+            else
+              merged(left, more_right, [b | acc])
+            end
+        end
+    end
+  end
+end

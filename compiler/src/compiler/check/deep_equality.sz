@@ -1,0 +1,143 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+# Compares values too deep for the stack, with a list of pending pairs.
+mod DeepEquality do
+  pub fn of(p: Program, types: [Type.T]) :: WorkList, do: WorkList.of(p, types, fn t -> [{"both", [t, t]}] end)
+
+  pub fn started(work: WorkList, first: Type.T, a: Typed.E, b: Typed.E) :: Need.Made do
+    Derive.asked({:eq_deep, first}, :bool, [WorkList.list(work, [waiting(work, Typed.type_of(a), a, b)], nil)])
+  end
+
+  pub fn body(work: WorkList) :: Need.Made do
+    let pending = Typed.variable(0, WorkList.type_of(work))
+    let item = WorkList.item(work)
+    let arms = List.map(work.kinds, fn kind -> step(work, kind) end)
+    let {codes, needs} = List.unzip(arms)
+    let patterns = List.map(work.kinds, fn kind -> {:alternative, WorkList.shape(kind)} end)
+    let tests = List.zip_with(patterns, codes, fn pattern, code -> {pattern, nil, code} end)
+    let one = Typed.new(:bool, {:case, Typed.variable(2, item), tests ++ [{{:any}, nil, truth(false)}]})
+    let cell = {:list, [{:bind, 2, item}], {:bind, 3, WorkList.type_of(work)}}
+
+    {Typed.new(:bool, {:case, pending, [{{:list, [], nil}, nil, truth(true)}, {cell, nil, one}]}), List.flatten(needs)}
+  end
+
+  fn step(work: WorkList, kind: WorkList.Kind) :: Need.Made do
+    let p = work.program
+
+    case {WorkList.values(work, kind, Typed.variable(2, WorkList.item(work))), kind} do
+      {[a, b], {_, [t | _]}} ->
+        case Types.resolve(p, t) do
+          {:opt, inner} -> optional(work, inner, a, b)
+
+          {:tuple, types} -> every(work, List.zip(Derive.items(p, types, a), Derive.items(p, types, b)))
+
+          {:record, name, args} ->
+            every(work, List.zip(Derive.fields(p, name, args, a), Derive.fields(p, name, args, b)))
+
+          {:list, item} -> {list(work, item, {a, b}, WorkList.first_name(work, kind)), []}
+
+          {:array, item} -> listed(work, Derive.array_items(p, item, a), Derive.array_items(p, item, b))
+
+          {:map, item} ->
+            DerivedEquality.maps(p, item, {a, b}, next(work, []), fn x, y ->
+              {next(work, [waiting(work, Typed.type_of(x), x, y)]), []}
+            end)
+
+          {:union, types} -> union(work, Derive.alternatives(p, types), a, b)
+
+          _ -> {truth(false), []}
+        end
+
+      _ -> {truth(false), []}
+    end
+  end
+
+  fn truth(flag: Bool) :: Typed.E, do: Typed.new(:bool, {:bool, flag})
+
+  fn waiting(work: WorkList, t: Type.T, a: Typed.E, b: Typed.E) :: Typed.E do
+    WorkList.waiting(work, "both", t, [a, b])
+  end
+
+  fn next(work: WorkList, left: [Typed.E]) :: Typed.E do
+    let rest = Typed.variable(3, WorkList.type_of(work))
+
+    Typed.new(:never, {:again, [WorkList.list(work, left, rest)]})
+  end
+
+  fn every(work: WorkList, pairs: [{Typed.E, Typed.E}]) :: Need.Made do
+    let {deeper, others} = List.partition(pairs, fn pair ->
+      let {a, _} = pair
+
+      WorkList.has?(work, Typed.type_of(a))
+    end)
+    let left = List.map(deeper, fn pair ->
+      let {a, b} = pair
+
+      waiting(work, Typed.type_of(a), a, b)
+    end)
+    let {tests, needs} = List.unzip(List.map(others, fn pair ->
+      let {a, b} = pair
+
+      DerivedEquality.compared(work.program, Typed.type_of(a), a, b, DerivedEquality.levels())
+    end))
+
+    {List.reduce(List.reverse(tests), next(work, left), &only_if/2), List.flatten(needs)}
+  end
+
+  fn only_if(test: Typed.E, then: Typed.E) :: Typed.E, do: Typed.new(:bool, {:if, test, then, truth(false)})
+
+  fn optional(work: WorkList, inner: Type.T, a: Typed.E, b: Typed.E) :: Need.Made do
+    let nothing = Typed.new(:nothing, {:nothing})
+    let missing = Typed.new(:bool, {:same, false, a, nothing})
+    let other = Typed.new(:bool, {:same, false, b, nothing})
+    let present = Typed.new(:bool, {:if, other, truth(false), next(work, [waiting(work, inner, a, b)])})
+
+    {Typed.new(:bool, {:if, missing, only_if(other, next(work, [])), present}), []}
+  end
+
+  fn list(work: WorkList, item: Type.T, sides: {Typed.E, Typed.E}, id: Int) :: Typed.E do
+    let {a, b} = sides
+    let lists = {:list, item}
+    let heads = waiting(work, item, Typed.variable(id, item), Typed.variable(id + 2, item))
+    let tails = waiting(work, lists, Typed.variable(id + 1, lists), Typed.variable(id + 3, lists))
+    let ended = {:list, [], nil}
+    let both = DerivedEquality.only(b, Derive.cell(id + 2, id + 3, item), next(work, [heads, tails]))
+    let arms = [
+      {ended, nil, DerivedEquality.only(b, ended, next(work, []))},
+      {Derive.cell(id, id + 1, item), nil, both}
+    ]
+
+    Typed.new(:bool, {:case, a, arms})
+  end
+
+  fn listed(work: WorkList, left: Need.Made, right: Need.Made) :: Need.Made do
+    let {a, needs} = left
+    let {b, more} = right
+
+    {next(work, [waiting(work, Typed.type_of(a), a, b)]), needs ++ more}
+  end
+
+  fn union(work: WorkList, types: [Type.T], a: Typed.E, b: Typed.E) :: Need.Made do
+    let {atoms, others} = List.partition(types, fn t -> Derive.atom(work.program, t) != nil end)
+    let {codes, needs} = List.unzip(List.map(others, fn t ->
+      if (WorkList.has?(work, t)), do: {next(work, [waiting(work, t, a, b)]), []}, else: every_of(work, t, a, b)
+    end))
+    let arms = List.zip_with(others, codes, fn t, code ->
+      let pattern = Derive.pattern(work.program, t)
+
+      {pattern, nil, DerivedEquality.only(b, pattern, code)}
+    end)
+
+    let atom = if (atoms == []), do: truth(false), else: next(work, [])
+    let inside = Typed.new(:bool, {:case, a, arms ++ [{{:any}, nil, atom}]})
+
+    {only_if(DerivedEquality.same(a, b), inside), List.flatten(needs)}
+  end
+
+  fn every_of(work: WorkList, t: Type.T, a: Typed.E, b: Typed.E) :: Need.Made do
+    let p = work.program
+
+    every(work, [{Derive.cast(p, t, a), Derive.cast(p, t, b)}])
+  end
+end

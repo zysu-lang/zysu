@@ -1,0 +1,24 @@
+from std.internal.os import { System }
+from std.internal.runtime import { Memory }
+
+mod PrivateFile do
+  extern "C" do
+    fn made_from(template: Pointer(UInt8)) :: Int32 as "mkstemp"
+    fn closed(file: Int32) :: Int32 as "close"
+  end
+
+  # Creates an empty file for this user only. Adds six random letters to `start`. The error is the errno.
+  pub fn made(start: String) :: {:ok, String} | {:error, Int} do
+    let path = Binary.from_string(start <> "XXXXXX\0")
+    let file = made_from(path.bytes)
+
+    if (file < 0) do
+      {:error, System.error_number()}
+    else
+      let text: String = path
+
+      closed(file)
+      {:ok, Memory.view(text, text.bytes, text.size - 1)}
+    end
+  end
+end

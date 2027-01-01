@@ -1,0 +1,137 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, DerivePlace }
+from compiler.syntax.show import { ExpressionText }
+from compiler.program import { Mod, Named, Program, Types }
+
+mod ShapeInfo do
+  pub struct
+    program: Program,
+    # The files by index, at compile time only. Positions are left out of the program: otherwise a new line above a type
+    # would change the code.
+    files: [String]? = nil
+
+  fn source(shape: ShapeInfo, file: String, at: Int) :: Constant.T do
+    let {number, offset} = case shape.files do
+      nil ->
+        {-1, -1}
+
+      files ->
+        case List.index_of(files, file) do
+          nil -> {0, at}
+          found -> {found, at}
+        end
+    end
+
+    {:record, "SourceAt", [{"file", {:int, number}}, {"offset", {:int, offset}}]}
+  end
+
+  pub fn of(shape: ShapeInfo, shaped: ShapeName.Shaped) :: Constant.T do
+    let {m, type_name, _} = shaped
+
+    {
+      :record,
+      "ShapeInfo",
+      [
+        {"name", {:text, if (type_name == ""), do: Mod.short_of(m.short), else: type_name}},
+        {"module", {:text, m.name}},
+        {"full", {:text, ShapeName.full(shaped, shape.program)}},
+        {"doc", {:text, Comment.of_type(shape.program, m, type_name)}},
+        {"derives", {:list, List.map(derives(m, type_name), fn name -> {:text, name} end)}},
+        {"at", source(shape, m.file, Declaration.position(m, type_name))}
+      ]
+    }
+  end
+
+  fn derives(m: Mod, type_name: String) :: [String] do
+    let own = Mod.short_of(m.short)
+
+    DerivePlace.protocols(own, m.items, if (type_name == ""), do: own, else: type_name)
+  end
+
+  pub fn declared(m: Mod, index: Int) :: Type.T do
+    case List.at(Declaration.fields(m), index) do
+      nil -> :never
+      {_, t} -> t
+    end
+  end
+
+  pub fn field(shape: ShapeInfo, m: Mod, index: Int, t: Type.T) :: Constant.T do
+    case List.at(Declaration.struct_fields(m), index) do
+      nil -> :nothing
+
+      {name, written} ->
+        let default = Named.find(Declaration.defaults(m), name)
+        let hidden = List.member?(Declaration.hidden(m), name)
+        let shown = case default do
+          nil -> nil
+          value -> if (hidden), do: nil, else: ExpressionText.show(value)
+        end
+
+        {
+          :record,
+          "FieldInfo",
+          [
+            {"name", {:text, name}},
+            {"index", {:int, index}},
+            {"type_text", {:text, Type.show(t)}},
+            {"optional", {:bool, optional?(shape.program, t)}},
+            {"has_default", {:bool, default != nil}},
+            {"at", source(shape, m.file, Ast.type_at(written))},
+            {"holds", ShapeName.of(shape.program, t)},
+            {"default", Constant.text_or_nil(shown)},
+            {"doc", {:text, Comment.of_field(shape.program, m, index, name, written)}},
+            {"hidden", {:bool, hidden}}
+          ]
+        }
+    end
+  end
+
+  fn optional?(program: Program, t: Type.T) :: Bool do
+    case Types.canonical(program, t) do
+      {:opt, _} -> true
+      _ -> false
+    end
+  end
+
+  # `found` has the written type, its index in its own type, and its index in the whole union, which may include others.
+  pub fn variant(shape: ShapeInfo, m: Mod, type_name: String, found: {Ast.Type, Int, Int}, t: Type.T) :: Constant.T do
+    let {written, index, place} = found
+    let {_, payloads} = ShapeName.parts(t)
+
+    {
+      :record,
+      "VariantInfo",
+      [
+        {"tag", {:text, AnnotationSite.tag(written)}},
+        {"index", {:int, place}},
+        {"shape", {:atom, held(shape.program, payloads)}},
+        {"payloads", {:list, List.map(payloads, fn payload -> {:text, Type.show(payload)} end)}},
+        {"at", source(shape, m.file, Ast.type_at(written))},
+        {"holds", {:list, List.map(payloads, fn payload -> ShapeName.of(shape.program, payload) end)}},
+        {"doc", {:text, Comment.of_variant(shape.program, m, type_name, index, written)}}
+      ]
+    }
+  end
+
+  fn held(program: Program, payloads: [Type.T]) :: String do
+    case payloads do
+      [] -> "bare"
+      [only] -> if (record(program, only) == nil), do: "one", else: "record"
+      _ -> "many"
+    end
+  end
+
+  pub fn payload(program: Program, t: Type.T) :: ShapeName.Shaped? do
+    case ShapeName.parts(t) do
+      {_, [only]} -> record(program, only)
+      _ -> nil
+    end
+  end
+
+  fn record(program: Program, t: Type.T) :: ShapeName.Shaped? do
+    case ShapeName.shaped(program, t) do
+      {m, "", args} -> {m, "", args}
+      _ -> nil
+    end
+  end
+end

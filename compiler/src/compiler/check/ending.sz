@@ -1,0 +1,17 @@
+# Operands of type Never: the program ends before the operation, or the value cannot exist.
+mod Ending do
+  pub fn never?(context: Context, value: Typed.E) :: Bool, do: Context.resolve(context, value) == :never
+
+  pub fn of(value: Typed.E) :: Typed.E do
+    Tree.block(:never, [value, Typed.new(:never, {:native, :trap, []})])
+  end
+
+  # The combined type if either is Never. The first operand always runs.
+  pub fn either(context: Context, first: Typed.E, second: Typed.E) :: Typed.E? do
+    cond do
+      never?(context, first) -> of(first)
+      never?(context, second) -> Tree.block(:never, [Tree.discarded(first), of(second)])
+      true -> nil
+    end
+  end
+end

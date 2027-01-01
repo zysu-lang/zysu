@@ -1,0 +1,104 @@
+from std.internal.os.Syscalls import { Syscall }
+
+mod CpuSyscalls do
+  pub fn number(operation: Syscall) :: Int do
+    case operation do
+      :read -> 0
+      :write -> 1
+      :close -> 3
+      :poll -> 7
+      :sched_yield -> 24
+      :thread_signal -> 234
+      :advise -> 28
+      :remap_memory -> 25
+      :uname -> 63
+      :seek -> 8
+      :map_memory -> 9
+      :protect_memory -> 10
+      :unmap_memory -> 11
+      :sleep -> 35
+      :dup2 -> 33
+      :pid -> 39
+      :socket -> 41
+      :bind -> 49
+      :listen -> 50
+      :getsockname -> 51
+      :getpeername -> 52
+      :setsockopt -> 54
+      :getsockopt -> 55
+      :fcntl -> 72
+      :connect -> 42
+      :accept -> 288
+      :send_to -> 44
+      :recv_from -> 45
+      :send_message -> 46
+      :recv_message -> 47
+      :send_messages -> 307
+      :recv_messages -> 299
+      :shutdown -> 48
+      :fork -> 57
+      :execve -> 59
+      :exit -> 60
+      :wait4 -> 61
+      :signal -> 62
+      :sync -> 74
+      :cwd -> 79
+      :ppid -> 110
+      :tid -> 186
+      :futex -> 202
+      :set_affinity -> 203
+      :get_affinity -> 204
+      :directory_entries -> 217
+      :clock -> 228
+      :exit_group -> 231
+      :open_at -> 257
+      :mkdir_at -> 258
+      :unlink_at -> 263
+      :rename_at -> 264
+      :random -> 318
+      :pipe2 -> 293
+      :limits -> 302
+      :get_cpu -> 309
+      :statx -> 332
+      :io_uring_setup -> 425
+      :io_uring_enter -> 426
+      :io_uring_register -> 427
+      :eventfd2 -> 290
+      :epoll_create1 -> 291
+      :epoll_ctl -> 233
+      :epoll_wait -> 232
+      :dup -> 32
+      :read_at -> 17
+      :link_text -> 267
+      :open_beneath -> 437
+    end
+  end
+
+  pub fn call0(number: Int) :: Int, do: syscall0(number)
+
+  pub fn call3(number: Int, a: Int, b: Pointer(UInt8), c: Int) :: Int, do: syscall3(number, a, b, c)
+
+  pub fn call6(number: Int, a: Int, b: Int, c: Int, d: Int, e: Int) :: Int, do: syscall6(number, a, b, c, d, e, 0)
+
+  pub fn map(
+    number: Int,
+    address: Pointer(UInt8),
+    size: Int,
+    protection: Int,
+    flags: Int,
+    file: Int,
+    offset: Int
+  ) :: Pointer(UInt8) do
+    syscall_map(number, address, size, protection, flags, file, offset)
+  end
+
+  pub fn unmap(number: Int, address: Pointer(UInt8), size: Int) :: Int, do: syscall_unmap(number, address, size)
+
+  pub fn protect(number: Int, address: Pointer(UInt8), size: Int, permission: Int) :: Int do
+    syscall_protect(number, address, size, permission)
+  end
+
+  pub fn futex(number: Int, word: Pointer(UInt32), operation: Int, value: Int) :: Int do
+    syscall_futex(number, word, operation, value, nil)
+  end
+end

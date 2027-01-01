@@ -1,0 +1,49 @@
+from std.os import { Process }
+
+mod Paper do
+  pub struct
+    # Without a terminal there are no colors, and the marks are words.
+    terminal: Bool = false,
+    portuguese: Bool = false
+
+  pub type Color = :green | :red | :yellow | :gray | :bold
+
+  pub fn new(terminal: Bool) :: Paper, do: %Paper{terminal: terminal, portuguese: Process.env("ZYSU_LANG") == "pt"}
+
+  pub fn colored(paper: Paper, color: Color, text: String) :: String do
+    let code = case color do
+      :bold -> 1
+      :red -> 31
+      :green -> 32
+      :yellow -> 33
+      :gray -> 90
+    end
+
+    if (paper.terminal), do: "\x1b[#{code}m#{text}\x1b[0m", else: copy text
+  end
+
+  pub fn mark(paper: Paper, passed: Bool) :: String do
+    case {paper.terminal, passed} do
+      {true, true} -> colored(paper, :green, "✓")
+      {true, false} -> colored(paper, :red, "✗")
+      {false, true} -> "ok  "
+      {false, false} -> "FAIL"
+    end
+  end
+
+  pub fn skipped(paper: Paper) :: String, do: if (paper.terminal), do: colored(paper, :yellow, "-"), else: "skip"
+
+  pub fn mark_width(paper: Paper) :: Int, do: if (paper.terminal), do: 1, else: 4
+
+  pub fn said(paper: Paper, english: String, portuguese: String) :: String do
+    if (paper.portuguese), do: copy portuguese, else: copy english
+  end
+
+  pub fn time(paper: Paper, hundredths: Int) :: String do
+    let part = String.pad_start("#{Int.rem(hundredths, 100)}", 2, "0")
+
+    "#{hundredths / 100}#{said(paper, ".", ",")}#{part} s"
+  end
+
+  pub fn width() :: Int, do: 80
+end

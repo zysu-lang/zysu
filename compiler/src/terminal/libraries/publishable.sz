@@ -1,0 +1,46 @@
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from builder.packages import { Registry }
+from builder.project import { Dependency, LibrarySources, Project }
+
+mod Publishable do
+  pub fn checked(p: Project) :: Shell.Done do
+    with :ok <- described(p), :ok <- inside(p), :ok <- from_registry(p.dependencies) do
+      LibrarySources.only_own("zysu.toml", p.name, p.root)
+    end
+  end
+
+  fn described(p: Project) :: Shell.Done do
+    cond do
+      not Project.library_name?(p.name) ->
+        {:error, Msg.text(:publish_name, [Screen.line(p.name)])}
+
+      p.description == "" or not Screen.clean?(p.description) ->
+        {:error, Msg.text(:publish_field, ["description"])}
+
+      not Registry.repository?(p.repository) ->
+        {:error, Msg.text(:publish_repository, [Screen.line(p.repository)])}
+
+      Version.full(p.version) == nil ->
+        {:error, Msg.text(:project_version_form, ["zysu.toml", Screen.line(p.version)])}
+
+      true ->
+        :ok
+    end
+  end
+
+  fn inside(p: Project) :: Shell.Done do
+    let outside = Project.outside?(p)
+
+    if (outside), do: {:error, Msg.text(:dependency_entry_outside, ["zysu.toml", p.root])}, else: :ok
+  end
+
+  fn from_registry(dependencies: [Dependency]) :: Shell.Done do
+    case List.find(dependencies, fn one -> not Dependency.from_registry?(one) end) do
+      nil -> :ok
+      other -> {:error, Msg.text(:publish_origin, [other.name])}
+    end
+  end
+end

@@ -1,0 +1,375 @@
+from std.text.TomlNode import { Table }
+from std.codec import { DecodeError, Decoder }
+
+mod TomlDecoder do
+  pub struct
+    input: TomlNode,
+    line: Int,
+    open: [TomlFrame] = [],
+    held: String = "",
+    union: String = "",
+    boxed: Bool = false,
+    # As in `JsonDecoder`.
+    merge: Bool = false,
+    absent: DecodeError? = nil
+
+  pub fn new(root: Table) :: TomlDecoder, do: %TomlDecoder{input: %TomlNode{line: 1, content: {:table, root}}, line: 1}
+
+  pub fn error(d: TomlDecoder, message: String) :: DecodeError, do: error(d, {:message, message})
+
+  pub fn error(d: TomlDecoder, reason: DecodeError.Reason) :: DecodeError do
+    %DecodeError{reason: reason, line: d.line}
+  end
+
+  pub fn expected(d: TomlDecoder, what: String) :: DecodeError do
+    let absent = d.absent
+
+    if (absent != nil), do: absent, else: error(d, {:expected, what, TomlNode.shown(d.input)})
+  end
+
+  pub fn content(inout d: TomlDecoder) :: TomlNode.Content do
+    case d.input.content do
+      {:table, table} when d.merge ->
+        d.merge = false
+        case Map.get(table, "value") do
+          nil ->
+            d.absent = error(d, "missing \"value\" of #{d.union}")
+            # An empty list, which no scalar accepts, so the next read fails.
+            d.input = %TomlNode{line: d.line, content: {:list, []}}
+            d.input.content
+
+          value ->
+            entered(&d, %TomlFrame{line: d.line, step: TomlFrame.step("value"), apart: true})
+            moved_to(&d, value)
+            value.content
+        end
+
+      found -> found
+    end
+  end
+
+  pub fn unboxed(inout d: TomlDecoder) :: Result(:ok, DecodeError) do
+    let absent = d.absent
+
+    d.merge = false
+    case d.open do
+      _ when absent != nil -> {:error, absent}
+
+      [%TomlFrame{apart: true} | _] ->
+        left(&d)
+        {:ok, :ok}
+
+      _ -> {:ok, :ok}
+    end
+  end
+
+  # The path as the file writes it: annotations may rename fields.
+  pub fn placed(d: TomlDecoder, sink e: DecodeError) :: DecodeError do
+    let steps = List.fold(d.open, [], fn frame, path -> with_step(path, frame.step) end)
+
+    %DecodeError{e | path: steps, line: d.line}
+  end
+
+  pub fn entered(inout d: TomlDecoder, frame: TomlFrame) :: :ok do
+    d.open = [frame | d.open]
+    :ok
+  end
+
+  pub fn left(inout d: TomlDecoder) :: :ok do
+    case d.open do
+      [] ->
+        :ok
+
+      [frame | outer] ->
+        d.line = frame.line
+        d.open = outer
+        :ok
+    end
+  end
+
+  pub fn advanced?(inout d: TomlDecoder) :: Bool do
+    case d.open do
+      [%TomlFrame{left: [{step, node} | rest], line: line, strict: strict} | outer] ->
+        d.open = [%TomlFrame{line: line, left: rest, step: step, strict: strict} | outer]
+        d.held = name_of(step)
+        moved_to(&d, node)
+        true
+
+      _ ->
+        left(&d)
+        false
+    end
+  end
+
+  pub fn strict?(d: TomlDecoder) :: Bool do
+    case d.open do
+      [] -> false
+      [frame | _] -> frame.strict
+    end
+  end
+
+  pub fn named(inout d: TomlDecoder, name: String) :: Result(:ok, DecodeError) do
+    d.held = name
+    d.boxed = false
+    {:ok, :ok}
+  end
+
+  pub fn tagged(inout d: TomlDecoder, sink table: Table, tag: String) :: Result(:ok, DecodeError) do
+    case Map.get(table, tag) do
+      nil ->
+        {:error, error(d, "missing \"#{tag}\" of #{d.union}")}
+
+      %TomlNode{content: {:text, name}} ->
+        d.held = name
+        d.boxed = true
+        d.input = %TomlNode{line: d.line, content: {:table, Map.delete(table, tag)}}
+        {:ok, :ok}
+
+      other ->
+        moved_to(&d, other)
+        {:error, expected(d, "a string for the tag of " <> d.union)}
+    end
+  end
+
+  pub fn opened(inout d: TomlDecoder, name: String) :: Result(:ok, DecodeError) do
+    case d.input.content do
+      {:table, table} -> found(&d, name, Map.get(table, name))
+      _ -> {:error, expected(d, "a table for " <> d.union)}
+    end
+  end
+
+  pub fn list(inout d: TomlDecoder) :: Result(Int?, DecodeError) do
+    case content(&d) do
+      {:list, items} when d.absent == nil ->
+        entered(&d, TomlFrame.of(d.line, items))
+        {:ok, List.length(items)}
+
+      _ ->
+        {:error, expected(d, "an array")}
+    end
+  end
+
+  fn with_step(sink path: [DecodeError.Step], step: DecodeError.Step?) :: [DecodeError.Step] do
+    case step do
+      nil -> path
+      found -> [found | path]
+    end
+  end
+
+  fn name_of(step: DecodeError.Step) :: String do
+    case step do
+      {:field, name} -> name
+      {:key, name} -> name
+      {:variant, name} -> name
+      {:index, _} -> ""
+    end
+  end
+
+  fn moved_to(inout d: TomlDecoder, node: TomlNode) :: :ok do
+    d.line = node.line
+    d.input = node
+    :ok
+  end
+
+  fn found(inout d: TomlDecoder, name: String, node: TomlNode?) :: Result(:ok, DecodeError) do
+    case node do
+      nil ->
+        {:error, error(d, "missing \"#{name}\" of #{d.union}")}
+
+      value ->
+        entered(&d, %TomlFrame{line: d.line, step: TomlFrame.step(name)})
+        moved_to(&d, value)
+        {:ok, :ok}
+    end
+  end
+end
+
+impl Decoder, for: TomlDecoder do
+  annotations struct_note: Toml.StructOptions, type_note: Toml.UnionOptions,
+              field_note: Toml.FieldOptions, variant_note: Toml.VariantOptions
+
+  compile fn field_key(record, field, note), do: if (note.skip), do: nil, else: Toml.wire_name(record, field, note)
+
+  compile fn variant_key(union, variant, note), do: Toml.variant_name(union, variant, note)
+
+  fn null?(inout d), do: false
+
+  fn bool(inout d) do
+    case TomlDecoder.content(&d) do
+      {:bool, flag} -> {:ok, flag}
+      _ -> {:error, TomlDecoder.expected(d, "a boolean")}
+    end
+  end
+
+  fn int(inout d) do
+    case TomlDecoder.content(&d) do
+      {:int, number} -> {:ok, number}
+      _ -> {:error, TomlDecoder.expected(d, "an integer")}
+    end
+  end
+
+  fn uint64(inout d) do
+    case TomlDecoder.content(&d) do
+      {:int, number} when number >= 0 -> {:ok, UInt64.wrap(number)}
+      _ -> {:error, TomlDecoder.expected(d, "an unsigned integer")}
+    end
+  end
+
+  fn float(inout d) do
+    case TomlDecoder.content(&d) do
+      {:int, number} -> {:ok, Float.from_int(number)}
+      _ -> {:error, TomlDecoder.expected(d, "a number")}
+    end
+  end
+
+  fn string(inout d) do
+    case TomlDecoder.content(&d) do
+      {:text, text} -> {:ok, text}
+      _ -> {:error, TomlDecoder.expected(d, "a string")}
+    end
+  end
+
+  fn binary(inout d) do
+    case TomlDecoder.content(&d) do
+      {:text, text} ->
+        case Base64.decode(text) do
+          nil -> {:error, TomlDecoder.error(d, "invalid base64")}
+          made -> {:ok, made}
+        end
+
+      _ ->
+        {:error, TomlDecoder.expected(d, "a base64 string")}
+    end
+  end
+
+  fn begin_list(inout d), do: TomlDecoder.list(&d)
+
+  fn next_element(inout d), do: {:ok, TomlDecoder.advanced?(&d)}
+
+  fn begin_map(inout d) do
+    case TomlDecoder.content(&d) do
+      {:table, table} ->
+        TomlDecoder.entered(&d, TomlFrame.of(d.line, table))
+        {:ok, Map.size(table)}
+
+      _ ->
+        {:error, TomlDecoder.expected(d, "a table")}
+    end
+  end
+
+  fn next_key(inout d), do: if (TomlDecoder.advanced?(&d)), do: {:ok, d.held}, else: {:ok, nil}
+
+  fn begin_record(inout d, name, note) do
+    case d.input.content do
+      {:table, table} ->
+        d.merge = false
+        TomlDecoder.entered(&d, %TomlFrame{TomlFrame.of(d.line, table) | strict: note.deny_unknown})
+        {:ok, :ok}
+
+      _ ->
+        {:error, TomlDecoder.expected(d, "a table for " <> name)}
+    end
+  end
+
+  fn next_field(inout d), do: {:ok, TomlDecoder.advanced?(&d)}
+
+  fn key_length(d), do: String.byte_size(d.held)
+
+  fn key_equals?(d, key), do: d.held == key
+
+  fn key_text(d), do: d.held
+
+  fn skip_value(inout d) do
+    if (TomlDecoder.strict?(d)), do: {:error, TomlDecoder.error(d, :unknown_key)}, else: {:ok, :ok}
+  end
+
+  fn end_record(inout d), do: {:ok, :ok}
+
+  fn begin_variant(inout d, union, note) do
+    let content = TomlDecoder.content(&d)
+
+    d.union = union
+    case {content, note.tag} do
+      {{:text, name}, nil} -> TomlDecoder.named(&d, name)
+      {{:table, table}, _} -> TomlDecoder.tagged(&d, table, Toml.tag_name(note))
+      {_, nil} -> {:error, TomlDecoder.expected(d, "a string or a table for " <> union)}
+      _ -> {:error, TomlDecoder.expected(d, "a table for " <> union)}
+    end
+  end
+
+  fn payload(inout d, shape, payloads, note) do
+    case {shape, d.boxed} do
+      {:bare, true} when note.tag == nil -> {:error, TomlDecoder.error(d, {:expected, "the string \"#{d.held}\"", nil})}
+
+      {:bare, _} -> {:ok, :ok}
+
+      {_, false} -> {:error, TomlDecoder.error(d, {:expected, "a table for #{d.held} of #{d.union}", nil})}
+
+      {:record, _} ->
+        d.merge = true
+        {:ok, :ok}
+
+      {:one, _} -> TomlDecoder.opened(&d, "value")
+
+      {:many, _} ->
+        with {:ok, _} <- TomlDecoder.opened(&d, "values"), {:ok, _} <- TomlDecoder.list(&d) do
+          {:ok, :ok}
+        end
+    end
+  end
+
+  fn end_variant(inout d, shape, note) do
+    case shape do
+      :bare -> {:ok, :ok}
+
+      :record -> TomlDecoder.unboxed(&d)
+
+      :one ->
+        TomlDecoder.left(&d)
+        {:ok, :ok}
+
+      :many ->
+        if (TomlDecoder.advanced?(&d)) do
+          {:error, TomlDecoder.error(d, "too many values for " <> d.union)}
+        else
+          TomlDecoder.left(&d)
+          {:ok, :ok}
+        end
+    end
+  end
+
+  fn begin_enum(inout d, union, note) do
+    let content = TomlDecoder.content(&d)
+
+    d.union = union
+    case {content, note.tag} do
+      {{:text, name}, nil} -> TomlDecoder.named(&d, name)
+      {_, nil} -> {:error, TomlDecoder.expected(d, "a string for " <> union)}
+      {{:table, table}, _} -> TomlDecoder.tagged(&d, table, Toml.tag_name(note))
+      _ -> {:error, TomlDecoder.expected(d, "a table for " <> union)}
+    end
+  end
+
+  fn kind(d) do
+    case d.input.content do
+      {:text, _} -> :string
+      {:int, _} -> :number
+      {:bool, _} -> :bool
+      {:list, _} -> :list
+      {:table, _} -> :map
+    end
+  end
+
+  fn uncommon?(d), do: false
+
+  fn number_text(inout d) do
+    case TomlDecoder.content(&d) do
+      {:int, number} -> {:ok, "#{number}"}
+      _ -> {:error, TomlDecoder.expected(d, "a number")}
+    end
+  end
+
+  fn error(d, message), do: TomlDecoder.error(d, message)
+
+  fn error_for(d, reason), do: TomlDecoder.error(d, reason)
+end

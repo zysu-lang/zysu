@@ -1,0 +1,119 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod FieldList do
+  pub struct
+    fields: [Ast.FieldDecl] = [],
+    defaults: [Ast.Field] = [],
+    members: [Ast.Member] = [],
+    hidden: [String] = []
+
+  pub fn notes(found: FieldList, own: [Ast.Note]) :: Ast.Notes, do: {own, found.members, found.hidden}
+
+  pub fn commas(tokens: Tokens) :: Parsed(FieldList) do
+    commas(Tokens.skip_lines(tokens), %FieldList{})
+  end
+
+  fn commas(tokens: Tokens, found: FieldList) :: Parsed(FieldList) do
+    with {:ok, more, rest} <- field(tokens, found) do
+      if (Tokens.at?(rest, :comma)) do
+        let next = Tokens.drop(rest)
+
+        commas(if (Annotation.follows?(next)), do: Tokens.skip_lines(next), else: next, more)
+      else
+        {:ok, in_order(more), rest}
+      end
+    end
+  end
+
+  pub fn lines(tokens: Tokens) :: Parsed(FieldList), do: lines(Tokens.skip_lines(tokens), %FieldList{})
+
+  fn lines(tokens: Tokens, found: FieldList) :: Parsed(FieldList) do
+    case tokens do
+      [{:kw, _, :end} | _] -> {:ok, in_order(found), tokens}
+
+      [{:name, _, "derive"}, {:module, _, _} | _] -> {:ok, in_order(found), tokens}
+
+      _ ->
+        with {:ok, more, rest} <- field(tokens, found) do
+          case rest do
+            [{:kw, _, :end} | _] -> {:ok, in_order(more), rest}
+            [{:sym, _, :comma} | next] -> lines(Tokens.skip_lines(next), more)
+            [{:nl, _} | next] -> lines(Tokens.skip_lines(next), more)
+            _ -> Parsed.unexpected(rest, :expected_line_end)
+          end
+        end
+    end
+  end
+
+  fn in_order(found: FieldList) :: FieldList do
+    %FieldList{
+      fields: List.reverse(found.fields),
+      defaults: List.reverse(found.defaults),
+      members: List.reverse(found.members),
+      hidden: List.reverse(found.hidden)
+    }
+  end
+
+  fn field(tokens: Tokens, found: FieldList) :: Parsed(FieldList) do
+    with {:ok, members, rest} <- noted(tokens, found) do
+      let {hides, rest} = hides(rest)
+
+      declared(rest, %FieldList{found | members: members}, hides)
+    end
+  end
+
+  fn declared(tokens: Tokens, found: FieldList, hides: Bool) :: Parsed(FieldList) do
+    with {:ok, at, name, rest} <- name(tokens),
+         :ok <- first_use(found, at, name),
+         {:ok, t, rest} <- WrittenType.parse(rest),
+         {:ok, value, rest} <- Parsed.optional(rest, :assign, &Expression.parse/1) do
+      let defaults = case value do
+        nil -> found.defaults
+        given -> [{name, given} | found.defaults]
+      end
+
+      let hidden = if (hides), do: [name | found.hidden], else: found.hidden
+      let fields = [{name, t} | found.fields]
+
+      {:ok, %FieldList{found | fields: fields, defaults: defaults, hidden: hidden}, rest}
+    end
+  end
+
+  fn hides(tokens: Tokens) :: {Bool, Tokens} do
+    case tokens do
+      [{:name, _, "hidden"} | rest] when Tokens.key(rest) != nil -> {true, rest}
+      _ -> {false, tokens}
+    end
+  end
+
+  fn first_use(found: FieldList, at: Int, name: String) :: Parsed.Done do
+    let {names, _} = List.unzip(found.fields)
+
+    if (List.any?(names, fn other -> other == name end)), do: {:error, at, Msg.of(:field_twice, [name])}, else: :ok
+  end
+
+  fn name(tokens: Tokens) :: Parsed.Name do
+    case Tokens.key(tokens) do
+      nil -> Parsed.unexpected(tokens, :expected_field_type)
+      {at, name, rest} -> {:ok, at, name, rest}
+    end
+  end
+
+  fn noted(tokens: Tokens, found: FieldList) :: Parsed([Ast.Member]) do
+    if (Tokens.at?(tokens, :at)) do
+      with {:ok, notes, rest} <- Annotation.list(tokens) do
+        let next = Tokens.skip_lines(rest)
+        let {_, named} = hides(next)
+
+        if (Tokens.key(named) == nil) do
+          Annotation.misplaced(next)
+        else
+          {:ok, [{List.length(found.fields), notes} | found.members], next}
+        end
+      end
+    else
+      {:ok, found.members, tokens}
+    end
+  end
+end

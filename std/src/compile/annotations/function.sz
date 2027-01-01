@@ -1,0 +1,6 @@
+# Written by its name in an option of an annotation: `Database.pool`.
+mod Function do
+  pub struct
+    module: String,
+    name: String
+end

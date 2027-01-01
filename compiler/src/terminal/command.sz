@@ -1,0 +1,59 @@
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.pipeline import { Compile }
+from builder.project import { Dependencies, Options, Project }
+from builder.packages import { Install, LibraryStore, Settings }
+
+mod Command do
+  pub type Change = (LibraryStore) -> Compile.Result(:ok)
+  pub type ChangeBy = (LibraryStore, Options, String) -> Compile.Result(:ok)
+
+  pub fn build_options(args: [String], command: String) :: Compile.Result(Options) do
+    let written = Options.parsed(args, Options.blank())
+
+    Parallel.limited(written.jobs)
+    with {:ok, o} <- Settings.settled(written), :ok <- Options.checked(o), :ok <- Options.bare(o, command) do
+      Parallel.limited(o.jobs)
+      {:ok, o}
+    end
+  end
+
+  pub fn library_options(args: [String]) :: Compile.Result(Options) do
+    case List.find(args, fn arg -> String.starts_with?(arg, "-") and arg != "--offline" and arg != "--quiet" end) do
+      nil -> {:ok, Options.parsed(args, Options.blank())}
+      option -> {:error, Msg.text(:option_unknown, [option])}
+    end
+  end
+
+  pub fn in_project(command: String) :: Shell.Done do
+    if (Project.here?()), do: :ok, else: {:error, Msg.text(:project_absent, [command])}
+  end
+
+  pub fn one_argument(o: Options, command: String) :: Compile.Result(String) do
+    case o.files do
+      [argument] -> {:ok, argument}
+      _ -> {:error, Msg.text(:argument_one, [command])}
+    end
+  end
+
+  pub fn libraries(args: [String], command: String, audited: Bool) :: Compile.Result({Project, Dependencies}) do
+    let o = Options.parsed(args, Options.blank())
+
+    with :ok <- in_project(command), :ok <- Options.checked(o), :ok <- Options.bare(o, command) do
+      Install.settled(o, audited)
+    end
+  end
+
+  pub fn changed_by(args: [String], command: String, fresh: Bool, change: ChangeBy) :: Shell.Done do
+    with {:ok, o} <- library_options(args), :ok <- in_project(command), {:ok, argument} <- one_argument(o, command) do
+      changed(o, fresh, fn store -> change(store, o, argument) end)
+    end
+  end
+
+  pub fn changed(o: Options, fresh: Bool, change: Change) :: Shell.Done do
+    with {:ok, _} <- Install.session(o, fresh, change) do
+      :ok
+    end
+  end
+end

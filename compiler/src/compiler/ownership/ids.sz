@@ -1,0 +1,182 @@
+mod Ids do
+  # A bit set: names 0 to 127 are in the first two numbers, the others in sorted 64-bit words.
+  pub type T = {Int, Int, [Word]}
+
+  pub type Word = {Int, Int}
+
+  pub fn none() :: T, do: {0, 0, []}
+
+  pub fn one(id: Int) :: T, do: added(none(), id)
+
+  pub fn has?(s: T, id: Int) :: Bool do
+    let {low, high, more} = s
+
+    cond do
+      id >= 0 and id < 64 -> ((low >>> id) &&& 1) == 1
+      id >= 64 and id < 128 -> ((high >>> (id - 64)) &&& 1) == 1
+      true -> (word_at(more, id >>> 6) >>> (id &&& 63) &&& 1) == 1
+    end
+  end
+
+  pub fn added(s: T, id: Int) :: T do
+    let {low, high, more} = s
+
+    cond do
+      id >= 0 and id < 64 -> {low ||| (1 <<< id), high, more}
+      id >= 64 and id < 128 -> {low, high ||| (1 <<< (id - 64)), more}
+      true -> {low, high, merged(more, [word_of(id)])}
+    end
+  end
+
+  pub fn removed(s: T, id: Int) :: T do
+    let {low, high, more} = s
+
+    cond do
+      id >= 0 and id < 64 -> {low &&& ~~~(1 <<< id), high, more}
+      id >= 64 and id < 128 -> {low, high &&& ~~~(1 <<< (id - 64)), more}
+      true -> {low, high, kept_out(more, [word_of(id)])}
+    end
+  end
+
+  pub fn union(a: T, b: T) :: T do
+    let {al, ah, am} = a
+    let {bl, bh, bm} = b
+
+    {al ||| bl, ah ||| bh, merged(am, bm)}
+  end
+
+  pub fn minus(a: T, b: T) :: T do
+    let {al, ah, am} = a
+    let {bl, bh, bm} = b
+
+    {al &&& ~~~bl, ah &&& ~~~bh, kept_out(am, bm)}
+  end
+
+  pub fn common(a: T, b: T) :: T do
+    let {al, ah, am} = a
+    let {bl, bh, bm} = b
+
+    {al &&& bl, ah &&& bh, kept_in(am, bm)}
+  end
+
+  pub fn negatives(s: T) :: T do
+    let {_, _, more} = s
+    let below = List.take_while(more, fn word ->
+      let {place, _} = word
+
+      place < 0
+    end)
+
+    {0, 0, below}
+  end
+
+  pub fn lowest(s: T) :: Int? do
+    let {low, high, more} = s
+
+    cond do
+      low != 0 -> first_bit(low, 0)
+
+      high != 0 -> 64 + first_bit(high, 0)
+
+      true ->
+        case more do
+          [] -> nil
+          [{place, bits} | _] -> place * 64 + first_bit(bits, 0)
+        end
+    end
+  end
+
+  pub fn empty?(s: T) :: Bool do
+    let {low, high, more} = s
+
+    low == 0 and high == 0 and more == []
+  end
+
+  pub fn from_list(ids: [Int]) :: T, do: added_all(ids, none())
+
+  pub fn added_all(ids: [Int], sink acc: T) :: T do
+    case ids do
+      [] -> acc
+      [id | rest] -> added_all(rest, added(acc, id))
+    end
+  end
+
+  pub fn to_list(s: T) :: [Int] do
+    let {low, high, more} = s
+    let others = List.reduce(more, [], fn word, acc ->
+      let {place, found} = word
+
+      bits(found, place * 64, 0, acc)
+    end)
+
+    List.reverse(bits(high, 64, 0, bits(low, 0, 0, others)))
+  end
+
+  fn bits(word: Int, base: Int, i: Int, sink acc: [Int]) :: [Int] do
+    cond do
+      i >= 64 -> acc
+      word == 0 -> acc
+      ((word >>> i) &&& 1) == 1 -> bits(word &&& ~~~(1 <<< i), base, i + 1, [base + i | acc])
+      true -> bits(word, base, i + 1, acc)
+    end
+  end
+
+  fn first_bit(word: Int, i: Int) :: Int, do: if (((word >>> i) &&& 1) == 1), do: i, else: first_bit(word, i + 1)
+
+  fn word_of(id: Int) :: Word, do: {id >>> 6, 1 <<< (id &&& 63)}
+
+  fn word_at(words: [Word], place: Int) :: Int do
+    case words do
+      [{found, bits} | _] when found == place -> bits
+      [{found, _} | rest] when found < place -> word_at(rest, place)
+      _ -> 0
+    end
+  end
+
+  fn merged(a: [Word], b: [Word]) :: [Word] do
+    case {a, b} do
+      {[], _} -> b
+
+      {_, []} -> a
+
+      {[{p, x} | rest], [{q, y} | others]} ->
+        cond do
+          p == q -> [{p, x ||| y} | merged(rest, others)]
+          p < q -> [{p, x} | merged(rest, b)]
+          true -> [{q, y} | merged(a, others)]
+        end
+    end
+  end
+
+  fn kept_in(a: [Word], b: [Word]) :: [Word] do
+    case {a, b} do
+      {[{p, x} | rest], [{q, y} | others]} ->
+        cond do
+          p == q -> filled({p, x &&& y}, kept_in(rest, others))
+          p < q -> kept_in(rest, b)
+          true -> kept_in(a, others)
+        end
+
+      _ -> []
+    end
+  end
+
+  fn kept_out(a: [Word], b: [Word]) :: [Word] do
+    case {a, b} do
+      {[{p, x} | rest], [{q, y} | others]} ->
+        cond do
+          p == q -> filled({p, x &&& ~~~y}, kept_out(rest, others))
+          p < q -> [{p, x} | kept_out(rest, b)]
+          true -> kept_out(a, others)
+        end
+
+      _ -> a
+    end
+  end
+
+  fn filled(word: Word, rest: [Word]) :: [Word] do
+    let {_, bits} = word
+
+    if (bits == 0), do: rest, else: [word | rest]
+  end
+end

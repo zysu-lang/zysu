@@ -1,0 +1,95 @@
+from compiler.text import { Text }
+
+mod Symbols do
+  type Place = {Int, Int, String}
+
+  pub fn first(line: String) :: String do
+    case next(line, 0, String.byte_size(line)) do
+      nil -> ""
+      {_, _, name} -> name
+    end
+  end
+
+  pub fn all(text: String) :: [String], do: List.reverse(names(text, 0, code_end(text), []))
+
+  fn names(text: String, at: Int, stop: Int, sink found: [String]) :: [String] do
+    case next(text, at, stop) do
+      nil -> found
+      {start, _, name} -> names(text, start, stop, [name | found])
+    end
+  end
+
+  pub fn renamed(text: String, name_of: (String) -> String?) :: String do
+    let {kept, pieces} = pieces(text, name_of, {0, code_end(text)}, 0, [])
+    let size = String.byte_size(text)
+
+    if (kept == 0), do: text, else: String.concat(List.reverse([String.slice(text, kept, size - kept) | pieces]))
+  end
+
+  # The new text in pieces, newest first, and how far the old one was read.
+  fn pieces(
+    text: String,
+    name_of: (String) -> String?,
+    span: {Int, Int},
+    kept: Int,
+    sink made: [String]
+  ) :: {Int, [String]} do
+    let {at, stop} = span
+
+    case next(text, at, stop) do
+      nil ->
+        {kept, made}
+
+      {start, after_name, name} ->
+        case name_of(name) do
+          nil ->
+            pieces(text, name_of, {start, stop}, kept, made)
+
+          fresh ->
+            let before = String.slice(text, kept, start - kept)
+
+            pieces(text, name_of, {after_name, stop}, after_name, ["\"#{fresh}\"", before | made])
+        end
+    end
+  end
+
+  fn next(text: String, at: Int, stop: Int) :: Place? do
+    cond do
+      at >= stop -> nil
+
+      String.byte_at(text, at) != 64 -> next(text, at + 1, stop)
+
+      String.matches_at?(text, at + 1, "\"") ->
+        let last = name_end(text, at + 2, stop, true)
+
+        {at + 1, Int.min(last + 1, stop), String.slice(text, at + 2, last - at - 2)}
+
+      true ->
+        let last = name_end(text, at + 1, stop, false)
+
+        {at + 1, last, String.slice(text, at + 1, last - at - 1)}
+    end
+  end
+
+  fn name_end(text: String, at: Int, stop: Int, quoted: Bool) :: Int do
+    if (at < stop and name_byte?(String.byte_at(text, at), quoted)), do: name_end(text, at + 1, stop, quoted), else: at
+  end
+
+  fn name_byte?(byte: Int, quoted: Bool) :: Bool do
+    if (quoted) do
+      byte != 34
+    else
+      Text.letter?(byte) or Text.digit?(byte) or byte == 36 or byte == 45 or byte == 46 or byte == 95
+    end
+  end
+
+  # The bytes of a constant contain no names.
+  fn code_end(text: String) :: Int do
+    let data = if (String.starts_with?(text, "@")), do: String.index_of(text, " c\""), else: nil
+
+    case data do
+      nil -> String.byte_size(text)
+      at -> at
+    end
+  end
+end

@@ -1,0 +1,153 @@
+from std.codec import { Codec, DecodeError, Decoder }
+
+mod GroupDecoder do
+  # `left` has the groups still to be read. Without a match it only collects the pattern of the record.
+  pub struct
+    match: Match?,
+    left: [{String, Int}] = [],
+    key: String = "",
+    value: String = "",
+    pattern: String = "",
+    steps: Int = 0,
+    memory: Int = 0
+
+  pub fn asking() :: GroupDecoder, do: %GroupDecoder{match: nil}
+
+  pub fn of(match: Match) :: GroupDecoder, do: %GroupDecoder{match: match, left: match.names}
+
+  pub fn wrong(message: String) :: DecodeError, do: %DecodeError{reason: {:message, message}}
+
+  pub fn unsigned(text: String, at: Int, sum: UInt64) :: UInt64? do
+    let most = UInt64.wrap(1844674407370955161)
+
+    if (at == String.byte_size(text)) do
+      if (at == 0), do: nil, else: sum
+    else
+      let digit = String.byte_at(text, at) - 48
+
+      if (digit < 0 or digit > 9 or sum > most or (sum == most and digit > 5)) do
+        nil
+      else
+        unsigned(text, at + 1, sum * UInt64.wrap(10) + UInt64.wrap(digit))
+      end
+    end
+  end
+
+  pub fn expected(d: GroupDecoder, what: String) :: DecodeError do
+    %DecodeError{reason: {:expected, what, "\"#{d.value}\""}}
+  end
+end
+
+impl Decoder, for: GroupDecoder do
+  annotations struct_note: Regex.Pattern,
+              type_note: Codec.NoNote,
+              field_note: Codec.NoNote,
+              variant_note: Codec.NoNote
+
+  compile fn field_key(record, field, note), do: field.name
+
+  compile fn variant_key(union, variant, note), do: variant.tag
+
+  fn begin_record(inout d, name, note) do
+    d.pattern = note.text
+    d.steps = note.steps
+    d.memory = note.memory
+    if (d.match == nil), do: {:error, GroupDecoder.wrong("no match")}, else: {:ok, :ok}
+  end
+
+  # A group that did not match counts as a missing field: nil, or the default.
+  fn next_field(inout d) do
+    case {d.match, d.left} do
+      {match, [{name, index} | rest]} when match != nil ->
+        d.left = rest
+        case Match.group(match, index) do
+          nil ->
+            next_field(&d)
+
+          value ->
+            d.key = name
+            d.value = value
+            {:ok, true}
+        end
+
+      _ ->
+        {:ok, false}
+    end
+  end
+
+  fn key_length(d), do: String.byte_size(d.key)
+
+  fn key_equals?(d, key), do: d.key == key
+
+  fn key_text(d), do: d.key
+
+  fn skip_value(inout d), do: {:ok, :ok}
+
+  fn end_record(inout d), do: {:ok, :ok}
+
+  fn null?(inout d), do: false
+
+  fn string(inout d), do: {:ok, d.value}
+
+  fn binary(inout d), do: {:ok, Binary.from_string(d.value)}
+
+  fn number_text(inout d), do: {:ok, d.value}
+
+  fn int(inout d) do
+    case String.to_int(d.value) do
+      nil -> {:error, GroupDecoder.expected(d, "an integer")}
+      number -> {:ok, number}
+    end
+  end
+
+  fn uint64(inout d) do
+    case GroupDecoder.unsigned(d.value, 0, UInt64.wrap(0)) do
+      nil -> {:error, GroupDecoder.expected(d, "an unsigned integer")}
+      number -> {:ok, number}
+    end
+  end
+
+  fn float(inout d) do
+    case Float.parse(d.value) do
+      nil -> {:error, GroupDecoder.expected(d, "a number")}
+      number -> {:ok, number}
+    end
+  end
+
+  fn bool(inout d) do
+    case d.value do
+      "true" -> {:ok, true}
+      "false" -> {:ok, false}
+      _ -> {:error, GroupDecoder.expected(d, "true or false")}
+    end
+  end
+
+  fn begin_enum(inout d, union, note) do
+    d.key = d.value
+    {:ok, :ok}
+  end
+
+  fn begin_variant(inout d, union, note) do
+    {:error, GroupDecoder.wrong("a group is one text, and #{union} has values")}
+  end
+
+  fn payload(inout d, shape, payloads, note), do: {:ok, :ok}
+
+  fn end_variant(inout d, shape, note), do: {:ok, :ok}
+
+  fn begin_list(inout d), do: {:error, GroupDecoder.wrong("a group is one text, and not a list")}
+
+  fn next_element(inout d), do: {:ok, false}
+
+  fn begin_map(inout d), do: {:error, GroupDecoder.wrong("a group is one text, and not a map")}
+
+  fn next_key(inout d), do: {:ok, nil}
+
+  fn kind(d), do: :string
+
+  fn uncommon?(d), do: false
+
+  fn error(d, message), do: GroupDecoder.wrong(message)
+
+  fn error_for(d, reason), do: %DecodeError{reason: reason}
+end

@@ -1,0 +1,116 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program, Try }
+from compiler.check import { Annotation, AnnotationUse, AnnotationWord, FunctionAnswer, KeptLife }
+
+# A function with a `keeps:` annotation: other functions can ask for its value.
+mod Provider do
+  pub struct
+    key: String,
+    module: Mod,
+    decl: Decl,
+    at: Int,
+    use: AnnotationUse,
+    library: ProviderLibrary,
+    sources: [ParameterSource],
+    answer: FunctionAnswer.Answer,
+    lasts: :program | :run,
+    word: String,
+    # The suffix for programs that answer reasons differently.
+    suffix: String = ""
+
+  # Whether its reasons go to the function that answers them. Not for values kept for the whole program, which only stop
+  # the start-up, nor for values that already are library answers.
+  pub fn refuses?(one: Provider, p: Program) :: Bool do
+    case one.answer do
+      {:result, _, bad} -> one.lasts == :run and not ProviderLibrary.answers?(one.library, p, bad)
+      _ -> false
+    end
+  end
+
+  pub fn own_key(one: Provider) :: String do
+    key(one.module.name, one.decl.name, one.use.annotation.scope)
+  end
+
+  pub fn all(p: Program, annotations: [Mod], m: Mod) :: {[Provider], [Msg.Fault]} do
+    let found = List.flat_map(Ast.functions(m.items), fn d ->
+      if (d.private or d.body == nil), do: [], else: List.map(d.notes, fn note -> of(p, annotations, m, d, note) end)
+    end)
+    let {some, faults} = Try.split(found)
+    let providers = List.flatten(some)
+
+    {providers, faults ++ repeated(providers)}
+  end
+
+  fn repeated(providers: [Provider]) :: [Msg.Fault] do
+    case providers do
+      [] ->
+        []
+
+      [first | rest] ->
+        let same = List.filter(rest, fn one -> one.key == first.key end)
+        let others = List.filter(rest, fn one -> one.key != first.key end)
+        let told = List.flat_map(same, fn one ->
+          let keys = List.map([first, one], fn made -> Text.or_empty(Annotation.key(made.use.annotation)) end)
+
+          Msg.faults(one.at, Msg.of(:kept_twice, [shown(first) | keys]))
+        end)
+
+        told ++ repeated(others)
+    end
+  end
+
+  fn of(p: Program, annotations: [Mod], m: Mod, d: Decl, note: Ast.Note) :: Try.T([Provider]) do
+    let {:note, at, _, _, _} = note
+
+    case AnnotationUse.on_function(p, annotations, m, d, note) do
+      {:ok, use} when AnnotationWord.keeps(use.annotation) != nil ->
+        case {ProviderLibrary.of(p, use.annotation), KeptLife.words(p, use.annotation), KeptLife.chosen(use)} do
+          {library, {first, _}, word} when library != nil and word != nil ->
+            let owner = %ToldParameter.Owner{program: p, module: m, decl: d, use: use}
+
+            with :ok <- AnnotationUse.heard(use, m, d, at),
+                 {:ok, sources} <- ParameterSource.all(p, annotations, m, d),
+                 {:ok, _} <- ToldParameter.of(owner, sources) do
+              let provider = %Provider{
+                key: key(m.name, d.name, use.annotation.scope),
+                module: m,
+                decl: d,
+                at: at,
+                use: use,
+                library: library,
+                sources: sources,
+                answer: FunctionAnswer.of(p, m, d),
+                lasts: if (word == first), do: :program, else: :run,
+                word: ":" <> word
+              }
+
+              {:ok, [provider]}
+            end
+
+          _ -> {:ok, []}
+        end
+
+      _ -> {:ok, []}
+    end
+  end
+
+  # The same function may be a provider of two libraries.
+  pub fn key(module: String, function: String, library: String) :: String, do: "#{module}.#{function}@#{library}"
+
+  pub fn function(key: String) :: String, do: String.join(List.take(String.split(key, "@"), 1), "")
+
+  pub fn shown(provider: Provider) :: String, do: provider.module.short <> "." <> provider.decl.name
+
+  pub fn value_name(key: String) :: String, do: String.replace(key, ".", "_") <> "@value"
+
+  pub fn asked(sources: [ParameterSource]) :: [String] do
+    List.uniq(List.flat_map(sources, fn source ->
+      case source.asked do
+        nil -> []
+        {key, _} -> [key]
+      end
+    end))
+  end
+end

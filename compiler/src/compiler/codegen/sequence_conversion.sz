@@ -1,0 +1,78 @@
+from compiler.types import { Type }
+from compiler.llvm import { CellLoop, Code, Flow, IndexLoop, Value }
+
+mod SequenceConversion do
+  pub fn array(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let kind = Context.held(context, Arrays.item(context, target))
+    let items = %Change{source: Arrays.item(context, source), target: Arrays.item(context, target), kind: kind}
+    let data = Code.extract(&code, value, 0)
+    let count = Code.extract(&code, value, 1)
+    let fresh = room(context, &code, kind, count)
+    let loop = IndexLoop.open(&code, IndexLoop.counter(&code), count)
+    let origin = Context.held(context, items.source)
+    let item = Code.loaded(&code, origin, Code.item(&code, origin, data, loop.index))
+    let made = owned(context, &code, item, items)
+
+    Code.store(&code, made, Code.item(&code, kind, fresh, loop.index))
+    IndexLoop.close(&code, loop)
+    Drop.drop(context, &code, value, source)
+    Code.built(&code, "%zy.array", [Value.pointer(fresh), Value.int(count), Value.int(count)])
+  end
+
+  # Zero capacity means no block, so an empty array must not allocate: nothing would free it.
+  fn room(context: Context, inout code: Code, kind: String, count: String) :: String do
+    let bytes = Code.set(&code, "mul i64 #{Code.size_of(&code, kind)}, #{count}")
+    let empty = Flow.fork(&code, Code.set(&code, "icmp eq i64 #{count}, 0"))
+
+    Flow.otherwise(&code, empty)
+    let block = HeapBlock.allocated(context, &code, bytes)
+
+    Flow.meet(&code, empty)
+    Code.set(&code, "phi ptr [ null, %#{empty.first} ], [ #{block}, %#{empty.other} ]")
+  end
+
+  pub fn list(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let item = Lists.item(context, target)
+    let change = %Change{source: Lists.item(context, source), target: item, kind: Context.held(context, item)}
+    let backwards = reversed(context, &code, value.ref, change, :copied)
+
+    Drop.drop(context, &code, value, source)
+    let made = reversed(context, &code, backwards, %Change{change | source: item}, :moved)
+
+    Drop.cells(context, &code, backwards, item)
+    Value.pointer(made)
+  end
+
+  fn reversed(context: Context, inout code: Code, first: String, change: Change, items: :copied | :moved) :: String do
+    let origin = Lists.node(context, change.source)
+    let to = Lists.node(context, change.target)
+    let cursor = Code.slot(&code, "ptr")
+    let made = Code.slot(&code, "ptr")
+
+    Code.store(&code, Value.pointer(first), cursor)
+    Code.store(&code, Value.pointer("null"), made)
+    let loop = CellLoop.open(&code, cursor)
+    let head = Code.field(&code, origin, loop.cell, 0)
+    let item = Code.loaded(&code, Context.held(context, change.source), head)
+    let kept = if (items == :copied), do: owned(context, &code, item, change), else: item
+    let cell = HeapBlock.allocated(context, &code, Code.size_of(&code, to))
+
+    Code.store(&code, kept, Code.field(&code, to, cell, 0))
+    let tail = Code.temp(&code)
+    let before = Code.loaded(&code, "ptr", made)
+
+    Code.set(&code, tail, "getelementptr #{to}, ptr #{cell}, i32 0, i32 1")
+    Code.store(&code, before, tail)
+    Code.store(&code, Value.pointer(cell), made)
+    CellLoop.next(&code, loop, origin)
+    CellLoop.close(&code, loop)
+    Code.load(&code, "ptr", made)
+  end
+
+  pub fn owned(context: Context, inout code: Code, item: Value, change: Change) :: Value do
+    let copy = Copy.copy(context, &code, item, change.source)
+    let made = Conversion.consumed(context, &code, copy, change.source, change.target)
+
+    Address.inlined(context, &code, made, change.target, change.kind)
+  end
+end

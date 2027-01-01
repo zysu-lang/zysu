@@ -1,0 +1,55 @@
+from compiler.llvm import { FieldKinds }
+mod FieldKinds do
+  pub fn at(kind: String, index: Int) :: String do
+    if (struct?(kind)), do: field_from(kind, 1, index), else: "i64"
+  end
+
+  pub fn all(kind: String) :: [String], do: if (struct?(kind)), do: fields_from(kind, 1), else: []
+
+  pub fn repeated(kind: String) :: {Int, String}? do
+    case String.split_once(String.slice(kind, 1, String.byte_size(kind) - 2), " x ") do
+      nil -> nil
+      {count, item} -> counted(String.to_int(String.trim(count)), String.trim(item))
+    end
+  end
+
+  fn counted(count: Int?, item: String) :: {Int, String}? do
+    case count do
+      nil -> nil
+      found -> {found, item}
+    end
+  end
+
+  fn struct?(kind: String) :: Bool, do: String.byte_size(kind) >= 4 and String.starts_with?(kind, "{")
+
+  fn field_from(kind: String, start: Int, index: Int) :: String do
+    let stop = field_end(kind, start, 0)
+
+    cond do
+      index == 0 -> cut(kind, start, stop)
+      last?(kind, stop) -> "i64"
+      true -> field_from(kind, stop + 1, index - 1)
+    end
+  end
+
+  fn fields_from(kind: String, start: Int) :: [String] do
+    let stop = field_end(kind, start, 0)
+
+    [cut(kind, start, stop) | if (last?(kind, stop)), do: [], else: fields_from(kind, stop + 1)]
+  end
+
+  fn field_end(kind: String, at: Int, depth: Int) :: Int do
+    let byte = String.byte_at(kind, at)
+
+    cond do
+      last?(kind, at) or (byte == 44 and depth == 0) -> at
+      byte == 123 or byte == 91 -> field_end(kind, at + 1, depth + 1)
+      byte == 125 or byte == 93 -> field_end(kind, at + 1, depth - 1)
+      true -> field_end(kind, at + 1, depth)
+    end
+  end
+
+  fn last?(kind: String, at: Int) :: Bool, do: at >= String.byte_size(kind) - 1
+
+  fn cut(kind: String, start: Int, stop: Int) :: String, do: String.trim(String.slice(kind, start, stop - start))
+end

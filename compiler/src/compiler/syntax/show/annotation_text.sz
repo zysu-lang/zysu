@@ -1,0 +1,40 @@
+from compiler.syntax import { Ast }
+
+mod AnnotationText do
+  pub fn all(notes: [Ast.Note]) :: String do
+    String.concat(List.map(notes, fn note -> show(note) <> " " end))
+  end
+
+  fn show(note: Ast.Note) :: String do
+    let {:note, _, module, key, options} = note
+    let name = case module do
+      nil -> "@" <> key
+      qualifier -> "@" <> qualifier <> "." <> key
+    end
+
+    if (options == []), do: name, else: name <> "(" <> Show.joined(options, ", ", &option/1) <> ")"
+  end
+
+  fn option(option: Ast.Option) :: String do
+    let {_, name, value} = option
+
+    name <> Show.prefixed(if (name == ""), do: "", else: ": ", value, &ExpressionText.show/1)
+  end
+
+  pub fn words(words: [Ast.Option]) :: String do
+    String.concat(List.map(words, fn word -> ", " <> option(word) end))
+  end
+
+  pub fn places(places: [Ast.Place]) :: String do
+    case places do
+      [{_, only}] -> ":" <> only
+      _ -> "[" <> Show.joined(places, ", ", fn place -> ":" <> place_name(place) end) <> "]"
+    end
+  end
+
+  pub fn place_name(place: Ast.Place) :: String do
+    let {_, name} = place
+
+    name
+  end
+end

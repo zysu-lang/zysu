@@ -1,0 +1,249 @@
+from std.io import { Console, File }
+from compiler.messages import { Msg }
+from std.os import { Clock, Process }
+from compiler.pipeline import { Compile }
+from builder.system import { FileLock, Turn }
+from builder.reporting import { Report, Screen }
+from builder.project import { Ask, Attempt, Dependencies, Options, Project }
+
+mod Install do
+  pub type Settled = Compile.Result(Dependencies)
+  pub type Ready = Compile.Result({Project, Dependencies})
+  pub type Mode = :keep | :raise_all | {:raise, String}
+
+  pub struct
+    store: LibraryStore,
+    options: Options,
+    project: String,
+    local: Dependencies,
+    asks: [Ask],
+    old: [Lock],
+    audited: Bool,
+    start: Int
+
+  # The result holds a shared lock on lib/: until it is released, nobody changes what was verified.
+  pub fn settled(o: Options, audited: Bool) :: Ready do
+    let start = Clock.monotonic_ns()
+    let result = with {:ok, p} <- Project.read(), {:ok, local} <- Dependencies.local(p, "", Process.cwd()) do
+      if (Dependencies.asks(local, p) != [] or File.exists?(Lock.file())) do
+        shared(o, audited, start)
+      else
+        if (audited and not o.quiet) do
+          Report.told([Report.phase(:libraries_audited, List.length(local.libraries), start)], [])
+        end
+        {:ok, {p, local}}
+      end
+    end
+
+    safe(result)
+  end
+
+  # Another zysu may change lib/ between the exclusive lock and the shared one, so all is verified again.
+  fn shared(o: Options, audited: Bool, start: Int) :: Ready do
+    let store = LibraryStore.opened(true, o.quiet, false)
+
+    with {:ok, turn} <- Turn.taken(turn_file(), :shared, o.quiet) do
+      case LibraryStore.used(store, fn -> read(store, o, audited, start, &unchanged/1) end) do
+        {:ok, {p, found}} -> {:ok, {p, %Dependencies{found | turn: turn}}}
+
+        {:error, _} ->
+          FileLock.released(turn)
+          with {:ok, _} <- session(o, false, fn alone -> read(alone, o, audited, start, &kept/1) end) do
+            shared(o, false, start)
+          end
+      end
+    end
+  end
+
+  fn read(store: LibraryStore, o: Options, audited: Bool, start: Int, act: (Install) -> Settled) :: Ready do
+    with {:ok, p} <- Project.read(),
+         {:ok, install} <- opened(p, store, o),
+         {:ok, found} <- act(%Install{install | audited: audited, start: start}) do
+      {:ok, {p, found}}
+    end
+  end
+
+  fn unchanged(i: Install) :: Settled do
+    let count = List.length(i.old)
+
+    case LockedTree.followed(tree(i, i.old), i.asks, [i.project]) do
+      {:ok, tree} when List.length(tree.found) == count and List.length(tree.intact) == count -> finished(i, tree, [])
+      _ -> {:error, Msg.text(:lock_stale, [])}
+    end
+  end
+
+  fn turn_file() :: String, do: "build/lib.turn"
+
+  pub fn within(p: Project, store: LibraryStore, o: Options, mode: Mode) :: Settled do
+    with {:ok, install} <- opened(p, store, o) do
+      case mode do
+        :keep -> kept(install)
+        :raise_all -> chosen(install, [])
+        {:raise, name} -> raised(install, name)
+      end
+    end
+  end
+
+  fn opened(p: Project, store: LibraryStore, o: Options) :: Compile.Result(Install) do
+    with {:ok, local} <- Dependencies.local(p, "", Process.cwd()), {:ok, old} <- Lock.read() do
+      {
+        :ok,
+        %Install{
+          store: store,
+          options: o,
+          project: p.name,
+          local: local,
+          asks: Dependencies.asks(local, p),
+          old: old,
+          audited: true,
+          start: Clock.monotonic_ns()
+        }
+      }
+    end
+  end
+
+  pub fn session(o: Options, fresh: Bool, act: (LibraryStore) -> Compile.Result(t)) :: Compile.Result(t) do
+    let store = LibraryStore.opened(o.offline, o.quiet, fresh)
+
+    with {:ok, turn} <- Turn.taken(turn_file(), :alone, o.quiet) do
+      let result = LibraryStore.used(store, fn -> act(store) end)
+
+      FileLock.released(turn)
+      safe(result)
+    end
+  end
+
+  fn safe(result: Compile.Result(t)) :: Compile.Result(t) do
+    with {:error, why} <- result do
+      {:error, Screen.safe(why)}
+    end
+  end
+
+  fn kept(i: Install) :: Settled do
+    download(i, missing(i))
+    case LockedTree.followed(tree(i, i.old), i.asks, [i.project]) do
+      :stale -> chosen(i, i.old)
+      {:error, why} -> {:error, why}
+      {:ok, tree} when List.length(tree.found) == List.length(i.old) -> finished(i, tree, [])
+      {:ok, tree} -> narrowed(i, tree)
+    end
+  end
+
+  fn tree(i: Install, entries: [Lock]) :: LockedTree do
+    %LockedTree{store: i.store, locals: i.local.libraries, entries: entries}
+  end
+
+  fn missing(i: Install) :: [Revision] do
+    let current = List.all?(i.asks, fn ask -> List.any?(i.old, fn entry -> answers?(entry, ask) end) end)
+    let absent = List.filter(i.old, fn entry ->
+      not File.exists?("lib/" <> entry.name) and not LibraryStore.has?(i.store, entry.hash) and
+        LibraryStore.hash_of(i.store, entry.revision.commit) == nil
+    end)
+
+    if (current), do: List.map(absent, fn entry -> entry.revision end), else: []
+  end
+
+  fn answers?(entry: Lock, ask: Ask) :: Bool, do: entry.name == ask.wanted.name and Lock.fits?(entry, ask.wanted)
+
+  fn download(i: Install, wanted: [Revision]) :: :ok do
+    if (wanted != [] and not i.options.offline and Git.here?()) do
+      GitDownload.all(wanted, i.store.scratch, not i.options.quiet)
+    end
+    :ok
+  end
+
+  fn narrowed(i: Install, tree: LockedTree) :: Settled do
+    let used = List.filter(i.old, fn entry -> List.any?(tree.found, fn library -> library.name == entry.name end) end)
+
+    if (i.options.locked) do
+      {:error, Msg.text(:lock_stale, [])}
+    else
+      with :ok <- Lock.write(used) do
+        finished(%Install{i | audited: false}, %LockedTree{tree | entries: used}, [])
+      end
+    end
+  end
+
+  fn raised(i: Install, name: String) :: Settled do
+    case Lock.named(i.old, name) do
+      nil -> {:error, Msg.text(:library_not_locked, [name])}
+      _ -> chosen(i, List.filter(i.old, fn entry -> entry.name != name end))
+    end
+  end
+
+  fn chosen(i: Install, kept: [Lock]) :: Settled do
+    if (i.options.locked) do
+      {:error, Msg.text(if (File.exists?(Lock.file())), do: :lock_stale, else: :lock_missing, [])}
+    else
+      with {:ok, picks} <- Selection.picks(i.store, i.asks, i.old, kept) do
+        let resolved = phase(:libraries_resolved, List.length(picks), i.start)
+        let start = Clock.monotonic_ns()
+        let new = List.filter(picks, fn pick -> LibraryStore.hash_of(i.store, pick.revision.commit) == nil end)
+
+        download(i, List.map(new, fn pick -> pick.revision end))
+        with {:ok, entries} <- Attempt.map(picks, fn pick -> locked(i.store, pick) end),
+             {:ok, tree} <- complete(i, entries),
+             :ok <- Lock.write(entries) do
+          let nanos = tree.nanos + Clock.monotonic_ns() - start
+
+          finished(%Install{i | audited: false}, %LockedTree{tree | prepared: List.length(new), nanos: nanos}, resolved)
+        end
+      end
+    end
+  end
+
+  fn locked(store: LibraryStore, pick: Pick) :: Compile.Result(Lock) do
+    with {:ok, hash} <- LibraryStore.brought(store, pick.name, pick.revision),
+         :ok <- LibraryManifest.agreed(store, pick, hash) do
+      {:ok, %Lock{name: pick.name, version: pick.version, source: pick.source, revision: pick.revision, hash: hash}}
+    end
+  end
+
+  fn complete(i: Install, entries: [Lock]) :: Compile.Result(LockedTree) do
+    case LockedTree.followed(tree(i, entries), i.asks, [i.project]) do
+      {:ok, tree} -> {:ok, tree}
+      {:error, why} -> {:error, why}
+      :stale -> {:error, Msg.text(:lock_stale, [])}
+    end
+  end
+
+  fn finished(i: Install, tree: LockedTree, resolved: [String]) :: Settled do
+    let start = Clock.monotonic_ns()
+
+    with {:ok, placed} <- LibFolder.filled(tree, i.old) do
+      let gone = LibFolder.cleaned(tree, i.old)
+      let prepared = phase(:libraries_prepared, tree.prepared, Clock.monotonic_ns() - tree.nanos)
+      let installed = phase(:libraries_installed, List.count(placed, &in_lib?/1), start)
+
+      if (not i.options.quiet) do
+        told(i, tree, resolved ++ prepared ++ installed, placed ++ gone)
+      end
+      {:ok, %Dependencies{i.local | libraries: i.local.libraries ++ List.reverse(tree.found)}}
+    end
+  end
+
+  fn phase(key: Msg.Key, count: Int, start: Int) :: [String] do
+    if (count == 0), do: [], else: [Report.phase(key, count, start)]
+  end
+
+  fn in_lib?(change: Report.Change) :: Bool do
+    case change do
+      {:gone, _, _} -> false
+      _ -> true
+    end
+  end
+
+  fn told(i: Install, tree: LockedTree, phases: [String], changes: [Report.Change]) :: :ok do
+    let libraries = List.length(i.local.libraries) + List.length(tree.entries)
+    let audit = if (i.audited), do: [Report.phase(:libraries_audited, libraries, i.start)], else: []
+    let lines = if (phases == [] and changes == []), do: audit, else: phases
+
+    Report.told(lines, changes)
+    if (lines != [] or changes != []) do
+      for (line in Registry.withdrawals(i.store, tree.entries)) do
+        Console.error(Screen.line(line))
+      end
+    end
+    :ok
+  end
+end

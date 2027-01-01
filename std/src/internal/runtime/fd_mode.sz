@@ -1,0 +1,21 @@
+mod FdMode do
+  pub fn filled(into: Pointer(Int), mode: Int, device: Int, inode: Int) :: :ok do
+    let kind = mode &&& 61440
+
+    into[0] = if (kind == 4096 or kind == 49152 or kind == 8192), do: 1, else: 2
+    into[1] = device
+    into[2] = inode
+    :ok
+  end
+
+  pub fn u16(raw: Pointer(UInt8), at: Int) :: Int do
+    let low: Int = raw[at]
+    let high: Int = raw[at + 1]
+
+    low ||| (high <<< 8)
+  end
+
+  pub fn u32(raw: Pointer(UInt8), at: Int) :: Int, do: u16(raw, at) ||| (u16(raw, at + 2) <<< 16)
+
+  pub fn u64(raw: Pointer(UInt8), at: Int) :: Int, do: u32(raw, at) ||| (u32(raw, at + 4) <<< 32)
+end

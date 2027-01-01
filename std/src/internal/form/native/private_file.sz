@@ -1,0 +1,22 @@
+from std.internal.os import { Syscalls }
+from std.internal.runtime import { Runtime }
+
+mod PrivateFile do
+  # Creates an empty file that only this user can access, and fails if it exists. The error is the errno.
+  pub fn made(start: String) :: {:ok, String} | {:error, Int} do
+    let raw = Runtime.c_text(start)
+    let address: Int = raw
+
+    # AT_FDCWD (-100); O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC (524481); mode 0600 (384).
+    let file = Syscalls.invoke_kernel(:open_at, -100, address, 524481, 384, 0)
+
+    # The path must live until the system call returns.
+    Runtime.c_done(raw, start)
+    if (file < 0) do
+      {:error, -file}
+    else
+      Syscalls.invoke_kernel(:close, file, 0, 0, 0, 0)
+      {:ok, start}
+    end
+  end
+end

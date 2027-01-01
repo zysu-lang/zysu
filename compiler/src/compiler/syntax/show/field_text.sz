@@ -1,0 +1,23 @@
+from compiler.syntax import { Ast }
+
+mod FieldText do
+  pub fn all(fields: [Ast.FieldDecl], defaults: [Ast.Field], notes: Ast.Notes) :: String do
+    let {_, members, hidden} = notes
+    let texts = List.map_with_index(fields, fn field, index ->
+      let {name, t} = field
+      let word = if (List.member?(hidden, name)), do: "hidden ", else: ""
+
+      " " <> AnnotationText.all(Ast.member_notes(members, index)) <> word <> name <> ": " <> TypeText.short(t) <>
+        default(defaults, name)
+    end)
+
+    String.join(texts, ",")
+  end
+
+  fn default(defaults: [Ast.Field], name: String) :: String do
+    case defaults do
+      [] -> ""
+      [{field, value} | rest] -> if (field == name), do: " = " <> ExpressionText.show(value), else: default(rest, name)
+    end
+  end
+end

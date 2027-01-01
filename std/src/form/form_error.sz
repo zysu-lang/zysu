@@ -1,0 +1,23 @@
+from std.io import { IoError, ReadError }
+
+mod FormError do
+  pub type FormError =
+    # Another content type, or no valid boundary.
+    | :not_a_form | :too_many_fields | {:too_large, :headers | :whole | {:field, String}}
+    # It ended before its last boundary.
+    | :truncated | {:damaged, String} | {:source, ReadError} | {:file, IoError}
+
+  pub fn show(why: FormError) :: String do
+    case why do
+      :not_a_form -> "it is not a multipart/form-data with a boundary"
+      :too_many_fields -> "the form has more fields than the limit allows"
+      {:too_large, :headers} -> "the headers of a field are larger than the limit allows"
+      {:too_large, :whole} -> "the form is larger than the limit allows"
+      {:too_large, {:field, name}} -> "the field #{name} is larger than the limit allows"
+      :truncated -> "the form ends too soon"
+      {:damaged, what} -> "the form is damaged: " <> what
+      {:source, error} -> ReadError.show(error)
+      {:file, error} -> "a file of the form could not be written: " <> IoError.show(error)
+    end
+  end
+end

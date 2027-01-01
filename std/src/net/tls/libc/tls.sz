@@ -1,0 +1,948 @@
+from std.os import { Process }
+from std.io import { ByteSource, File }
+from std.os.Clock import { monotonic_ms }
+from std.net import { Ip, NetError, TcpSocket }
+from std.internal.crypto import { Boringssl, TlsKeys, Trust }
+from std.internal.runtime import { Blocking, Descriptor, Descriptors }
+
+mod Tls do
+  pub type Version = :tls12 | :tls13
+
+  pub type Certificate =
+    | :expired
+    | :not_yet_valid
+    | :unknown_issuer
+    | :self_signed
+    | :hostname_mismatch
+    | :not_a_ca
+    | :bad_usage
+    | :bad_signature
+    | :path_too_long
+    | :name_constraints
+    | :weak_key
+    | :weak_signature
+    | {:other, Int}
+
+  pub type Error =
+    | {:net, NetError}
+    | :closed
+    | :in_use
+    | :truncated
+    | :timeout
+    | {:certificate, Certificate}
+    | {:alert_received, Int}
+    | {:alert_sent, Int}
+    | :no_application_protocol
+    | :protocol_version
+    | :not_tls
+    | :insecure_peer
+    | :renegotiation_refused
+    | :certificate_required
+    | :no_trust_roots
+    | :bad_pem
+    | :bad_key
+    | :bad_config
+    | :no_memory
+    | {:library, Int}
+
+  pub fn client() :: Result(TlsConfig, Error), do: client_with(false)
+
+  fn client_with(tls13_only: Bool) :: Result(TlsConfig, Error) do
+    let platform = Trust.platform?()
+    let ctx = Boringssl.client_context(tls13_only, platform)
+
+    cond do
+      ctx == 0 ->
+        {:error, :no_memory}
+
+      platform ->
+        {
+          :ok,
+          %TlsConfig{
+            context: context_held(ctx),
+            block: TlsKeys.block_of(ctx),
+            client: true,
+            platform: true,
+            handshake_ms: 10000,
+            alpn: Binary.new(0)
+          }
+        }
+
+      true ->
+        case system_roots() do
+          0 ->
+            Boringssl.free_context(ctx)
+            {:error, :no_trust_roots}
+
+          store ->
+            let _ = Boringssl.use_store(ctx, store)
+
+            {
+              :ok,
+              %TlsConfig{
+                context: context_held(ctx),
+                block: TlsKeys.block_of(ctx),
+                client: true,
+                platform: false,
+                handshake_ms: 10000,
+                alpn: Binary.new(0)
+              }
+            }
+        end
+    end
+  end
+
+  fn system_roots() :: Int do
+    case Boringssl.known_store() do
+      0 ->
+        case roots_text(roots_candidates()) do
+          nil ->
+            0
+
+          pem ->
+            let {store, count} = Boringssl.new_store(Binary.from_string(pem))
+
+            cond do
+              store == 0 -> 0
+              count == 0 -> dropped_store(store)
+              true -> Boringssl.shared_store(store)
+            end
+        end
+
+      store ->
+        store
+    end
+  end
+
+  fn dropped_store(store: Int) :: Int do
+    Boringssl.free_store(store)
+    0
+  end
+
+  fn roots_candidates() :: [String] do
+    case Process.env("SSL_CERT_FILE") do
+      nil -> Trust.roots_paths()
+      path -> [path]
+    end
+  end
+
+  fn roots_text(paths: [String]) :: String? do
+    case paths do
+      [] ->
+        nil
+
+      [path | rest] ->
+        case File.read(path) do
+          {:ok, text} -> if (text.size > 0), do: text, else: roots_text(rest)
+          {:error, _} -> roots_text(rest)
+        end
+    end
+  end
+
+  pub fn release_system_roots() :: :ok, do: Boringssl.release_shared_store()
+
+  pub fn server(chain_pem: Binary, key_pem: Binary) :: Result(TlsConfig, Error) do
+    let ctx = Boringssl.server_context(chain_pem, key_pem)
+
+    cond do
+      ctx == 0 -> {:error, :no_memory}
+
+      ctx == -1 -> {:error, :bad_pem}
+
+      ctx < 0 -> {:error, :bad_key}
+
+      true ->
+        {
+          :ok,
+          %TlsConfig{
+            context: context_held(ctx),
+            block: TlsKeys.block_of(ctx),
+            client: false,
+            platform: false,
+            handshake_ms: 10000,
+            alpn: Binary.new(0)
+          }
+        }
+    end
+  end
+
+  pub fn with_alpn(config: TlsConfig, protocols: [String]) :: Result(TlsConfig, Error) do
+    if (config.client) do
+      if (Boringssl.client_alpn(context(config), protocols)), do: {:ok, config}, else: {:error, :bad_config}
+    else
+      case Boringssl.server_wire(protocols) do
+        nil -> {:error, :bad_config}
+        wire -> {:ok, %TlsConfig{config | alpn: wire}}
+      end
+    end
+  end
+
+  pub fn with_roots(config: TlsConfig, pem: Binary) :: Result(TlsConfig, Error) do
+    let {store, count} = Boringssl.new_store(pem)
+
+    cond do
+      store == 0 ->
+        {:error, :no_memory}
+
+      count == 0 ->
+        Boringssl.free_store(store)
+        {:error, :bad_pem}
+
+      true ->
+        let used = Boringssl.use_store(context(config), store)
+
+        Boringssl.free_store(store)
+        if (used), do: {:ok, %TlsConfig{config | platform: false}}, else: {:error, :bad_config}
+    end
+  end
+
+  pub fn with_versions(config: TlsConfig, versions: :tls12_and_tls13 | :tls13) :: Result(TlsConfig, Error) do
+    case versions do
+      :tls13 -> if (Boringssl.tls13_only(context(config))), do: {:ok, config}, else: {:error, :bad_config}
+      :tls12_and_tls13 -> {:ok, config}
+    end
+  end
+
+  pub fn with_handshake_timeout(config: TlsConfig, ms: Int) :: TlsConfig do
+    %TlsConfig{config | handshake_ms: if (ms < 0), do: 0, else: ms}
+  end
+
+  # For a client that connects by an address that is not the server name, as through a tunnel: every connection sends
+  # this name (SNI) and requires a certificate for it. "" undoes it.
+  pub fn with_server_name(config: TlsConfig, name: String) :: TlsConfig do
+    %TlsConfig{config | server_name: name}
+  end
+
+  pub fn name_for(config: TlsConfig, host: String) :: String do
+    if (config.server_name == ""), do: host, else: config.server_name
+  end
+
+  pub fn release(config: TlsConfig) :: :ok do
+    let _ = Descriptors.ended_alone?(config.context)
+
+    :ok
+  end
+
+  # Valid only while the caller holds the configuration.
+  pub fn context(config: TlsConfig) :: Int, do: Descriptors.value(config.context)
+
+  pub fn released?(config: TlsConfig) :: Bool, do: not Descriptors.open?(config.context)
+
+  fn context_held(ctx: Int) :: Descriptor, do: Descriptors.holding(ctx, fn made -> Boringssl.free_context(made) end)
+
+  pub fn with_client_auth(
+    config: TlsConfig,
+    mode: :request | :require,
+    roots_pem: Binary
+  ) :: Result(TlsConfig, Error) do
+    if (config.client) do
+      {:error, :bad_config}
+    else
+      let {store, count} = Boringssl.new_store(roots_pem)
+
+      cond do
+        store == 0 ->
+          {:error, :no_memory}
+
+        count == 0 ->
+          Boringssl.free_store(store)
+          {:error, :bad_pem}
+
+        true ->
+          let used = TlsKeys.client_roots(context(config), store, mode == :require)
+
+          Boringssl.free_store(store)
+          if (used), do: {:ok, config}, else: {:error, :bad_config}
+      end
+    end
+  end
+
+  pub fn with_client_certificate(config: TlsConfig, chain_pem: Binary, key_pem: Binary) :: Result(TlsConfig, Error) do
+    if (config.client), do: added_credential(config, chain_pem, key_pem), else: {:error, :bad_config}
+  end
+
+  pub fn with_certificate(config: TlsConfig, chain_pem: Binary, key_pem: Binary) :: Result(TlsConfig, Error) do
+    if (config.client), do: {:error, :bad_config}, else: added_credential(config, chain_pem, key_pem)
+  end
+
+  fn added_credential(config: TlsConfig, chain_pem: Binary, key_pem: Binary) :: Result(TlsConfig, Error) do
+    let made = TlsKeys.credential(chain_pem, key_pem)
+
+    cond do
+      made == 0 -> {:error, :no_memory}
+      made == -1 -> {:error, :bad_pem}
+      made < 0 -> {:error, :bad_key}
+      TlsKeys.add_default(context(config), made) -> {:ok, config}
+      true -> {:error, :bad_key}
+    end
+  end
+
+  # Replaces the certificate for new connections, also over QUIC. On an error, or if the new one is not valid now, the
+  # old one stays. Call it from one process at a time.
+  pub fn renew_certificate(config: TlsConfig, chain_pem: Binary, key_pem: Binary) :: Result(:ok, Error) do
+    if (config.client or released?(config)) do
+      {:error, :bad_config}
+    else
+      let season = TlsKeys.season(chain_pem)
+      let made = if (season == 0), do: TlsKeys.credential(chain_pem, key_pem), else: 0
+
+      cond do
+        season < 0 -> {:error, {:certificate, :expired}}
+        season > 0 -> {:error, {:certificate, :not_yet_valid}}
+        made == 0 -> {:error, :no_memory}
+        made == -1 -> {:error, :bad_pem}
+        made < 0 -> {:error, :bad_key}
+        TlsKeys.renew_default(config.block, made) -> {:ok, :ok}
+        true -> {:error, :no_memory}
+      end
+    end
+  end
+
+  pub fn with_certificate_for(
+    config: TlsConfig,
+    names: [String],
+    chain_pem: Binary,
+    key_pem: Binary
+  ) :: Result(TlsConfig, Error) do
+    if (config.client or names == []) do
+      {:error, :bad_config}
+    else
+      let made = TlsKeys.credential(chain_pem, key_pem)
+
+      cond do
+        made == 0 ->
+          {:error, :no_memory}
+
+        made == -1 ->
+          {:error, :bad_pem}
+
+        made < 0 ->
+          {:error, :bad_key}
+
+        TlsKeys.add_named(config.block, names, made) ->
+          {:ok, config}
+
+        true ->
+          TlsKeys.free_credential(made)
+          {:error, :no_memory}
+      end
+    end
+  end
+
+  pub fn with_ticket_keys(config: TlsConfig, keys: [Binary]) :: Result(TlsConfig, Error) do
+    cond do
+      config.client -> {:error, :bad_config}
+      TlsKeys.ticket_keys(context(config), config.block, keys) -> {:ok, config}
+      true -> {:error, :bad_config}
+    end
+  end
+
+  pub fn rotate_ticket_key(config: TlsConfig, key: Binary) :: Result(TlsConfig, Error) do
+    with_ticket_keys(config, [key | first_two(TlsKeys.current_keys(config.block))])
+  end
+
+  fn first_two(keys: [Binary]) :: [Binary] do
+    case keys do
+      [a, b | _] -> [a, b]
+      other -> other
+    end
+  end
+
+  pub fn session(stream: TlsStream) :: Binary? do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      let found = TlsKeys.session_of(Descriptors.value(stream.conn))
+      let _ = Descriptors.left(entry, 0)
+
+      found
+    else
+      nil
+    end
+  end
+
+  pub fn resumed?(stream: TlsStream) :: Bool, do: TlsKeys.reused?(Descriptors.value(stream.conn))
+
+  pub fn library_memory() :: {Int, Int}, do: Boringssl.library_memory()
+
+  pub fn connect(sink socket: TcpSocket, name: String, config: TlsConfig) :: Result(TlsStream, Error) do
+    connected(socket, name, config, nil)
+  end
+
+  pub fn resume(sink socket: TcpSocket, name: String, config: TlsConfig, saved: Binary) :: Result(TlsStream, Error) do
+    connected(socket, name, config, saved)
+  end
+
+  fn connected(sink socket: TcpSocket, host: String, config: TlsConfig, saved: Binary?) :: Result(TlsStream, Error) do
+    let name = name_for(config, host)
+    let ip = literal(name)
+    let conn = if (released?(config)), do: -1, else: Boringssl.open(context(config), true, name, ip)
+    let _ = case saved do
+      nil -> false
+      data -> conn > 0 and TlsKeys.offer_session(conn, context(config), data, name, ip)
+    end
+
+    started(conn, socket, config, name)
+  end
+
+  pub fn accept(sink socket: TcpSocket, config: TlsConfig) :: Result(TlsStream, Error) do
+    let made = if (released?(config)), do: -1, else: Boringssl.open(context(config), false, "", [])
+    let conn = if (made > 0), do: Boringssl.offer_protocols(made, config.alpn), else: made
+
+    started(conn, socket, config, "")
+  end
+
+  fn started(conn: Int, sink socket: TcpSocket, config: TlsConfig, name: String) :: Result(TlsStream, Error) do
+    if (conn <= 0) do
+      TcpSocket.close(socket)
+      {:error, if (conn == 0), do: :no_memory, else: :bad_config}
+    else
+      shaken(Descriptors.holding(conn, fn made -> Boringssl.close(made) end), socket, config, name)
+    end
+  end
+
+  # `held` frees the connection also if this process is killed while it waits.
+  fn shaken(held: Descriptor, socket: TcpSocket, config: TlsConfig, name: String) :: Result(TlsStream, Error) do
+    let conn = Descriptors.value(held)
+    let deadline = if (config.handshake_ms > 0), do: monotonic_ms() + config.handshake_ms, else: 0
+
+    case handshaking(conn, socket, deadline, name) do
+      :ok ->
+        if (Boringssl.version(conn) == 771 and not Boringssl.secure_legacy?(conn)) do
+          Boringssl.alert(conn, 40)
+          failed(conn, socket, deadline, :insecure_peer)
+        else
+          settled(held, socket, deadline)
+        end
+
+      {:error, why} ->
+        failed(conn, socket, deadline, why)
+    end
+  end
+
+  fn settled(held: Descriptor, socket: TcpSocket, deadline: Int) :: Result(TlsStream, Error) do
+    if (deadline > 0) do
+      let _ = TcpSocket.timeouts(socket, socket.read_ms, socket.write_ms)
+    end
+    {
+      :ok,
+      %TlsStream{
+        conn: held,
+        line: Descriptors.made(-1),
+        socket: socket,
+        read_ms: socket.read_ms,
+        write_ms: socket.write_ms
+      }
+    }
+  end
+
+  fn failed(conn: Int, socket: TcpSocket, deadline: Int, why: Error) :: Result(TlsStream, Error) do
+    let _ = flush_by(conn, socket, deadline)
+
+    TcpSocket.close(socket)
+    {:error, why}
+  end
+
+  fn handshaking(conn: Int, socket: TcpSocket, deadline: Int, name: String) :: :ok | {:error, Error} do
+    let step = Boringssl.step(conn)
+    let flushed = flush_by(conn, socket, deadline)
+
+    cond do
+      step == 1 ->
+        flushed
+
+      step == 0 ->
+        with :ok <- flushed, :ok <- pull(conn, socket, deadline) do
+          handshaking(conn, socket, deadline, name)
+        end
+
+      step == 2 ->
+        verified(conn, name)
+        handshaking(conn, socket, deadline, name)
+
+      true ->
+        {:error, decoded(conn, step)}
+    end
+  end
+
+  fn verified(conn: Int, name: String) :: :ok do
+    let chain = Boringssl.peer_chain(conn)
+    let code = Blocking.perform(fn -> Trust.evaluate(chain, name) end)
+
+    if (code == 0) do
+      Boringssl.set_verified(conn, 1, 0)
+    else
+      Boringssl.set_verified(conn, 2, platform_alert(code))
+      Boringssl.set_verified_code(conn, code)
+    end
+  end
+
+  fn platform_alert(code: Int) :: Int do
+    cond do
+      code == -67818 -> 45
+      code == -67843 or code == -25318 -> 48
+      true -> 42
+    end
+  end
+
+  fn pull(conn: Int, socket: TcpSocket, deadline: Int) :: :ok | {:error, Error} do
+    let left = if (deadline > 0), do: deadline - monotonic_ms(), else: 0
+
+    if (deadline > 0 and left <= 0) do
+      {:error, :timeout}
+    else
+      let timed = if (deadline > 0), do: TcpSocket.timeouts(socket, left, left), else: {:ok, socket}
+      let reading = case timed do
+        {:ok, ready} -> ready
+        {:error, _} -> socket
+      end
+
+      case TcpSocket.read(reading, 16709) do
+        {:ok, data} -> if (Boringssl.feed(conn, data)), do: :ok, else: {:error, :no_memory}
+        {:error, :timeout} -> {:error, :timeout}
+        {:error, why} -> {:error, {:net, why}}
+      end
+    end
+  end
+
+  fn flush(conn: Int, socket: TcpSocket) :: :ok | {:error, Error}, do: flush_by(conn, socket, 0)
+
+  fn flush_by(conn: Int, socket: TcpSocket, deadline: Int) :: :ok | {:error, Error} do
+    let data = Boringssl.pending(conn)
+    let left = if (deadline > 0), do: deadline - monotonic_ms(), else: 0
+
+    cond do
+      data.size == 0 ->
+        :ok
+
+      deadline > 0 and left <= 0 ->
+        {:error, :timeout}
+
+      true ->
+        let timed = if (deadline > 0), do: TcpSocket.timeouts(socket, left, left), else: {:ok, socket}
+        let writing = case timed do
+          {:ok, ready} -> ready
+          {:error, _} -> socket
+        end
+
+        case TcpSocket.write_bytes(writing, data) do
+          {:ok, _} -> :ok
+          {:error, :timeout} -> {:error, :timeout}
+          {:error, why} -> {:error, {:net, why}}
+        end
+    end
+  end
+
+  fn decoded(conn: Int, code: Int) :: Error do
+    let packed = 0 - code
+    let lib = packed / 4096
+    let reason = packed - lib * 4096
+
+    cond do
+      packed > 100000 -> {:library, packed - 100000}
+      lib == 16 and reason == 125 -> certificate_error(conn)
+      lib == 16 and reason == 182 -> :renegotiation_refused
+      lib == 16 and reason == 192 -> :certificate_required
+      lib == 16 and (reason == 146 or reason == 136 or reason == 200) -> {:alert_sent, 22}
+      lib == 16 and reason == 1120 -> :no_application_protocol
+      lib == 16 and reason == 307 -> :no_application_protocol
+      lib == 16 and (reason == 1070 or reason == 240) -> :protocol_version
+      lib == 16 and (reason == 233 or reason == 247 or reason == 155 or reason == 156) -> :not_tls
+      lib == 16 and reason == 280 -> :bad_config
+      lib == 16 and reason >= 1000 -> {:alert_received, reason - 1000}
+      true -> {:library, packed}
+    end
+  end
+
+  fn certificate_error(conn: Int) :: Error do
+    let platform_code = Boringssl.verified_code(conn)
+    let weak = Boringssl.weakness(conn)
+
+    if (weak != 0) do
+      {:certificate, if (weak == 1), do: :weak_key, else: :weak_signature}
+    else
+      certificate_error_of(conn, platform_code)
+    end
+  end
+
+  fn certificate_error_of(conn: Int, platform_code: Int) :: Error do
+    if (platform_code != 0) do
+      {:certificate, platform_certificate(platform_code)}
+    else
+      {:certificate, x509_certificate(Boringssl.verify_code(conn))}
+    end
+  end
+
+  fn platform_certificate(code: Int) :: Certificate do
+    cond do
+      code == -67818 -> :expired
+      code == -67819 -> :not_yet_valid
+      code == -67602 -> :hostname_mismatch
+      code == -67843 or code == -25318 -> :unknown_issuer
+      code == -67609 -> :bad_usage
+      true -> {:other, code}
+    end
+  end
+
+  fn x509_certificate(code: Int) :: Certificate do
+    cond do
+      code == 10 -> :expired
+      code == 9 -> :not_yet_valid
+      code == 2 or code == 20 or code == 21 or code == 27 -> :unknown_issuer
+      code == 18 or code == 19 -> :self_signed
+      code == 62 or code == 64 -> :hostname_mismatch
+      code == 24 -> :not_a_ca
+      code == 26 -> :bad_usage
+      code == 7 -> :bad_signature
+      code == 25 -> :path_too_long
+      code == 47 or code == 48 -> :name_constraints
+      true -> {:other, code}
+    end
+  end
+
+  fn literal(name: String) :: [Int] do
+    case Ip.parse(name) do
+      {:v4, a, b, c, d} -> [a, b, c, d]
+      {:v6, bytes, _} -> bytes_of(bytes, 15, [])
+      nil -> []
+    end
+  end
+
+  fn bytes_of(bytes: Binary, i: Int, acc: [Int]) :: [Int] do
+    if (i < 0) do
+      acc
+    else
+      let byte: Int = Binary.at(bytes, i)
+
+      bytes_of(bytes, i - 1, [byte | acc])
+    end
+  end
+
+  pub fn timeouts(stream: TlsStream, read_ms: Int, write_ms: Int) :: Result(TlsStream, Error) do
+    case TcpSocket.timeouts(stream.socket, read_ms, write_ms) do
+      {:ok, socket} -> {:ok, %TlsStream{stream | socket: socket, read_ms: socket.read_ms, write_ms: socket.write_ms}}
+      {:error, why} -> {:error, {:net, why}}
+    end
+  end
+
+  # BoringSSL allows one operation at a time, even while it waits. To read and write at once, one process reads the
+  # socket and another calls `absorb`; if both peers write a lot that can deadlock, and `sealed`, `opened` and
+  # `send_sealed` cannot.
+  fn refused(stream: TlsStream) :: Error, do: if (Descriptors.open?(stream.conn)), do: :in_use, else: :closed
+
+  fn left(stream: TlsStream, entry: Descriptor, sink got: Result(t, Error)) :: Result(t, Error) do
+    let _ = Descriptors.left(entry, 0)
+
+    case got do
+      {:ok, value} -> {:ok, value}
+      {:error, why} -> {:error, if (Descriptors.open?(stream.conn)), do: why, else: :closed}
+    end
+  end
+
+  pub fn write_bytes(stream: TlsStream, bytes: Binary) :: Result(Int, Error) do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    cond do
+      not Descriptors.inside?(entry) -> {:error, refused(stream)}
+      bytes.size == 0 -> left(stream, entry, {:ok, 0})
+      true -> left(stream, entry, writing(Descriptors.value(stream.conn), stream.socket, bytes))
+    end
+  end
+
+  fn writing(conn: Int, socket: TcpSocket, bytes: Binary) :: Result(Int, Error) do
+    let put = Boringssl.write(conn, bytes)
+
+    if (put < 0) do
+      {:error, decoded(conn, put)}
+    else
+      with :ok <- flush(conn, socket) do
+        {:ok, put}
+      end
+    end
+  end
+
+  pub fn write(stream: TlsStream, text: String) :: Result(Int, Error), do: write_bytes(stream, Binary.from_string(text))
+
+  pub fn read(stream: TlsStream, max: Int) :: Result(Binary, Error) do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      let most = if (max < 1), do: 1, else: max
+
+      left(stream, entry, reading(Descriptors.value(stream.conn), stream.socket, most, first_room(most)))
+    else
+      {:error, refused(stream)}
+    end
+  end
+
+  # Waits for a small read with a small buffer. The rest of the record is read with a large one.
+  fn first_room(max: Int) :: Int, do: if (max < 16384), do: Int.max(max, 4080), else: 65536
+
+  fn reading(conn: Int, socket: TcpSocket, max: Int, room: Int) :: Result(Binary, Error) do
+    let {code, data} = Boringssl.read(conn, max)
+
+    cond do
+      code > 0 ->
+        {:ok, data}
+
+      code == -1 ->
+        {:error, :closed}
+
+      code == 0 ->
+        with :ok <- refilled(conn, socket, room) do
+          reading(conn, socket, max, 65536)
+        end
+
+      true ->
+        {:error, decoded(conn, code)}
+    end
+  end
+
+  fn refilled(conn: Int, socket: TcpSocket, room: Int) :: :ok | {:error, Error} do
+    with :ok <- flush(conn, socket) do
+      case TcpSocket.read(socket, room) do
+        {:ok, more} -> if (Boringssl.feed(conn, more)), do: :ok, else: {:error, :no_memory}
+        {:error, :closed} -> {:error, :truncated}
+        {:error, :timeout} -> {:error, :timeout}
+        {:error, why} -> {:error, {:net, why}}
+      end
+    end
+  end
+
+  # Waits for unread data without holding any buffer.
+  pub fn readable(stream: TlsStream) :: Result(:ok, Error) do
+    waited(stream, fn -> TcpSocket.readable(stream.socket) end)
+  end
+
+  pub fn rested(stream: TlsStream) :: Result(:ok, Error) do
+    waited(stream, fn -> TcpSocket.rested(stream.socket) end)
+  end
+
+  # Frees the TLS buffers of an idle stream. No data is lost.
+  pub fn lightened(stream: TlsStream) :: :ok do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      Boringssl.rested(Descriptors.value(stream.conn))
+      let _ = Descriptors.left(entry, 0)
+    end
+    :ok
+  end
+
+  fn waited(stream: TlsStream, wait: () -> Result(:ok, NetError)) :: Result(:ok, Error) do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      let conn = Descriptors.value(stream.conn)
+      let held = Boringssl.holds?(conn)
+
+      Boringssl.rested(conn)
+      let _ = Descriptors.left(entry, 0)
+
+      if (held) do
+        {:ok, :ok}
+      else
+        case wait() do
+          {:ok, _} -> {:ok, :ok}
+          {:error, :timeout} -> {:error, :timeout}
+          {:error, why} -> {:error, {:net, why}}
+        end
+      end
+    else
+      {:error, refused(stream)}
+    end
+  end
+
+  pub fn read_into(stream: TlsStream, inout buffer: Binary, at: Int, room: Int) :: Result(Int, Error) do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      left(stream, entry, reading_into(Descriptors.value(stream.conn), stream.socket, buffer.bytes + at, room))
+    else
+      {:error, refused(stream)}
+    end
+  end
+
+  fn reading_into(conn: Int, socket: TcpSocket, into: Pointer(UInt8), room: Int) :: Result(Int, Error) do
+    let code = Boringssl.read_into(conn, into, room)
+
+    cond do
+      code > 0 ->
+        {:ok, code}
+
+      code == -1 ->
+        {:ok, 0}
+
+      code == 0 ->
+        with :ok <- refilled(conn, socket, 65536) do
+          reading_into(conn, socket, into, room)
+        end
+
+      true ->
+        {:error, decoded(conn, code)}
+    end
+  end
+
+  pub fn absorb(stream: TlsStream, bytes: Binary) :: Result(Binary, Error) do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      left(stream, entry, absorbing(Descriptors.value(stream.conn), stream.socket, bytes))
+    else
+      {:error, refused(stream)}
+    end
+  end
+
+  fn absorbing(conn: Int, socket: TcpSocket, bytes: Binary) :: Result(Binary, Error) do
+    if (bytes.size > 0 and not Boringssl.feed(conn, bytes)) do
+      {:error, :no_memory}
+    else
+      with {:ok, plain} <- taken_out(conn, []), :ok <- flush(conn, socket) do
+        {:ok, plain}
+      end
+    end
+  end
+
+  fn taken_out(conn: Int, sink parts: [Binary]) :: Result(Binary, Error) do
+    let {code, data} = Boringssl.read(conn, 65536)
+
+    cond do
+      code > 0 -> taken_out(conn, [data | parts])
+      code == -1 and parts == [] -> {:error, :closed}
+      code == -1 or code == 0 -> {:ok, joined_parts(List.reverse(parts))}
+      true -> {:error, decoded(conn, code)}
+    end
+  end
+
+  # `sealed`, `opened` and `send_sealed` are for a connection where one process has the TLS state and never waits,
+  # another reads the socket and another writes to it. Then a peer that does not read never blocks reading. Call nothing
+  # else meanwhile.
+  #
+  # Encrypts `bytes`, after what TLS itself has to send. Send the results in order.
+  pub fn sealed(stream: TlsStream, bytes: Binary) :: Result(Binary, Error) do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      let conn = Descriptors.value(stream.conn)
+      let put = if (bytes.size > 0), do: Boringssl.write(conn, bytes), else: 0
+
+      left(stream, entry, if (put < 0), do: {:error, decoded(conn, put)}, else: {:ok, Boringssl.pending(conn)})
+    else
+      {:error, refused(stream)}
+    end
+  end
+
+  # As `absorb`, but what TLS has to send waits for the next `sealed`.
+  pub fn opened(stream: TlsStream, bytes: Binary) :: Result(Binary, Error) do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    if (Descriptors.inside?(entry)) do
+      let conn = Descriptors.value(stream.conn)
+      let fed = bytes.size == 0 or Boringssl.feed(conn, bytes)
+
+      left(stream, entry, if (fed), do: taken_out(conn, []), else: {:error, :no_memory})
+    else
+      {:error, refused(stream)}
+    end
+  end
+
+  # One process at a time.
+  pub fn send_sealed(stream: TlsStream, records: Binary) :: Result(Int, Error) do
+    in_line(stream, fn -> TcpSocket.write_bytes(stream.socket, records) end)
+  end
+
+  # Writes what fits now and returns the count. Send the rest with `send_sealed` before anything else.
+  pub fn offer_sealed(stream: TlsStream, records: Binary) :: Result(Int, Error) do
+    in_line(stream, fn -> TcpSocket.write_now(stream.socket, records) end)
+  end
+
+  fn in_line(stream: TlsStream, write: () -> Result(Int, NetError)) :: Result(Int, Error) do
+    let entry = Descriptors.entered_alone(stream.line)
+
+    if (Descriptors.inside?(entry)) do
+      let wrote = write()
+      let _ = Descriptors.left(entry, 0)
+
+      case wrote do
+        {:ok, count} -> {:ok, count}
+        {:error, :timeout} -> {:error, :timeout}
+        {:error, why} -> {:error, {:net, why}}
+      end
+    else
+      {:error, if (Descriptors.open?(stream.line)), do: :in_use, else: :closed}
+    end
+  end
+
+  fn joined_parts(parts: [Binary]) :: Binary do
+    case parts do
+      [] -> Binary.new(0)
+      [one] -> one
+      [first | rest] -> List.reduce(rest, first, fn p, acc -> Binary.concat(acc, p) end)
+    end
+  end
+
+  pub fn shutdown_write(stream: TlsStream) :: :ok | {:error, Error} do
+    let entry = Descriptors.entered_alone(stream.conn)
+
+    # close_notify cannot go in the middle of a record that another process is sending.
+    let line = Descriptors.entered_alone(stream.line)
+
+    if (Descriptors.inside?(entry) and Descriptors.inside?(line)) do
+      let said = goodbye(stream)
+      let _ = Descriptors.left(line, 0)
+      let _ = Descriptors.left(entry, 0)
+
+      said
+    else
+      {:error, refused(stream)}
+    end
+  end
+
+  fn goodbye(stream: TlsStream) :: :ok | {:error, Error} do
+    let conn = Descriptors.value(stream.conn)
+
+    Boringssl.shutdown(conn)
+    flush(conn, stream.socket)
+  end
+
+  # While another process is using the stream only the socket is closed, and the peer gets no close_notify.
+  pub fn close(stream: TlsStream) :: :ok do
+    let still = Descriptors.ended_alone?(stream.line)
+
+    if (Descriptors.ended_alone?(stream.conn) and still) do
+      let _ = goodbye(stream)
+    end
+    TcpSocket.close(stream.socket)
+  end
+
+  pub fn alpn(stream: TlsStream) :: String?, do: Boringssl.alpn(Descriptors.value(stream.conn))
+
+  pub fn version(stream: TlsStream) :: Version do
+    if (Boringssl.version(Descriptors.value(stream.conn)) == 772), do: :tls13, else: :tls12
+  end
+
+  pub fn cipher(stream: TlsStream) :: String, do: Boringssl.cipher(Descriptors.value(stream.conn))
+
+  pub fn group(stream: TlsStream) :: String, do: Boringssl.group(Descriptors.value(stream.conn))
+
+  pub fn server_name(stream: TlsStream) :: String?, do: Boringssl.server_name(Descriptors.value(stream.conn))
+
+  pub fn peer_certificates(stream: TlsStream) :: [Binary], do: Boringssl.peer_chain(Descriptors.value(stream.conn))
+end
+
+impl ByteSource, for: TlsStream do
+  fn read_into(inout s, inout buffer, at, room) do
+    if (at < 0 or room < 1 or at + room > buffer.size) do
+      {:error, {:failed, "no room to read into"}}
+    else
+      case Tls.read_into(s, &buffer, at, room) do
+        {:ok, count} -> {:ok, count}
+        {:error, :truncated} -> {:error, :truncated}
+        {:error, :timeout} -> {:error, :timeout}
+        {:error, {:net, :timeout}} -> {:error, :timeout}
+        {:error, {:net, :connection_reset}} -> {:error, :reset}
+        {:error, why} -> {:error, {:failed, "#{why}"}}
+      end
+    end
+  end
+end

@@ -1,0 +1,116 @@
+from std.internal.runtime import { Runtime }
+
+# Finds all matches in linear time, where searching one by one could be quadratic, as for `.*b|a`. The first pass goes
+# backwards and marks the steps that can reach a match; the second goes forwards and always takes the preferred live
+# step (Frisch and Cardelli, "Greedy regular expression matching").
+mod TwoPasses do
+  type Way = {Int, Array(Int)}
+
+  pub fn all(span: Span, request: Request, inout pace: Pace) :: [Array(Int)] do
+    var living = LivingSteps.new(span, request.block, &pace)
+    var seen = Array.fill(span.code.count, -1)
+    var found: [Array(Int)] = []
+    var left = request.most
+    var before = request.last
+    var at = span.start
+
+    while (at <= span.stop and left > 0) do
+      LivingSteps.loaded(span, at - span.start, &living, &pace)
+      if (Span.starts?(span, at) and LivingSteps.alive?(living, at - span.start, 0)) do
+        let match = walked(span, {at, Slots.none(request.slots)}, &living, &seen, &pace)
+        let stop = Slots.stop(match)
+
+        if (stop > at or at != before) do
+          found = [match | found]
+          left = left - 1
+        end
+        before = stop
+        at = Int.max(stop, at + 1)
+      else
+        Pace.spent(&pace, 1)
+        at = at + 1
+      end
+    end
+    List.reverse(found)
+  end
+
+  fn walked(
+    span: Span,
+    start: {Int, Array(Int)},
+    inout living: LivingSteps,
+    inout seen: Array(Int),
+    inout pace: Pace
+  ) :: Array(Int) do
+    let {first, none} = start
+    var at = first
+    var way = {0, Array.set(none, 0, at)}
+    var going = true
+
+    while (going) do
+      LivingSteps.loaded(span, at - span.start, &living, &pace)
+      way = chosen(span, living, {at, way}, &seen, &pace)
+      let {step, slots} = way
+
+      if (step == span.code.count - 1) do
+        way = {step, Array.set(slots, 1, at)}
+        going = false
+        :ok
+      else
+        let byte = TextEdge.byte(span.text.bytes, span.text.size, at)
+
+        way = {StepCode.after_byte(StepCode.numbers(span.code), step, byte), slots}
+        at = at + 1
+        :ok
+      end
+    end
+    let {_, slots} = way
+
+    slots
+  end
+
+  # The preferred live step that takes a byte or is the match. `seen` holds a number unique to each call.
+  fn chosen(span: Span, living: LivingSteps, place: {Int, Way}, inout seen: Array(Int), inout pace: Pace) :: Way do
+    let words = StepCode.numbers(span.code)
+    let {at, way} = place
+    var left = [way]
+    var found: Way? = nil
+
+    Pace.spent(&pace, 1)
+    let turn = pace.done
+
+    while (found == nil) do
+      left = case left do
+        [] ->
+          Runtime.no_match()
+
+        [{step, _} | rest] when Array.at(seen, step) == turn or not LivingSteps.alive?(living, at - span.start, step) ->
+          rest
+
+        [{step, slots} | rest] ->
+          let kind: Int = words[step * 3]
+
+          Array.set(&seen, step, turn)
+          Pace.spent(&pace, 1)
+          if (StepCode.takes?(kind) or kind == StepCode.match()) do
+            found = {step, slots}
+          end
+          nexts(words, at, {step, slots}, rest)
+      end
+    end
+    if (found == nil), do: way, else: found
+  end
+
+  fn nexts(words: Pointer(Int32), at: Int, way: Way, rest: [Way]) :: [Way] do
+    let {step, slots} = way
+    let kind: Int = words[step * 3]
+    let one: Int = words[step * 3 + 1]
+    let two: Int = words[step * 3 + 2]
+
+    cond do
+      kind == StepCode.split() -> [{one, slots}, {two, slots} | rest]
+      kind == StepCode.keep() -> [{two, Slots.kept(slots, one, at)} | rest]
+      kind == StepCode.look() -> [{two, slots} | rest]
+      true -> rest
+    end
+  end
+end

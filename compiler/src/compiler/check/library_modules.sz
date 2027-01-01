@@ -1,0 +1,131 @@
+from compiler.syntax import { Asserted, Ast }
+from compiler.program import { Mod, Program, WrittenPackage }
+
+mod LibraryModules do
+  pub struct Listed do
+    name: String
+    package: String
+    tests: Bool
+  end
+
+  pub struct
+    all: [Listed],
+    groups: %{String => [String]},
+    circling: %{String => Bool}
+
+  pub fn of(program: Program, annotations: [Mod], library: String) :: LibraryModules do
+    let own = List.filter(annotations, fn one -> one.scope == library end)
+    let noted = List.filter(Program.modules(program, program.names), fn m -> noted?(program, own, m) end)
+    let owners = List.uniq(List.map(noted, fn m -> if (m.scope == ""), do: m.name, else: m.scope end))
+    let modules = List.sort(Program.modules(program, owners), fn a, b -> String.before?(a.name, b.name) end)
+    let parts = List.filter(modules, fn m -> not has_word?(program, own, m, &builds?/1) end)
+    let all = List.map(parts, fn m ->
+      %Listed{name: m.name, package: m.package, tests: Asserted.of_tests?(m.file)}
+    end)
+    let known = %LibraryModules{all: all, groups: Map.new(), circling: Map.new()}
+    let groups = Map.from_pairs(List.flat_map(modules, fn m -> group(program, own, known, m) end))
+
+    %LibraryModules{known | groups: groups, circling: circling(groups, Map.keys(groups))}
+  end
+
+  fn builds?(annotation: Mod) :: Bool, do: AnnotationWord.builds(annotation) != nil
+
+  fn noted?(program: Program, own: [Mod], m: Mod) :: Bool do
+    m.role == :plain and m.annotation == nil and List.any?(AnnotationSite.all(m), fn site ->
+      List.any?(site.written, fn note -> annotations(program, own, m, note) != [] end)
+    end)
+  end
+
+  fn has_word?(program: Program, own: [Mod], m: Mod, word: (Mod) -> Bool) :: Bool do
+    List.any?(m.notes, fn note -> List.any?(annotations(program, own, m, note), word) end)
+  end
+
+  fn annotations(program: Program, own: [Mod], m: Mod, note: Ast.Note) :: [Mod] do
+    let {:note, _, qualifier, key, _} = note
+
+    case AnnotationName.found(program, m, own, qualifier, key) do
+      {:ok, found} -> found
+      {:error, _} -> []
+    end
+  end
+
+  fn group(program: Program, own: [Mod], known: LibraryModules, m: Mod) :: [{String, [String]}] do
+    let notes = List.filter(m.notes, fn note ->
+      List.any?(annotations(program, own, m, note), &AnnotationWord.groups?/1)
+    end)
+    let inside = List.flat_map(notes, fn note ->
+      named(program, m, note) ++ List.flat_map(WrittenPackage.in_note(note), fn one ->
+        let {_, path} = one
+
+        List.flat_map(WrittenPackage.meant(m.loads, path), fn package -> having(known, m, package) end)
+      end)
+    end)
+
+    if (notes == []), do: [], else: [{m.name, List.uniq(inside)}]
+  end
+
+  pub fn named(program: Program, m: Mod, note: Ast.Note) :: [String] do
+    let {:note, _, _, _, options} = note
+    let values = List.flat_map(options, fn option ->
+      case option do
+        {_, _, {:list, _, items, _}} -> items
+        {_, _, value} when value != nil -> [value]
+        _ -> []
+      end
+    end)
+
+    List.flat_map(values, fn value ->
+      case value do
+        {:type_arg, _, {:t_named, _, name, []}} ->
+          case Program.find(program, m, name) do
+            nil -> []
+            found -> [found.name]
+          end
+
+        _ -> []
+      end
+    end)
+  end
+
+  # The package's modules, as seen from `m`. Test files are only visible to tests.
+  pub fn having(known: LibraryModules, m: Mod, package: String) :: [String] do
+    let tests = Asserted.of_tests?(m.file)
+    let found = List.filter(known.all, fn one ->
+      WrittenPackage.holds?(package, one.package) and (tests or not one.tests) and one.name != m.name
+    end)
+
+    List.map(found, fn one -> one.name end)
+  end
+
+  pub fn has?(known: LibraryModules, name: String) :: Bool, do: List.any?(known.all, fn one -> one.name == name end)
+
+  pub fn below(known: LibraryModules, names: [String]) :: %{String => Bool} do
+    below(known.groups, names, Map.new())
+  end
+
+  fn below(groups: %{String => [String]}, waiting: [String], sink found: %{String => Bool}) :: %{String => Bool} do
+    case waiting do
+      [] -> found
+
+      [name | rest] ->
+        let more = List.filter(Map.get_or(groups, name, []), fn one -> not Map.has?(found, one) end)
+        let all = List.reduce(more, found, fn one, known -> Map.put(known, one, true) end)
+
+        below(groups, more ++ rest, all)
+    end
+  end
+
+  pub fn inside_itself?(known: LibraryModules, name: String) :: Bool do
+    Map.has?(known.circling, name) and Map.has?(below(known, [name]), name)
+  end
+
+  # Removes groups without inner groups until nothing changes; those left are cyclic.
+  fn circling(groups: %{String => [String]}, left: [String]) :: %{String => Bool} do
+    let still = Map.from_pairs(List.map(left, fn name -> {name, true} end))
+    let next = List.filter(left, fn name ->
+      List.any?(Map.get_or(groups, name, []), fn one -> Map.has?(still, one) end)
+    end)
+
+    if (List.length(next) == List.length(left)), do: still, else: circling(groups, next)
+  end
+end

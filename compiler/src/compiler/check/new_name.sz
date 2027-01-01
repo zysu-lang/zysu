@@ -1,0 +1,73 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Lines }
+from compiler.program import { Assignable, Types }
+
+# A new name may hide another only if both have the same type.
+mod NewName do
+  pub type Written = {Int, String}
+
+  pub fn added(context: Context, scope: Scope, written: Written, t: Type.T) :: Scope.Out(Int) do
+    let {at, name} = written
+
+    case if (ours?(name)), do: nil, else: Scope.find(scope, name) do
+      {_, id, before} when not agrees?(context, scope, {id, before}, written, t) ->
+        {:error, at, refusal(context, scope, {name, id, before}, t)}
+
+      _ ->
+        let {id, next} = Scope.add(scope, name, t)
+
+        {:ok, id, Scope.doubtful(Scope.started(next, id, at), id, Unify.empty?(t))}
+    end
+  end
+
+  pub fn added(context: Context, scope: Scope, params: [Ast.Param], types: [Type.T]) :: Scope.Out([Int]) do
+    case {params, types} do
+      {[{:param, at, name, _, _} | rest], [t | more]} ->
+        with {:ok, id, inside} <- added(context, scope, {at, name}, t),
+             {:ok, ids, last} <- added(context, inside, rest, more) do
+          {:ok, [id | ids], last}
+        end
+
+      _ -> {:ok, [], scope}
+    end
+  end
+
+  pub fn shown(scope: Scope, written: Written, t: Type.T) :: Scope do
+    let {at, name} = written
+
+    if (ours?(name)), do: scope, else: Scope.hint(scope, {:use, at, name, t})
+  end
+
+  # Names made by the compiler, such as `left@assert`. Programs cannot write `@`.
+  pub fn ours?(name: String) :: Bool, do: name == "_" or String.contains?(name, "@")
+
+  # HiddenConstants reports names that hide a const. After an error the type is unknown, so nothing is reported.
+  fn agrees?(context: Context, scope: Scope, before: {Int, Type.T}, written: Written, t: Type.T) :: Bool do
+    let {id, declared} = before
+    let {at, name} = written
+    let program = context.program
+
+    Scope.vague?(scope, id) or Scope.constant?(scope, id) or declared == :never or t == :never or
+      Assignable.same?(program, declared, t) or
+      (Presence.known?(scope, {:name, at, name}) and Assignable.same?(program, Types.without_nil(program, declared), t))
+  end
+
+  fn refusal(context: Context, scope: Scope, before: Scope.Local, t: Type.T) :: Msg.T do
+    let {name, id, declared} = before
+    let {old, new} = {Type.show(declared), Type.show(t)}
+
+    Msg.of(:name_other_type, [name, old, line(context, Scope.start(scope, id)), new, article(old), article(new)])
+  end
+
+  fn line(context: Context, at: Int) :: String do
+    case Map.get(context.program.texts, context.module.file) do
+      nil -> "?"
+      text -> "#{Lines.line_at(Lines.new(text), at)}"
+    end
+  end
+
+  fn article(shown: String) :: String do
+    if (List.any?(["A", "E", "I", "O"], fn vowel -> String.starts_with?(shown, vowel) end)), do: "an", else: "a"
+  end
+end

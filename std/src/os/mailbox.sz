@@ -1,0 +1,31 @@
+from std.os.Processes import { Taken }
+
+# A mailbox for answers that must not mix with other messages. It closes when its last holder goes. A `pid` does not
+# hold it, and a variable goes after its last use: if you wait on the `pid`, call `close` at the end.
+mod Mailbox do
+  pub type Mailbox(t) = {TaskCell, Pid(t)}
+
+  pub fn open() :: Mailbox(t) do
+    let box: Pid(t) = Processes.mailbox()
+
+    {TaskCell.alone(Processes.pid_key(box)), box}
+  end
+
+  pub fn pid(box: Mailbox(t)) :: Pid(t) do
+    let {_, pid} = box
+
+    pid
+  end
+
+  # The next message, or `:empty` after `ms`. A negative `ms` waits for ever.
+  pub fn take(box: Mailbox(t), ms: Int) :: Taken(t) do
+    let {_, pid} = box
+
+    Processes.take(pid, ms)
+  end
+
+  # Makes the current or the next `take` give `:empty` early, after the messages already there.
+  pub fn wake(to: Pid(t)) :: :ok, do: Processes.wake_up(to)
+
+  pub fn close(sink _box: Mailbox(t)) :: :ok, do: :ok
+end

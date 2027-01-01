@@ -1,0 +1,128 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.syntax.show import { TypeText }
+from compiler.program import { Mod, Program, Try }
+from compiler.program.collect import { Collect, Problem }
+
+mod Derived do
+  type Made = {Target, [Ast.Item], [Msg.Fault]}
+
+  # What `derive` applies to. A union has its name, variables, definition, and its type as written outside the module.
+  type Shape = {:record, [Ast.FieldDecl], [Ast.Field]} | {:union, String, [String], Ast.Type, Ast.Type} | :none
+
+  pub fn any?(files: Collect.Files) :: Bool, do: Target.all(files) != []
+
+  # The files with the generated code, the errors, and the module that owns each implementation.
+  pub fn expand(p: Program, files: Collect.Files) :: {Collect.Files, [Problem], %{String => String}} do
+    let made = List.map(Target.all(files), fn target -> made(p, target) end)
+    let expanded = List.map(files, fn file ->
+      let {path, package, items} = file
+
+      {path, package, items ++ List.flat_map(made, fn one -> items_of(one, path) end)}
+    end)
+
+    {expanded, List.flat_map(made, &problems/1), Map.from_pairs(List.flat_map(made, fn one -> homes(p, one) end))}
+  end
+
+  fn items_of(made: Made, path: String) :: [Ast.Item] do
+    let {target, items, _} = made
+
+    if (target.file == path), do: items, else: []
+  end
+
+  fn problems(made: Made) :: [Problem] do
+    let {target, _, faults} = made
+
+    Problem.all(target.file, faults)
+  end
+
+  fn homes(p: Program, made: Made) :: [{String, String}] do
+    let {target, items, _} = made
+    let scope = case Program.get(p, target.module) do
+      nil -> ""
+      m -> if (target.within), do: m.name, else: m.scope
+    end
+
+    List.flat_map(items, fn item ->
+      case item do
+        {:impl, _, written, t, _, _, _, _} when scope != "" ->
+          [{Mod.full(target.package, Mod.full(written, TypeText.long(t))), scope}]
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn made(p: Program, target: Target) :: Made do
+    case {target.derives, Program.get(p, target.module)} do
+      {[{:derive, at, _} | _], m} when target.beside != nil ->
+        let own = case m do
+          nil -> target.module
+          found -> Mod.short_of(found.short)
+        end
+        let kind = if (List.any?(target.items, &Ast.struct?/1)), do: "struct", else: "type"
+
+        {target, [], Msg.faults(at, Msg.of(:derive_beside, [target.name, own, kind]))}
+
+      {[{:derive, at, names}], m} ->
+        let {items, faults} = implementations(p, m, target, at, names)
+
+        {target, items, faults}
+
+      {[_, {:derive, at, _} | _], _} -> {target, [], Msg.faults(at, Msg.of(:derive_twice, [target.name]))}
+
+      _ -> {target, [], []}
+    end
+  end
+
+  fn implementations(
+    p: Program,
+    module: Mod?,
+    target: Target,
+    at: Int,
+    names: [Ast.Place]
+  ) :: {[Ast.Item], [Msg.Fault]} do
+    case module do
+      nil -> {[], []}
+
+      m ->
+        let shape = shape(p, m, target)
+
+        if (shape == :none) do
+          {[], Msg.faults(at, Msg.of(:derive_no_type, [target.name]))}
+        else
+          Try.split(List.map(names, fn name -> implementation(p, m, at, name, shape) end))
+        end
+    end
+  end
+
+  fn shape(p: Program, m: Mod, target: Target) :: Shape do
+    case List.find(target.items, &Ast.struct?/1) do
+      {:struct, _, _, decls, defaults, _} -> {:record, HomedType.fields(p, m, decls), defaults}
+
+      _ ->
+        case Ast.type_named(target.items, target.name) do
+          {:type, at, _, name, vars, t, _} ->
+            let own = {:t_named, at, name, List.map(vars, fn variable -> {:t_var, at, variable} end)}
+
+            if (target.within) do
+              {:union, name, vars, HomedType.within(p, m, t), HomedType.within(p, m, own)}
+            else
+              {:union, name, vars, HomedType.of(p, m, t), own}
+            end
+
+          _ -> :none
+        end
+    end
+  end
+
+  fn implementation(p: Program, m: Mod, at: Int, name: Ast.Place, shape: Shape) :: Try.T(Ast.Item) do
+    with {:ok, c} <- Codec.of(p, m, at, name) do
+      case shape do
+        {:record, decls, defaults} -> RecordCodec.implementation(c, decls, defaults)
+        {:union, short, vars, t, target} -> {:ok, UnionCodec.implementation(c, short, vars, {target, t})}
+        :none -> {:error, at, Msg.of(:derive_no_type, [m.short])}
+      end
+    end
+  end
+end

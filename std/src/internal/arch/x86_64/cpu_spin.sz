@@ -1,0 +1,7 @@
+mod CpuSpin do
+  pub asm(@x86_64.att) fn pause() :: :ok do
+    pause
+    xorl %eax, %eax
+    ret
+  end
+end

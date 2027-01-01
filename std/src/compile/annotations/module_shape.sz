@@ -1,0 +1,16 @@
+# A module, with its functions that have a `runs:` annotation of the library.
+mod ModuleShape do
+  pub struct ModuleShape(g, f, p) do
+    name: String
+    doc: String
+    notes: [g]
+    functions: [FunctionShape(f, p)]
+    modules: [ModuleShape(g, f, p)]
+    # Where its annotation is, or the module when it has none.
+    at: SourceAt
+  end
+
+  pub fn all_functions(shape: ModuleShape(g, f, p)) :: [FunctionShape(f, p)] do
+    shape.functions ++ List.flat_map(shape.modules, fn inside -> all_functions(inside) end)
+  end
+end

@@ -1,0 +1,192 @@
+from compiler.work import { Parallel }
+
+mod SharedNames do
+  pub type Labels = %{String => String}
+
+  struct
+    found: ModuleText,
+    names: [String],
+    linked: [String]
+
+  type Rounds = {Labels, Labels}
+
+  type Taken = %{String => Int}
+
+  pub fn canonical(found: ModuleText) :: Labels do
+    let names = Map.keys(found.globals) ++ Map.keys(found.helpers)
+    let all = %SharedNames{found: found, names: names, linked: List.filter(names, fn name -> linked?(found, name) end)}
+    let first = labelled(names, Map.new(), fn name ->
+      renamed(found, name, fn used -> if (ModuleText.copied(found, used) == nil), do: nil, else: "ref" end)
+    end)
+    let second = refined(all, first)
+    let third = refined(all, second)
+    let known = from_the_ends(all, copy third)
+
+    distinct(all, settled(all, {known, refined(all, known)}), third)
+  end
+
+  # The text, with "self" in place of its own name.
+  fn renamed(found: ModuleText, name: String, name_of: (String) -> String?) :: String do
+    Symbols.renamed(text(found, name), fn used -> if (used == name), do: "self", else: name_of(used) end)
+  end
+
+  fn text(found: ModuleText, name: String) :: String do
+    case ModuleText.copied(found, name) do
+      nil -> ""
+      shared -> shared.text
+    end
+  end
+
+  fn uses(found: ModuleText, name: String) :: [String] do
+    case ModuleText.copied(found, name) do
+      nil -> []
+      shared -> shared.uses
+    end
+  end
+
+  fn linked?(found: ModuleText, name: String) :: Bool do
+    List.any?(uses(found, name), fn used -> used != name and ModuleText.copied(found, used) != nil end)
+  end
+
+  # Labels texts from the leaves up, before the rounds. One round only sees one step away, so a chain of thousands of
+  # constants would need as many rounds.
+  fn from_the_ends(all: SharedNames, sink labels: Labels) :: Labels do
+    var waiting: %{String => Int} = Map.new()
+    var users: %{String => [String]} = Map.new()
+    var ready: [String] = []
+
+    for (name in all.linked) do
+      let others = List.uniq(
+        List.filter(uses(all.found, name), fn used -> used != name and waits?(all.found, used) end)
+      )
+
+      waiting = Map.put(waiting, name, List.length(others))
+      if (others == []) do
+        ready = [name | ready]
+      end
+      for (used in others) do
+        users = Map.put(users, used, [name | Map.get_or(users, used, [])])
+      end
+    end
+    freed(all, List.reverse(ready), users, waiting, labels)
+  end
+
+  fn waits?(found: ModuleText, name: String) :: Bool do
+    ModuleText.copied(found, name) != nil and linked?(found, name)
+  end
+
+  fn freed(
+    all: SharedNames,
+    ready: [String],
+    users: %{String => [String]},
+    sink waiting: %{String => Int},
+    sink labels: Labels
+  ) :: Labels do
+    if (ready == []) do
+      labels
+    else
+      let made = hashed(ready, fn name -> renamed(all.found, name, fn used -> Map.get(labels, used) end) end)
+      var left = waiting
+      var next: [String] = []
+
+      for (name in List.flat_map(ready, fn done -> Map.get_or(users, done, []) end)) do
+        let others = Map.get_or(left, name, 1) - 1
+
+        left = Map.put(left, name, others)
+        if (others == 0) do
+          next = [name | next]
+        end
+      end
+      freed(all, List.reverse(next), users, left, with_labels(labels, made))
+    end
+  end
+
+  fn settled(all: SharedNames, rounds: Rounds) :: Rounds do
+    let {before, last} = rounds
+
+    if (class_count(last) > class_count(before)), do: settled(all, {last, refined(all, last)}), else: rounds
+  end
+
+  fn class_count(labels: Labels) :: Int do
+    Map.size(List.reduce(Map.values(labels), Map.new(), fn label, seen -> Map.put(seen, label, true) end))
+  end
+
+  # Texts without other names keep their first label.
+  fn refined(all: SharedNames, labels: Labels) :: Labels do
+    labelled(all.linked, copy labels, fn name -> renamed(all.found, name, fn used -> Map.get(labels, used) end) end)
+  end
+
+  fn labelled(names: [String], sink labels: Labels, text: (String) -> String) :: Labels do
+    with_labels(labels, hashed(names, text))
+  end
+
+  fn hashed(names: [String], text: (String) -> String) :: [{String, String}] do
+    Parallel.map(names, 512, fn name ->
+      let content = if (String.starts_with?(name, "zy.g.")), do: "global " <> name, else: text(name)
+
+      {name, "zy.h." <> Hash.hashed(content)}
+    end)
+  end
+
+  fn with_labels(sink labels: Labels, made: [{String, String}]) :: Labels do
+    List.reduce(made, labels, fn pair, all ->
+      let {name, label} = pair
+
+      Map.put(all, name, label)
+    end)
+  end
+
+  # Two texts share a name only if they are equal under the last labels: this guards against hash clashes.
+  fn distinct(all: SharedNames, rounds: Rounds, labels: Labels) :: Labels do
+    let contents = Parallel.map(all.names, 512, fn name -> {name, content(all.found, rounds, name)} end)
+
+    named(contents, labels, Map.new(), Map.new(), Map.new())
+  end
+
+  fn named(
+    contents: [{String, String}],
+    labels: Labels,
+    sink taken: Taken,
+    sink known: Labels,
+    sink made: Labels
+  ) :: Labels do
+    case contents do
+      [] ->
+        made
+
+      [{name, content} | rest] ->
+        let label = Map.get_or(labels, name, "")
+        let text = "#{label}\n#{content}"
+        let others = Map.get_or(taken, label, 0)
+
+        case if (content == ""), do: nil, else: Map.get(known, text) do
+          nil ->
+            let fresh = if (others == 0), do: label, else: "#{label}.#{others}"
+
+            named(
+              rest,
+              labels,
+              Map.put(taken, label, others + 1),
+              Map.put(known, text, fresh),
+              Map.put(made, name, fresh)
+            )
+
+          same ->
+            let one = copy same
+
+            named(rest, labels, taken, known, Map.put(made, name, one))
+        end
+    end
+  end
+
+  fn content(found: ModuleText, rounds: Rounds, name: String) :: String do
+    let {before, last} = rounds
+    let text = text(found, name)
+
+    if (Map.has?(found.helpers, name) or String.contains?(text, " = private unnamed_addr constant ")) do
+      "#{Map.get_or(last, name, "")}\n#{renamed(found, name, fn used -> Map.get(before, used) end)}"
+    else
+      ""
+    end
+  end
+end

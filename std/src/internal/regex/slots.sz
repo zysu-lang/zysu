@@ -1,0 +1,20 @@
+# Start and end of each group, or -1 if it is not in the match. Group 0 is the whole match.
+mod Slots do
+  pub fn none(count: Int) :: Array(Int), do: Array.fill(count, -1)
+
+  pub fn start(slots: Array(Int)) :: Int, do: Array.at(slots, 0)
+
+  pub fn stop(slots: Array(Int)) :: Int, do: Array.at(slots, 1)
+
+  pub fn of(count: Int, start: Int, stop: Int) :: Array(Int) do
+    var slots = none(count)
+
+    Array.set(&slots, 0, start)
+    Array.set(&slots, 1, stop)
+    slots
+  end
+
+  pub fn kept(slots: Array(Int), slot: Int, at: Int) :: Array(Int) do
+    if (slot < Array.length(slots)), do: Array.set(copy slots, slot, at), else: slots
+  end
+end

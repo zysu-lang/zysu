@@ -1,0 +1,36 @@
+mod Profile do
+  pub type Kind = :debug | :release | :max | :small
+  pub type Lto = :none | :thin | :full
+
+  pub fn of(text: String) :: Kind do
+    case text do
+      "debug" -> :debug
+      "max" -> :max
+      "small" -> :small
+      _ -> :release
+    end
+  end
+
+  pub fn name(profile: Kind) :: String do
+    case profile do
+      :debug -> "debug"
+      :release -> "release"
+      :max -> "max"
+      :small -> "small"
+    end
+  end
+
+  # Splits large modules for LLVM. Useless with full LTO, which compiles everything again in each build.
+  pub fn in_pieces?(profile: Kind) :: Bool, do: lto(profile) != :full
+
+  pub fn lines?(profile: Kind) :: Bool, do: profile != :small
+
+  pub fn lto(profile: Kind) :: Lto do
+    case profile do
+      :debug -> :none
+      :release -> :thin
+      :max -> :full
+      :small -> :full
+    end
+  end
+end

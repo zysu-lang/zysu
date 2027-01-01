@@ -1,0 +1,185 @@
+# Non-negative integers of any size, for Decimal: base 10^9, lowest limb first, and no zero limb at the end. Zero is [].
+mod Limbs do
+  pub type Limbs = [Int]
+
+  fn base() :: Int, do: 1000000000
+
+  pub fn from_int(number: Int) :: Limbs do
+    if (number == 0), do: [], else: [Int.abs(Int.rem(number, base())) | from_int(number / base())]
+  end
+
+  pub fn from_digits(text: String) :: Limbs, do: read(text, String.byte_size(text), [])
+
+  fn read(text: String, stop: Int, sink highest_first: Limbs) :: Limbs do
+    let start = Int.max(0, stop - 9)
+
+    if (stop <= 0) do
+      settled(highest_first)
+    else
+      read(text, start, [Digits.number(text, start, stop - start) | highest_first])
+    end
+  end
+
+  pub fn digits(a: Limbs) :: String do
+    case List.reverse(a) do
+      [] -> "0"
+      [highest | rest] -> String.concat(["#{highest}" | List.map(rest, fn limb -> Digits.padded(limb, 9) end)])
+    end
+  end
+
+  fn settled(sink highest_first: Limbs) :: Limbs do
+    case highest_first do
+      [0 | rest] -> settled(rest)
+      whole -> List.reverse(whole)
+    end
+  end
+
+  pub fn compare(a: Limbs, b: Limbs) :: Int do
+    let longer = List.length(a) - List.length(b)
+
+    if (longer == 0), do: compared(List.reverse(a), List.reverse(b)), else: Int.sign(longer)
+  end
+
+  fn compared(a: Limbs, b: Limbs) :: Int do
+    case {a, b} do
+      {[x | rest], [y | others]} -> if (x == y), do: compared(rest, others), else: Int.sign(x - y)
+      _ -> 0
+    end
+  end
+
+  pub fn plus(a: Limbs, b: Limbs) :: Limbs, do: added(a, b, 0, [])
+
+  fn added(a: Limbs, b: Limbs, carry: Int, sink done: Limbs) :: Limbs do
+    if (a == [] and b == []) do
+      settled([carry | done])
+    else
+      let {x, rest} = first(a)
+      let {y, others} = first(b)
+      let sum = x + y + carry
+
+      added(rest, others, sum / base(), [Int.rem(sum, base()) | done])
+    end
+  end
+
+  fn first(a: Limbs) :: {Int, Limbs} do
+    case a do
+      [] -> {0, []}
+      [x | rest] -> {x, rest}
+    end
+  end
+
+  # Requires b <= a.
+  pub fn minus(a: Limbs, b: Limbs) :: Limbs, do: taken(a, b, 0, [])
+
+  fn taken(a: Limbs, b: Limbs, borrowed: Int, sink done: Limbs) :: Limbs do
+    if (a == []) do
+      settled(done)
+    else
+      let {x, rest} = first(a)
+      let {y, others} = first(b)
+      let left = x - y - borrowed
+
+      if (left < 0), do: taken(rest, others, 1, [left + base() | done]), else: taken(rest, others, 0, [left | done])
+    end
+  end
+
+  pub fn times(a: Limbs, b: Limbs) :: Limbs, do: multiplied(a, List.reverse(b), [])
+
+  fn multiplied(a: Limbs, highest_first: Limbs, sink sum: Limbs) :: Limbs do
+    case highest_first do
+      [] -> sum
+      [y | rest] -> multiplied(a, rest, plus([0 | sum], times_one(a, y, 0, [])))
+    end
+  end
+
+  fn times_one(a: Limbs, by: Int, carry: Int, sink done: Limbs) :: Limbs do
+    case a do
+      [] ->
+        settled([carry | done])
+
+      [x | rest] ->
+        let product = x * by + carry
+
+        times_one(rest, by, product / base(), [Int.rem(product, base()) | done])
+    end
+  end
+
+  pub fn raised(a: Limbs, places: Int) :: Limbs do
+    zeros_before(times_one(a, Int.pow(10, Int.rem(places, 9)), 0, []), places / 9)
+  end
+
+  fn zeros_before(sink a: Limbs, count: Int) :: Limbs do
+    if (count == 0 or a == []), do: a, else: zeros_before([0 | a], count - 1)
+  end
+
+  pub fn lowered(a: Limbs, places: Int) :: Limbs do
+    divided(List.reverse(List.drop(a, places / 9)), Int.pow(10, Int.rem(places, 9)), 0, [])
+  end
+
+  fn divided(highest_first: Limbs, by: Int, left: Int, sink done: Limbs) :: Limbs do
+    case highest_first do
+      [] ->
+        settled(List.reverse(done))
+
+      [x | rest] ->
+        let whole = left * base() + x
+
+        divided(rest, by, Int.rem(whole, by), [whole / by | done])
+    end
+  end
+
+  pub fn size(a: Limbs) :: Int do
+    case List.last(a) do
+      nil -> 0
+      highest -> (List.length(a) - 1) * 9 + String.byte_size("#{highest}")
+    end
+  end
+
+  # Quotient and remainder; `b` is not zero. Both are scaled so that the top limb of `b` is at least half of the base:
+  # then each guessed limb is at most two too large (Knuth, 4.3.1, D).
+  pub fn split(a: Limbs, b: Limbs) :: {Limbs, Limbs} do
+    let factor = base() / (highest(b) + 1)
+    let divisor = times_one(b, factor, 0, [])
+    let {quotient, left} = shared(List.reverse(times_one(a, factor, 0, [])), divisor, [], [])
+
+    {quotient, divided(List.reverse(left), factor, 0, [])}
+  end
+
+  fn highest(a: Limbs) :: Int, do: item(a, List.length(a) - 1)
+
+  fn item(a: Limbs, at: Int) :: Int do
+    let found = List.at(a, at)
+
+    if (found == nil), do: 0, else: found
+  end
+
+  fn shared(highest_first: Limbs, b: Limbs, sink left: Limbs, sink done: Limbs) :: {Limbs, Limbs} do
+    case highest_first do
+      [] ->
+        {settled(List.reverse(done)), left}
+
+      [next | rest] ->
+        let whole = if (next == 0 and left == []), do: [], else: [next | left]
+        let size = List.length(b)
+        let guess = Int.min((item(whole, size) * base() + item(whole, size - 1)) / highest(b), base() - 1)
+        let {times, over} = fitted(whole, b, guess, times_one(b, guess, 0, []))
+
+        shared(rest, b, over, [times | done])
+    end
+  end
+
+  fn fitted(whole: Limbs, b: Limbs, guess: Int, product: Limbs) :: {Int, Limbs} do
+    if (compare(product, whole) > 0) do
+      fitted(whole, b, guess - 1, minus(product, b))
+    else
+      {guess, minus(whole, product)}
+    end
+  end
+
+  pub fn odd?(a: Limbs) :: Bool do
+    case a do
+      [] -> false
+      [lowest | _] -> Int.odd?(lowest)
+    end
+  end
+end

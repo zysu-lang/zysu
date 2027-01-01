@@ -1,0 +1,66 @@
+mod QuicVarint do
+  pub fn max() :: Int, do: 4611686018427387903
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  pub fn read(data: Binary, at: Int) :: {Int, Int}? do
+    let size = Binary.size(data)
+
+    if (at < 0 or at >= size) do
+      nil
+    else
+      let first = byte(data, at)
+      let length = 1 <<< (first >>> 6)
+
+      if (at + length > size), do: nil, else: {tail(data, at + 1, length - 1, first &&& 63), at + length}
+    end
+  end
+
+  fn tail(data: Binary, i: Int, left: Int, value: Int) :: Int do
+    if (left <= 0), do: value, else: tail(data, i + 1, left - 1, (value <<< 8) ||| byte(data, i))
+  end
+
+  pub fn size_of(value: Int) :: Int do
+    cond do
+      value < 64 -> 1
+      value < 16384 -> 2
+      value < 1073741824 -> 4
+      true -> 8
+    end
+  end
+
+  pub fn encoded(value: Int) :: String, do: sized(value, size_of(value))
+
+  pub fn sized(value: Int, length: Int) :: String do
+    cond do
+      length == 1 -> String.from_byte(value &&& 63)
+      length == 2 -> octets(value &&& 16383, 2, 64)
+      length == 4 -> octets(value &&& 1073741823, 4, 128)
+      true -> octets(value &&& 4611686018427387903, 8, 192)
+    end
+  end
+
+  pub fn octets(value: Int, length: Int, tag: Int) :: String do
+    let made: String = filled(Binary.new(length), value, length, 0, tag)
+
+    made
+  end
+
+  fn filled(sink made: Binary, value: Int, length: Int, i: Int, tag: Int) :: Binary do
+    if (i >= length) do
+      made
+    else
+      let part = (value >>> ((length - 1 - i) * 8)) &&& 255
+      let small: UInt8? = if (i == 0), do: part ||| tag, else: part
+
+      case small do
+        nil -> made
+        found -> filled(Binary.set(made, i, found), value, length, i + 1, tag)
+      end
+    end
+  end
+end

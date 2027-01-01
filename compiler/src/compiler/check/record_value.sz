@@ -1,0 +1,356 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Layout, Mod, Named, Try, TypeVariables, Types }
+
+mod RecordValue do
+  pub struct
+    at: Int,
+    owner: Mod,
+    declared: [Mod.Field],
+    base: Ast.Expr?,
+    fields: [Ast.Field]
+
+  pub type Written = {Ast.Expr?, [Ast.Field]}
+
+  pub fn record(context: Context, scope: Scope, at: Int, name: String, written: Written) :: Scope.Value do
+    let {_, fields} = written
+
+    case {Context.in_std?(context), name} do
+      {_, "_"} -> ShortRecord.record(context, scope, at, written)
+
+      {true, "String"} -> made_text(context, scope, at, fields)
+
+      {true, "Array"} -> made_array(context, scope, at, fields)
+
+      _ ->
+        case RecordFields.of(context.program, context.module, name) do
+          nil -> {:error, at, Msg.of(:not_a_record, [name])}
+          found -> of_owner(context, scope, at, found, written)
+        end
+    end
+  end
+
+  pub fn of_owner(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    found: RecordFields.Found,
+    written: Written
+  ) :: Scope.Value do
+    let {owner, declared} = found
+    let {base, fields} = written
+    let record = %RecordValue{at: at, owner: owner, declared: declared, base: base, fields: fields}
+
+    with {:ok, args} <- type_args(context, scope, record) do
+      let instance = Types.instance_fields(owner, declared, args)
+
+      built(context, scope, %RecordValue{record | declared: instance}, {:record, owner.name, args})
+    end
+  end
+
+  fn made_array(context: Context, scope: Scope, at: Int, fields: [Ast.Field]) :: Scope.Value do
+    case Named.find(fields, "data") do
+      nil -> {:error, at, Msg.of(:fields_missing, ["Array", "data"])}
+
+      e ->
+        with {:ok, data, s1} <- Expression.value(context, scope, e) do
+          case Context.resolve(context, data) do
+            {:pointer, item} ->
+              with {:ok, size, s2} <- raw_field(context, s1, at, fields, {"Array", "size", :int}),
+                   {:ok, capacity, s3} <- raw_field(context, s2, at, fields, {"Array", "capacity", :int}) do
+                {:ok, Typed.new({:array, item}, {:array_make, data, size, capacity}), s3}
+              end
+
+            other ->
+              {:error, at, Msg.of(:expects_but_got, [Msg.text(:where_field, []), "Pointer(t)", Type.show(other)])}
+          end
+        end
+    end
+  end
+
+  fn made_text(context: Context, scope: Scope, at: Int, fields: [Ast.Field]) :: Scope.Value do
+    let pointer = {:pointer, {:sized, 8, false}}
+
+    with {:ok, bytes, s1} <- raw_field(context, scope, at, fields, {"String", "bytes", pointer}),
+         {:ok, size, s2} <- raw_field(context, s1, at, fields, {"String", "size", :int}),
+         {:ok, capacity, s3} <- raw_field(context, s2, at, fields, {"String", "capacity", :int}) do
+      {:ok, Typed.new(:string, {:text_make, bytes, size, capacity}), s3}
+    end
+  end
+
+  fn raw_field(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    fields: [Ast.Field],
+    field: {String, String, Type.T}
+  ) :: Scope.Value do
+    let {owner, name, t} = field
+
+    case Named.find(fields, name) do
+      nil -> {:error, at, Msg.of(:fields_missing, [owner, name])}
+      e -> Expression.fitting(context, scope, e, t, :where_field)
+    end
+  end
+
+  fn type_args(context: Context, scope: Scope, record: RecordValue) :: Try.T([Type.T]) do
+    if (record.owner.vars == []) do
+      {:ok, []}
+    else
+      case args_of(Context.wanted(context), record.owner) do
+        nil -> open_args(context, scope, record, [])
+
+        args ->
+          let known = List.filter(List.zip(record.owner.vars, args), fn one ->
+            let {_, arg} = one
+
+            not Unify.empty?(arg)
+          end)
+
+          if (List.length(known) == List.length(args)), do: {:ok, args}, else: open_args(context, scope, record, known)
+      end
+    end
+  end
+
+  # The type arguments. First from the fields alone; if that is not enough, the expected type helps, and function fields
+  # are checked last.
+  fn open_args(context: Context, scope: Scope, record: RecordValue, known: Unify.Env) :: Try.T([Type.T]) do
+    case given_args(context, scope, record) do
+      {:ok, args} -> {:ok, args}
+
+      {:error, at, message} ->
+        let {written, named} = List.partition(record.fields, fn field ->
+          let {_, value} = field
+
+          lambda?(value)
+        end)
+
+        case if (record.base == nil), do: told(context, scope, record, named ++ written, known), else: nil do
+          nil -> {:error, at, message}
+          args -> {:ok, args}
+        end
+    end
+  end
+
+  fn lambda?(value: Ast.Expr) :: Bool do
+    case value do
+      {:lambda, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn told(context: Context, scope: Scope, record: RecordValue, fields: [Ast.Field], env: Unify.Env) :: [Type.T]? do
+    case fields do
+      [] ->
+        let missing = List.any?(record.owner.vars, fn name -> not Named.has?(env, name) end)
+
+        if (missing), do: nil, else: List.map(record.owner.vars, fn name -> Unify.subst({:var, name}, env) end)
+
+      [{name, e} | rest] ->
+        case Named.find(record.declared, name) do
+          nil -> nil
+
+          t ->
+            let next = said(context, scope, e, t, env)
+
+            if (next == nil), do: nil, else: told(context, scope, record, rest, next)
+        end
+    end
+  end
+
+  fn said(context: Context, scope: Scope, e: Ast.Expr, t: Type.T, env: Unify.Env) :: Unify.Env? do
+    let wanted = Narrowing.plain(context.program, t)
+    let read = case e do
+      {:lambda, at, params, code} -> Lambda.lambda(context, scope, at, {params, code}, Lambda.shape(wanted, env))
+
+      {:capture, at, module, function, count} ->
+        Capture.shaped(context, scope, at, {module, function, count}, Lambda.shape(wanted, env))
+
+      _ -> Expression.check(context, scope, e, if (Unify.unbound?(t, env)), do: nil, else: Unify.subst(t, env))
+    end
+
+    case read do
+      {:ok, value, _} -> Unify.run(context.program, t, Typed.type_of(value), env)
+      _ -> nil
+    end
+  end
+
+  fn given_args(context: Context, scope: Scope, record: RecordValue) :: Try.T([Type.T]) do
+    case record.base do
+      nil -> inferred(context, scope, record, record.fields, [])
+
+      base ->
+        with {:ok, value, _} <- Expression.value(context, scope, base) do
+          let t = Narrowing.plain(context.program, Typed.type_of(value))
+          let shown = case t do
+            {:record, _, _} -> Typed.type_of(value)
+            other -> other
+          end
+
+          case args_of(t, record.owner) do
+            nil -> {:error, Ast.at(base), Msg.of(:not_a_record, [Type.show(shown)])}
+            args -> {:ok, args}
+          end
+        end
+    end
+  end
+
+  fn args_of(t: Type.T?, owner: Mod) :: [Type.T]? do
+    case t do
+      {:record, name, args} -> if (name == owner.name), do: args, else: nil
+      _ -> nil
+    end
+  end
+
+  fn inferred(
+    context: Context,
+    scope: Scope,
+    record: RecordValue,
+    fields: [Ast.Field],
+    env: Unify.Env
+  ) :: Try.T([Type.T]) do
+    let owner = record.owner
+
+    case fields do
+      [] ->
+        case List.find(owner.vars, fn name -> not Named.has?(env, name) end) do
+          nil -> {:ok, List.map(owner.vars, fn name -> Unify.subst({:var, name}, env) end)}
+          missing -> {:error, record.at, Msg.of(:constraint_type_unknown, [owner.short, missing])}
+        end
+
+      [{name, e} | rest] ->
+        case Named.find(record.declared, name) do
+          nil -> {:error, Ast.at(e), RecordFields.missing(owner.name, record.declared, name)}
+
+          t ->
+            with {:ok, next} <- bound(context, scope, owner, {name, t, e}, env) do
+              inferred(context, scope, record, rest, next)
+            end
+        end
+    end
+  end
+
+  fn bound(
+    context: Context,
+    scope: Scope,
+    owner: Mod,
+    field: {String, Type.T, Ast.Expr},
+    env: Unify.Env
+  ) :: Try.T(Unify.Env) do
+    let {name, t, e} = field
+
+    if (not TypeVariables.open?(t) or not Unify.unbound?(t, env)) do
+      {:ok, env}
+    else
+      with {:ok, value, _} <- Expression.check(context, scope, e, nil) do
+        let found = Typed.type_of(value)
+
+        case Unify.run(context.program, t, found, env) do
+          nil ->
+            let open = {:record, owner.name, List.map(owner.vars, fn variable -> {:var, variable} end)}
+            let shown = [name, Type.show(open), Type.show(t), Type.show(found)]
+
+            {:error, Ast.at(e), Msg.of(:record_field_instance, shown)}
+
+          next -> {:ok, next}
+        end
+      end
+    end
+  end
+
+  fn built(context: Context, scope: Scope, record: RecordValue, t: Type.T) :: Scope.Value do
+    let owner = record.owner
+    let declared = record.declared
+    let {places, bytes} = Layout.record(context.program, Named.values(declared))
+
+    with :ok <- RecordFields.accessible(context.module, owner, record.at) do
+      case record.base do
+        nil ->
+          let defaults = RecordFields.omitted(declared, record.fields, Declaration.defaults(owner), record.at)
+          let written = record.fields ++ defaults
+
+          with {:ok, own, s1} <- slots(context, scope, record, record.fields, []),
+               {:ok, others, next} <- by_default(slots(context, s1, record, defaults, []), owner, defaults) do
+            let given = own ++ others
+            let missing = List.filter(Named.names(declared), fn name -> not Named.has?(written, name) end)
+
+            if (List.length(given) == List.length(declared)) do
+              let shape = {:record, owner.name, List.length(declared), bytes, RecordFields.slotted(places, given)}
+
+              {:ok, Typed.new(t, shape), next}
+            else
+              {:error, record.at, Msg.of(:fields_missing, [owner.name, String.join(missing, ", ")])}
+            end
+          end
+
+        base ->
+          with {:ok, old, s1} <- Expression.value(context, scope, base),
+               :ok <- Conversion.wants(context, Ast.at(base), old, t, :where_record_update),
+               {:ok, given, s2} <- slots(context, s1, record, record.fields, []) do
+            {:ok, Typed.new(t, {:update, old, bytes, RecordFields.slotted(places, given)}), s2}
+          end
+      end
+    end
+  end
+
+  fn by_default(made: Scope.Out([Typed.Slot]), owner: Mod, defaults: [Ast.Field]) :: Scope.Out([Typed.Slot]) do
+    case made do
+      {:error, at, _} when List.all?(Named.names(defaults), fn name -> written?(owner, name) end) -> Msg.silent(at)
+      _ -> made
+    end
+  end
+
+  fn slots(
+    context: Context,
+    scope: Scope,
+    record: RecordValue,
+    fields: [Ast.Field],
+    sink done: [Typed.Slot]
+  ) :: Scope.Out([Typed.Slot]) do
+    case fields do
+      [] -> {:ok, List.reverse(done), scope}
+
+      [{name, e} | rest] ->
+        case RecordFields.index(record.declared, name) do
+          nil -> {:error, Ast.at(e), RecordFields.missing(record.owner.name, record.declared, name)}
+
+          {index, t} ->
+            if (List.any?(done, fn slot -> slot_at?(slot, index) end)) do
+              {:error, Ast.at(e), Msg.of(:field_twice, [name])}
+            else
+              with {:ok, value, next} <- kept(context, scope, e, t, written?(record.owner, name)) do
+                slots(context, next, record, rest, [{index, Conversion.coerce(context, value, t)} | done])
+              end
+            end
+        end
+    end
+  end
+
+  # Integers are widened only if the declared field type is explicit, as in a typed `let`.
+  fn kept(context: Context, scope: Scope, e: Ast.Expr, t: Type.T, written: Bool) :: Scope.Value do
+    with {:ok, found, next} <- Expression.check(context, scope, e, t) do
+      case if (written), do: Conversion.widened(context, found, t), else: nil do
+        nil ->
+          with :ok <- Conversion.wants(context, Ast.at(e), found, t, :where_field) do
+            {:ok, found, next}
+          end
+
+        wider -> {:ok, wider, next}
+      end
+    end
+  end
+
+  fn written?(owner: Mod, name: String) :: Bool do
+    case Named.find(Declaration.fields(owner), name) do
+      nil -> false
+      t -> not TypeVariables.open?(t)
+    end
+  end
+
+  fn slot_at?(slot: Typed.Slot, index: Int) :: Bool do
+    let {found, _} = slot
+
+    found == index
+  end
+end

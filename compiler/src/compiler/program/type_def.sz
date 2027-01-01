@@ -1,0 +1,7 @@
+from compiler.types import { Type }
+
+mod TypeDef do
+  pub struct
+    vars: [String],
+    body: Type.T
+end

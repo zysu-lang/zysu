@@ -1,0 +1,104 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Mod, Program, Types }
+
+mod Format do
+  pub struct
+    module: String,
+    check: Fun,
+    notes: [String],
+    key: String
+
+  pub fn all(program: Program, modules: [String]) :: [Format] do
+    List.flat_map(Program.modules(program, modules), fn m ->
+      List.flat_map(checks(m), fn f -> of(program, m, f) end)
+    end)
+  end
+
+  fn of(program: Program, m: Mod, check: Fun) :: [Format] do
+    case notes(program, m, check) do
+      nil -> []
+
+      found ->
+        let keys = List.map(annotations(program, m), fn annotation -> Text.or_empty(Annotation.key(annotation)) end)
+        let key = case List.find(keys, fn key -> key != "" end) do
+          nil -> m.short
+          written -> written
+        end
+
+        [%Format{module: m.name, check: check, notes: found, key: key}]
+    end
+  end
+
+  pub fn problems(program: Program) :: [Problem.T] do
+    List.flat_map(Program.modules(program, program.names), fn m ->
+      List.flat_map(checks(m), fn f -> signature_problems(program, m, f) end)
+    end)
+  end
+
+  fn signature_problems(program: Program, m: Mod, check: Fun) :: [Problem.T] do
+    let at = case check.decl do
+      nil -> 0
+      decl -> decl.at
+    end
+
+    if (annotations(program, m) == [] or notes(program, m, check) != nil) do
+      []
+    else
+      Problem.of(m.file, at, Msg.of(:compile_check_signature, [m.short]))
+    end
+  end
+
+  fn checks(m: Mod) :: [Fun] do
+    List.take(List.filter(m.funs, fn f -> f.name == "check" and compiled?(f) end), 1)
+  end
+
+  fn compiled?(f: Fun) :: Bool do
+    case f.decl do
+      nil -> false
+      decl -> decl.compile
+    end
+  end
+
+  fn annotations(program: Program, format: Mod) :: [Mod] do
+    List.filter(Program.modules(program, program.names), fn m ->
+      m.annotation != nil and m.scope == format.name and m.name != format.name
+    end)
+  end
+
+  fn notes(program: Program, m: Mod, check: Fun) :: [String]? do
+    let shape = List.map(check.params, fn t -> Types.canonical(program, t) end)
+
+    case {shape, reports_errors?(program, check)} do
+      {[{:named, module, "TypeShape", args}], true} ->
+        let names = List.map(args, fn t -> Text.or_empty(AnnotationValue.record_name(program, t)) end)
+        let places = Annotation.type_places()
+        let ours = String.ends_with?(module, "compile.annotations.TypeShape") and
+          List.length(args) == List.length(places)
+        let fits = List.all?(List.zip(names, places), fn pair -> fits?(program, m, pair) end)
+
+        if (ours and fits), do: names, else: nil
+
+      _ -> nil
+    end
+  end
+
+  fn reports_errors?(program: Program, check: Fun) :: Bool do
+    case Types.canonical(program, check.ret) do
+      {:list, {:record, name, _}} -> String.ends_with?(name, "compile.annotations.CompileError") and not check.private
+      _ -> false
+    end
+  end
+
+  fn fits?(program: Program, m: Mod, note: {String, String}) :: Bool do
+    let {name, place} = note
+
+    case Program.get(program, name) do
+      nil -> false
+
+      annotation ->
+        List.member?(Annotation.places(annotation), place) and
+          (annotation.scope == m.name or Annotation.key(annotation) == nil)
+    end
+  end
+end

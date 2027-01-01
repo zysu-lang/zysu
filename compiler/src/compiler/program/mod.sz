@@ -1,0 +1,103 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod Mod do
+  pub type Field = {String, Type.T}
+  pub type Picked = {String, String, String}
+  pub type Role = :plain | :protocol | {:impl, Int, String, Ast.Type, [Ast.Constraint]}
+
+  pub struct
+    name: String,
+    file: String,
+    items: [Ast.Item],
+    aliases: %{String => String},
+    types: %{String => TypeDef},
+    fields: [Field]? = nil,
+    field_types: [Type.T] = [],
+    funs: [Fun] = [],
+    consts: [Const] = [],
+    package: String,
+    short: String,
+    scope: String,
+    loads: [Ast.Item],
+    picks: [Picked] = [],
+    asms: [{Fun, Ast.Asm}] = [],
+    role: Role = :plain,
+    annotation: {Int, String?, [Ast.Place], [Ast.Option]}? = nil,
+    notes: [Ast.Note] = [],
+    slots: [String] = [],
+    fills: [Ast.Fill] = [],
+    home: String = "",
+    vars: [String] = [],
+    at: Int = 0
+
+  pub fn placed(package: String, short: String, file: String, items: [Ast.Item], loads: [Ast.Item]) :: Mod do
+    let name = full(package, short)
+
+    %Mod{
+      name: name,
+      file: file,
+      items: items,
+      aliases: Map.new(),
+      types: Map.new(),
+      package: package,
+      short: short,
+      scope: name,
+      loads: loads
+    }
+  end
+
+  pub fn full(package: String, short: String) :: String do
+    if (package == ""), do: short, else: package <> "." <> short
+  end
+
+  pub fn short_of(full: String) :: String do
+    case Text.last_dot(full) do
+      nil -> full
+      dot -> String.slice(full, dot + 1, String.byte_size(full) - dot - 1)
+    end
+  end
+
+  pub fn protocol?(m: Mod) :: Bool, do: m.role == :protocol
+
+  pub fn record?(m: Mod) :: Bool, do: List.any?(m.items, &Ast.struct?/1)
+
+  pub fn private_record?(m: Mod) :: Bool do
+    case List.find(m.items, &Ast.struct?/1) do
+      {:struct, _, private, _, _, _} -> private
+      _ -> false
+    end
+  end
+
+  pub fn owns_record?(source: Mod, owner: Mod) :: Bool do
+    if (owner.scope == "") do
+      source.file == owner.file
+    else
+      source.scope == owner.scope or source.home == owner.scope
+    end
+  end
+
+  pub fn sealed(owner: Mod) :: Msg.T do
+    if (owner.scope == "") do
+      Msg.of(:record_file_private, [owner.name, owner.file])
+    else
+      Msg.of(:record_private, [owner.name, owner.scope])
+    end
+  end
+
+  pub fn type_arity(m: Mod, name: String) :: Int? do
+    case Ast.type_named(m.items, name) do
+      {:type, _, _, _, variables, _, _} -> List.length(variables)
+      _ -> nil
+    end
+  end
+
+  pub fn private_type?(m: Mod, name: String) :: Bool do
+    case Ast.type_named(m.items, name) do
+      {:type, _, private, _, _, _, _} -> private
+      _ -> false
+    end
+  end
+end

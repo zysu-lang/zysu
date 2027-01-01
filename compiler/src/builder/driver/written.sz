@@ -1,0 +1,5 @@
+mod Written do
+  pub struct
+    text: String,
+    warnings: [String]
+end

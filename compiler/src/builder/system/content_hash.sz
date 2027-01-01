@@ -1,0 +1,21 @@
+from std.io import { File }
+from compiler.work import { Parallel }
+
+mod ContentHash do
+  # The hash of the hashes of its pieces, computed in parallel. "" when the file cannot be read.
+  pub fn of(path: String) :: String do
+    case File.read_binary(path) do
+      {:error, _} ->
+        ""
+
+      {:ok, bytes} ->
+        let piece = 1048576
+        let size = Binary.size(bytes)
+        let hashes = Parallel.map(List.range(0, (size + piece - 1) / piece), 1, fn index ->
+          Blake3.hex(Binary.slice(bytes, index * piece, Int.min(piece, size - index * piece)))
+        end)
+
+        Blake3.hex(String.concat(hashes))
+    end
+  end
+end

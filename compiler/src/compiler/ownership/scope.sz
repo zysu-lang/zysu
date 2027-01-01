@@ -1,0 +1,240 @@
+from compiler.types import { Type }
+from compiler.layout import { Trivial }
+from compiler.program import { Layout, Types }
+from compiler.check import { Body, BoundNames, Tree, Typed }
+
+mod Scope do
+  # A name bound by a pattern to a part: the part, the whole, its type and the pattern.
+  pub type Part = {Int, Int, Type.T, Typed.Pat}
+
+  pub struct
+    self: String,
+    owned: Ids.T,
+    inouts: Ids.T,
+    aliases: [{Int, Ids.T}],
+    wholes: [{Int, Int}],
+    known: Array(Type.T?),
+    types: [{Int, Type.T}],
+    next: Int,
+    mutable: Ids.T,
+    strict: Ids.T,
+    replaceable: [{Int, Layout.Place}],
+    taken: Ids.T,
+    wants: Ids.T,
+    wishes: [HandedCall.Wish],
+    parts: [Part],
+    every: Bool,
+    borrowers: Ids.T,
+    # False when the statement has no lambda, to skip the search.
+    lambdas: Bool = true
+
+  pub fn of(b: Body) :: Scope do
+    let top = BoundNames.highest_in(b)
+    let known = known_parameters(b.params, b.fun.params, collected_types(b.code, Array.fill(top + 1, nil)))
+
+    %Scope{
+      self: b.fun.symbol,
+      owned: Ids.none(),
+      inouts: Ids.none(),
+      aliases: [],
+      wholes: [],
+      known: known,
+      types: [],
+      next: top + 1,
+      mutable: mutable_ids(b.code),
+      strict: Ids.none(),
+      replaceable: [],
+      taken: Ids.none(),
+      wants: Ids.none(),
+      wishes: [],
+      parts: [],
+      every: false,
+      borrowers: Ids.none()
+    }
+  end
+
+  pub fn with_modes(scope: Scope, ids: [Int], modes: [ParameterMode.T]) :: Scope do
+    %Scope{scope | owned: with_mode(ids, modes, :sunk), inouts: with_mode(ids, modes, :changed)}
+  end
+
+  pub fn inside_lambda(context: Context, scope: Scope, ids: [Int], t: Type.T, body: Typed.E) :: Scope do
+    let types = case Types.resolve(context.program, t) do
+      {:fn, params, _} -> List.zip(ids, params) ++ scope.types
+      _ -> scope.types
+    end
+
+    %Scope{
+      scope | owned: Ids.from_list(ids),
+      inouts: Ids.none(),
+      aliases: [],
+      wholes: [],
+      self: "",
+      mutable: mutable_ids(body),
+      types: types
+    }
+  end
+
+  pub fn fresh(scope: Scope) :: {Int, Scope}, do: {scope.next, %Scope{scope | next: scope.next + 1}}
+
+  pub fn holder(scope: Scope, t: Type.T) :: {Int, Scope} do
+    {scope.next, %Scope{scope | next: scope.next + 1, types: [{scope.next, t} | scope.types]}}
+  end
+
+  pub fn owned_holder(scope: Scope, t: Type.T) :: {Int, Scope} do
+    let {id, next} = holder(scope, t)
+
+    {id, owning(next, Ids.one(id))}
+  end
+
+  pub fn typing(scope: Scope, id: Int, t: Type.T) :: Scope, do: %Scope{scope | types: [{id, t} | scope.types]}
+
+  pub fn owning(scope: Scope, ids: Ids.T) :: Scope, do: %Scope{scope | owned: Ids.union(ids, scope.owned)}
+
+  pub fn aliasing(scope: Scope, ids: Ids.T, found: Ids.T) :: Scope do
+    %Scope{scope | aliases: aliased_onto(ids, found, scope.aliases)}
+  end
+
+  pub fn parted(scope: Scope, whole: Int?, t: Type.T, arms: [Typed.Arm]) :: Scope do
+    case whole do
+      nil ->
+        scope
+
+      id ->
+        let owned = Ids.has?(scope.owned, id) and not Ids.has?(scope.inouts, id)
+
+        if (owned), do: %Scope{scope | parts: arm_parts(arms, id, t, scope.parts)}, else: scope
+    end
+  end
+
+  pub fn type_of(scope: Scope, id: Int) :: Type.T? do
+    case value_of(scope.types, id) do
+      nil -> if (id >= 0 and id < Array.length(scope.known)), do: Array.at(scope.known, id), else: nil
+      found -> found
+    end
+  end
+
+  pub fn known_type(scope: Scope, id: Int) :: Type.T do
+    case type_of(scope, id) do
+      nil -> :unit
+      found -> found
+    end
+  end
+
+  pub fn trivial?(context: Context, scope: Scope, id: Int) :: Bool do
+    case type_of(scope, id) do
+      nil -> false
+      t -> Trivial.type?(context.program, t)
+    end
+  end
+
+  pub fn by_value?(context: Context, scope: Scope, id: Int) :: Bool do
+    case type_of(scope, id) do
+      nil -> false
+      t -> Trivial.by_value?(context.program, t)
+    end
+  end
+
+  pub fn steady?(scope: Scope, id: Int) :: Bool, do: not Ids.has?(scope.mutable, id) and not Ids.has?(scope.inouts, id)
+
+  # A lambda with borrowed captures owns only its block, so the captured values must outlive it.
+  pub fn borrower(scope: Scope, id: Int) :: Scope, do: %Scope{scope | borrowers: Ids.added(scope.borrowers, id)}
+
+  pub fn borrower?(scope: Scope, id: Int) :: Bool, do: Ids.has?(scope.borrowers, id)
+
+  pub fn owners(scope: Scope, id: Int) :: Ids.T do
+    cond do
+      not Ids.has?(scope.owned, id) -> lenders(scope, id)
+      borrower?(scope, id) -> Ids.added(lenders(scope, id), id)
+      true -> Ids.one(id)
+    end
+  end
+
+  fn lenders(scope: Scope, id: Int) :: Ids.T do
+    case value_of(scope.aliases, id) do
+      nil -> Ids.none()
+      found -> found
+    end
+  end
+
+  pub fn part_of(scope: Scope, id: Int) :: Part? do
+    List.find(scope.parts, fn part ->
+      let {key, _, _, _} = part
+
+      key == id
+    end)
+  end
+
+  pub fn whole_owner(scope: Scope, id: Int) :: Int?, do: value_of(scope.wholes, id)
+
+  fn value_of(pairs: [{Int, a}], id: Int) :: a? do
+    case pairs do
+      [] -> nil
+      [{key, value} | rest] -> if (key == id), do: value, else: value_of(rest, id)
+    end
+  end
+
+  fn with_mode(ids: [Int], modes: [ParameterMode.T], wanted: ParameterMode.T) :: Ids.T do
+    List.reduce(List.zip(ids, modes), Ids.none(), fn pair, acc ->
+      let {id, mode} = pair
+
+      if (mode == wanted), do: Ids.added(acc, id), else: acc
+    end)
+  end
+
+  fn known_parameters(ids: [Int], types: [Type.T], sink acc: Array(Type.T?)) :: Array(Type.T?) do
+    case {ids, types} do
+      {[id | more], [t | others]} -> known_parameters(more, others, placed_type(acc, id, t))
+      _ -> acc
+    end
+  end
+
+  fn placed_type(sink acc: Array(Type.T?), id: Int, t: Type.T) :: Array(Type.T?) do
+    if (id < Array.length(acc)), do: Array.set(acc, id, t), else: placed_type(Array.push(acc, nil), id, t)
+  end
+
+  fn collected_types(e: Typed.E, sink acc: Array(Type.T?)) :: Array(Type.T?) do
+    let {_, t, x} = e
+
+    case x do
+      {:let, id, inner} -> collected_types(inner, remembered(acc, id, Typed.type_of(inner)))
+      {:var, id} -> remembered(acc, id, t)
+      {:lambda, _, _, code} -> collected_types(code, acc)
+      _ -> Tree.fold_children(x, acc, fn child, found -> collected_types(child, found) end)
+    end
+  end
+
+  fn remembered(sink acc: Array(Type.T?), id: Int, t: Type.T) :: Array(Type.T?) do
+    if (id < Array.length(acc) and Array.at(acc, id) != nil), do: acc, else: placed_type(acc, id, t)
+  end
+
+  fn mutable_ids(e: Typed.E) :: Ids.T, do: mutable_into(e, Ids.none())
+
+  fn mutable_into(e: Typed.E, sink acc: Ids.T) :: Ids.T do
+    let {_, _, x} = e
+    let here = case x do
+      {:assign, id, _} -> Ids.added(acc, id)
+      {:call_io, _, _, outs} -> FreeNames.kept_outs(outs, acc)
+      _ -> acc
+    end
+
+    Tree.fold_children(x, here, fn child, inner -> mutable_into(child, inner) end)
+  end
+
+  fn aliased_onto(ids: Ids.T, found: Ids.T, acc: [{Int, Ids.T}]) :: [{Int, Ids.T}] do
+    case Ids.lowest(ids) do
+      nil -> acc
+      id -> aliased_onto(Ids.removed(ids, id), found, [{id, found} | acc])
+    end
+  end
+
+  fn arm_parts(arms: [Typed.Arm], whole: Int, t: Type.T, acc: [Part]) :: [Part] do
+    case arms do
+      [] -> acc
+
+      [{pat, _, _} | rest] ->
+        let more = BoundNames.fold(pat, acc, fn id, parts -> [{id, whole, t, pat} | parts] end)
+
+        arm_parts(rest, whole, t, more)
+    end
+  end
+end

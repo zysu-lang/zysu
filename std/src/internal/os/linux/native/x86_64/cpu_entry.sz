@@ -1,0 +1,48 @@
+mod CpuEntry do
+  pub asm(@x86_64.att) fn start() :: :ok as "_start" do
+    .pushsection .bss.zysu_environment,"aw",@nobits
+    .p2align 3
+    zysu_environment:
+    .quad 0
+    .p2align 3
+    zysu_boot_heap:
+    .quad 0
+    .quad 0
+    .quad 0
+    .quad 0
+    .popsection
+    xorl %ebp, %ebp
+    movq (%rsp), %rdi
+    leaq 8(%rsp), %rsi
+    leaq 8(%rsi,%rdi,8), %rax
+    movq %rax, zysu_environment(%rip)
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movl $0x1002, %edi
+    leaq zysu_boot_heap(%rip), %rsi
+    movl $158, %eax
+    syscall
+    testq %rax, %rax
+    jne .Lstartup_failed
+    andq $-16, %rsp
+    movq %r12, %rdi
+    movq %r13, %rsi
+    call main
+    movl %eax, %r12d
+    call zy_heap_finish
+    movl %r12d, %edi
+    movl $231, %eax
+    syscall
+    ud2
+    .Lstartup_failed:
+    movl $71, %edi
+    movl $231, %eax
+    syscall
+    ud2
+  end
+
+  pub asm(@x86_64.att) fn environment() :: Pointer(Pointer(UInt8)) do
+    movq zysu_environment(%rip), %rax
+    ret
+  end
+end

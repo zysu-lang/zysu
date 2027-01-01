@@ -1,0 +1,81 @@
+from compiler.types import { Type }
+from compiler.check import { Tree, Typed }
+from compiler.program import { Program, Types }
+
+mod View do
+  pub struct
+    name: Int,
+    owner: Int,
+    born: Int,
+    text: Bool
+
+  pub fn batch?(p: Program, t: Type.T) :: Bool do
+    case Types.resolve(p, t) do
+      {:record, name, _} -> name == "std.net.UdpBatch"
+      _ -> false
+    end
+  end
+
+  pub fn of(k: ViewContext, views: [View], e: Typed.E) :: View? do
+    let {_, _, x} = e
+
+    case x do
+      {:var, id} -> List.find(views, fn view -> view.name == id end)
+      {:cast, inner} -> of(k, views, inner)
+      {:call, symbol, args} -> of_call(k, views, e, symbol, args)
+      {:call_io, symbol, args, _} -> of_call(k, views, e, symbol, args)
+      _ -> nil
+    end
+  end
+
+  pub fn of_batch(k: ViewContext, views: [View], e: Typed.E) :: View? do
+    case of(k, views, e) do
+      nil -> nil
+      view -> if (view.text), do: nil, else: view
+    end
+  end
+
+  pub fn live(k: ViewContext, views: [View], owner: Int, later: Ids.T) :: [View] do
+    List.filter(views, fn view ->
+      view.owner == owner and Ids.has?(if (view.text), do: later, else: k.soon, view.name)
+    end)
+  end
+
+  pub fn named(e: Typed.E) :: Int do
+    case e do
+      {_, _, {:var, id}} -> id
+      _ -> -1
+    end
+  end
+
+  fn of_call(k: ViewContext, views: [View], e: Typed.E, symbol: String, args: [Typed.E]) :: View? do
+    case Borrow.lent_index(k.context, symbol) do
+      nil -> nil
+      slot -> if (slot < List.length(args)), do: lent(k, views, e, symbol, Tree.nth(args, slot)), else: nil
+    end
+  end
+
+  fn lent(k: ViewContext, views: [View], e: Typed.E, symbol: String, arg: Typed.E) :: View? do
+    let owner = named(arg)
+    let batch = ViewContext.owner?(k, owner)
+    let known = if (batch), do: nil, else: of(k, views, arg)
+
+    case known do
+      nil ->
+        let made = %View{name: -1, owner: owner, born: Places.of_call(k, symbol), text: not batch}
+
+        if (batch or (owner >= 0 and text?(k, e) and text?(k, arg))), do: made, else: nil
+
+      view ->
+        %View{view | name: -1}
+    end
+  end
+
+  fn text?(k: ViewContext, e: Typed.E) :: Bool do
+    case Types.resolve(k.context.program, Typed.type_of(e)) do
+      :string -> true
+      :binary -> true
+      _ -> false
+    end
+  end
+end

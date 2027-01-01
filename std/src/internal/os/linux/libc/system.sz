@@ -1,0 +1,71 @@
+from std.internal.runtime import { Runtime }
+
+mod System do
+  extern "C" do
+    fn error_place() :: Pointer(Int32) as "__errno_location"
+    fn strerror(code: Int32) :: Pointer(UInt8)
+    fn mremap(address: Pointer(UInt8), old_size: Int, new_size: Int, flags: Int32) :: Pointer(UInt8)
+  end
+
+  pub fn remap(address: Pointer(UInt8), old_size: Int, new_size: Int) :: Pointer(UInt8) do
+    let moved = mremap(address, old_size, new_size, 1)
+    let at: Int = moved
+
+    if (at == -1), do: nil, else: moved
+  end
+
+  pub fn anonymous_map() :: Int32, do: 34
+
+  pub fn lazy_map() :: Int32, do: 16418
+
+  pub fn page_size() :: Int, do: LinuxNumbers.page_bytes()
+
+  pub fn release_advice() :: Int32, do: 4
+
+  # MADV_DONTNEED.
+  pub fn away_advice() :: Int32, do: 4
+
+  # MADV_GUARD_INSTALL.
+  pub fn guard_advice() :: Int32, do: 102
+
+  # MADV_NOHUGEPAGE.
+  pub fn small_advice() :: Int32, do: 15
+
+  pub fn again_advice() :: Int32, do: -1
+
+  pub fn machine_offset() :: Int, do: 260
+
+  # CLOCK_BOOTTIME. CLOCK_MONOTONIC stops while the machine sleeps, and remote peers and DNS lifetimes do not.
+  pub fn monotonic_clock() :: Int32, do: 7
+
+  pub fn process_clock() :: Int32, do: 2
+
+  pub fn entry_name_offset() :: Int, do: 19
+
+  pub fn error_number() :: Int do
+    let place = error_place()
+    let value: Int = place[0]
+
+    value
+  end
+
+  pub fn error_number_set(code: Int) :: :ok do
+    let place = error_place()
+
+    place[0] = Int32.wrap(code)
+    :ok
+  end
+
+  pub fn error_text_of(code: Int) :: String do
+    let number: Int32 = code
+
+    Runtime.from_c(strerror(number))
+  end
+
+  pub fn error_text() :: String do
+    let place = error_place()
+    let text = strerror(place[0])
+
+    Runtime.from_c(text)
+  end
+end

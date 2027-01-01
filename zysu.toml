@@ -1,0 +1,5 @@
+[project]
+name = "zysu"
+version = "0.5.5"
+description = "the zysu language: compiler, standard library and editor support"
+entry = "compiler/src:terminal.Main.main"

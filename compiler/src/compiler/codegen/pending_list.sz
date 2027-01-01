@@ -1,0 +1,122 @@
+from compiler.layout import { Block }
+from compiler.llvm import { CellLoop, Code, Flow, GroupFunction, Value }
+
+# Blocks waiting to be shared. Their counts are in use, so they cannot be linked through them: the first entries are in
+# the caller's frame, and the others in a heap block that grows.
+
+mod PendingList do
+  fn layout() :: String, do: "{ ptr, i64, i64, [#{first_room()} x i64] }"
+
+  fn first_room() :: Int, do: 32
+
+  pub fn share(context: Context, inout code: Code, place: Place, group: Int) :: :ok do
+    let list = Code.slot(&code, layout())
+
+    Code.store(&code, Value.pointer(Code.field(&code, layout(), list, 3)), list)
+    Code.store(&code, Value.int("0"), Code.field(&code, layout(), list, 1))
+    Code.store(&code, Value.int("#{first_room()}"), Code.field(&code, layout(), list, 2))
+    Worker.part(context, &code, %Worker{action: :share, group: group, pending: list}, place)
+    Code.line(&code, "call void @\"#{GroupFunction.name(:share, group)}\"(ptr #{list})")
+  end
+
+  pub fn next(context: Context, inout code: Code) :: String do
+    let count_at = Code.field(&code, layout(), "%pending", 1)
+    let count = Code.load(&code, "i64", count_at)
+    let done = Code.label(&code)
+    let some = Code.label(&code)
+
+    Code.branch(&code, Code.set(&code, "icmp eq i64 #{count}, 0"), done, some)
+    Code.start(&code, done)
+    let room = Code.load(&code, "i64", Code.field(&code, layout(), "%pending", 2))
+
+    outgrown(context, &code, room)
+    Code.finish(&code, "ret void")
+    Code.start(&code, some)
+    let left = Code.value(&code, "i64", "sub i64 #{count}, 1")
+
+    Code.store(&code, left, count_at)
+    let entry = Code.load(&code, "i64", Code.item(&code, "i64", Code.load(&code, "ptr", "%pending"), left.ref))
+
+    DropQueue.entry_address(&code, entry)
+    entry
+  end
+
+  pub fn visited(context: Context, inout code: Code, worker: Worker, block: Block, at: String) :: :ok do
+    let item = block.holds
+
+    case block.kind do
+      :box -> Worker.part(context, &code, worker, %Place{at: at, holds: item, kind: Context.open(context, item)})
+
+      :array -> Contents.items(context, &code, {:work, worker}, OwnedBuffer.dead_array(&code, at), item)
+
+      :map -> Contents.entries(context, &code, {:work, worker}, MapParts.of(&code, at), item)
+
+      :list -> cells(context, &code, worker, block, at)
+
+      :closure ->
+        let sharer = Code.load(&code, "ptr", Code.item(&code, "ptr", at, "2"))
+
+        Code.line(&code, "call void #{sharer}(ptr #{at}, ptr %pending)")
+    end
+  end
+
+  fn cells(context: Context, inout code: Code, worker: Worker, block: Block, first: String) :: :ok do
+    let cursor = Code.slot(&code, "ptr")
+
+    Code.store(&code, Value.pointer(first), cursor)
+    let loop = CellLoop.open(&code, cursor)
+
+    Worker.part(context, &code, worker, Lists.head_place(context, &code, loop.cell, block.holds))
+    let tail = Lists.tail(context, &code, loop.cell, block.holds)
+
+    Code.store(&code, Value.pointer("null"), cursor)
+    let absent = Flow.present(&code, tail.ref)
+    let seen = HeapBlock.if_newly_shared(&code, tail.ref)
+
+    Code.store(&code, tail, cursor)
+    Flow.meet(&code, seen)
+    Flow.meet(&code, absent)
+    CellLoop.close(&code, loop)
+  end
+
+  pub fn push(context: Context, inout code: Code) :: :ok do
+    let absent = Flow.present(&code, "%block")
+    let seen = HeapBlock.if_newly_shared(&code, "%block")
+    let count_at = Code.field(&code, layout(), "%pending", 1)
+    let room_at = Code.field(&code, layout(), "%pending", 2)
+    let count = Code.load(&code, "i64", count_at)
+    let room = Code.load(&code, "i64", room_at)
+    let fits = Flow.only_if(&code, Code.set(&code, "icmp eq i64 #{count}, #{room}"))
+
+    grown(context, &code, room, room_at)
+    Flow.meet(&code, fits)
+    let bits = Code.set(&code, "ptrtoint ptr %at to i64")
+    let entry = Code.value(&code, "i64", "or i64 #{bits}, %tag")
+
+    Code.store(&code, entry, Code.item(&code, "i64", Code.load(&code, "ptr", "%pending"), count))
+    Code.store(&code, Code.value(&code, "i64", "add i64 #{count}, 1"), count_at)
+    Flow.meet(&code, seen)
+    Flow.meet(&code, absent)
+  end
+
+  fn grown(context: Context, inout code: Code, room: String, room_at: String) :: :ok do
+    let old = Code.load(&code, "ptr", "%pending")
+    let bytes = Code.set(&code, "mul i64 #{room}, 8")
+    let fresh = HeapBlock.allocated(context, &code, Code.set(&code, "mul i64 #{room}, 16"))
+
+    Address.memcpy_declared(&code)
+    Code.line(&code, "call void @llvm.memcpy.p0.p0.i64(ptr #{fresh}, ptr #{old}, i64 #{bytes}, i1 false)")
+    outgrown(context, &code, room)
+    Code.store(&code, Value.pointer(fresh), "%pending")
+    Code.store(&code, Code.value(&code, "i64", "mul i64 #{room}, 2"), room_at)
+  end
+
+  # The entries in the frame need no release.
+  fn outgrown(context: Context, inout code: Code, room: String) :: :ok do
+    let first = Flow.only_if(&code, Code.set(&code, "icmp ne i64 #{room}, #{first_room()}"))
+    let old = Code.load(&code, "ptr", "%pending")
+
+    HeapBlock.freed(context, &code, old, Code.set(&code, "mul i64 #{room}, 8"))
+    Flow.meet(&code, first)
+  end
+end

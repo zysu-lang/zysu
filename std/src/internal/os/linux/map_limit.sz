@@ -1,0 +1,13 @@
+from std.internal.runtime import { CpuQuota }
+
+# vm.max_map_count, or its default of 65530 when unreadable.
+mod MapLimit do
+  pub fn any?() :: Bool, do: true
+
+  pub fn mappings() :: Int do
+    case OsFiles.read_all("/proc/sys/vm/max_map_count") do
+      {:ok, text} -> Int.max(CpuQuota.number(text.bytes, 0, text.size - 1), 1024)
+      {:error, _} -> 65530
+    end
+  end
+end

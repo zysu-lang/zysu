@@ -1,0 +1,168 @@
+from std.internal.runtime import { Intrinsics }
+
+mod JsonScan do
+  pub fn plain(at: Pointer(UInt8), count: Int) :: Int do
+    var i = 0
+    var going = true
+
+    while (going and i < count and not aligned?(at + i)) do
+      if (special?(at[i])) do
+        going = false
+        :ok
+      else
+        i = i + 1
+        :ok
+      end
+    end
+    while (going and i + 8 <= count) do
+      let words: Pointer(UInt64) = at + i
+      let hit = marks(words[0])
+
+      if (hit == UInt64.wrap(0)) do
+        i = i + 8
+        :ok
+      else
+        let bits: Int = hit
+
+        i = i + Intrinsics.trailing_zeros_nonzero(bits) / 8
+        going = false
+        :ok
+      end
+    end
+    while (going and i < count) do
+      if (special?(at[i])) do
+        going = false
+        :ok
+      else
+        i = i + 1
+        :ok
+      end
+    end
+    i
+  end
+
+  pub fn special?(b: UInt8) :: Bool, do: b < 32 or b == 34 or b == 92 or b >= 128
+
+  fn aligned?(p: Pointer(UInt8)) :: Bool do
+    let address: Int = p
+
+    (address &&& 7) == 0
+  end
+
+  fn marks(w: UInt64) :: UInt64 do
+    let ones = UInt64.wrap(72340172838076673)
+    let highs = UInt64.wrap(-9187201950435737472)
+    let low = (w - ones * UInt64.wrap(32)) &&& ~~~w
+    let quote = w ^^^ (ones * UInt64.wrap(34))
+    let back = w ^^^ (ones * UInt64.wrap(92))
+    let q = (quote - ones) &&& ~~~quote
+    let b = (back - ones) &&& ~~~back
+
+    (low ||| q ||| b ||| w) &&& highs
+  end
+
+  pub fn byte_of(at: Pointer(UInt8), index: Int, count: Int) :: Int do
+    if (index < count) do
+      let b: Int = at[index]
+
+      b
+    else
+      -1
+    end
+  end
+
+  pub fn digit?(b: Int) :: Bool, do: b >= 48 and b <= 57
+
+  pub fn number_end(at: Pointer(UInt8), index: Int, count: Int) :: Int do
+    let first = if (byte_of(at, index, count) == 45), do: index + 1, else: index
+    let b = byte_of(at, first, count)
+
+    cond do
+      b == 48 -> fraction(at, first + 1, count)
+      digit?(b) -> fraction(at, digits(at, first + 1, count), count)
+      true -> -1
+    end
+  end
+
+  fn digits(at: Pointer(UInt8), index: Int, count: Int) :: Int do
+    var i = index
+
+    while (digit?(byte_of(at, i, count))) do
+      i = i + 1
+    end
+    i
+  end
+
+  fn fraction(at: Pointer(UInt8), index: Int, count: Int) :: Int do
+    cond do
+      byte_of(at, index, count) != 46 -> exponent(at, index, count)
+      digit?(byte_of(at, index + 1, count)) -> exponent(at, digits(at, index + 2, count), count)
+      true -> -1
+    end
+  end
+
+  fn exponent(at: Pointer(UInt8), index: Int, count: Int) :: Int do
+    let b = byte_of(at, index, count)
+
+    if (b == 101 or b == 69) do
+      let sign = byte_of(at, index + 1, count)
+      let first = if (sign == 43 or sign == 45), do: index + 2, else: index + 1
+
+      if (digit?(byte_of(at, first, count))), do: digits(at, first + 1, count), else: -1
+    else
+      index
+    end
+  end
+
+  fn trailing?(b: Int) :: Bool, do: b >= 128 and b < 192
+
+  pub fn utf8_width(at: Pointer(UInt8), index: Int, count: Int, first: Int) :: Int do
+    let second = byte_of(at, index + 1, count)
+
+    cond do
+      not trailing?(second) or first < 194 or first > 244 -> 0
+      first < 224 -> 2
+      not trailing?(byte_of(at, index + 2, count)) -> 0
+      first == 224 and second < 160 -> 0
+      first == 237 and second >= 160 -> 0
+      first < 240 -> 3
+      first == 240 and second < 144 -> 0
+      first == 244 and second >= 144 -> 0
+      trailing?(byte_of(at, index + 3, count)) -> 4
+      true -> 0
+    end
+  end
+
+  pub fn hex(b: Int) :: Int do
+    cond do
+      digit?(b) -> b - 48
+      b >= 97 and b <= 102 -> b - 87
+      b >= 65 and b <= 70 -> b - 55
+      true -> -1
+    end
+  end
+
+  pub fn four(at: Pointer(UInt8), index: Int, count: Int) :: Int do
+    let a = hex(byte_of(at, index, count))
+    let b = hex(byte_of(at, index + 1, count))
+    let c = hex(byte_of(at, index + 2, count))
+    let e = hex(byte_of(at, index + 3, count))
+
+    if (a < 0 or b < 0 or c < 0 or e < 0), do: -1, else: ((a * 16 + b) * 16 + c) * 16 + e
+  end
+
+  pub fn codepoint(cp: Int) :: String do
+    cond do
+      cp < 128 -> String.from_byte(cp)
+
+      cp < 2048 -> String.from_byte(192 + cp / 64) <> continuation(cp)
+
+      cp < 65536 -> String.from_byte(224 + cp / 4096) <> continuation(cp / 64) <> continuation(cp)
+
+      true ->
+        String.from_byte(240 + cp / 262144) <> continuation(cp / 4096) <> continuation(cp / 64) <> continuation(cp)
+    end
+  end
+
+  fn continuation(cp: Int) :: String, do: String.from_byte(128 + (cp &&& 63))
+end

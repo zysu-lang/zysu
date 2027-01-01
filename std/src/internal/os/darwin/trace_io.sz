@@ -1,0 +1,18 @@
+mod TraceIo do
+  extern "C" do
+    fn c_unmap(address: Pointer(UInt8), size: Int) :: Int32 as "munmap"
+  end
+
+  pub fn map_scratch(size: Int) :: Pointer(UInt8) do
+    let found = OsMemory.map(size)
+    let at: Int = found
+
+    if (at == -1), do: nil, else: found
+  end
+
+  pub fn unmap(address: Pointer(UInt8), size: Int) :: :ok do
+    let _ = c_unmap(address, size)
+
+    :ok
+  end
+end

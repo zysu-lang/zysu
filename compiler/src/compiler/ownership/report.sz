@@ -1,0 +1,82 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.check import { Body, Tree, Typed }
+
+mod Report do
+  pub fn described(modes: Context.Modes, lends: Context.Lends, b: Body) :: String do
+    let taken = implicit_sinks(b, ParameterModes.of(modes, b.fun.symbol))
+    let lent = Map.get(lends, b.fun.symbol)
+    let copies = copies_in(b.code, [])
+
+    if (taken == [] and copies == [] and lent == nil) do
+      ""
+    else
+      let name = "#{b.fun.module}.#{b.fun.name}"
+      let first = if (taken == []), do: "", else: "  takes ownership of: #{String.join(taken, ", ")}\n"
+      let second = case lent do
+        nil -> ""
+        slot -> "  result borrows from parameter #{slot + 1}\n"
+      end
+      let listed = String.join(counted(copies, []), ", ")
+      let third = if (copies == []), do: "", else: "  copies (#{List.length(copies)}): #{listed}\n"
+
+      name <> "\n" <> first <> second <> third
+    end
+  end
+
+  fn implicit_sinks(b: Body, modes: [ParameterMode.T]) :: [String] do
+    case b.fun.decl do
+      nil -> []
+      d -> sink_names(d.params, modes, ParameterModes.declared(b))
+    end
+  end
+
+  fn sink_names(params: [Ast.Param], modes: [ParameterMode.T], declared: [ParameterMode.T]) :: [String] do
+    case params do
+      [] ->
+        []
+
+      [{:param, _, name, _, _} | rest] ->
+        let more = sink_names(rest, List.drop(modes, 1), List.drop(declared, 1))
+        let implicit = ParameterMode.at(modes, 0) == :sunk and ParameterMode.at(declared, 0) == :lent
+
+        if (implicit), do: [name | more], else: more
+    end
+  end
+
+  fn copies_in(e: Typed.E, acc: [String]) :: [String] do
+    let {_, t, x} = e
+    let here = case x do
+      {:copy, _} -> [Type.show(t) | acc]
+      _ -> acc
+    end
+    let inside = case x do
+      {:lambda, _, _, code} -> [code]
+      {:lambda_lent, _, _, code} -> [code]
+      {:update_lent, base, _, placed} -> [base | Tree.values(placed)]
+      _ -> Tree.children(x)
+    end
+
+    List.reduce(inside, here, fn child, found -> copies_in(child, found) end)
+  end
+
+  fn counted(names: [String], acc: [{String, Int}]) :: [String] do
+    case names do
+      [] -> List.map(acc, fn pair -> shown_count(pair) end)
+      [name | rest] -> counted(rest, bumped(acc, name))
+    end
+  end
+
+  fn bumped(acc: [{String, Int}], name: String) :: [{String, Int}] do
+    case acc do
+      [] -> [{name, 1}]
+      [{found, n} | rest] -> if (found == name), do: [{found, n + 1} | rest], else: [{found, n} | bumped(rest, name)]
+    end
+  end
+
+  fn shown_count(pair: {String, Int}) :: String do
+    let {name, n} = pair
+
+    if (n == 1), do: name, else: "#{name} x#{n}"
+  end
+end

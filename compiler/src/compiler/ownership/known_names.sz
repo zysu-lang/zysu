@@ -1,0 +1,60 @@
+from compiler.check import { Tree, Typed }
+
+# Caches the free names of nested branches. A long `cond` is a chain of nested `if`s, and the walk asks at each level
+# for all names used below, which would take quadratic time.
+mod KnownNames do
+  # Adds `:known` nodes, only seen by the ownership walk, to functions with many nested branches.
+  pub fn marked(e: Typed.E) :: Typed.E, do: if (levels(e) < few_levels()), do: e, else: noted(e)
+
+  fn few_levels() :: Int, do: 16
+
+  pub fn plain(e: Typed.E) :: Typed.E do
+    case e do
+      {_, _, {:known, _, inner}} -> inner
+      _ -> e
+    end
+  end
+
+  fn levels(e: Typed.E) :: Int do
+    let {_, _, x} = e
+
+    case x do
+      {:lambda, _, _, code} ->
+        levels(code)
+
+      _ ->
+        let inside = Tree.fold_children(x, 0, fn child, most -> Int.max(levels(child), most) end)
+
+        case x do
+          {:if, _, _, _} -> inside + 1
+          {:case, _, _} -> inside + 1
+          _ -> inside
+        end
+    end
+  end
+
+  fn noted(e: Typed.E) :: Typed.E do
+    let {at, t, x} = e
+    let made = case Tree.mapped(x, &noted/1) do
+      {:if, test, yes, nil} -> {:if, test, known(yes), nil}
+      {:if, test, yes, no} -> {:if, test, known(yes), known(Tree.or_unit(no))}
+      {:case, subject, arms} -> {:case, subject, List.map(arms, &known_arm/1)}
+      other -> other
+    end
+
+    {at, t, made}
+  end
+
+  fn known_arm(arm: Typed.Arm) :: Typed.Arm do
+    let {pattern, guard, body} = arm
+
+    {pattern, guard, known(body)}
+  end
+
+  # Inner levels already have theirs.
+  fn known(e: Typed.E) :: Typed.E do
+    let {at, t, _} = e
+
+    {at, t, {:known, FreeNames.of(e), e}}
+  end
+end

@@ -1,0 +1,62 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+mod StructDeclaration do
+  pub fn item(at: Int, tokens: Tokens, has_struct: Bool, private: Bool, own: [Ast.Note]) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:module, _, name} | rest] -> named(at, name, rest, private, own)
+
+      _ when has_struct -> {:error, at, Msg.of(:one_struct_per_module, [])}
+
+      _ ->
+        with {:ok, found, rest} <- FieldList.commas(tokens) do
+          {:ok, {:struct, at, private, found.fields, found.defaults, FieldList.notes(found, own)}, rest}
+        end
+    end
+  end
+
+  pub fn named(at: Int, name: String, tokens: Tokens, private: Bool, own: [Ast.Note]) :: Parsed(Ast.Item) do
+    with {:ok, variables, rest} <- TypeDeclaration.variables(tokens),
+         :ok <- unconstrained(rest, name),
+         {:ok, rest} <- Parsed.expect(rest, :do, :expected_do),
+         {:ok, found, rest} <- FieldList.lines(rest),
+         {:ok, derives, rest} <- derives(rest) do
+      let notes = FieldList.notes(found, own)
+
+      {:ok, {:named_struct, at, private, name, variables, found.fields, found.defaults, notes, derives}, rest}
+    end
+  end
+
+  fn unconstrained(tokens: Tokens, name: String) :: Parsed.Done do
+    case tokens do
+      [{:kw, at, :when} | _] -> {:error, at, Msg.of(:struct_when, [name])}
+      _ -> :ok
+    end
+  end
+
+  fn derives(tokens: Tokens) :: Parsed([Ast.Item]) do
+    case tokens do
+      [{:name, at, "derive"}, {:module, _, _} | _] ->
+        with {:ok, item, rest} <- derive(at, Tokens.drop(tokens), []),
+             {:ok, rest} <- Parsed.expect(Tokens.skip_lines(rest), :end, :expected_end) do
+          {:ok, [item], rest}
+        end
+
+      _ ->
+        with {:ok, rest} <- Parsed.expect(tokens, :end, :expected_end) do
+          {:ok, [], rest}
+        end
+    end
+  end
+
+  pub fn derive(at: Int, tokens: Tokens, found: [Ast.Place]) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:module, place, name}, {:sym, _, :comma} | rest] ->
+        derive(at, Tokens.skip_lines(rest), [{place, name} | found])
+
+      [{:module, place, name} | rest] -> {:ok, {:derive, at, List.reverse([{place, name} | found])}, rest}
+
+      _ -> Parsed.unexpected(tokens, :expected_module_name)
+    end
+  end
+end

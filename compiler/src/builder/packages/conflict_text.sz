@@ -1,0 +1,115 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from builder.project import { Ask, Dependency }
+from builder.versions import { Conflict, Need, Solver, Span, Version }
+
+mod ConflictText do
+  pub type WayOut = {:hint_raise | :hint_use, String, Version}
+
+  pub fn of(facts: [Conflict.Fact], asks: [Ask], catalog: LibraryCatalog, preferred: Solver.Preferred) :: String do
+    let because = List.map(facts, fn fact -> told(catalog.store, fact) end)
+    let joined = String.join(because, ",\n  " <> Msg.text(:versions_and, []) <> " ")
+    let in_conflict = List.filter(asks, fn ask -> Ask.of_project?(ask) and asked_in?(ask, facts) end)
+    let ways = List.flat_map(List.take(in_conflict, 8), fn ask -> way_out(ask, asks, catalog, preferred) end)
+
+    Msg.text(:versions_conflict, [joined <> hint(ways)])
+  end
+
+  fn told(store: LibraryStore, fact: Conflict.Fact) :: String do
+    case fact do
+      {:needs, "zysu.toml", [], need} ->
+        Msg.text(:versions_project_needs, [LibraryKey.name(need.library), need.written])
+
+      {:needs, file, [], need} ->
+        Msg.text(:versions_file_needs, [file, LibraryKey.name(need.library), need.written])
+
+      {:needs, library, versions, need} ->
+        let asker = [LibraryKey.name(library), shown(versions)]
+
+        Msg.text(:versions_library_needs, asker ++ [LibraryKey.name(need.library), need.written])
+
+      {:only, library, []} ->
+        without_version(store, LibraryKey.read(library))
+
+      {:only, library, versions} ->
+        Msg.text(:versions_only, [LibraryKey.name(library), shown(List.reverse(versions))])
+    end
+  end
+
+  fn without_version(store: LibraryStore, library: LibraryKey) :: String do
+    case library.place do
+      :registry -> Msg.text(:versions_withdrawn, [library.name])
+      _ -> Msg.text(:versions_none, [library.name, origin(store, library)])
+    end
+  end
+
+  pub fn origin(store: LibraryStore, library: LibraryKey) :: String do
+    case library.place do
+      :registry -> Msg.text(:from_registry, [])
+      {:tags, origin} -> Addresses.full(store, origin)
+      {:commit, origin, commit} -> "#{Addresses.full(store, origin)} (#{commit})"
+    end
+  end
+
+  fn shown(versions: [Version]) :: String do
+    let texts = List.map(versions, &Version.show/1)
+    let ends = List.take(texts, 1) ++ List.drop(texts, List.length(texts) - 1)
+
+    if (List.length(texts) <= 4), do: String.join(texts, ", "), else: String.join(ends, " ... ")
+  end
+
+  fn asked_in?(ask: Ask, facts: [Conflict.Fact]) :: Bool do
+    let library = LibraryCatalog.need(ask.wanted).library
+
+    Dependency.versions(ask.wanted) != nil and List.any?(facts, fn fact ->
+      case fact do
+        {:needs, "zysu.toml", [], need} -> need.library == library
+        _ -> false
+      end
+    end)
+  end
+
+  fn way_out(ask: Ask, asks: [Ask], catalog: LibraryCatalog, preferred: Solver.Preferred) :: [WayOut] do
+    let library = LibraryCatalog.need(ask.wanted).library
+    let open = List.map(asks, fn other ->
+      let need = LibraryCatalog.need(other.wanted)
+      let free = Ask.of_project?(other) and need.library == library
+
+      {other.asker, if (free), do: %Need{need | accepted: Span.any_release()}, else: need}
+    end)
+
+    case Solver.solve(open, catalog, Map.delete(Map.copy(preferred), library), limit: 300) do
+      {:ok, found} -> List.flat_map(found, fn entry -> way_with(ask.wanted, library, entry) end)
+      _ -> []
+    end
+  end
+
+  fn way_with(wanted: Dependency, library: String, found: {String, Version}) :: [WayOut] do
+    let {other, version} = found
+    let kind = if (above?(version, wanted)), do: :hint_raise, else: :hint_use
+
+    if (other == library), do: [{kind, wanted.name, version}], else: []
+  end
+
+  fn above?(version: Version, wanted: Dependency) :: Bool do
+    case Span.start(Text.or_empty(Dependency.versions(wanted))) do
+      nil -> false
+      start -> Version.before?(start, version)
+    end
+  end
+
+  fn hint(ways: [WayOut]) :: String do
+    let {raises, uses} = List.partition(ways, fn way ->
+      let {kind, _, _} = way
+
+      kind == :hint_raise
+    end)
+    let texts = List.map(raises ++ uses, fn way ->
+      let {kind, name, version} = way
+
+      Msg.text(kind, [name, Version.show(version)])
+    end)
+
+    if (texts == []), do: "", else: "\n  " <> Msg.text(:hint, [String.join(texts, Msg.text(:hint_or, []))])
+  end
+end

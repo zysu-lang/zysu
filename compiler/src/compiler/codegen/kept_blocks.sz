@@ -1,0 +1,23 @@
+from compiler.llvm import { Code, Pad }
+from compiler.check import { Tree, Typed }
+
+mod KeptBlocks do
+  # A block kept in one turn may still be there in the next, so the landing pad must know it from the start of the loop.
+  pub fn between_turns(inout code: Code, bodies: [Typed.E]) :: :ok do
+    if (List.any?(bodies, fn body -> keeps?(body) end)) do
+      code.frame.pad = Pad.block_kept(code.frame.pad)
+    end
+    :ok
+  end
+
+  fn keeps?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:release_rest, _, _, _} -> true
+      {:lambda, _, _, _} -> false
+      {:lambda_lent, _, _, _} -> false
+      _ -> Tree.fold_children(x, false, fn child, found -> found or keeps?(child) end)
+    end
+  end
+end

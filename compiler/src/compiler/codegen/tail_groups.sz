@@ -1,0 +1,123 @@
+from compiler.layout import { Shape }
+from compiler.work import { Parallel }
+from compiler.check import { Body, Tree, Typed }
+from compiler.ownership import { Cycles, LastCalls, ParameterMode }
+
+mod TailGroups do
+  pub struct
+    groups: %{String => Int},
+    fused: %{String => FusedMember},
+    jumping: %{String => SharedSlots}
+
+  pub fn none() :: TailGroups, do: %TailGroups{groups: Map.new(), fused: Map.new(), jumping: Map.new()}
+
+  pub fn of(context: Context, bodies: [Body]) :: TailGroups do
+    let table = List.reduce(bodies, Map.new(), fn b, acc -> Map.put(acc, b.fun.symbol, b) end)
+    var tails = none()
+
+    for (pair in List.with_index(Cycles.of(calls(context, bodies)))) do
+      let {group, id} = pair
+
+      if (List.length(group) <= most_fused() and not reentrant?(context, group, table)) do
+        fuse(&tails, group, table)
+      else
+        share(context, &tails, group)
+      end
+      for (symbol in group) do
+        tails.groups = Map.put(tails.groups, symbol, id)
+      end
+    end
+    tails
+  end
+
+  pub fn cyclic?(tails: TailGroups, symbol: String) :: Bool do
+    Map.has?(tails.jumping, symbol) or Map.has?(tails.fused, symbol)
+  end
+
+  # Whether the cycle only jumps within one function, which never grows the stack.
+  pub fn fused_alone?(tails: TailGroups, cycle: [String]) :: Bool do
+    List.all?(cycle, fn symbol ->
+      case Map.get(tails.fused, symbol) do
+        nil -> false
+        member -> List.length(member.group) == List.length(cycle)
+      end
+    end)
+  end
+
+  pub fn together?(tails: TailGroups, a: String, b: String) :: Bool do
+    cyclic?(tails, a) and Map.get(tails.groups, a) == Map.get(tails.groups, b)
+  end
+
+  pub fn body_symbol(symbol: String) :: String, do: symbol <> ".j"
+
+  fn most_fused() :: Int, do: 64
+
+  fn calls(context: Context, bodies: [Body]) :: Cycles.Graph do
+    let jumps = Parallel.map(bodies, 256, fn b ->
+      {b.fun.symbol, TailPlaces.targets(TailPlaces.possible(context, b))}
+    end)
+
+    Map.from_pairs(List.filter(jumps, fn pair ->
+      let {_, found} = pair
+
+      found != []
+    end))
+  end
+
+  fn fuse(inout tails: TailGroups, group: [String], table: %{String => Body}) :: :ok do
+    for (pair in List.with_index(group)) do
+      let {symbol, index} = pair
+      let params = case Map.get(table, symbol) do
+        nil -> []
+        b -> b.params
+      end
+
+      tails.fused = Map.put(tails.fused, symbol, %FusedMember{index: index, params: params, group: group})
+    end
+    :ok
+  end
+
+  fn share(context: Context, inout tails: TailGroups, group: [String]) :: :ok do
+    let slots = List.reduce(group, [], fn symbol, slots -> SharedSlots.widened(slots, kinds(context, symbol)) end)
+
+    for (symbol in group) do
+      tails.jumping = Map.put(tails.jumping, symbol, SharedSlots.of(slots, kinds(context, symbol)))
+    end
+    :ok
+  end
+
+  fn kinds(context: Context, symbol: String) :: [String] do
+    case Map.get(context.functions, symbol) do
+      nil -> []
+
+      f ->
+        let modes = Context.modes_of(context, symbol)
+
+        List.map_with_index(f.params, fn t, index ->
+          if (ParameterMode.at(modes, index) == :changed), do: "ptr", else: Shape.held(context.program, t)
+        end)
+    end
+  end
+
+  fn reentrant?(context: Context, group: [String], table: %{String => Body}) :: Bool do
+    List.any?(group, fn symbol ->
+      case Map.get(table, symbol) do
+        nil -> false
+
+        # Fused members keep parameters in the frame, but an `inout` lives outside it.
+        b -> LastCalls.inouts(b) != [] or calls_into?(TailPlaces.possible(context, b), group)
+      end
+    end)
+  end
+
+  fn calls_into?(e: Typed.E, group: [String]) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:lambda, _, _, body} -> calls_into?(body, group)
+      {:lambda_lent, _, _, body} -> calls_into?(body, group)
+      {:call, symbol, args} -> List.member?(group, symbol) or List.any?(args, fn arg -> calls_into?(arg, group) end)
+      _ -> Tree.fold_children(x, false, fn child, found -> found or calls_into?(child, group) end)
+    end
+  end
+end

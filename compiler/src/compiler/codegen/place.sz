@@ -1,0 +1,32 @@
+from compiler.types import { Type }
+from compiler.layout import { Trivial }
+from compiler.llvm import { Code, FieldKinds, Value }
+
+mod Place do
+  pub struct
+    at: String,
+    holds: Type.T,
+    kind: String
+
+  pub fn of(context: Context, inout code: Code, value: Value, t: Type.T) :: Place? do
+    cond do
+      Value.unit?(value) or Trivial.type?(context.program, t) ->
+        nil
+
+      Value.pointer?(value) and Context.by_address?(context, t) ->
+        %Place{at: value.ref, holds: t, kind: Context.held(context, t)}
+
+      true ->
+        let at = Code.temporary(&code, value.kind)
+
+        Code.store(&code, value, at)
+        %Place{at: at, holds: t, kind: value.kind}
+    end
+  end
+
+  pub fn field(inout code: Code, place: Place, index: Int, t: Type.T) :: Place do
+    %Place{at: Code.field(&code, place.kind, place.at, index), holds: t, kind: FieldKinds.at(place.kind, index)}
+  end
+
+  pub fn trivial?(context: Context, place: Place) :: Bool, do: Trivial.type?(context.program, place.holds)
+end

@@ -1,0 +1,48 @@
+from compiler.syntax import { Ast, Decl }
+
+mod FunctionNode do
+  pub fn encode(c: Codec, body: [Ast.Expr]) :: Decl do
+    let params = [Node.param(c, "value", :borrow, nil), Node.param(c, "e", :inout, nil)]
+
+    %Decl{at: c.at, name: "encode", params: params, ret: nil, body: Node.block(c, body)}
+  end
+
+  pub fn decode(c: Codec, body: [Ast.Expr]) :: Decl do
+    %Decl{at: c.at, name: "decode", params: [Node.param(c, "d", :inout, nil)], ret: nil, body: Node.block(c, body)}
+  end
+
+  pub fn decoder(c: Codec, mode: Ast.Mode) :: Ast.Param, do: Node.param(c, "d", mode, Node.variable(c, c.variable))
+
+  pub fn constraint(c: Codec) :: Ast.Constraint, do: {c.variable, c.helper}
+
+  # Generates a function that returns the index of the key that was read, or -1.
+  pub fn which(c: Codec, name: String, type_name: String, place: String, count: Int) :: Decl do
+    let tests = List.map(List.range(0, count), fn index ->
+      test(c, Node.key_test(c, type_name, {place, index}), index)
+    end)
+    let none = test(c, Node.bool(c, true), -1)
+    let length = Node.bound(c, "n", Node.helped(c, "key_length", [Node.name(c, "d")]))
+
+    %Decl{
+      at: c.at,
+      name: name,
+      params: [decoder(c, :borrow)],
+      ret: Node.type_named(c, "Int", []),
+      constraints: [constraint(c)],
+      body: Node.block(c, [length, {:cond, c.at, tests ++ [none]}]),
+      private: true
+    }
+  end
+
+  fn test(c: Codec, condition: Ast.Expr, index: Int) :: Ast.Test, do: {:test, condition, [Node.int(c, index)]}
+
+  pub fn chosen(c: Codec, which: String, bodies: [Ast.Expr], otherwise: Ast.Expr) :: Ast.Expr do
+    let arms = List.map_with_index(bodies, fn body, index -> Node.clause(c, Node.number(c, index), body) end)
+
+    {:case, c.at, Node.local(c, which, [Node.name(c, "d")]), arms ++ [Node.clause(c, Node.named(c, "_"), otherwise)]}
+  end
+
+  pub fn unknown_variant(c: Codec, label: String) :: Ast.Expr do
+    Node.refused(c, "unknown_variant", [Node.helped(c, "key_text", [Node.name(c, "d")]), Node.text(c, label)])
+  end
+end

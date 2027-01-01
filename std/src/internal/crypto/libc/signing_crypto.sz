@@ -1,0 +1,407 @@
+from std.internal.runtime import { Blocking, Memory, Runtime }
+
+# RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017) and Ed25519 (RFC 8032). A key is the address of an EVP_PKEY.
+mod SigningCrypto do
+  extern "C", library: "boringssl" do
+    fn bio_mem_buf(data: Pointer(UInt8), size: Int) :: Pointer(UInt8) as "BIO_new_mem_buf"
+    fn bio_s_mem() :: Pointer(UInt8) as "BIO_s_mem"
+    fn bio_new(method: Pointer(UInt8)) :: Pointer(UInt8) as "BIO_new"
+    fn bio_free(bio: Pointer(UInt8)) :: Int32 as "BIO_free"
+    fn bio_contents(bio: Pointer(UInt8), out: Pointer(UInt8), size: Pointer(UInt8)) :: Int32 as "BIO_mem_contents"
+    fn pem_read(
+      bio: Pointer(UInt8),
+      name: Pointer(UInt8),
+      header: Pointer(UInt8),
+      data: Pointer(UInt8),
+      size: Pointer(UInt8)
+    ) :: Int32 as "PEM_read_bio"
+    fn pem_write(
+      bio: Pointer(UInt8),
+      name: Pointer(UInt8),
+      header: Pointer(UInt8),
+      data: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "PEM_write_bio"
+    fn library_free(block: Pointer(UInt8)) :: :ok as "OPENSSL_free"
+    fn rsa_keys() :: Pointer(UInt8) as "EVP_pkey_rsa"
+    fn ed25519_keys() :: Pointer(UInt8) as "EVP_pkey_ed25519"
+    fn parse_private(
+      data: Pointer(UInt8),
+      size: Int,
+      kinds: Pointer(UInt8),
+      count: Int
+    ) :: Pointer(UInt8) as "EVP_PKEY_from_private_key_info"
+    fn parse_public(
+      data: Pointer(UInt8),
+      size: Int,
+      kinds: Pointer(UInt8),
+      count: Int
+    ) :: Pointer(UInt8) as "EVP_PKEY_from_subject_public_key_info"
+    fn curve_keys() :: Pointer(UInt8) as "EVP_pkey_ec_p256"
+    fn curve_group() :: Pointer(UInt8) as "EC_group_p256"
+    fn curve_private(reader: Pointer(UInt8), group: Pointer(UInt8)) :: Pointer(UInt8) as "EC_KEY_parse_private_key"
+    fn curve_of(key: Pointer(UInt8)) :: Pointer(UInt8) as "EVP_PKEY_get1_EC_KEY"
+    fn curve_free(key: Pointer(UInt8)) :: :ok as "EC_KEY_free"
+    fn marshal_private(writer: Pointer(UInt8), key: Pointer(UInt8)) :: Int32 as "EVP_marshal_private_key"
+    fn marshal_public(writer: Pointer(UInt8), key: Pointer(UInt8)) :: Int32 as "EVP_marshal_public_key"
+    fn writer_init(writer: Pointer(UInt8), size: Int) :: Int32 as "CBB_init"
+    fn writer_finish(writer: Pointer(UInt8), out: Pointer(UInt8), size: Pointer(UInt8)) :: Int32 as "CBB_finish"
+    fn writer_cleanup(writer: Pointer(UInt8)) :: :ok as "CBB_cleanup"
+    fn rsa_private(data: Pointer(UInt8), size: Int) :: Pointer(UInt8) as "RSA_private_key_from_bytes"
+    fn rsa_free(rsa: Pointer(UInt8)) :: :ok as "RSA_free"
+    fn key_new() :: Pointer(UInt8) as "EVP_PKEY_new"
+    fn key_set_rsa(key: Pointer(UInt8), rsa: Pointer(UInt8)) :: Int32 as "EVP_PKEY_set1_RSA"
+    fn key_free(key: Pointer(UInt8)) :: :ok as "EVP_PKEY_free"
+    fn key_id(key: Pointer(UInt8)) :: Int32 as "EVP_PKEY_id"
+    fn key_bits(key: Pointer(UInt8)) :: Int32 as "EVP_PKEY_bits"
+    fn key_size(key: Pointer(UInt8)) :: Int32 as "EVP_PKEY_size"
+    fn raw_private(
+      kind: Pointer(UInt8),
+      octets: Pointer(UInt8),
+      size: Int
+    ) :: Pointer(UInt8) as "EVP_PKEY_from_raw_private_key"
+    fn raw_public(
+      kind: Pointer(UInt8),
+      octets: Pointer(UInt8),
+      size: Int
+    ) :: Pointer(UInt8) as "EVP_PKEY_from_raw_public_key"
+    fn evp_sha256() :: Pointer(UInt8) as "EVP_sha256"
+    fn context_new() :: Pointer(UInt8) as "EVP_MD_CTX_new"
+    fn context_free(context: Pointer(UInt8)) :: :ok as "EVP_MD_CTX_free"
+    fn sign_init(
+      context: Pointer(UInt8),
+      out: Pointer(UInt8),
+      digest: Pointer(UInt8),
+      engine: Pointer(UInt8),
+      key: Pointer(UInt8)
+    ) :: Int32 as "EVP_DigestSignInit"
+    fn sign_all(
+      context: Pointer(UInt8),
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      data: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "EVP_DigestSign"
+    fn verify_init(
+      context: Pointer(UInt8),
+      out: Pointer(UInt8),
+      digest: Pointer(UInt8),
+      engine: Pointer(UInt8),
+      key: Pointer(UInt8)
+    ) :: Int32 as "EVP_DigestVerifyInit"
+    fn verify_all(
+      context: Pointer(UInt8),
+      signature: Pointer(UInt8),
+      signature_size: Int,
+      data: Pointer(UInt8),
+      size: Int
+    ) :: Int32 as "EVP_DigestVerify"
+    fn error_first() :: UInt32 as "ERR_get_error"
+    fn errors_forgotten() :: :ok as "ERR_clear_error"
+  end
+
+  pub type Found = {:key, Int} | :bad | :encrypted | :other
+
+  pub fn available?() :: Bool, do: true
+
+  # EVP_PKEY_RSA and EVP_PKEY_ED25519.
+  pub fn rsa() :: Int, do: 6
+
+  pub fn ed25519() :: Int, do: 949
+
+  fn largest_pem() :: Int, do: 1048576
+
+  fn apart_from() :: Int, do: 262144
+
+  pub fn private_read(pem: Binary) :: Found, do: read(pem, fn block -> private_in(block) end)
+
+  pub fn curve_read(pem: Binary) :: Found, do: read(pem, fn block -> curve_in(block) end)
+
+  pub fn public_read(pem: Binary) :: Found, do: read(pem, fn block -> public_in(block) end)
+
+  pub fn public_parsed(der: Binary) :: Found, do: parsed(der.bytes, der.size, false)
+
+  pub fn ed25519_public(octets: Binary) :: Found do
+    found(raw_public(ed25519_keys(), octets.bytes, octets.size))
+  end
+
+  pub fn ed25519_drawn() :: Int do
+    let seed = CipherCrypto.taken(32)
+
+    CipherCrypto.drawn(seed, 32)
+    let key: Int = raw_private(ed25519_keys(), seed, 32)
+
+    CipherCrypto.wiped(seed, 32)
+    if (key == 0), do: Runtime.out_of_memory(), else: key
+  end
+
+  pub fn released(key: Int) :: :ok, do: key_free(address_pointer(key))
+
+  pub fn kind(key: Int) :: Int, do: Int32.to_int(key_id(address_pointer(key)))
+
+  pub fn bits(key: Int) :: Int, do: Int32.to_int(key_bits(address_pointer(key)))
+
+  pub fn signed(key: Int, message: Binary) :: Binary do
+    let made = if (kind(key) == rsa() or message.size >= apart_from()) do
+      Blocking.perform(fn -> signed_now(key, message) end)
+    else
+      signed_now(key, message)
+    end
+
+    if (Binary.size(made) == 0), do: Runtime.no_match(), else: made
+  end
+
+  pub fn valid?(key: Int, message: Binary, signature: Binary) :: Bool do
+    if (message.size >= apart_from()) do
+      Blocking.perform(fn -> valid_now?(key, message, signature) end)
+    else
+      valid_now?(key, message, signature)
+    end
+  end
+
+  pub fn public_der(key: Int) :: Binary, do: written(key, fn data, size -> copied(data, size) end, false)
+
+  pub fn public_pem(key: Int) :: Binary, do: written(key, fn data, size -> pem_of("PUBLIC KEY", data, size) end, false)
+
+  pub fn private_pem(key: Int) :: Binary, do: written(key, fn data, size -> pem_of("PRIVATE KEY", data, size) end, true)
+
+  # Empty when BoringSSL fails: no memory, or an RSA result that does not verify.
+  fn signed_now(key: Int, message: Binary) :: Binary do
+    let pointer: Pointer(UInt8) = address_pointer(key)
+    let context = context_new()
+    let made = Binary.new(Int32.to_int(key_size(pointer)))
+    let cell = CipherCrypto.taken(8)
+    let size: Pointer(Int) = cell
+
+    size[0] = made.size
+    let ready = sign_init(context, nil, digest_of(key), nil, pointer) == 1
+    let done = ready and sign_all(context, made.bytes, cell, message.bytes, message.size) == 1
+    let count = if (done), do: size[0], else: 0
+
+    CipherCrypto.released(cell)
+    context_free(context)
+    errors_forgotten()
+    Binary.shrink(made, count)
+  end
+
+  fn valid_now?(key: Int, message: Binary, signature: Binary) :: Bool do
+    let context = context_new()
+    let ready = verify_init(context, nil, digest_of(key), nil, address_pointer(key)) == 1
+    let right = ready and verify_all(context, signature.bytes, signature.size, message.bytes, message.size) == 1
+
+    context_free(context)
+    errors_forgotten()
+    right
+  end
+
+  fn digest_of(key: Int) :: Pointer(UInt8), do: if (kind(key) == rsa()), do: evp_sha256(), else: nil
+
+  # Visits the PEM blocks until `take` returns something. A block: name, header, data, data size, unused.
+  fn read(pem: Binary, take: (Pointer(Int)) -> Found?) :: Found do
+    if (pem.size == 0 or pem.size > largest_pem()) do
+      :bad
+    else
+      let bio = bio_mem_buf(pem.bytes, pem.size)
+      let block = CipherCrypto.taken(32)
+
+      errors_forgotten()
+      let got = next_block(bio, block, take)
+      let _ = bio_free(bio)
+
+      CipherCrypto.released(block)
+      errors_forgotten()
+      got
+    end
+  end
+
+  fn next_block(bio: Pointer(UInt8), block: Pointer(UInt8), take: (Pointer(Int)) -> Found?) :: Found do
+    if (pem_read(bio, block, block + 8, block + 16, block + 24) != 1) do
+      :bad
+    else
+      let words: Pointer(Int) = block
+      let got = take(words)
+
+      library_free(address_pointer(words[0]))
+      library_free(address_pointer(words[1]))
+      library_free(address_pointer(words[2]))
+      case got do
+        nil -> next_block(bio, block, take)
+        found -> found
+      end
+    end
+  end
+
+  fn private_in(block: Pointer(Int)) :: Found? do
+    let data: Pointer(UInt8) = address_pointer(block[2])
+
+    cond do
+      named?(block[0], "PRIVATE KEY") -> parsed(data, block[3], true)
+      named?(block[0], "ENCRYPTED PRIVATE KEY") -> :encrypted
+      named?(block[0], "EC PRIVATE KEY") -> :other
+      not named?(block[0], "RSA PRIVATE KEY") -> nil
+      not named?(block[1], "") -> :encrypted
+      true -> rsa_parsed(data, block[3])
+    end
+  end
+
+  fn curve_in(block: Pointer(Int)) :: Found? do
+    let data: Pointer(UInt8) = address_pointer(block[2])
+
+    cond do
+      named?(block[0], "PRIVATE KEY") -> curve_parsed(data, block[3])
+      named?(block[0], "ENCRYPTED PRIVATE KEY") -> :encrypted
+      named?(block[0], "RSA PRIVATE KEY") -> :other
+      not named?(block[0], "EC PRIVATE KEY") -> nil
+      not named?(block[1], "") -> :encrypted
+      true -> curve_alone(block[2], block[3])
+    end
+  end
+
+  fn curve_parsed(data: Pointer(UInt8), size: Int) :: Found do
+    let kinds = CipherCrypto.taken(8)
+    let list: Pointer(Pointer(UInt8)) = kinds
+
+    errors_forgotten()
+    list[0] = curve_keys()
+    let key = parse_private(data, size, kinds, 1)
+    let at: Int = key
+
+    CipherCrypto.released(kinds)
+    if (at == 0) do
+      refused()
+    else
+      let curve: Int = curve_of(key)
+
+      key_free(key)
+      {:key, curve}
+    end
+  end
+
+  # SEC 1 (RFC 5915), with nothing after it. `reader` is a CBS: address and bytes left.
+  fn curve_alone(data: Int, size: Int) :: Found do
+    let reader = CipherCrypto.taken(16)
+    let words: Pointer(Int) = reader
+
+    errors_forgotten()
+    words[0] = data
+    words[1] = size
+    let key = curve_private(reader, curve_group())
+    let at: Int = key
+    let left = words[1]
+
+    CipherCrypto.released(reader)
+    cond do
+      at == 0 -> refused()
+
+      left != 0 ->
+        curve_free(key)
+        :bad
+
+      true -> {:key, at}
+    end
+  end
+
+  fn public_in(block: Pointer(Int)) :: Found? do
+    if (named?(block[0], "PUBLIC KEY")), do: parsed(address_pointer(block[2]), block[3], false), else: nil
+  end
+
+  fn named?(at: Int, name: String) :: Bool, do: same?(address_pointer(at), name, 0)
+
+  fn same?(text: Pointer(UInt8), name: String, at: Int) :: Bool do
+    cond do
+      at == name.size -> text[at] == 0
+      text[at] != name.bytes[at] -> false
+      true -> same?(text, name, at + 1)
+    end
+  end
+
+  # One DER key and nothing after it. The list keeps the parsers of other algorithms out of the program.
+  fn parsed(data: Pointer(UInt8), size: Int, private: Bool) :: Found do
+    let kinds = CipherCrypto.taken(16)
+    let list: Pointer(Pointer(UInt8)) = kinds
+
+    errors_forgotten()
+    list[0] = rsa_keys()
+    list[1] = ed25519_keys()
+    let key: Int = if (private), do: parse_private(data, size, kinds, 2), else: parse_public(data, size, kinds, 2)
+
+    CipherCrypto.released(kinds)
+    if (key == 0), do: refused(), else: {:key, key}
+  end
+
+  fn rsa_parsed(data: Pointer(UInt8), size: Int) :: Found do
+    let rsa = rsa_private(data, size)
+    let at: Int = rsa
+
+    if (at == 0) do
+      :bad
+    else
+      let key = key_new()
+      let set = key_set_rsa(key, rsa) == 1
+
+      rsa_free(rsa)
+      if (set), do: found(key), else: Runtime.out_of_memory()
+    end
+  end
+
+  # {6, 128}: unknown algorithm (EVP). {15, 130} or {15, 123}: another curve (EC).
+  fn refused() :: Found do
+    let error = UInt32.to_int(error_first())
+
+    errors_forgotten()
+    case {error >>> 24, error &&& 4095} do
+      {6, 128} -> :other
+      {15, 130} -> :other
+      {15, 123} -> :other
+      _ -> :bad
+    end
+  end
+
+  fn found(key: Pointer(UInt8)) :: Found do
+    let at: Int = key
+
+    errors_forgotten()
+    if (at == 0), do: :bad, else: {:key, at}
+  end
+
+  fn written(key: Int, use: (Pointer(UInt8), Int) -> Binary, private: Bool) :: Binary do
+    let pointer: Pointer(UInt8) = address_pointer(key)
+    let writer = CipherCrypto.taken(128)
+    let cell = CipherCrypto.taken(16)
+    let words: Pointer(Int) = cell
+    let ready = writer_init(writer, 256) == 1
+    let put = ready and (if (private), do: marshal_private(writer, pointer), else: marshal_public(writer, pointer)) == 1
+
+    if (not put or writer_finish(writer, cell, cell + 8) != 1) do
+      Runtime.out_of_memory()
+    end
+    let made = use(address_pointer(words[0]), words[1])
+
+    library_free(address_pointer(words[0]))
+    CipherCrypto.released(cell)
+    CipherCrypto.released(writer)
+    made
+  end
+
+  fn pem_of(name: String, data: Pointer(UInt8), size: Int) :: Binary do
+    let bio = bio_new(bio_s_mem())
+    let cell = CipherCrypto.taken(16)
+    let words: Pointer(Int) = cell
+
+    if (pem_write(bio, name.bytes, "".bytes, data, size) == 0 or bio_contents(bio, cell, cell + 8) != 1) do
+      Runtime.out_of_memory()
+    end
+    let made = copied(address_pointer(words[0]), words[1])
+    let _ = bio_free(bio)
+
+    CipherCrypto.released(cell)
+    made
+  end
+
+  fn copied(data: Pointer(UInt8), size: Int) :: Binary do
+    let made = Binary.new(size)
+
+    Memory.copy_bytes(made.bytes, data, size)
+    made
+  end
+end

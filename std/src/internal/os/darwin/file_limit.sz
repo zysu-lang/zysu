@@ -1,0 +1,23 @@
+# The hard limit of open files (`ulimit -Hn`).
+mod FileLimit do
+  extern "C" do
+    fn getrlimit(resource: Int32, place: Pointer(Int)) :: Int32
+  end
+
+  fn open_files() :: Int32, do: 8
+
+  pub fn most() :: Int do
+    let page = OsMemory.map_once(OsMemory.page_size())
+    let at: Int = page
+
+    if (at == -1) do
+      0
+    else
+      let words: Pointer(Int) = page
+      let hard = if (getrlimit(open_files(), words) == 0), do: words[1], else: 0
+      let _ = OsMemory.unmap(page, OsMemory.page_size())
+
+      hard
+    end
+  end
+end

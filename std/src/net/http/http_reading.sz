@@ -1,0 +1,83 @@
+from std.net import { IoDeadline }
+from std.os.Clock import { monotonic_ms }
+from std.internal.runtime import { Naps, StackRoom }
+
+# Reads a connection that has its own reader process (HTTP/2, WebSocket). After `quiet_ms` without data it sleeps
+# without a buffer, and returns the stack pages below the caller.
+mod HttpReading do
+  # `pace`: 0 no deadline; 1 nothing came since it was set; 2 something came; 3 asleep between reads. The deadline
+  # covers many reads and is renewed only when it fires, so it is cheap for a busy connection.
+  pub struct
+    pace: Int = 0,
+    room: Int = 4080,
+    naps: Naps
+
+  pub fn begun(transport: HttpTransport) :: HttpReading, do: limited(%HttpReading{naps: %Naps{}}, transport, 1)
+
+  # The deadline belongs to the descriptor: clear it before anyone else reads.
+  pub fn ended(transport: HttpTransport) :: :ok do
+    let _ = IoDeadline.reads_free(transport.fd)
+
+    :ok
+  end
+
+  # 4080 bytes and the heap header fill a 4 KiB block. A read that fills it makes the next one 64 KiB.
+  fn small_room() :: Int, do: 4080
+
+  fn limited(r: HttpReading, transport: HttpTransport, pace: Int) :: HttpReading do
+    let set = IoDeadline.reads_until(transport.fd, Http.quiet_ms())
+
+    %HttpReading{r | pace: if (set), do: pace, else: 0}
+  end
+
+  pub fn read(r: HttpReading, transport: HttpTransport, quiet: (Bool) -> :ok) :: {HttpIo.Read, HttpReading} do
+    if (r.pace == 3) do
+      dozed(r, transport, quiet)
+    else
+      let recv = transport.recv
+
+      case recv(r.room) do
+        {:ok, data} ->
+          let filled = Binary.size(data) == r.room
+          let next = %HttpReading{r | room: if (filled), do: 65536, else: small_room()}
+
+          {{:ok, data}, if (r.pace == 0), do: limited(next, transport, 2), else: %HttpReading{next | pace: 2}}
+
+        {:error, :timeout} when r.pace == 2 ->
+          read(%HttpReading{limited(r, transport, 1) | room: small_room()}, transport, quiet)
+
+        {:error, :timeout} when r.pace == 1 ->
+          ended(transport)
+          quiet(true)
+          dozed(%HttpReading{pace: 3, naps: %Naps{}}, transport, quiet)
+
+        {:error, why} -> {{:error, why}, r}
+      end
+    end
+  end
+
+  # One event, as a pong, does not end the sleep. No deadline: some systems can only sleep inside this read.
+  fn dozed(r: HttpReading, transport: HttpTransport, quiet: (Bool) -> :ok) :: {HttpIo.Read, HttpReading} do
+    let {naps, sleeps} = Naps.again(r.naps, monotonic_ms(), 0, 0)
+
+    if (sleeps) do
+      let turn = transport.turn
+      let recv = transport.recv
+      let next = %HttpReading{r | naps: naps}
+
+      StackRoom.asleep(fn -> turn(:arrived) end)
+      let got = recv(small_room())
+
+      case got do
+        {:ok, data} when Binary.size(data) == small_room() ->
+          quiet(false)
+          {got, %HttpReading{limited(next, transport, 2) | room: 65536}}
+
+        _ -> {got, next}
+      end
+    else
+      quiet(false)
+      read(limited(r, transport, 1), transport, quiet)
+    end
+  end
+end

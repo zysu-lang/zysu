@@ -1,0 +1,153 @@
+from std.internal.runtime import { Intrinsics }
+
+# Which steps can still reach a match from each position, computed backwards. To save memory the first pass keeps one
+# row per block, of about the square root of the text, and a block is computed again when needed.
+mod LivingSteps do
+  # `block`: the rows of the block at `first`, plus one. `ends`: the last row of each block. Positions start at the
+  # span.
+  pub struct
+    width: Int,
+    size: Int,
+    block: Binary,
+    ends: Binary,
+    first: Int = -1,
+    takers: [Int],
+    before: Array([Int])
+
+  # Blocks grow to use `bytes`, so a short text has only one.
+  pub fn new(span: Span, bytes: Int, inout pace: Pace) :: LivingSteps do
+    let count = span.stop - span.start
+    let width = (span.code.count + 63) / 64 * 8
+    let size = Int.max(bytes / width, root(count, 1)) + 1
+    var living = %LivingSteps{
+      width: width,
+      size: size,
+      block: Binary.new((Int.min(size, count) + 1) * width),
+      ends: Binary.new((count / size + 1) * width),
+      takers: StepCode.takers(span.code, &pace),
+      before: StepCode.before(span.code, &pace)
+    }
+
+    if (count >= size) do
+      ends_made(span, &living, &pace)
+    end
+    living
+  end
+
+  fn root(count: Int, found: Int) :: Int, do: if (found * found >= count), do: found, else: root(count, found * 2)
+
+  pub fn alive?(living: LivingSteps, at: Int, step: Int) :: Bool do
+    bit?(living.block.bytes + (at - living.first) * living.width, step)
+  end
+
+  fn bit?(row: Pointer(UInt8), step: Int) :: Bool do
+    let byte: Int = row[step >>> 3]
+
+    ((byte >>> (step &&& 7)) &&& 1) == 1
+  end
+
+  pub fn loaded(span: Span, at: Int, inout living: LivingSteps, inout pace: Pace) :: :ok do
+    let start = at / living.size * living.size
+
+    if (start != living.first) do
+      let count = span.stop - span.start
+      let stop = Int.min(start + living.size, count)
+      let rows = living.block.bytes
+      var place = stop
+
+      living.first = start
+      if (start + living.size <= count) do
+        Intrinsics.copy(
+          rows + living.size * living.width,
+          living.ends.bytes + start / living.size * living.width,
+          living.width
+        )
+        place = stop - 1
+      end
+      while (place >= start) do
+        let row = rows + (place - start) * living.width
+
+        filled(span, living, {place, row, row + living.width}, &pace)
+        place = place - 1
+      end
+    end
+    :ok
+  end
+
+  # First pass: keeps two rows at a time, and stores those at block ends.
+  fn ends_made(span: Span, inout living: LivingSteps, inout pace: Pace) :: :ok do
+    let width = living.width
+    let rows = Binary.new(width * 2)
+    var place = span.stop - span.start
+
+    while (place > 0) do
+      let row = rows.bytes + (place &&& 1) * width
+
+      filled(span, living, {place, row, rows.bytes + ((place + 1) &&& 1) * width}, &pace)
+      if (place / living.size * living.size == place) do
+        Intrinsics.copy(living.ends.bytes + (place / living.size - 1) * width, row, width)
+      end
+      place = place - 1
+    end
+    :ok
+  end
+
+  # One row from the next one: steps that take the byte to a live step, the match, and all that lead to these.
+  fn filled(span: Span, living: LivingSteps, rows: {Int, Pointer(UInt8), Pointer(UInt8)}, inout pace: Pace) :: :ok do
+    let {place, row, next_row} = rows
+    let at = span.start + place
+    let byte = if (at < span.stop), do: TextEdge.byte(span.text.bytes, span.text.size, at), else: -1
+
+    Pace.spent(&pace, 1)
+    Intrinsics.fill(row, 0, living.width)
+    raised(span, living, {at, row}, span.code.count - 1, &pace)
+    if (byte >= 0) do
+      for (step in living.takers) do
+        Pace.spent(&pace, 1)
+        let next = StepCode.after_byte(StepCode.numbers(span.code), step, byte)
+
+        if (next >= 0 and bit?(next_row, next)) do
+          raised(span, living, {at, row}, step, &pace)
+        end
+      end
+    end
+    :ok
+  end
+
+  fn raised(span: Span, living: LivingSteps, place: {Int, Pointer(UInt8)}, start: Int, inout pace: Pace) :: :ok do
+    let words = StepCode.numbers(span.code)
+    let {at, row} = place
+    var left = [start]
+
+    while (left != []) do
+      Pace.spent(&pace, 1)
+      left = case left do
+        [] ->
+          []
+
+        [step | rest] ->
+          let kind: Int = words[step * 3]
+
+          if (
+            bit?(row, step) or
+            (kind == StepCode.look() and not Span.holds?(span, Int32.to_int(words[step * 3 + 1]), at))
+          ) do
+            rest
+          else
+            let byte: Int = row[step >>> 3]
+
+            row[step >>> 3] = UInt8.wrap(byte ||| (1 <<< (step &&& 7)))
+            joined(Array.at(living.before, step), rest)
+          end
+      end
+    end
+    :ok
+  end
+
+  fn joined(steps: [Int], rest: [Int]) :: [Int] do
+    case steps do
+      [] -> rest
+      [first | others] -> joined(others, [first | rest])
+    end
+  end
+end

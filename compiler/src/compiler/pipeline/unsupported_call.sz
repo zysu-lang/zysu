@@ -1,0 +1,119 @@
+from compiler.text import { Text }
+from compiler.check import { Body }
+from compiler.program import { Fun, Mod, Program, StandardLibrary }
+
+mod UnsupportedCall do
+  pub type Edge = {String, Int}
+  pub type Step = {String, String, Int}
+  type Table = %{String => Body}
+
+  pub fn found(p: Program, bodies: [Body], start: Fun) :: [Compile.Problem] do
+    if (List.any?(bodies, fn b -> b.fun.unsupported != nil end)) do
+      case walk(p, table(bodies), [start.symbol], Map.put(Map.new(), start.symbol, {"", -1})) do
+        nil -> []
+        problem -> [problem]
+      end
+    else
+      []
+    end
+  end
+
+  fn table(bodies: [Body]) :: Table do
+    List.reduce(bodies, Map.new(), fn b, found -> Map.put(found, b.fun.symbol, b) end)
+  end
+
+  fn walk(p: Program, found: Table, pending: [String], sink seen: %{String => Edge}) :: Compile.Problem? do
+    case pending do
+      [] ->
+        nil
+
+      [symbol | rest] ->
+        case Map.get(found, symbol) do
+          nil ->
+            walk(p, found, rest, seen)
+
+          b ->
+            if (b.fun.unsupported != nil) do
+              reported(p, found, b.fun, path_to(seen, symbol, []))
+            else
+              let {more, marked} = followed(symbol, b.calls, seen)
+
+              walk(p, found, more ++ rest, marked)
+            end
+        end
+    end
+  end
+
+  fn followed(caller: String, calls: [{Int, String}], sink seen: %{String => Edge}) :: {[String], %{String => Edge}} do
+    var known = seen
+    var fresh: [String] = []
+
+    for (callee in calls) do
+      let {at, symbol} = callee
+
+      if (not Map.has?(known, symbol)) do
+        known = Map.put(known, symbol, {caller, at})
+        fresh = [symbol | fresh]
+      end
+    end
+    {List.reverse(fresh), known}
+  end
+
+  fn path_to(seen: %{String => Edge}, symbol: String, sink acc: [Step]) :: [Step] do
+    case Map.get(seen, symbol) do
+      nil -> acc
+      {"", _} -> acc
+      {caller, at} -> path_to(seen, caller, [{caller, symbol, at} | acc])
+    end
+  end
+
+  fn reported(p: Program, found: Table, target: Fun, path: [Step]) :: Compile.Problem? do
+    case {program_call(p, found, List.reverse(path)), path} do
+      {{file, at}, [{caller, _, _} | _]} ->
+        let callees = List.map(path, fn step ->
+          let {_, callee, _} = step
+
+          shown(found, callee)
+        end)
+        let names = String.join([shown(found, caller) | callees], " -> ")
+
+        {file, {at, :unsupported_call, [named(target), Text.or_empty(target.unsupported), names]}}
+
+      _ ->
+        nil
+    end
+  end
+
+  fn shown(found: Table, symbol: String) :: String do
+    case Map.get(found, symbol) do
+      nil -> symbol
+      b -> named(b.fun)
+    end
+  end
+
+  fn named(f: Fun) :: String, do: "#{f.module}.#{f.name}"
+
+  fn program_call(p: Program, found: Table, backwards: [Step]) :: {String, Int}? do
+    case backwards do
+      [] ->
+        nil
+
+      [{caller, _, at} | rest] ->
+        case module_of(p, found, caller) do
+          nil -> program_call(p, found, rest)
+
+          m ->
+            let library = StandardLibrary.in_std?(m.package)
+
+            if (library and rest != []), do: program_call(p, found, rest), else: {m.file, at}
+        end
+    end
+  end
+
+  fn module_of(p: Program, found: Table, symbol: String) :: Mod? do
+    case Map.get(found, symbol) do
+      nil -> nil
+      b -> Program.get(p, b.fun.module)
+    end
+  end
+end

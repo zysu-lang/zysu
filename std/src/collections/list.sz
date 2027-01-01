@@ -1,0 +1,464 @@
+mod List do
+  pub compile fn length(items: [t]) :: Int, do: counted(items, 0)
+
+  pub compile fn reverse(items: [t]) :: [t], do: flipped(items, [])
+
+  pub fn reverse_onto(sink items: [t], sink rest: [t]) :: [t] do
+    case items do
+      [] -> rest
+      [first | more] -> reverse_onto(more, [first | rest])
+    end
+  end
+
+  pub compile fn map(items: [a], change: (a) -> b) :: [b] do
+    case items do
+      [] -> []
+      [first | rest] -> [change(first) | map(rest, change)]
+    end
+  end
+
+  pub fn map_owned(sink items: [a], change: (a) -> b) :: [b] do
+    case items do
+      [] -> []
+      [first | rest] -> [change(first) | map_owned(rest, change)]
+    end
+  end
+
+  pub fn filter_owned(sink items: [t], keep: (t) -> Bool) :: [t] do
+    case items do
+      [] -> []
+      [first | rest] -> if (keep(first)), do: [first | filter_owned(rest, keep)], else: filter_owned(rest, keep)
+    end
+  end
+
+  pub fn sort_owned(sink items: [t], less: (t, t) -> Bool) :: [t] do
+    case items do
+      [] -> []
+      [x] -> [x]
+      _ -> from_array(Array.sort_owned(Array.from_owned_list(items), less))
+    end
+  end
+
+  pub fn map_filter(items: [a], change: (a) -> b, keep: (b) -> Bool) :: [b] do
+    case items do
+      [] ->
+        []
+
+      [first | rest] ->
+        let value = change(first)
+
+        if (keep(value)), do: [value | map_filter(rest, change, keep)], else: map_filter(rest, change, keep)
+    end
+  end
+
+  pub compile fn filter(items: [t], keep: (t) -> Bool) :: [t] do
+    case items do
+      [] -> []
+      [first | rest] -> if (keep(first)), do: [first | filter(rest, keep)], else: filter(rest, keep)
+    end
+  end
+
+  pub compile fn reduce(items: [a], start: b, join: (a, b) -> b) :: b do
+    case items do
+      [] -> start
+      [first | rest] -> reduce(rest, join(first, start), join)
+    end
+  end
+
+  pub compile fn reduce(items: [t], combine: (t, t) -> t) :: t? do
+    case items do
+      [] -> nil
+
+      [x | rest] ->
+        let found = reduced(rest, x, combine)
+
+        found
+    end
+  end
+
+  pub compile fn fold(items: [a], start: b, join: (a, b) -> b) :: b, do: reduce(items, start, join)
+
+  pub fn each(items: [t], visit: (t) -> a) :: :ok do
+    case items do
+      [] ->
+        :ok
+
+      [first | rest] ->
+        visit(first)
+        each(rest, visit)
+    end
+  end
+
+  pub fn from_array(items: Array(t)) :: [t], do: gathered(items, items.size - 1, [])
+
+  pub compile fn first(items: [t]) :: t? do
+    case items do
+      [] -> nil
+      [x | _] -> x
+    end
+  end
+
+  pub compile fn last(items: [t]) :: t? do
+    case items do
+      [] -> nil
+      [x] -> x
+      [_ | rest] -> last(rest)
+    end
+  end
+
+  pub compile fn at(items: [t], index: Int) :: t? do
+    case items do
+      [] -> nil
+      [x | rest] -> if (index == 0), do: x, else: if (index < 0), do: nil, else: at(rest, index - 1)
+    end
+  end
+
+  pub compile fn concat(first: [t], second: [t]) :: [t], do: first ++ second
+
+  pub compile fn flatten(lists: [[t]]) :: [t], do: flipped(poured(lists, []), [])
+
+  pub compile fn flat_map(items: [a], change: (a) -> [b]) :: [b], do: flatten(map(items, change))
+
+  pub compile fn take(items: [t], count: Int) :: [t] do
+    case items do
+      [] -> []
+      [x | rest] -> if (count <= 0), do: [], else: [x | take(rest, count - 1)]
+    end
+  end
+
+  pub compile fn drop(items: [t], count: Int) :: [t] do
+    case items do
+      [] -> []
+      [_ | rest] -> if (count <= 0), do: items, else: drop(rest, count - 1)
+    end
+  end
+
+  pub compile fn find(items: [t], match: (t) -> Bool) :: t? do
+    case items do
+      [] -> nil
+      [x | rest] -> if (match(x)), do: x, else: find(rest, match)
+    end
+  end
+
+  pub compile fn any?(items: [t], test: (t) -> Bool) :: Bool do
+    case items do
+      [] -> false
+      [x | rest] -> test(x) or any?(rest, test)
+    end
+  end
+
+  pub compile fn all?(items: [t], test: (t) -> Bool) :: Bool do
+    case items do
+      [] -> true
+      [x | rest] -> test(x) and all?(rest, test)
+    end
+  end
+
+  pub compile fn count(items: [t], test: (t) -> Bool) :: Int do
+    counted_if(items, test, 0)
+  end
+
+  pub fn sum(items: [Int]) :: Int do
+    hot()
+    summed(items, 0)
+  end
+
+  pub compile fn index_of(items: [t], value: t) :: Int?, do: position(items, value, 0)
+
+  pub compile fn member?(items: [t], value: t) :: Bool, do: position(items, value, 0) != nil
+
+  pub compile fn range(start: Int, stop: Int) :: [Int], do: counted_down(stop - 1, start, [])
+
+  pub fn from_range(r: Range) :: [Int], do: range(r.first, r.last + 1)
+
+  pub compile fn repeat(value: t, count: Int) :: [t], do: repeated(value, count, [])
+
+  pub compile fn zip(left: [a], right: [b]) :: [{a, b}] do
+    case left do
+      [] ->
+        []
+
+      [x | xs] ->
+        case right do
+          [] -> []
+          [y | ys] -> [{x, y} | zip(xs, ys)]
+        end
+    end
+  end
+
+  pub compile fn unzip(pairs: [{a, b}]) :: {[a], [b]}, do: unzipped(flipped(pairs, []), [], [])
+
+  pub fn sort(items: [t], less: (t, t) -> Bool) :: [t] do
+    case items do
+      [] -> []
+      [x] -> [x]
+      _ -> from_array(Array.sort(Array.from_list(items), less))
+    end
+  end
+
+  pub compile fn empty?(items: [t]) :: Bool, do: items == []
+
+  pub compile fn product(items: [Int]) :: Int, do: reduce(items, 1, fn x, acc -> x * acc end)
+
+  pub compile fn max(items: [Int]) :: Int? do
+    case items do
+      [] -> nil
+
+      [x | rest] ->
+        let best = reduce(rest, x, fn y, top -> if (y > top), do: y, else: top end)
+
+        best
+    end
+  end
+
+  pub compile fn min(items: [Int]) :: Int? do
+    case items do
+      [] -> nil
+
+      [x | rest] ->
+        let best = reduce(rest, x, fn y, low -> if (y < low), do: y, else: low end)
+
+        best
+    end
+  end
+
+  pub compile fn max_by(items: [t], key: (t) -> Int) :: t? do
+    case items do
+      [] -> nil
+      [x | rest] -> best_by(rest, key, x, key(x), true)
+    end
+  end
+
+  pub compile fn min_by(items: [t], key: (t) -> Int) :: t? do
+    case items do
+      [] -> nil
+      [x | rest] -> best_by(rest, key, x, key(x), false)
+    end
+  end
+
+  pub fn sort_by(items: [t], key: (t) -> Int) :: [t] do
+    case items do
+      [] -> []
+      [x] -> [x]
+      _ -> unkeyed(sort(keyed(items, key, []), fn a, b -> key_less(a, b) end), [])
+    end
+  end
+
+  pub compile fn uniq(items: [t]) :: [t], do: flipped(unique(items, []), [])
+
+  pub compile fn partition(items: [t], test: (t) -> Bool) :: {[t], [t]}, do: parted(flipped(items, []), test, [], [])
+
+  pub compile fn split_at(items: [t], index: Int) :: {[t], [t]}, do: {take(items, index), drop(items, index)}
+
+  pub compile fn take_while(items: [t], test: (t) -> Bool) :: [t] do
+    case items do
+      [] -> []
+      [x | rest] -> if (test(x)), do: [x | take_while(rest, test)], else: []
+    end
+  end
+
+  pub compile fn drop_while(items: [t], test: (t) -> Bool) :: [t] do
+    case items do
+      [] -> []
+      [x | rest] -> if (test(x)), do: drop_while(rest, test), else: items
+    end
+  end
+
+  pub compile fn find_index(items: [t], test: (t) -> Bool) :: Int?, do: found_at(items, test, 0)
+
+  pub compile fn with_index(items: [t]) :: [{t, Int}], do: indexed(items, 0)
+
+  pub compile fn map_with_index(items: [a], change: (a, Int) -> b) :: [b], do: mapped_indexed(items, change, 0)
+
+  pub compile fn chunk(items: [t], size: Int) :: [[t]] do
+    if (size <= 0 or items == []), do: [], else: [take(items, size) | chunk(drop(items, size), size)]
+  end
+
+  pub compile fn intersperse(items: [t], separator: t) :: [t] do
+    case items do
+      [] -> []
+      [x | rest] -> [x | flat_map(rest, fn y -> [separator, y] end)]
+    end
+  end
+
+  pub compile fn delete(items: [t], value: t) :: [t] do
+    case items do
+      [] -> []
+      [x | rest] -> if (x == value), do: rest, else: [x | delete(rest, value)]
+    end
+  end
+
+  pub compile fn insert_at(items: [t], index: Int, value: t) :: [t] do
+    take(items, index) ++ [value | drop(items, index)]
+  end
+
+  pub compile fn replace_at(items: [t], index: Int, value: t) :: [t] do
+    if (index < 0 or index >= length(items)), do: items, else: take(items, index) ++ [value | drop(items, index + 1)]
+  end
+
+  pub compile fn remove_at(items: [t], index: Int) :: [t] do
+    if (index < 0), do: items, else: take(items, index) ++ drop(items, index + 1)
+  end
+
+  pub compile fn group_by(items: [t], key: (t) -> String) :: %{String => [t]} do
+    grouped(flipped(items, []), key, Map.new())
+  end
+
+  pub compile fn zip_with(left: [a], right: [b], combine: (a, b) -> c) :: [c] do
+    case left do
+      [] ->
+        []
+
+      [x | xs] ->
+        case right do
+          [] -> []
+          [y | ys] -> [combine(x, y) | zip_with(xs, ys, combine)]
+        end
+    end
+  end
+
+  fn gathered(items: Array(t), i: Int, acc: [t]) :: [t] do
+    if (i < 0), do: acc, else: gathered(items, i - 1, [items.data[i] | acc])
+  end
+
+  fn counted(items: [t], count: Int) :: Int do
+    case items do
+      [] -> count
+      [_ | rest] -> counted(rest, count + 1)
+    end
+  end
+
+  fn flipped(items: [t], acc: [t]) :: [t] do
+    case items do
+      [] -> acc
+      [first | rest] -> flipped(rest, [first | acc])
+    end
+  end
+
+  fn poured(lists: [[t]], acc: [t]) :: [t] do
+    case lists do
+      [] -> acc
+      [items | rest] -> poured(rest, flipped(items, acc))
+    end
+  end
+
+  fn counted_if(items: [t], test: (t) -> Bool, n: Int) :: Int do
+    case items do
+      [] -> n
+      [x | rest] -> counted_if(rest, test, if (test(x)), do: n + 1, else: n)
+    end
+  end
+
+  fn summed(items: [Int], total: Int) :: Int do
+    hot()
+    case items do
+      [] -> total
+      [x | rest] -> summed(rest, total + x)
+    end
+  end
+
+  fn position(items: [t], value: t, i: Int) :: Int? do
+    case items do
+      [] -> nil
+      [x | rest] -> if (x == value), do: i, else: position(rest, value, i + 1)
+    end
+  end
+
+  fn counted_down(i: Int, start: Int, acc: [Int]) :: [Int] do
+    if (i < start), do: acc, else: counted_down(i - 1, start, [i | acc])
+  end
+
+  fn repeated(value: t, count: Int, acc: [t]) :: [t] do
+    if (count <= 0), do: acc, else: repeated(value, count - 1, [value | acc])
+  end
+
+  fn unzipped(pairs: [{a, b}], lefts: [a], rights: [b]) :: {[a], [b]} do
+    case pairs do
+      [] -> {lefts, rights}
+      [{x, y} | rest] -> unzipped(rest, [x | lefts], [y | rights])
+    end
+  end
+
+  fn best_by(items: [t], key: (t) -> Int, best: t, score: Int, highest: Bool) :: t do
+    case items do
+      [] ->
+        best
+
+      [x | rest] ->
+        let k = key(x)
+        let better = if (highest), do: k > score, else: k < score
+
+        if (better), do: best_by(rest, key, x, k, highest), else: best_by(rest, key, best, score, highest)
+    end
+  end
+
+  fn unique(items: [t], acc: [t]) :: [t] do
+    case items do
+      [] -> acc
+      [x | rest] -> unique(rest, if (member?(acc, x)), do: acc, else: [x | acc])
+    end
+  end
+
+  fn parted(items: [t], test: (t) -> Bool, yes: [t], no: [t]) :: {[t], [t]} do
+    case items do
+      [] -> {yes, no}
+      [x | rest] -> if (test(x)), do: parted(rest, test, [x | yes], no), else: parted(rest, test, yes, [x | no])
+    end
+  end
+
+  fn found_at(items: [t], test: (t) -> Bool, i: Int) :: Int? do
+    case items do
+      [] -> nil
+      [x | rest] -> if (test(x)), do: i, else: found_at(rest, test, i + 1)
+    end
+  end
+
+  fn indexed(items: [t], i: Int) :: [{t, Int}] do
+    case items do
+      [] -> []
+      [x | rest] -> [{x, i} | indexed(rest, i + 1)]
+    end
+  end
+
+  fn mapped_indexed(items: [a], change: (a, Int) -> b, i: Int) :: [b] do
+    case items do
+      [] -> []
+      [x | rest] -> [change(x, i) | mapped_indexed(rest, change, i + 1)]
+    end
+  end
+
+  fn grouped(items: [t], key: (t) -> String, sink groups: %{String => [t]}) :: %{String => [t]} do
+    case items do
+      [] -> groups
+      [x | rest] -> grouped(rest, key, Map.update(groups, key(x), [], fn found -> [x | found] end))
+    end
+  end
+
+  fn reduced(items: [t], acc: t, combine: (t, t) -> t) :: t do
+    case items do
+      [] -> acc
+      [y | rest] -> reduced(rest, combine(y, acc), combine)
+    end
+  end
+
+  fn keyed(items: [t], key: (t) -> Int, acc: [{Int, t}]) :: [{Int, t}] do
+    case items do
+      [] -> flipped(acc, [])
+      [x | rest] -> keyed(rest, key, [{key(x), x} | acc])
+    end
+  end
+
+  fn unkeyed(items: [{Int, t}], acc: [t]) :: [t] do
+    case items do
+      [] -> flipped(acc, [])
+      [{_, x} | rest] -> unkeyed(rest, [x | acc])
+    end
+  end
+
+  fn key_less(a: {Int, t}, b: {Int, t}) :: Bool do
+    let {x, _} = a
+    let {y, _} = b
+
+    x < y
+  end
+end

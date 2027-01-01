@@ -1,0 +1,149 @@
+from compiler.types import { Type }
+from compiler.program import { KnownShape, Program, Types }
+
+mod KnownShapes do
+  # The types of the program before their shapes are computed: which are recursive, and all of them once, each after the
+  # types that it contains (newest first).
+  pub struct
+    recursive: %{String => Bool},
+    named: [Type.T] = [],
+    plain: %{String => %{String => Bool}}
+
+  pub fn none() :: KnownShapes, do: %KnownShapes{recursive: Map.new(), plain: Map.new()}
+
+  pub fn with_all(sink known: KnownShapes, p: Program, types: [Type.T]) :: KnownShapes do
+    List.reduce(types, known, fn t, found -> learned(found, p, t) end)
+  end
+
+  pub fn learned(sink known: KnownShapes, p: Program, t: Type.T) :: KnownShapes do
+    case t do
+      {:named, module, name, []} ->
+        if (seen?(Map.get(known.plain, module), name)) do
+          known
+        else
+          let more = with_key(known, p, t)
+
+          %KnownShapes{more | plain: nested(more.plain, module, name, true)}
+        end
+
+      _ ->
+        with_key(known, p, t)
+    end
+  end
+
+  # Each shape uses the ones already in the table; otherwise the work would double at each level.
+  pub fn table(p: Program, named: [Type.T]) :: Program.ByType(KnownShape) do
+    List.reduce(List.reverse(named), p, fn t, program -> with_shape(program, t) end).shapes
+  end
+
+  fn with_shape(sink p: Program, t: Type.T) :: Program do
+    let found = shape(p, t)
+
+    case t do
+      {:named, module, name, args} -> %Program{p | shapes: with_entry(p.shapes, module, name, {args, found})}
+      {:record, name, args} -> %Program{p | shapes: with_entry(p.shapes, "%", Type.label(name, args), {[], found})}
+      _ -> p
+    end
+  end
+
+  pub fn known_of(p: Program, t: Type.T) :: KnownShape? do
+    case t do
+      {:named, module, name, args} -> entry(p.shapes, module, name, args)
+      {:record, name, args} -> entry(p.shapes, "%", Type.label(name, args), [])
+      _ -> nil
+    end
+  end
+
+  fn entry(table: Program.ByType(KnownShape), module: String, name: String, args: [Type.T]) :: KnownShape? do
+    case Map.get(table, module) do
+      nil -> nil
+
+      names ->
+        case Map.get(names, name) do
+          nil -> nil
+          entries -> with_args(entries, args)
+        end
+    end
+  end
+
+  fn seen?(names: %{String => Bool}?, name: String) :: Bool do
+    case names do
+      nil -> false
+      found -> Map.has?(found, name)
+    end
+  end
+
+  fn with_args(entries: [{[Type.T], KnownShape}], args: [Type.T]) :: KnownShape? do
+    case entries do
+      [] -> nil
+      [{given, found} | _] when given == args -> found
+      [_ | rest] -> with_args(rest, args)
+    end
+  end
+
+  fn with_entry(
+    sink table: Program.ByType(KnownShape),
+    module: String,
+    name: String,
+    entry: {[Type.T], KnownShape}
+  ) :: Program.ByType(KnownShape) do
+    let entries = Map.get_or(Map.get_or(table, module, Map.new()), name, [])
+
+    nested(table, module, name, [entry | entries])
+  end
+
+  # Takes the inner table out of the outer one before changing it, so that it is not copied.
+  fn nested(
+    sink table: %{String => %{String => v}},
+    first: String,
+    second: String,
+    value: v
+  ) :: %{String => %{String => v}} do
+    let inner = copy Map.get_or(table, first, Map.new())
+
+    Map.put(Map.delete(table, first), first, Map.put(inner, second, value))
+  end
+
+  fn with_key(sink known: KnownShapes, p: Program, t: Type.T) :: KnownShapes do
+    case Recursion.key(p, t) do
+      nil ->
+        with_all(known, p, parts(p, t))
+
+      key ->
+        if (Map.has?(known.recursive, key)) do
+          known
+        else
+          let started = %KnownShapes{known | recursive: Map.put(known.recursive, key, true)}
+          let %KnownShapes{recursive: answers, named: inner, plain: plain} = with_all(started, p, parts(p, t))
+          let answer = Recursion.recursive?(p, t, key, answers)
+
+          %KnownShapes{recursive: Map.put(answers, key, answer), named: [t | inner], plain: plain}
+        end
+    end
+  end
+
+  fn shape(p: Program, t: Type.T) :: KnownShape do
+    let {bytes, align} = Size.computed(p, t)
+
+    %KnownShape{
+      recursive: Recursion.recursive?(p, t),
+      shape: Shape.computed(p, t),
+      bytes: bytes,
+      align: align,
+      trivial: Trivial.type?(p, t)
+    }
+  end
+
+  fn parts(p: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(p, t) do
+      {:union, alts} -> alts
+      {:opt, wrapped} -> [wrapped]
+      {:list, item} -> [item]
+      {:array, item} -> [item]
+      {:map, item} -> [item]
+      {:pointer, item} -> [item]
+      {:fn, params, ret} -> [ret | params]
+      _ -> Shape.items(p, t)
+    end
+  end
+end

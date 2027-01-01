@@ -1,0 +1,1890 @@
+from std.io import { File }
+from std.text import { Base64 }
+from std.net.http import { Http }
+from std.os import { Process, Random }
+from std.os.Clock import { monotonic_ms }
+from std.net import { Idna, IoDeadline, Ip, NetInterface, Tcp, TcpSocket, Udp, UdpSocket }
+
+mod DnsAnswer do
+  pub struct
+    name: String,
+    qtype: Int,
+    records: [DnsRecord],
+    aliases: [String],
+    rcode: Int,
+    ttl: Int,
+    from_cache: Bool,
+    authority: [DnsRecord],
+    # Covers the records and the aliases that led to them.
+    security: Dnssec.Status
+end
+
+mod Dns do
+  pub type Error =
+    | :not_found | :no_data | :server_failure | :refused | :timeout | :bad_name | :bad_response | :cname_loop
+    | :no_servers | :onion | :mdns | :io | :bogus
+
+  pub fn resolver() :: DnsResolver do
+    let {hosts, unread} = system_hosts()
+    let watch = DnsSystem.watch()
+    let _ = DnsSystem.changed?(watch)
+
+    %DnsResolver{resolver_with(system_config(), hosts) | watch: watch, hosts_unread: unread}
+  end
+
+  fn system_hosts() :: {[HostEntry], Bool} do
+    case File.read("/etc/hosts") do
+      {:ok, text} -> {DnsConfig.hosts(text), false}
+      {:error, why} -> {[], DnsSystem.passes?(why)}
+    end
+  end
+
+  pub fn system_config() :: DnsConfig do
+    let options = case Process.env("RES_OPTIONS") do
+      nil -> ""
+      text -> text
+    end
+    let local = case Process.env("LOCALDOMAIN") do
+      nil -> ""
+      text -> text
+    end
+
+    DnsConfig.with_environment(DnsSystem.config(), options, local)
+  end
+
+  pub fn resolver_with(config: DnsConfig, hosts: [HostEntry]) :: DnsResolver do
+    %DnsResolver{
+      servers: servers_of(config.nameservers, []),
+      search: List.map(config.search, fn s -> DnsMessage.canonical(s) end),
+      ndots: config.ndots,
+      timeout_ms: config.timeout_ms,
+      attempts: config.attempts,
+      rotate: config.rotate,
+      edns_size: 1232,
+      tcp_only: config.tcp_only,
+      no_aaaa: config.no_aaaa,
+      hosts: hosts,
+      cache: cache_new(),
+      cache_size: 0,
+      cache_limit: 10000,
+      turn: 0,
+      max_ttl: 86400,
+      negative_max_ttl: 3600,
+      zones: List.map(config.routes, fn route -> zone_of(route) end),
+      watch: nil,
+      servers_unread: config.unread,
+      scratch: Map.new(),
+      tcp_idle: [],
+      reach: [],
+      tls_servers: [],
+      tls_strict: false,
+      tls_roots: [],
+      https_urls: [],
+      https_client: [],
+      https_tls: [],
+      https_get: false,
+      dnssec_mode: 0,
+      dnssec_zones: [],
+      dnssec_anchors: Dnssec.root_anchors(),
+      dnssec_spent: 0,
+      dnssec_verified: 0,
+      dnssec_hashed: 0,
+      dnssec_until: 0
+    }
+  end
+
+  fn zone_of(route: DnsRoute) :: DnsZone do
+    %DnsZone{
+      domain: String.lower(DnsMessage.canonical(route.domain)),
+      servers: servers_of(route.nameservers, []),
+      mdns: route.mdns,
+      timeout_ms: route.timeout_ms
+    }
+  end
+
+  fn route_for(r: DnsResolver, name: String) :: DnsZone do
+    let n = String.lower(DnsMessage.canonical(name))
+    let fitting = List.filter(r.zones, fn z -> under?(n, z.domain) and (z.mdns or z.servers != []) end)
+    let fallback = %DnsZone{domain: "", servers: r.servers, mdns: false, timeout_ms: r.timeout_ms}
+
+    List.reduce(fitting, fallback, fn z, acc ->
+      if (String.byte_size(z.domain) > String.byte_size(acc.domain)), do: z, else: acc
+    end)
+  end
+
+  fn under?(name: String, domain: String) :: Bool, do: name == domain or String.ends_with?(name, "." <> domain)
+
+  fn refreshed(inout r: DnsResolver) :: :ok do
+    if (DnsSystem.changed?(r.watch)) do
+      reconfigured(&r, system_config())
+    end
+    if (r.servers_unread or r.hosts_unread) do
+      read_again(&r)
+    end
+    :ok
+  end
+
+  fn read_again(inout r: DnsResolver) :: :ok do
+    if (r.servers_unread) do
+      let fresh = resolver_with(system_config(), [])
+
+      r = %DnsResolver{r | servers: fresh.servers, zones: fresh.zones, servers_unread: fresh.servers_unread}
+      if (r.search == []) do
+        r = %DnsResolver{r | search: fresh.search}
+      end
+    end
+    if (r.hosts_unread) do
+      let {hosts, unread} = system_hosts()
+
+      r = %DnsResolver{r | hosts: hosts, hosts_unread: unread}
+    end
+    :ok
+  end
+
+  pub fn reconfigured(inout r: DnsResolver, config: DnsConfig) :: :ok do
+    let fresh = resolver_with(config, [])
+
+    closed_connections(r.tcp_idle)
+    r = %DnsResolver{
+      r | servers: fresh.servers,
+      search: fresh.search,
+      ndots: fresh.ndots,
+      timeout_ms: fresh.timeout_ms,
+      attempts: fresh.attempts,
+      rotate: fresh.rotate,
+      no_aaaa: fresh.no_aaaa,
+      zones: fresh.zones,
+      servers_unread: fresh.servers_unread,
+      scratch: Map.new(),
+      tcp_idle: [],
+      reach: []
+    }
+    :ok
+  end
+
+  pub fn with_servers(r: DnsResolver, servers: [String]) :: DnsResolver do
+    %DnsResolver{r | servers: servers_of(servers, []), zones: [], watch: nil, servers_unread: false}
+  end
+
+  pub fn with_timeout(r: DnsResolver, timeout_ms: Int, attempts: Int) :: DnsResolver do
+    %DnsResolver{
+      r | timeout_ms: timeout_ms,
+      attempts: attempts,
+      zones: List.map(r.zones, fn z -> %DnsZone{z | timeout_ms: timeout_ms} end),
+      watch: nil
+    }
+  end
+
+  pub fn with_search(r: DnsResolver, search: [String], ndots: Int) :: DnsResolver do
+    %DnsResolver{r | search: search, ndots: ndots, watch: nil}
+  end
+
+  pub fn with_hosts(r: DnsResolver, hosts: [HostEntry]) :: DnsResolver do
+    %DnsResolver{r | hosts: hosts, hosts_unread: false}
+  end
+
+  pub fn with_edns(r: DnsResolver, size: Int) :: DnsResolver, do: %DnsResolver{r | edns_size: size}
+
+  pub fn with_cache_limit(r: DnsResolver, records: Int) :: DnsResolver, do: %DnsResolver{r | cache_limit: records}
+
+  pub fn with_tcp(r: DnsResolver, only: Bool) :: DnsResolver, do: %DnsResolver{r | tcp_only: only}
+
+  # Turns on DNSSEC validation (RFC 4035) from the root key down.
+  #
+  # `:validate` returns only proved answers: `:secure`, or `:insecure` when a parent zone proves that this one is not
+  # signed. Anything else is the error `:bogus`, also without a C library. A name under no trust anchor is
+  # `:indeterminate`.
+  #
+  # `:mark` returns every answer, and puts the result in `security`.
+  pub fn with_dnssec(r: DnsResolver, mode: :off | :validate | :mark) :: DnsResolver do
+    let code = case mode do
+      :validate -> 1
+      :mark -> 2
+      _ -> 0
+    end
+
+    forgotten(%DnsResolver{r | dnssec_mode: code})
+  end
+
+  fn forgotten(r: DnsResolver) :: DnsResolver do
+    %DnsResolver{r | cache: cache_new(), cache_size: 0, scratch: %{}, dnssec_zones: []}
+  end
+
+  pub fn with_trust_anchors(r: DnsResolver, anchors: [{String, Int, Int, Int, String}]) :: DnsResolver do
+    forgotten(%DnsResolver{r | dnssec_anchors: List.map(anchors, fn a -> unbounded(a) end)})
+  end
+
+  fn unbounded(a: {String, Int, Int, Int, String}) :: {String, Int, Int, Int, String, Int, Int} do
+    let {z, t, al, d, h} = a
+
+    {String.lower(DnsMessage.canonical(z)), t, al, d, String.lower(h), -1, -1}
+  end
+
+  pub fn signed_fetch(inout r: DnsResolver, name: String, qtype: Int) :: Result(DnsMessage, Error) do
+    let mode = r.dnssec_mode
+
+    r = %DnsResolver{r | dnssec_mode: if (mode == 0), do: 2, else: mode}
+    let got = exchanged(&r, name, qtype)
+
+    r = %DnsResolver{r | dnssec_mode: mode}
+    got
+  end
+
+  pub fn with_tls_servers(r: DnsResolver, servers: [{String, String}], strict: Bool) :: DnsResolver do
+    let made = List.reduce(servers, [], fn pair, acc -> case tls_server_of(pair) do
+      nil -> acc
+      ts -> acc ++ [ts]
+    end end)
+
+    %DnsResolver{r | tls_servers: made, tls_strict: strict, watch: nil}
+  end
+
+  pub fn with_tls_roots(r: DnsResolver, pem: Binary) :: DnsResolver, do: %DnsResolver{r | tls_roots: [pem]}
+
+  pub fn with_https_servers(r: DnsResolver, urls: [String], bootstrap: [String]) :: DnsResolver do
+    let fixed = List.reduce(bootstrap, [], fn t, acc -> case Ip.parse(t) do
+      {:v4, a, b, c, d} -> acc ++ [[a, b, c, d]]
+      _ -> acc
+    end end)
+    let first = case fixed do
+      [one | _] -> one
+      [] -> []
+    end
+    let base = Http.with_resolver(Http.client(), fn _ -> first end)
+    let config = case r.tls_roots do
+      [pem | _] -> DnsSecure.config_for(pem, ["h2", "http/1.1"])
+      [] -> nil
+    end
+    let client = case config do
+      nil -> base
+      c -> Http.with_tls(base, c)
+    end
+    let kept = case config do
+      nil -> []
+      c -> [c]
+    end
+
+    %DnsResolver{r | https_urls: urls, https_client: [client], https_tls: kept, watch: nil}
+  end
+
+  pub fn with_https_get(r: DnsResolver, on: Bool) :: DnsResolver, do: %DnsResolver{r | https_get: on}
+
+  fn tls_server_of(pair: {String, String}) :: DnsTlsServer? do
+    let {text, name} = pair
+    let with_port = if (String.contains?(text, "#") or String.starts_with?(text, "[")), do: text, else: text <> "#853"
+
+    case server_of(with_port) do
+      nil -> nil
+      s -> %DnsTlsServer{server: s, auth_name: name}
+    end
+  end
+
+  fn servers_of(texts: [String], sink acc: [DnsServer]) :: [DnsServer] do
+    case texts do
+      [] -> List.reverse(acc)
+
+      [t | rest] ->
+        case server_of(t) do
+          nil -> servers_of(rest, acc)
+          s -> servers_of(rest, [s | acc])
+        end
+    end
+  end
+
+  fn server_of(text: String) :: DnsServer? do
+    let {host, port} = cond do
+      String.starts_with?(text, "[") ->
+        case String.index_of(text, "]") do
+          nil -> {text, 53}
+
+          close ->
+            let rest = String.slice(text, close + 1, String.byte_size(text) - close - 1)
+            let p = if (String.starts_with?(rest, ":")) do
+              number_or(String.slice(rest, 1, String.byte_size(rest) - 1), 53)
+            else
+              53
+            end
+
+            {String.slice(text, 1, close - 1), p}
+        end
+
+      true ->
+        case String.index_of(text, "#") do
+          nil -> {text, 53}
+          at -> {String.slice(text, 0, at), number_or(String.slice(text, at + 1, String.byte_size(text) - at - 1), 53)}
+        end
+    end
+
+    case Ip.parse(host) do
+      nil -> nil
+      address -> %DnsServer{address: address, port: port}
+    end
+  end
+
+  fn number_or(text: String, fallback: Int) :: Int do
+    case String.to_int(text) do
+      nil -> fallback
+      n -> n
+    end
+  end
+
+  pub fn query(inout r: DnsResolver, given: String, qtype: Int) :: Result(DnsAnswer, Error) do
+    refreshed(&r)
+    case ascii_name(given) do
+      nil -> {:error, :bad_name}
+      name -> queried_ascii(&r, name, qtype)
+    end
+  end
+
+  pub fn ascii_name(name: String) :: String? do
+    if (not Idna.needed?(name)) do
+      name
+    else
+      let absolute = String.ends_with?(name, ".")
+      let body = if (absolute), do: String.slice(name, 0, String.byte_size(name) - 1), else: name
+
+      case Idna.to_ascii(body) do
+        nil -> nil
+        ascii -> if (absolute), do: ascii <> ".", else: ascii
+      end
+    end
+  end
+
+  fn queried_ascii(inout r: DnsResolver, name: String, qtype: Int) :: Result(DnsAnswer, Error) do
+    case special(name) do
+      {:refuse, why} -> {:error, why}
+
+      {:local, records} -> {:ok, local_answer(name, qtype, records)}
+
+      :normal ->
+        case candidates(r, name) do
+          [] -> {:error, :bad_name}
+          names -> searched(&r, names, qtype, :not_found)
+        end
+    end
+  end
+
+  fn searched(inout r: DnsResolver, names: [String], qtype: Int, last: Error) :: Result(DnsAnswer, Error) do
+    case names do
+      [] -> {:error, last}
+
+      [n | rest] ->
+        case resolved(&r, n, qtype, 0, []) do
+          {:ok, answer} -> {:ok, answer}
+
+          {:error, why} ->
+            if (why == :not_found), do: searched(&r, rest, qtype, why), else: {:error, why}
+        end
+    end
+  end
+
+  fn candidates(r: DnsResolver, name: String) :: [String] do
+    let size = String.byte_size(name)
+
+    cond do
+      size == 0 -> []
+
+      String.ends_with?(name, ".") -> [DnsMessage.canonical(name)]
+
+      true ->
+        let dots = String.count(name, ".")
+        let suffixed = List.map(r.search, fn s -> if (s == "."), do: name, else: name <> "." <> s end)
+
+        if (dots >= r.ndots), do: [name | suffixed], else: suffixed ++ [name]
+    end
+  end
+
+  fn resolved(
+    inout r: DnsResolver,
+    name: String,
+    qtype: Int,
+    hops: Int,
+    sink seen: [String]
+  ) :: Result(DnsAnswer, Error) do
+    if (hops > 8) do
+      {:error, :cname_loop}
+    else
+      case cached_or_asked(&r, name, qtype) do
+        {:error, why} -> {:error, why}
+
+        {:ok, answer} ->
+          case pending_target(answer) do
+            nil -> {:ok, answer}
+
+            target ->
+              if (
+                List.any?(seen, fn s -> DnsMessage.same_name?(s, target) end) or
+                DnsMessage.same_name?(target, name)
+              ) do
+                {:error, :cname_loop}
+              else
+                case resolved(&r, target, qtype, hops + 1, [name | seen]) do
+                  {:error, why} -> {:error, why}
+
+                  {:ok, rest} ->
+                    {
+                      :ok,
+                      %DnsAnswer{
+                        rest | aliases: answer.aliases ++ rest.aliases,
+                        name: rest.name,
+                        security: Dnssec.weaker(answer.security, rest.security),
+                        ttl: if (answer.ttl < rest.ttl), do: answer.ttl, else: rest.ttl
+                      }
+                    }
+                end
+              end
+          end
+      end
+    end
+  end
+
+  fn pending_target(answer: DnsAnswer) :: String? do
+    if (answer.records == [] and answer.aliases != [] and answer.qtype != DnsMessage.cname()) do
+      answer.name
+    else
+      nil
+    end
+  end
+
+  fn cached_or_asked(inout r: DnsResolver, name: String, qtype: Int) :: Result(DnsAnswer, Error) do
+    let key = cache_key(name, qtype)
+    let moment = monotonic_ms()
+
+    case lookup_cached(r.cache, key, moment) do
+      {:hit, found} -> found
+
+      :miss -> asked(&r, name, qtype, key)
+
+      {:expired, size} ->
+        let shrunk = r.cache_size - size
+
+        r = %DnsResolver{r | cache: cache_delete(r.cache, key), cache_size: shrunk}
+        asked(&r, name, qtype, key)
+    end
+  end
+
+  pub type Lookup = {:hit, Result(DnsAnswer, Error)} | :miss | {:expired, Int}
+
+  fn lookup_cached(cache: Array([{String, DnsEntry}]), key: String, moment: Int) :: Lookup do
+    case cache_get(cache, key) do
+      nil -> :miss
+
+      entry ->
+        if (entry.expires > moment) do
+          {:hit, from_entry(entry.answer, (entry.expires - moment) / 1000)}
+        else
+          {:expired, entry.size}
+        end
+    end
+  end
+
+  fn size_cached(cache: Array([{String, DnsEntry}]), key: String) :: Int do
+    case cache_get(cache, key) do
+      nil -> 0
+      old -> old.size
+    end
+  end
+
+  fn scratch_taken(scratch: %{String => DnsMessage}, key: String) :: DnsMessage? do
+    case Map.get(scratch, key) do
+      nil -> nil
+      m -> m
+    end
+  end
+
+  fn from_entry(answer: DnsAnswer, remaining: Int) :: Result(DnsAnswer, Error) do
+    let fresh = %DnsAnswer{answer | from_cache: true, ttl: remaining}
+
+    cond do
+      answer.rcode == DnsMessage.nxdomain() -> {:error, :not_found}
+      answer.records == [] and answer.aliases == [] -> {:error, :no_data}
+      true -> {:ok, fresh}
+    end
+  end
+
+  fn cache_key(name: String, qtype: Int) :: String, do: "#{String.lower(DnsMessage.canonical(name))}/#{qtype}"
+
+  fn asked(inout r: DnsResolver, name: String, qtype: Int, key: String) :: Result(DnsAnswer, Error) do
+    let early = if (Map.has?(r.scratch, key)), do: scratch_taken(r.scratch, key), else: nil
+    let exchange = case early do
+      nil -> exchanged(&r, name, qtype)
+
+      message ->
+        r = %DnsResolver{r | scratch: Map.delete(r.scratch, key)}
+        {:ok, message}
+    end
+
+    case exchange do
+      {:error, why} -> {:error, why}
+
+      {:ok, message} ->
+        let plain = answer_of(message, name, qtype)
+        let zone = route_for(r, name)
+
+        if (r.dnssec_mode > 0 and not zone.mdns and not local_name?(name)) do
+          let verdict = Dnssec.validate(&r, message, name, qtype)
+          let ttl = if (verdict.lasts < plain.ttl), do: verdict.lasts, else: plain.ttl
+
+          if (verdict.refused and r.dnssec_mode == 1) do
+            {:error, :bogus}
+          else
+            answered(&r, key, message, %DnsAnswer{plain | security: verdict.status, ttl: ttl})
+          end
+        else
+          answered(&r, key, message, plain)
+        end
+    end
+  end
+
+  fn answered(inout r: DnsResolver, key: String, message: DnsMessage, answer: DnsAnswer) :: Result(DnsAnswer, Error) do
+    stored(&r, key, message, answer)
+    cond do
+      message.rcode == DnsMessage.nxdomain() -> {:error, :not_found}
+      message.rcode == DnsMessage.servfail() -> {:error, :server_failure}
+      message.rcode == DnsMessage.refused() -> {:error, :refused}
+      message.rcode != DnsMessage.noerror() -> {:error, :bad_response}
+      answer.records == [] and answer.aliases == [] -> {:error, :no_data}
+      true -> {:ok, answer}
+    end
+  end
+
+  fn answer_of(message: DnsMessage, name: String, qtype: Int) :: DnsAnswer do
+    let {final, aliases} = chain_end(message.answers, name, qtype, [], 0)
+    let wanted = List.filter(message.answers, fn rec ->
+      rec.rtype == qtype and rec.class == DnsMessage.class_in() and DnsMessage.same_name?(rec.name, final)
+    end)
+    let chain_ttl = min_ttl(List.filter(message.answers, fn rec -> rec.rtype == DnsMessage.cname() end), 2147483647)
+    let ttl = cond do
+      wanted != [] -> min_ttl(wanted, chain_ttl)
+      true -> negative_ttl(message)
+    end
+
+    %DnsAnswer{
+      name: final,
+      qtype: qtype,
+      records: wanted,
+      aliases: List.reverse(aliases),
+      rcode: message.rcode,
+      ttl: ttl,
+      from_cache: false,
+      authority: message.authority,
+      security: :indeterminate
+    }
+  end
+
+  fn chain_end(
+    answers: [DnsRecord],
+    name: String,
+    qtype: Int,
+    sink aliases: [String],
+    hops: Int
+  ) :: {String, [String]} do
+    if (qtype == DnsMessage.cname() or hops > 16) do
+      {name, aliases}
+    else
+      case List.find(answers, fn rec ->
+        rec.rtype == DnsMessage.cname() and DnsMessage.same_name?(rec.name, name)
+      end) do
+        nil -> {name, aliases}
+        rec ->
+          case rec.data do
+            {:name, target} ->
+              if (List.any?(aliases, fn a -> DnsMessage.same_name?(a, target) end)) do
+                {target, [name | aliases]}
+              else
+                chain_end(answers, target, qtype, [name | aliases], hops + 1)
+              end
+
+            _ -> {name, aliases}
+          end
+      end
+    end
+  end
+
+  fn min_ttl(records: [DnsRecord], floor: Int) :: Int do
+    case records do
+      [] -> floor
+      [rec | rest] -> min_ttl(rest, if (rec.ttl < floor), do: rec.ttl, else: floor)
+    end
+  end
+
+  fn negative_ttl(message: DnsMessage) :: Int do
+    case List.find(message.authority, fn rec -> rec.rtype == DnsMessage.soa() end) do
+      nil -> 0
+
+      rec ->
+        case rec.data do
+          {:soa, _, _, _, _, _, _, minimum} -> if (minimum < rec.ttl), do: minimum, else: rec.ttl
+          _ -> 0
+        end
+    end
+  end
+
+  fn stored(inout r: DnsResolver, key: String, message: DnsMessage, answer: DnsAnswer) :: :ok do
+    let cacheable = message.rcode == DnsMessage.noerror() or message.rcode == DnsMessage.nxdomain()
+    let negative = answer.records == []
+    let cap = if (negative), do: r.negative_max_ttl, else: r.max_ttl
+    let ttl = if (answer.ttl > cap), do: cap, else: answer.ttl
+
+    if (r.cache_limit > 0 and cacheable and ttl > 0) do
+      let size = 1 + List.length(answer.records)
+
+      if (r.cache_size + size > r.cache_limit) do
+        trimmed(&r, size)
+      end
+      let entry = %DnsEntry{expires: monotonic_ms() + ttl * 1000, answer: answer, size: size}
+      let before = size_cached(r.cache, key)
+      let grown = r.cache_size - before + size
+
+      r = %DnsResolver{r | cache: cache_put(r.cache, key, entry), cache_size: grown}
+    end
+    :ok
+  end
+
+  fn trimmed(inout r: DnsResolver, wanted: Int) :: :ok do
+    let moment = monotonic_ms()
+    let alive = List.filter(cache_pairs(r.cache), fn p -> pair_expiry(p) > moment end)
+    let total = List.reduce(alive, 0, fn p, acc -> acc + pair_size(p) end)
+
+    if (total + wanted <= (r.cache_limit * 3) / 4) do
+      r = %DnsResolver{r | cache: cache_from(alive), cache_size: total}
+      :ok
+    else
+      let ordered = List.sort(alive, fn a, b -> pair_expiry(a) < pair_expiry(b) end)
+      let kept = dropped_until(ordered, total + wanted - (r.cache_limit * 3) / 4, 0)
+
+      r = %DnsResolver{
+        r | cache: cache_from(kept),
+        cache_size: List.reduce(kept, 0, fn p, acc -> acc + pair_size(p) end)
+      }
+      :ok
+    end
+  end
+
+  fn pair_expiry(p: {String, DnsEntry}) :: Int do
+    let {_, e} = p
+
+    e.expires
+  end
+
+  fn pair_size(p: {String, DnsEntry}) :: Int do
+    let {_, e} = p
+
+    e.size
+  end
+
+  fn dropped_until(pairs: [{String, DnsEntry}], excess: Int, freed: Int) :: [{String, DnsEntry}] do
+    case pairs do
+      [] -> []
+      [p | rest] -> if (freed >= excess), do: pairs, else: dropped_until(rest, excess, freed + pair_size(p))
+    end
+  end
+
+  pub fn cache_size(r: DnsResolver) :: Int, do: r.cache_size
+
+  fn cache_new() :: Array([{String, DnsEntry}]), do: Array.fill(256, [])
+
+  fn bucket_of(key: String) :: Int, do: fnv(key, 0, 2166136261) &&& 255
+
+  fn fnv(key: String, i: Int, h: Int) :: Int do
+    if (i >= String.byte_size(key)) do
+      h
+    else
+      fnv(key, i + 1, ((h ^^^ String.byte_at(key, i)) * 16777619) &&& 4294967295)
+    end
+  end
+
+  fn cache_get(cache: Array([{String, DnsEntry}]), key: String) :: DnsEntry? do
+    case List.find(Array.at(cache, bucket_of(key)), fn p -> pair_key(p) == key end) do
+      nil -> nil
+      p -> pair_entry(p)
+    end
+  end
+
+  fn cache_has?(cache: Array([{String, DnsEntry}]), key: String) :: Bool do
+    List.any?(Array.at(cache, bucket_of(key)), fn p -> pair_key(p) == key end)
+  end
+
+  fn cache_put(sink cache: Array([{String, DnsEntry}]), key: String, entry: DnsEntry) :: Array([{String, DnsEntry}]) do
+    let b = bucket_of(key)
+    let others = List.filter(Array.at(cache, b), fn p -> pair_key(p) != key end)
+
+    Array.set(cache, b, [{key, entry} | others])
+  end
+
+  fn cache_delete(sink cache: Array([{String, DnsEntry}]), key: String) :: Array([{String, DnsEntry}]) do
+    let b = bucket_of(key)
+    let kept = List.filter(Array.at(cache, b), fn p -> pair_key(p) != key end)
+
+    Array.set(cache, b, kept)
+  end
+
+  fn cache_pairs(cache: Array([{String, DnsEntry}])) :: [{String, DnsEntry}] do
+    List.reduce(Array.to_list(cache), [], fn items, acc -> items ++ acc end)
+  end
+
+  fn cache_from(items: [{String, DnsEntry}]) :: Array([{String, DnsEntry}]) do
+    List.reduce(items, cache_new(), fn p, acc -> cache_put(acc, pair_key(p), pair_entry(p)) end)
+  end
+
+  fn pair_key(p: {String, DnsEntry}) :: String do
+    let {k, _} = p
+
+    k
+  end
+
+  fn pair_entry(p: {String, DnsEntry}) :: DnsEntry do
+    let {_, e} = p
+
+    e
+  end
+
+  pub fn flush(inout r: DnsResolver) :: :ok do
+    r = %DnsResolver{r | cache: cache_new(), cache_size: 0}
+    :ok
+  end
+
+  fn local_name?(name: String) :: Bool do
+    let n = String.lower(DnsMessage.canonical(name))
+
+    n == "local" or String.ends_with?(n, ".local")
+  end
+
+  pub fn mdns_timeout_ms() :: Int, do: 3000
+
+  fn multicast_asked(name: String, qtypes: [Int], zone_timeout: Int) :: Result(DnsMessage, Error) do
+    if (NetInterface.all() == []) do
+      {:error, :mdns}
+    else
+      let limit = if (zone_timeout > 0 and zone_timeout < mdns_timeout_ms()), do: zone_timeout, else: mdns_timeout_ms()
+
+      case Mdns.query(
+        name,
+        qtypes,
+        limit,
+        List.any?(qtypes, fn t -> t == DnsMessage.ptr() or t == DnsMessage.srv() or t == DnsMessage.txt() end)
+      ) do
+        [m | _] -> {:ok, m}
+        [] -> {:error, :mdns}
+      end
+    end
+  end
+
+  pub type Special = :normal | {:refuse, Error} | {:local, [Ip.Address]}
+
+  fn special(name: String) :: Special do
+    let n = String.lower(DnsMessage.canonical(name))
+
+    cond do
+      n == "localhost" or String.ends_with?(n, ".localhost") -> {:local, [Ip.loopback6(), Ip.loopback()]}
+      n == "onion" or String.ends_with?(n, ".onion") -> {:refuse, :onion}
+      n == "invalid" or String.ends_with?(n, ".invalid") -> {:refuse, :not_found}
+      true -> :normal
+    end
+  end
+
+  fn local_answer(name: String, qtype: Int, addresses: [Ip.Address]) :: DnsAnswer do
+    let records = List.filter(List.map(addresses, fn a -> address_record(name, a) end), fn rec ->
+      rec.rtype == qtype
+    end)
+
+    %DnsAnswer{
+      name: DnsMessage.canonical(name),
+      qtype: qtype,
+      records: records,
+      aliases: [],
+      rcode: 0,
+      ttl: 0,
+      from_cache: false,
+      authority: [],
+      security: :insecure
+    }
+  end
+
+  fn address_record(name: String, a: Ip.Address) :: DnsRecord do
+    case a do
+      {:v4, w, x, y, z} ->
+        %DnsRecord{
+          name: DnsMessage.canonical(name),
+          rtype: DnsMessage.a(),
+          class: 1,
+          ttl: 0,
+          data: {:a, w, x, y, z},
+          rdata: Binary.slice(Ip.bytes16(a), 12, 4)
+        }
+
+      {:v6, raw, _} ->
+        %DnsRecord{
+          name: DnsMessage.canonical(name),
+          rtype: DnsMessage.aaaa(),
+          class: 1,
+          ttl: 0,
+          data: {:aaaa, raw},
+          rdata: raw
+        }
+    end
+  end
+
+  pub fn lookup_host(inout r: DnsResolver, given: String) :: Result([Ip.Address], Error) do
+    refreshed(&r)
+    case ascii_name(given) do
+      nil -> {:error, :bad_name}
+      name -> host_ascii(&r, name)
+    end
+  end
+
+  fn host_ascii(inout r: DnsResolver, name: String) :: Result([Ip.Address], Error) do
+    case Ip.parse(name) do
+      nil ->
+        case special(name) do
+          {:refuse, why} -> {:error, why}
+
+          {:local, addresses} -> {:ok, addresses}
+
+          :normal ->
+            case from_hosts(r.hosts, name) do
+              [] ->
+                case candidates(r, name) do
+                  [] -> {:error, :bad_name}
+                  names -> host_searched(&r, names, :not_found)
+                end
+
+              found -> {:ok, sorted_with(&r, found)}
+            end
+        end
+
+      address -> {:ok, [address]}
+    end
+  end
+
+  fn from_hosts(entries: [HostEntry], name: String) :: [Ip.Address] do
+    let wanted = String.lower(DnsMessage.canonical(name))
+    let matching = List.filter(entries, fn e ->
+      List.any?(e.names, fn n -> String.lower(DnsMessage.canonical(n)) == wanted end)
+    end)
+
+    List.reduce(matching, [], fn e, acc -> case Ip.parse(e.address) do
+      nil -> acc
+      a -> acc ++ [a]
+    end end)
+  end
+
+  fn host_searched(inout r: DnsResolver, names: [String], last: Error) :: Result([Ip.Address], Error) do
+    case names do
+      [] -> {:error, last}
+
+      [n | rest] ->
+        case host_of(&r, n) do
+          {:ok, found} -> {:ok, found}
+          {:error, why} -> if (why == :not_found), do: host_searched(&r, rest, why), else: {:error, why}
+        end
+    end
+  end
+
+  fn host_of(inout r: DnsResolver, name: String) :: Result([Ip.Address], Error) do
+    let a_key = cache_key(name, DnsMessage.a())
+    let aaaa_key = cache_key(name, DnsMessage.aaaa())
+
+    if (not r.no_aaaa and not cache_has?(r.cache, a_key) and not cache_has?(r.cache, aaaa_key)) do
+      paired(&r, name)
+    end
+    let fours = resolved(&r, name, DnsMessage.a(), 0, [])
+    let sixes = if (r.no_aaaa), do: {:error, :no_data}, else: resolved(&r, name, DnsMessage.aaaa(), 0, [])
+    let found = addresses_of(fours) ++ addresses_of(sixes)
+
+    if (found != []) do
+      {:ok, sorted_with(&r, found)}
+    else
+      case fours do
+        {:error, why} ->
+          case sixes do
+            {:error, other} ->
+              if (why == :not_found or other == :not_found) do
+                {:error, :not_found}
+              else
+                {:error, if (why == :no_data), do: other, else: why}
+              end
+
+            {:ok, _} -> {:error, :no_data}
+          end
+
+        {:ok, _} -> {:error, :no_data}
+      end
+    end
+  end
+
+  fn addresses_of(result: Result(DnsAnswer, Error)) :: [Ip.Address] do
+    case result do
+      {:error, _} -> []
+
+      {:ok, answer} -> List.reduce(answer.records, [], fn rec, acc -> case address_from(rec.data) do
+        nil -> acc
+        a -> acc ++ [a]
+      end end)
+    end
+  end
+
+  fn address_from(data: DnsWire.Data) :: Ip.Address? do
+    case data do
+      {:a, w, x, y, z} -> {:v4, w, x, y, z}
+      {:aaaa, raw} -> {:v6, raw, 0}
+      _ -> nil
+    end
+  end
+
+  pub fn pair_grace_ms() :: Int, do: 250
+
+  fn paired(inout r: DnsResolver, name: String) :: :ok do
+    let zone = route_for(r, name)
+
+    if (zone.mdns or local_name?(name)) do
+      if (NetInterface.all() != []) do
+        let limit = if (zone.timeout_ms > 0 and zone.timeout_ms < mdns_timeout_ms()) do
+          zone.timeout_ms
+        else
+          mdns_timeout_ms()
+        end
+        let found = Mdns.query(name, [DnsMessage.a(), DnsMessage.aaaa()], limit, false)
+
+        kept(&r, found)
+      else
+        :ok
+      end
+    else
+      paired_unicast(&r, name, zone)
+    end
+  end
+
+  fn paired_unicast(inout r: DnsResolver, name: String, zone: DnsZone) :: :ok do
+    case zone.servers do
+      [] -> :ok
+
+      [s | _] ->
+        if (zone.mdns) do
+          :ok
+        else
+          case {query_id(), query_id()} do
+            {nil, _} -> :ok
+
+            {_, nil} -> :ok
+
+            {first, second} ->
+              let id_a = number_or_zero(first)
+              let id_b = if (number_or_zero(second) == id_a), do: (id_a + 1) &&& 65535, else: number_or_zero(second)
+              let got = cond do
+                zone.domain == "" and r.https_urls != [] -> []
+                zone.domain == "" and r.tls_servers != [] -> both_over_tls(&r, name, id_a, id_b)
+                r.tcp_only -> both_over_tcp(&r, s, name, id_a, id_b)
+                true -> both_over_udp(r, s, name, id_a, id_b, zone.timeout_ms)
+              end
+
+              kept(&r, got)
+          end
+        end
+    end
+  end
+
+  fn number_or_zero(n: Int?) :: Int do
+    case n do
+      nil -> 0
+      v -> v
+    end
+  end
+
+  fn kept(inout r: DnsResolver, messages: [DnsMessage]) :: :ok do
+    case messages do
+      [] -> :ok
+
+      [m | rest] ->
+        case m.questions do
+          [q] ->
+            if (not m.truncated and (m.rcode == DnsMessage.noerror() or m.rcode == DnsMessage.nxdomain())) do
+              let key = cache_key(q.name, q.qtype)
+
+              r = %DnsResolver{r | scratch: Map.put(r.scratch, key, m)}
+            end
+
+          _ -> :ok
+        end
+        kept(&r, rest)
+    end
+  end
+
+  fn both_over_tcp(inout r: DnsResolver, s: DnsServer, name: String, id_a: Int, id_b: Int) :: [DnsMessage] do
+    case {
+      wire_query(r, id_a, name, DnsMessage.a(), r.edns_size),
+      wire_query(r, id_b, name, DnsMessage.aaaa(), r.edns_size)
+    } do
+      {{:ok, qa}, {:ok, qb}} ->
+        case tcp_exchanged(&r, s, [{id_a, name, DnsMessage.a(), qa}, {id_b, name, DnsMessage.aaaa(), qb}]) do
+          {:ok, found} -> found
+          {:error, _} -> []
+        end
+      _ -> []
+    end
+  end
+
+  fn both_over_tls(inout r: DnsResolver, name: String, id_a: Int, id_b: Int) :: [DnsMessage] do
+    case r.tls_servers do
+      [] -> []
+
+      [ts | _] ->
+        case {
+          wire_query(r, id_a, name, DnsMessage.a(), r.edns_size),
+          wire_query(r, id_b, name, DnsMessage.aaaa(), r.edns_size)
+        } do
+          {{:ok, qa}, {:ok, qb}} ->
+            case stream_exchanged(
+              &r,
+              tls_key(ts),
+              tls_opener(r, ts),
+              [{id_a, name, DnsMessage.a(), qa}, {id_b, name, DnsMessage.aaaa(), qb}]
+            ) do
+              {:ok, found} -> found
+              {:error, _} -> []
+            end
+          _ -> []
+        end
+    end
+  end
+
+  fn both_over_udp(r: DnsResolver, s: DnsServer, name: String, id_a: Int, id_b: Int, timeout_ms: Int) :: [DnsMessage] do
+    case {
+      wire_query(r, id_a, name, DnsMessage.a(), r.edns_size),
+      wire_query(r, id_b, name, DnsMessage.aaaa(), r.edns_size)
+    } do
+      {{:ok, qa}, {:ok, qb}} ->
+        case Udp.bind(any_for(s.address), 0) do
+          {:error, _} -> []
+
+          {:ok, unbound} ->
+            case Udp.connect_to(unbound, s.address, s.port) do
+              {:error, _} ->
+                Udp.close(unbound)
+                []
+
+              {:ok, socket} ->
+                let _ = Udp.write_bytes(socket, qa)
+                let _ = Udp.write_bytes(socket, qb)
+                let found = pair_collected(socket, name, id_a, id_b, monotonic_ms() + timeout_ms, [])
+
+                Udp.close(socket)
+                found
+            end
+        end
+      _ -> []
+    end
+  end
+
+  fn pair_collected(
+    socket: UdpSocket,
+    name: String,
+    id_a: Int,
+    id_b: Int,
+    deadline: Int,
+    sink acc: [DnsMessage]
+  ) :: [DnsMessage] do
+    let left = deadline - monotonic_ms()
+
+    if (left <= 0 or List.length(acc) >= 2) do
+      acc
+    else
+      case Udp.read_within(socket, 65535, left) do
+        {:error, _} -> acc
+
+        {:ok, data} ->
+          case DnsMessage.parse(data) do
+            {:error, _} -> pair_collected(socket, name, id_a, id_b, deadline, acc)
+
+            {:ok, m} ->
+              let fresh = (matches?(m, id_a, name, DnsMessage.a()) or matches?(m, id_b, name, DnsMessage.aaaa())) and
+                not List.any?(acc, fn o -> o.id == m.id end)
+              let soon = monotonic_ms() + pair_grace_ms()
+              let next_deadline = if (fresh and acc == [] and soon < deadline), do: soon, else: deadline
+
+              pair_collected(socket, name, id_a, id_b, next_deadline, if (fresh), do: [m | acc], else: acc)
+          end
+      end
+    end
+  end
+
+  pub fn sorted(addresses: [Ip.Address]) :: [Ip.Address] do
+    let marks = List.map(addresses, fn a -> reachable?(a) end)
+
+    ranked_order(addresses, marks)
+  end
+
+  fn sorted_with(inout r: DnsResolver, addresses: [Ip.Address]) :: [Ip.Address] do
+    let moment = monotonic_ms()
+    let fresh = List.filter(r.reach, fn e -> reach_expiry(e) > moment end)
+    let probed = List.map(List.filter(addresses, fn a -> remembered(fresh, a) == nil end), fn a ->
+      {Ip.text(a), reachable?(a), moment + 30000}
+    end)
+    let known = List.take(probed ++ fresh, 64)
+
+    r = %DnsResolver{r | reach: known}
+    ranked_order(addresses, List.map(addresses, fn a -> remembered(known, a) != false end))
+  end
+
+  fn reach_expiry(e: {String, Bool, Int}) :: Int do
+    let {_, _, t} = e
+
+    t
+  end
+
+  fn remembered(entries: [{String, Bool, Int}], a: Ip.Address) :: Bool? do
+    let text = Ip.text(a)
+
+    case List.find(entries, fn e -> reach_text(e) == text end) do
+      nil -> nil
+      e -> reach_flag(e)
+    end
+  end
+
+  fn reach_text(e: {String, Bool, Int}) :: String do
+    let {t, _, _} = e
+
+    t
+  end
+
+  fn reach_flag(e: {String, Bool, Int}) :: Bool do
+    let {_, ok, _} = e
+
+    ok
+  end
+
+  fn ranked_order(addresses: [Ip.Address], marks: [Bool]) :: [Ip.Address] do
+    let ranked = indexed(addresses, marks, 0, [])
+
+    List.map(List.sort(ranked, fn a, b -> before?(a, b) end), fn item -> address_of_rank(item) end)
+  end
+
+  fn indexed(
+    items: [Ip.Address],
+    marks: [Bool],
+    i: Int,
+    sink acc: [{Int, Int, Int, Int, Ip.Address}]
+  ) :: [{Int, Int, Int, Int, Ip.Address}] do
+    case items do
+      [] -> List.reverse(acc)
+
+      [a | rest] ->
+        let usable = case marks do
+          [m | _] -> m
+          [] -> true
+        end
+
+        indexed(
+          rest,
+          List.drop(marks, 1),
+          i + 1,
+          [{if (usable), do: 0, else: 1, 0 - precedence(a), scope_of(a), i, a} | acc]
+        )
+    end
+  end
+
+  fn address_of_rank(item: {Int, Int, Int, Int, Ip.Address}) :: Ip.Address do
+    let {_, _, _, _, a} = item
+
+    a
+  end
+
+  fn before?(a: {Int, Int, Int, Int, Ip.Address}, b: {Int, Int, Int, Int, Ip.Address}) :: Bool do
+    let {ua, pa, sa, ia, _} = a
+    let {ub, pb, sb, ib, _} = b
+
+    cond do
+      ua != ub -> ua < ub
+      pa != pb -> pa < pb
+      sa != sb -> sa < sb
+      true -> ia < ib
+    end
+  end
+
+  fn reachable?(a: Ip.Address) :: Bool do
+    case Udp.bind(any_for(a), 0) do
+      {:error, _} -> false
+
+      {:ok, socket} ->
+        let ok = case Udp.connect_to(socket, a, 53) do
+          {:ok, _} -> true
+          {:error, _} -> false
+        end
+
+        Udp.close(socket)
+        ok
+    end
+  end
+
+  fn precedence(a: Ip.Address) :: Int do
+    let raw = Ip.bytes16(a)
+
+    cond do
+      prefixed?(raw, "::1", 128) -> 50
+      prefixed?(raw, "::ffff:0:0", 96) -> 35
+      prefixed?(raw, "2002::", 16) -> 30
+      prefixed?(raw, "2001::", 32) -> 5
+      prefixed?(raw, "fc00::", 7) -> 3
+      prefixed?(raw, "::", 96) -> 1
+      prefixed?(raw, "fec0::", 10) -> 1
+      prefixed?(raw, "3ffe::", 16) -> 1
+      true -> 40
+    end
+  end
+
+  fn scope_of(a: Ip.Address) :: Int do
+    case a do
+      {:v4, w, x, _, _} -> if (w == 127 or (w == 169 and x == 254)), do: 2, else: 14
+
+      {:v6, raw, _} ->
+        cond do
+          prefixed?(raw, "::1", 128) -> 2
+          prefixed?(raw, "fe80::", 10) -> 2
+          prefixed?(raw, "fec0::", 10) -> 5
+          prefixed?(raw, "ff00::", 8) -> binary_byte(raw, 1) &&& 15
+          true -> 14
+        end
+    end
+  end
+
+  fn prefixed?(raw: Binary, prefix: String, bits: Int) :: Bool do
+    case Ip.parse(prefix) do
+      {:v6, p, _} -> same_bits?(raw, p, 0, bits)
+      _ -> false
+    end
+  end
+
+  fn same_bits?(a: Binary, b: Binary, i: Int, bits: Int) :: Bool do
+    cond do
+      bits <= 0 -> true
+
+      bits >= 8 -> binary_byte(a, i) == binary_byte(b, i) and same_bits?(a, b, i + 1, bits - 8)
+
+      true ->
+        (binary_byte(a, i) &&& (255 - (255 >>> bits))) == (binary_byte(b, i) &&& (255 - (255 >>> bits)))
+    end
+  end
+
+  fn binary_byte(raw: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(raw, i)
+
+    b
+  end
+
+  fn exchanged(inout r: DnsResolver, name: String, qtype: Int) :: Result(DnsMessage, Error) do
+    let zone = route_for(r, name)
+
+    cond do
+      zone.mdns or local_name?(name) -> multicast_asked(name, [qtype], zone.timeout_ms)
+
+      zone.domain == "" and r.https_urls != [] -> https_asked(&r, r.https_urls, name, qtype, :no_servers)
+
+      zone.domain == "" and r.tls_servers != [] ->
+        case tls_asked(&r, r.tls_servers, name, qtype, r.attempts, :no_servers) do
+          {:ok, m} -> {:ok, m}
+          {:error, why} -> if (r.tls_strict), do: {:error, why}, else: clear_exchanged(&r, name, qtype, zone)
+        end
+
+      true -> clear_exchanged(&r, name, qtype, zone)
+    end
+  end
+
+  fn clear_exchanged(inout r: DnsResolver, name: String, qtype: Int, zone: DnsZone) :: Result(DnsMessage, Error) do
+    case zone.servers do
+      [] -> {:error, :no_servers}
+
+      servers ->
+        let order = if (r.rotate), do: rotated(servers, r.turn), else: servers
+        let turned = r.turn + 1
+        let own_timeout = r.timeout_ms
+
+        r = %DnsResolver{r | turn: turned, timeout_ms: zone.timeout_ms}
+        let result = rounds(&r, order, name, qtype, r.attempts, :timeout)
+
+        r = %DnsResolver{r | timeout_ms: own_timeout}
+        result
+    end
+  end
+
+  fn tls_key(ts: DnsTlsServer) :: String, do: "tls:#{server_key(ts.server)}:#{ts.auth_name}"
+
+  fn tls_opener(r: DnsResolver, ts: DnsTlsServer) :: () -> DnsStream? do
+    let roots = r.tls_roots
+    let timeout = r.timeout_ms
+
+    fn -> tls_opened(ts, roots, timeout) end
+  end
+
+  fn tls_opened(ts: DnsTlsServer, roots: [Binary], timeout: Int) :: DnsStream? do
+    let config = case roots do
+      [pem | _] -> DnsSecure.config(pem)
+      [] -> DnsSecure.config(nil)
+    end
+
+    case config do
+      nil -> nil
+
+      c ->
+        let made = DnsSecure.stream(ts.server, ts.auth_name, c, timeout)
+
+        DnsSecure.release(c)
+        made
+    end
+  end
+
+  fn tls_asked(
+    inout r: DnsResolver,
+    servers: [DnsTlsServer],
+    name: String,
+    qtype: Int,
+    left: Int,
+    last: Error
+  ) :: Result(DnsMessage, Error) do
+    if (left <= 0) do
+      {:error, last}
+    else
+      case tls_through(&r, servers, name, qtype, last) do
+        {:ok, m} -> {:ok, m}
+        {:error, why} -> tls_asked(&r, servers, name, qtype, left - 1, why)
+      end
+    end
+  end
+
+  fn tls_through(
+    inout r: DnsResolver,
+    servers: [DnsTlsServer],
+    name: String,
+    qtype: Int,
+    last: Error
+  ) :: Result(DnsMessage, Error) do
+    case servers do
+      [] -> {:error, last}
+
+      [ts | rest] ->
+        case query_id() do
+          nil -> {:error, :io}
+
+          id ->
+            case wire_query(r, id, name, qtype, r.edns_size) do
+              {:error, _} -> {:error, :bad_name}
+
+              {:ok, packet} ->
+                case stream_exchanged(&r, tls_key(ts), tls_opener(r, ts), [{id, name, qtype, packet}]) do
+                  {:ok, [m | _]} ->
+                    if ((m.rcode == DnsMessage.servfail() or m.rcode == DnsMessage.refused()) and rest != []) do
+                      tls_through(&r, rest, name, qtype, :server_failure)
+                    else
+                      {:ok, m}
+                    end
+
+                  {:ok, []} -> tls_through(&r, rest, name, qtype, :timeout)
+
+                  {:error, why} -> tls_through(&r, rest, name, qtype, why)
+                end
+            end
+        end
+    end
+  end
+
+  fn https_asked(
+    inout r: DnsResolver,
+    urls: [String],
+    name: String,
+    qtype: Int,
+    last: Error
+  ) :: Result(DnsMessage, Error) do
+    case urls do
+      [] -> {:error, last}
+
+      [url | rest] ->
+        case wire_query(r, 0, name, qtype, r.edns_size) do
+          {:error, _} -> {:error, :bad_name}
+
+          {:ok, packet} ->
+            var client = case r.https_client do
+              [c | _] -> c
+              [] -> Http.client()
+            end
+            let asked = if (r.https_get) do
+              let mark = if (String.contains?(url, "?")), do: "&", else: "?"
+
+              Http.request(
+                &client,
+                "GET",
+                "#{url}#{mark}dns=#{Base64.encode_url(packet)}",
+                [{"Accept", "application/dns-message"}],
+                Binary.new(0)
+              )
+            else
+              Http.request(
+                &client,
+                "POST",
+                url,
+                [{"Content-Type", "application/dns-message"}, {"Accept", "application/dns-message"}],
+                packet
+              )
+            end
+            let result = case asked do
+              {:error, _} -> {:error, :io}
+
+              {:ok, resp} ->
+                let kind = case Http.response_field(resp, "content-type") do
+                  nil -> ""
+                  t -> String.lower(String.trim(t))
+                end
+
+                if (resp.status != 200 or kind != "application/dns-message") do
+                  {:error, :bad_response}
+                else
+                  case DnsMessage.parse(resp.body) do
+                    {:error, _} -> {:error, :bad_response}
+                    {:ok, m} -> if (matches?(m, 0, name, qtype)), do: {:ok, m}, else: {:error, :bad_response}
+                  end
+                end
+            end
+
+            r = %DnsResolver{r | https_client: [client]}
+            case result do
+              {:ok, m} -> {:ok, m}
+              {:error, why} -> https_asked(&r, rest, name, qtype, why)
+            end
+        end
+    end
+  end
+
+  fn rotated(servers: [DnsServer], turn: Int) :: [DnsServer] do
+    let n = List.length(servers)
+    let k = turn - (turn / n) * n
+
+    List.drop(servers, k) ++ List.take(servers, k)
+  end
+
+  fn rounds(
+    inout r: DnsResolver,
+    servers: [DnsServer],
+    name: String,
+    qtype: Int,
+    left: Int,
+    last: Error
+  ) :: Result(DnsMessage, Error) do
+    if (left <= 0) do
+      {:error, last}
+    else
+      case through(&r, servers, name, qtype, last) do
+        {:ok, m} -> {:ok, m}
+        {:error, why} -> rounds(&r, servers, name, qtype, left - 1, why)
+      end
+    end
+  end
+
+  fn through(
+    inout r: DnsResolver,
+    servers: [DnsServer],
+    name: String,
+    qtype: Int,
+    last: Error
+  ) :: Result(DnsMessage, Error) do
+    case servers do
+      [] -> {:error, last}
+
+      [s | rest] ->
+        case asked_server(&r, s, name, qtype, r.edns_size) do
+          {:ok, m} ->
+            if (m.rcode == DnsMessage.servfail() or m.rcode == DnsMessage.refused()) do
+              if (rest == []) do
+                {:ok, m}
+              else
+                through(
+                  &r,
+                  rest,
+                  name,
+                  qtype,
+                  if (m.rcode == DnsMessage.servfail()), do: :server_failure, else: :refused
+                )
+              end
+            else
+              {:ok, m}
+            end
+
+          {:error, why} -> through(&r, rest, name, qtype, why)
+        end
+    end
+  end
+
+  fn asked_server(
+    inout r: DnsResolver,
+    s: DnsServer,
+    name: String,
+    qtype: Int,
+    edns_size: Int
+  ) :: Result(DnsMessage, Error) do
+    case query_id() do
+      nil -> {:error, :io}
+
+      id ->
+        case wire_query(r, id, name, qtype, edns_size) do
+          {:error, _} -> {:error, :bad_name}
+
+          {:ok, packet} ->
+            if (r.tcp_only) do
+              over_tcp(&r, s, packet, id, name, qtype)
+            else
+              case over_udp(r, s, packet, id, name, qtype) do
+                {:ok, m} ->
+                  cond do
+                    m.truncated -> over_tcp(&r, s, packet, id, name, qtype)
+
+                    edns_size > 0 and m.edns_version < 0 and
+                      (m.rcode == DnsMessage.formerr() or m.rcode == DnsMessage.notimp()) ->
+                      asked_server(&r, s, name, qtype, 0)
+
+                    true -> {:ok, m}
+                  end
+
+                {:error, why} -> {:error, why}
+              end
+            end
+        end
+    end
+  end
+
+  fn wire_query(
+    r: DnsResolver,
+    id: Int,
+    name: String,
+    qtype: Int,
+    edns_size: Int
+  ) :: {:ok, Binary} | {:error, :bad_name} do
+    let made = if (r.dnssec_mode > 0 and edns_size > 0) do
+      DnsMessage.query_dnssec(id, name, qtype, edns_size)
+    else
+      DnsMessage.query(id, name, qtype, edns_size)
+    end
+
+    case made do
+      {:ok, packet} -> {:ok, packet}
+      {:error, _} -> {:error, :bad_name}
+    end
+  end
+
+  fn query_id() :: Int?, do: Random.below_bytes(2)
+
+  fn any_for(address: Ip.Address) :: Ip.Address, do: if (Ip.v4?(address)), do: Ip.any4(), else: Ip.any6()
+
+  fn over_udp(
+    r: DnsResolver,
+    s: DnsServer,
+    packet: Binary,
+    id: Int,
+    name: String,
+    qtype: Int
+  ) :: Result(DnsMessage, Error) do
+    case Udp.bind(any_for(s.address), 0) do
+      {:error, _} -> {:error, :io}
+
+      {:ok, unbound} ->
+        case Udp.connect_to(unbound, s.address, s.port) do
+          {:error, _} ->
+            Udp.close(unbound)
+            {:error, :io}
+
+          {:ok, socket} ->
+            let result = case Udp.write_bytes(socket, packet) do
+              {:error, _} -> {:error, :io}
+              {:ok, _} -> udp_answer(socket, id, name, qtype, monotonic_ms() + r.timeout_ms)
+            end
+
+            Udp.close(socket)
+            result
+        end
+    end
+  end
+
+  fn udp_answer(socket: UdpSocket, id: Int, name: String, qtype: Int, deadline: Int) :: Result(DnsMessage, Error) do
+    let left = deadline - monotonic_ms()
+
+    if (left <= 0) do
+      {:error, :timeout}
+    else
+      case Udp.read_within(socket, 65535, left) do
+        {:error, _} -> {:error, :timeout}
+
+        {:ok, data} ->
+          case DnsMessage.parse(data) do
+            {:ok, m} ->
+              if (matches?(m, id, name, qtype)), do: {:ok, m}, else: udp_answer(socket, id, name, qtype, deadline)
+
+            {:error, _} ->
+              if (header_matches?(data, id)) do
+                {:error, :bad_response}
+              else
+                udp_answer(socket, id, name, qtype, deadline)
+              end
+          end
+      end
+    end
+  end
+
+  fn header_matches?(data: Binary, id: Int) :: Bool do
+    if (Binary.size(data) < 2) do
+      false
+    else
+      let hi: Int = Binary.at(data, 0)
+      let lo: Int = Binary.at(data, 1)
+
+      hi * 256 + lo == id
+    end
+  end
+
+  fn matches?(m: DnsMessage, id: Int, name: String, qtype: Int) :: Bool do
+    if (m.id != id or not m.response or m.opcode != 0) do
+      false
+    else
+      case m.questions do
+        [q] -> q.qtype == qtype and q.qclass == DnsMessage.class_in() and DnsMessage.same_name?(q.name, name)
+        [] -> m.rcode == DnsMessage.formerr() or m.rcode == DnsMessage.notimp()
+        _ -> false
+      end
+    end
+  end
+
+  fn over_tcp(
+    inout r: DnsResolver,
+    s: DnsServer,
+    packet: Binary,
+    id: Int,
+    name: String,
+    qtype: Int
+  ) :: Result(DnsMessage, Error) do
+    case tcp_exchanged(&r, s, [{id, name, qtype, packet}]) do
+      {:ok, [m | _]} -> {:ok, m}
+      {:ok, []} -> {:error, :timeout}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  pub fn tcp_idle_ms() :: Int, do: 10000
+
+  fn server_key(s: DnsServer) :: String, do: "#{Ip.text(s.address)}##{s.port}"
+
+  fn tcp_exchanged(
+    inout r: DnsResolver,
+    s: DnsServer,
+    queries: [{Int, String, Int, Binary}]
+  ) :: Result([DnsMessage], Error) do
+    let timeout = r.timeout_ms
+
+    stream_exchanged(&r, server_key(s), fn -> tcp_stream(s, timeout) end, queries)
+  end
+
+  fn stream_exchanged(
+    inout r: DnsResolver,
+    key: String,
+    open: () -> DnsStream?,
+    queries: [{Int, String, Int, Binary}]
+  ) :: Result([DnsMessage], Error) do
+    case idle_taken(&r, key) do
+      nil -> fresh_exchange(&r, key, open, queries)
+
+      stream ->
+        case on_stream(stream, queries, r.timeout_ms) do
+          {:ok, found} ->
+            parked(&r, key, stream)
+            {:ok, found}
+
+          {:error, _} ->
+            let shut = stream.close
+
+            shut()
+            fresh_exchange(&r, key, open, queries)
+        end
+    end
+  end
+
+  fn fresh_exchange(
+    inout r: DnsResolver,
+    key: String,
+    open: () -> DnsStream?,
+    queries: [{Int, String, Int, Binary}]
+  ) :: Result([DnsMessage], Error) do
+    case open() do
+      nil -> {:error, :io}
+
+      stream ->
+        case on_stream(stream, queries, r.timeout_ms) do
+          {:ok, found} ->
+            parked(&r, key, stream)
+            {:ok, found}
+
+          {:error, why} ->
+            let shut = stream.close
+
+            shut()
+            {:error, why}
+        end
+    end
+  end
+
+  fn tcp_stream(s: DnsServer, timeout_ms: Int) :: DnsStream? do
+    case Tcp.connect_to(s.address, s.port, timeout_ms) do
+      {:error, _} -> nil
+      {:ok, socket} -> plain_stream(socket)
+    end
+  end
+
+  pub fn plain_stream(socket: TcpSocket) :: DnsStream do
+    %DnsStream{
+      put: fn data ->
+        case TcpSocket.write_bytes(socket, data) do
+          {:ok, _} -> true
+          {:error, _} -> false
+        end
+      end,
+      take: fn max, ms ->
+        let {got, fired} = IoDeadline.read_guarded(TcpSocket.fd(socket), ms, fn -> TcpSocket.read(socket, max) end)
+
+        if (fired) do
+          :timeout
+        else
+          case got do
+            {:ok, data} -> {:ok, data}
+            {:error, _} -> :failed
+          end
+        end
+      end,
+      close: fn -> TcpSocket.close(socket) end
+    }
+  end
+
+  fn on_stream(
+    stream: DnsStream,
+    queries: [{Int, String, Int, Binary}],
+    timeout_ms: Int
+  ) :: Result([DnsMessage], Error) do
+    let framed = List.reduce(queries, Binary.new(0), fn q, acc -> Binary.concat(acc, frame_of(q)) end)
+    let writer = stream.put
+
+    if (writer(framed)) do
+      stream_collected(stream, queries, monotonic_ms() + timeout_ms, Binary.new(0), [])
+    else
+      {:error, :io}
+    end
+  end
+
+  fn frame_of(q: {Int, String, Int, Binary}) :: Binary do
+    let {_, _, _, packet} = q
+    let size = Binary.size(packet)
+
+    Binary.concat(Binary.from_string(String.from_byte(size / 256) <> String.from_byte(size &&& 255)), packet)
+  end
+
+  fn stream_collected(
+    stream: DnsStream,
+    queries: [{Int, String, Int, Binary}],
+    deadline: Int,
+    buffer: Binary,
+    sink acc: [DnsMessage]
+  ) :: Result([DnsMessage], Error) do
+    if (List.length(acc) >= List.length(queries)) do
+      {:ok, List.reverse(acc)}
+    else
+      let have = Binary.size(buffer)
+      let wanted = if (have >= 2), do: u16(buffer, 0) + 2, else: 2
+
+      if (have >= 2 and have >= wanted) do
+        let rest = Binary.slice(buffer, wanted, have - wanted)
+
+        case DnsMessage.parse(Binary.slice(buffer, 2, wanted - 2)) do
+          {:error, _} -> {:error, :bad_response}
+
+          {:ok, m} ->
+            let fits = List.any?(queries, fn q -> query_matches?(m, q) end) and
+              not List.any?(acc, fn o -> o.id == m.id end)
+
+            stream_collected(stream, queries, deadline, rest, if (fits), do: [m | acc], else: acc)
+        end
+      else
+        let left = deadline - monotonic_ms()
+
+        if (left <= 0) do
+          {:error, :timeout}
+        else
+          let reader = stream.take
+
+          case reader(65537, left) do
+            :timeout -> {:error, :timeout}
+            :failed -> {:error, :io}
+            {:ok, more} -> stream_collected(stream, queries, deadline, Binary.concat(buffer, more), acc)
+          end
+        end
+      end
+    end
+  end
+
+  fn query_matches?(m: DnsMessage, q: {Int, String, Int, Binary}) :: Bool do
+    let {id, name, qtype, _} = q
+
+    matches?(m, id, name, qtype)
+  end
+
+  fn idle_taken(inout r: DnsResolver, key: String) :: DnsStream? do
+    let moment = monotonic_ms()
+    let stale = List.filter(r.tcp_idle, fn c -> moment - c.used >= tcp_idle_ms() end)
+
+    closed_connections(stale)
+    let fresh = List.filter(r.tcp_idle, fn c -> moment - c.used < tcp_idle_ms() end)
+    let found = List.find(fresh, fn c -> c.key == key end)
+    let others = List.filter(fresh, fn c -> c.key != key end)
+
+    r = %DnsResolver{r | tcp_idle: others}
+    case found do
+      nil -> nil
+      c -> c.stream
+    end
+  end
+
+  fn parked(inout r: DnsResolver, key: String, stream: DnsStream) :: :ok do
+    let others = List.filter(r.tcp_idle, fn c -> c.key != key end)
+    let older = List.filter(r.tcp_idle, fn c -> c.key == key end)
+
+    closed_connections(older)
+    r = %DnsResolver{r | tcp_idle: [%DnsConnection{key: key, stream: stream, used: monotonic_ms()} | others]}
+    :ok
+  end
+
+  fn closed_connections(items: [DnsConnection]) :: :ok do
+    case items do
+      [] -> :ok
+
+      [c | rest] ->
+        let shut = c.stream.close
+
+        shut()
+        closed_connections(rest)
+    end
+  end
+
+  pub fn close(inout r: DnsResolver) :: :ok do
+    closed_connections(r.tcp_idle)
+    case r.https_client do
+      [c | _] ->
+        var client = c
+
+        Http.close_client(&client)
+
+      [] -> :ok
+    end
+    let configs = r.https_tls
+    let _ = List.map(configs, fn c -> DnsSecure.release(c) end)
+
+    r = %DnsResolver{r | tcp_idle: [], https_client: [], https_tls: []}
+    :ok
+  end
+
+  fn u16(data: Binary, i: Int) :: Int do
+    let a: Int = Binary.at(data, i)
+    let b: Int = Binary.at(data, i + 1)
+
+    a * 256 + b
+  end
+end

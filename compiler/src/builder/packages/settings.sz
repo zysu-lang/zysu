@@ -1,0 +1,18 @@
+from compiler.pipeline import { Compile }
+from builder.project import { Dependencies, LibrarySources, Options, Project }
+
+mod Settings do
+  pub fn settled(o: Options) :: Compile.Result(Options) do
+    if (o.problem == nil and Project.here?()) do
+      with {:ok, {p, found}} <- Install.settled(o, false) do
+        let mine = Options.applied(o, p)
+
+        with :ok <- LibrarySources.checked(found.libraries, mine.roots) do
+          {:ok, %Options{mine | roots: mine.roots ++ Dependencies.roots(found), dependencies: found}}
+        end
+      end
+    else
+      {:ok, Options.unset(o)}
+    end
+  end
+end

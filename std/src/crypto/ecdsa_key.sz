@@ -1,0 +1,59 @@
+from std.internal.runtime import { Descriptor, Descriptors }
+from std.internal.crypto import { CurveCrypto, SigningCrypto }
+
+# A private key for ECDSA with P-256 and SHA-256 (ES256 in JWT). If you can choose, prefer Ed25519 (`SigningKey`). It is
+# never printed or encoded, and is zeroed when its last copy is freed.
+mod EcdsaKey do
+  pub type Failure = :unsupported | :bad_key
+
+  pub type ReadFailure = :unsupported | :bad_key | :encrypted | :other_algorithm
+
+  # :der, up to 72 bytes, is for TLS, X.509 and MLS. :raw, always 64, is for JWT and WebCrypto.
+  pub type Form = :der | :raw
+
+  pub struct held: Descriptor
+
+  # A random key. `:unsupported` without a C library, as BoringSSL is missing.
+  pub fn generate() :: {:ok, EcdsaKey} | {:error, :unsupported} do
+    if (CurveCrypto.available?()), do: {:ok, kept(CurveCrypto.drawn())}, else: {:error, :unsupported}
+  end
+
+  # The first private key of a PEM text, in PKCS#8 or SEC 1. `:encrypted`: it has a password.
+  pub fn read(pem: Binary) :: Result(EcdsaKey, ReadFailure) do
+    if (not CurveCrypto.available?()) do
+      {:error, :unsupported}
+    else
+      case SigningCrypto.curve_read(pem) do
+        {:key, key} -> {:ok, kept(key)}
+        :bad -> {:error, :bad_key}
+        :encrypted -> {:error, :encrypted}
+        :other -> {:error, :other_algorithm}
+      end
+    end
+  end
+
+  # The private scalar: 32 bytes, big-endian, from 1 to the curve order less one.
+  pub fn from_bytes(octets: Binary) :: Result(EcdsaKey, Failure) do
+    if (not CurveCrypto.available?()) do
+      {:error, :unsupported}
+    else
+      case CurveCrypto.private_of(octets) do
+        0 -> {:error, :bad_key}
+        key -> {:ok, kept(key)}
+      end
+    end
+  end
+
+  # Takes the message, not its hash. Signing the same message twice gives different signatures.
+  pub fn sign(key: EcdsaKey, message: Binary, form: Form = :der) :: Binary do
+    CurveCrypto.signed(Descriptors.value(key.held), message, form == :raw)
+  end
+
+  pub fn public(key: EcdsaKey) :: EcdsaPublicKey, do: EcdsaPublicKey.of(key.held)
+
+  pub fn reveal(key: EcdsaKey) :: Binary, do: CurveCrypto.scalar(Descriptors.value(key.held))
+
+  fn kept(key: Int) :: EcdsaKey do
+    %EcdsaKey{held: Descriptors.holding(key, fn made -> CurveCrypto.released(made) end)}
+  end
+end

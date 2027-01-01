@@ -1,0 +1,65 @@
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Named, Program, Types }
+
+mod Constructors do
+  pub type T = {String, [Type.T]}
+  pub type All = {[T], Bool}
+
+  pub fn of(program: Program, t: Type.T) :: All, do: within(program, t, 0)
+
+  fn within(program: Program, t: Type.T, depth: Int) :: All do
+    case Types.slice_item(program, t) do
+      nil -> if (TypeParts.too_deep?(depth)), do: {[], true}, else: resolved(program, Types.resolve(program, t), depth)
+      item -> list(item, t)
+    end
+  end
+
+  fn list(item: Type.T, whole: Type.T) :: All, do: {[{"[]", []}, {"[|]", [item, whole]}], false}
+
+  pub fn resolved(program: Program, t: Type.T) :: All, do: resolved(program, Types.resolve(program, t), 0)
+
+  fn resolved(program: Program, t: Type.T, depth: Int) :: All do
+    case t do
+      :nothing -> {[{"nil", []}], false}
+      :bool -> {[{"b:true", []}, {"b:false", []}], false}
+      {:atom, name} -> {[{"a:" <> name, []}], false}
+      {:tuple, items} -> {[{"t:#{List.length(items)}:" <> Type.key(t), items}], false}
+      {:list, item} -> list(item, t)
+      {:record, name, args} -> record(program, name, args)
+      {:opt, inner} -> merged([{[{"nil", []}], false}, within(program, inner, depth + 1)])
+      {:union, items} -> merged(List.map(items, fn item -> within(program, item, depth + 1) end))
+      _ -> {[], true}
+    end
+  end
+
+  fn record(program: Program, name: String, args: [Type.T]) :: All do
+    case Program.get(program, name) do
+      nil -> {[], true}
+
+      m ->
+        case m.fields do
+          nil -> {[], true}
+          declared -> {[{"r:" <> name, Named.values(Types.instance_fields(m, declared, args))}], false}
+        end
+    end
+  end
+
+  fn merged(parts: [All]) :: All do
+    let {found, open} = List.unzip(parts)
+
+    {distinct(List.flatten(found), Map.new(), []), List.member?(open, true)}
+  end
+
+  fn distinct(found: [T], sink seen: %{String => Bool}, sink done: [T]) :: [T] do
+    case found do
+      [] -> List.reverse(done)
+
+      [{key, args} | rest] ->
+        if (Map.has?(seen, key)) do
+          distinct(rest, seen, done)
+        else
+          distinct(rest, Map.put(seen, key, true), [{key, args} | done])
+        end
+    end
+  end
+end

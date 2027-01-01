@@ -1,0 +1,145 @@
+from compiler.types import { Type }
+from compiler.program import { Fun, Layout, Named, Program, StandardLibrary, Types }
+
+mod Derive do
+  # Parameters are variables 0, 1...; local names follow.
+  pub fn body(program: Program, need: Need.T) :: {Body, [Need.T]} do
+    case need do
+      {:show, t} -> made(need, [t], :string, DerivedText.shown(program, t, Typed.variable(0, t)))
+
+      {:inspect, t} -> made(need, [t], :string, DerivedText.inspected(program, t, Typed.variable(0, t)))
+
+      {:inspect_deep, t} ->
+        let work = DeepText.of(program, TypeCycle.group(program, t))
+
+        made(need, [WorkList.type_of(work), :string], :string, DeepText.body(work))
+
+      {:items, t} -> made(need, [{:list, t}, :string], :string, DerivedText.items(t))
+
+      {:pairs, t} ->
+        made(need, [{:list, {:tuple, [:string, t]}}, :string], :string, DerivedText.pairs(program, t))
+
+      {:eq, t} -> made(need, [t, t], :bool, DerivedEquality.body(program, need, t))
+
+      {:eq_chain, t} -> made(need, [t, t, :int], :bool, DerivedEquality.body(program, need, t))
+
+      {:eq_deep, t} ->
+        let work = DeepEquality.of(program, TypeCycle.group(program, t))
+
+        made(need, [WorkList.type_of(work)], :bool, DeepEquality.body(work))
+
+      {:instance, f, _} -> made(need, [:unit], :string, {Typed.text(f.name), []})
+    end
+  end
+
+  fn made(need: Need.T, params: [Type.T], ret: Type.T, code: Need.Made) :: {Body, [Need.T]} do
+    let {value, needs} = code
+    let symbol = Need.symbol(need)
+    let f = %Fun{
+      module: "",
+      name: symbol,
+      params: params,
+      ret: ret,
+      symbol: symbol,
+      private: true,
+      generic: false,
+      decl: nil
+    }
+    let ids = List.range(0, List.length(params))
+
+    {%Body{fun: f, params: ids, code: value}, needs}
+  end
+
+  pub fn asked(need: Need.T, ret: Type.T, args: [Typed.E]) :: Need.Made do
+    {Typed.new(ret, {:call, Need.symbol(need), args}), [need]}
+  end
+
+  pub fn runtime(program: Program, name: String, ret: Type.T, args: [Typed.E]) :: Typed.E do
+    Typed.new(ret, {:call, StandardLibrary.std_symbol(program, "Runtime", name), args})
+  end
+
+  pub fn array_items(program: Program, item: Type.T, value: Typed.E) :: Need.Made do
+    library(program, "List", "from_array", {:list, item}, value)
+  end
+
+  pub fn map_pairs(program: Program, item: Type.T, value: Typed.E) :: Need.Made do
+    library(program, "Map", "pairs", {:list, {:tuple, [:string, item]}}, value)
+  end
+
+  pub fn library(program: Program, module: String, name: String, ret: Type.T, value: Typed.E) :: Need.Made do
+    library(program, module, name, ret, [value])
+  end
+
+  pub fn library(program: Program, module: String, name: String, ret: Type.T, values: [Typed.E]) :: Need.Made do
+    Need.library(program, StandardLibrary.std_full(program, module), name, ret, values)
+  end
+
+  pub fn folded(parts: [Need.Made], empty: Typed.E, join: (Typed.E, Typed.E) -> Typed.E) :: Need.Made do
+    let {codes, needs} = List.unzip(parts)
+    let whole = case codes do
+      [] -> empty
+      [first | rest] -> List.fold(rest, first, fn code, before -> join(before, code) end)
+    end
+
+    {whole, List.flatten(needs)}
+  end
+
+  pub fn items(program: Program, types: [Type.T], value: Typed.E) :: [Typed.E] do
+    let {places, _} = Layout.tuple(program, types)
+
+    List.zip_with(places, types, fn place, t -> Typed.new(t, {:item, value, place}) end)
+  end
+
+  pub fn fields(program: Program, name: String, args: [Type.T], value: Typed.E) :: [Typed.E] do
+    let types = case Program.get(program, name) do
+      nil -> []
+      m -> Named.values(Types.instance_fields(m, Declaration.fields(m), args))
+    end
+    let {places, _} = Layout.record(program, types)
+
+    List.zip_with(places, types, fn place, t -> Typed.new(t, {:field, value, place}) end)
+  end
+
+  pub fn alternatives(program: Program, types: [Type.T]) :: [Type.T] do
+    List.flat_map(types, fn t ->
+      case Types.resolve(program, t) do
+        {:union, inner} -> alternatives(program, inner)
+        _ -> [t]
+      end
+    end)
+  end
+
+  # Two alternatives may have the same atom, as in `{:made, User} | {:made, Order}`. The pattern then needs the type
+  # too.
+  pub fn pattern(program: Program, t: Type.T) :: Typed.Pat do
+    case Types.resolve(program, t) do
+      {:atom, name} -> {:word, Typed.new({:atom, name}, {:atom, name})}
+      _ -> {:alternative, t}
+    end
+  end
+
+  # The name of an alternative that is a plain atom. It needs no extraction, which would compare all the atoms again.
+  pub fn atom(program: Program, t: Type.T) :: String? do
+    case Types.resolve(program, t) do
+      {:atom, name} -> name
+      _ -> nil
+    end
+  end
+
+  # The cast is explicit even for arguments: only then the box of the union is released. Casts to the same type are
+  # skipped, since they would take the value apart for nothing.
+  pub fn cast(program: Program, t: Type.T, value: Typed.E) :: Typed.E do
+    let same = Types.resolve(program, t) == Types.resolve(program, Typed.type_of(value))
+
+    if (same), do: value, else: Typed.new(t, {:cast, value})
+  end
+
+  pub fn cell(head: Int, tail: Int?, item: Type.T) :: Typed.Pat do
+    let rest = case tail do
+      nil -> nil
+      id -> {:bind, id, {:list, item}}
+    end
+
+    {:list, [{:bind, head, item}], rest}
+  end
+end

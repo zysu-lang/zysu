@@ -1,0 +1,61 @@
+from std.text.TomlCursor import { Read }
+
+mod TomlNode do
+  pub type Table = %{String => TomlNode}
+  pub type Content = {:text, String} | {:int, Int} | {:bool, Bool} | {:list, [TomlNode]} | {:table, Table}
+
+  pub struct
+    line: Int,
+    content: Content
+
+  pub fn shown(node: TomlNode) :: String do
+    case node.content do
+      {:text, _} -> "a string"
+      {:int, number} -> "#{number}"
+      {:bool, flag} -> "#{flag}"
+      {:list, _} -> "an array"
+      {:table, _} -> "a table"
+    end
+  end
+
+  pub fn opened(sink root: Table, path: [String], line: Int) :: Read(Table) do
+    changed(root, path, line, fn table -> {:ok, table} end)
+  end
+
+  pub fn put(sink root: Table, path: [String], name: String, node: TomlNode) :: Read(Table) do
+    changed(root, path, node.line, fn table -> added(table, name, node) end)
+  end
+
+  fn added(sink table: Table, name: String, node: TomlNode) :: Read(Table) do
+    if (Map.has?(table, name)) do
+      {:error, node.line, {:key_twice, name}}
+    else
+      {:ok, Map.put(table, name, node)}
+    end
+  end
+
+  fn changed(sink table: Table, path: [String], line: Int, change: (Table) -> Read(Table)) :: Read(Table) do
+    case path do
+      [] ->
+        change(table)
+
+      [first | rest] ->
+        with {:ok, {opened_at, inner}} <- inner(table, first, line) do
+          # Taken out of its table, the inner one has a single owner, so it changes in place and not in a copy.
+          let others = Map.delete(table, first)
+
+          with {:ok, done} <- changed(inner, rest, line, change) do
+            {:ok, Map.put(others, first, %TomlNode{line: opened_at, content: {:table, done}})}
+          end
+        end
+    end
+  end
+
+  fn inner(table: Table, name: String, line: Int) :: Read({Int, Table}) do
+    case Map.get(table, name) do
+      nil -> {:ok, {line, Map.new()}}
+      %TomlNode{line: opened_at, content: {:table, found}} -> {:ok, {opened_at, found}}
+      _ -> {:error, line, {:not_a_table, name}}
+    end
+  end
+end

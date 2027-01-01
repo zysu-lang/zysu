@@ -1,0 +1,8 @@
+mod KnownShape do
+  pub struct
+    recursive: Bool,
+    shape: String,
+    bytes: Int,
+    align: Int,
+    trivial: Bool
+end

@@ -1,0 +1,28 @@
+from std.internal.crypto import { CipherCrypto }
+from std.internal.runtime import { Descriptor, Descriptors }
+
+# A 32-byte key, not interchangeable with `CipherKey`. Never printed, and zeroed when its last copy is freed.
+mod StreamKey do
+  pub type Failure = :unsupported | :size
+
+  pub struct held: Descriptor
+
+  # A random key. `:unsupported` without a C library, as BoringSSL is missing.
+  pub fn generate() :: {:ok, StreamKey} | {:error, :unsupported} do
+    if (CipherCrypto.available?()), do: {:ok, kept(CipherCrypto.bare_key(nil))}, else: {:error, :unsupported}
+  end
+
+  pub fn from_bytes(octets: Binary) :: {:ok, StreamKey} | {:error, Failure} do
+    cond do
+      not CipherCrypto.available?() -> {:error, :unsupported}
+      octets.size != CipherCrypto.key_size() -> {:error, :size}
+      true -> {:ok, kept(CipherCrypto.bare_key(octets))}
+    end
+  end
+
+  pub fn reveal(key: StreamKey) :: Binary, do: CipherCrypto.octets_of(Descriptors.value(key.held))
+
+  fn kept(key: Int) :: StreamKey do
+    %StreamKey{held: Descriptors.holding(key, fn made -> CipherCrypto.bare_key_released(made) end)}
+  end
+end

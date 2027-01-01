@@ -1,0 +1,93 @@
+mod CpuTls do
+  extern "C" do
+    fn pthread_key_create(key: Pointer(UInt64), destructor: Pointer(UInt8)) :: Int32
+  end
+
+  thread var heap: Pointer(Pointer(UInt8)) = nil
+  thread var task: Pointer(Int) = nil
+  thread var thread_limit: Int = 0
+  thread var stack_bottom: Int = 0
+  thread var stack_size: Int = 0
+
+  var limit_key: Int = 0
+
+  pub fn heap_current() :: Pointer(Pointer(UInt8)), do: heap
+
+  pub fn heap_set(given: Pointer(Pointer(UInt8))) :: :ok do
+    heap = given
+    :ok
+  end
+
+  pub fn task_current() :: Pointer(Int), do: task
+
+  pub fn sanitizer_bounds_set(bottom: Int, size: Int) :: :ok do
+    stack_bottom = bottom
+    stack_size = size
+    :ok
+  end
+
+  pub fn sanitizer_bottom() :: Int, do: stack_bottom
+
+  pub fn sanitizer_size() :: Int, do: stack_size
+
+  pub asm(@aarch64.gnu) fn slots() :: Pointer(Int) do
+    mrs x0, TPIDRRO_EL0
+    and x0, x0, #-8
+    ret
+  end
+
+  pub fn limit_key_made() :: :ok do
+    if (limit_key == 0) do
+      let raw: Pointer(UInt64) = static_word_address(key_cell)
+
+      if (pthread_key_create(raw, nil) == 0) do
+        limit_key = key_cell
+      end
+    end
+    :ok
+  end
+
+  var key_cell: Int = 0
+
+  fn limit_written(value: Int) :: :ok do
+    if (limit_key != 0) do
+      let base = slots()
+
+      base[limit_key] = value
+    end
+    :ok
+  end
+
+  pub fn task_set(given: Pointer(Int)) :: :ok do
+    task = given
+    let at: Int = given
+
+    limit_written(if (at == 0), do: thread_limit, else: given[15])
+  end
+
+  pub fn thread_limit_set(limit: Int) :: :ok do
+    thread_limit = limit
+    limit_written(limit)
+  end
+
+  # Stack bytes left, as the function entry check computes it. Huge when checks are off, because the limit is then 0.
+  pub fn room() :: Int as "zy_stack_room", do: room_at(limit_key)
+
+  asm(@aarch64.gnu) fn room_at(key: Int) :: Int do
+    mrs x9, TPIDRRO_EL0
+    and x9, x9, #-8
+    ldr x9, [x9, x0, lsl #3]
+    mov x10, sp
+    sub x0, x10, x9
+    ret
+  end
+
+  pub fn limit_off() :: :ok do
+    let at: Int = task
+
+    if (at != 0) do
+      task[15] = 0
+    end
+    limit_written(0)
+  end
+end

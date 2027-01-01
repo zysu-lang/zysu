@@ -1,0 +1,181 @@
+# A set of versions, as the points where it starts or stops. A pre-release is only inside when asked for by name.
+mod Span do
+  pub type Sign = :compatible | :major | :equal | :above | :from | :below | :until
+  pub type Bound = {Sign, Version}
+
+  pub struct
+    inside: Bool = false,
+    points: [Version] = [],
+    others: Bool = false,
+    named: [Version] = []
+
+  pub fn everything() :: Span, do: %Span{inside: true, others: true}
+
+  pub fn nothing() :: Span, do: %Span{inside: false}
+
+  pub fn any_release() :: Span, do: changing([%Version{}])
+
+  pub fn only(version: Version) :: Span do
+    if (version.suffix == ""), do: releases({:equal, version}), else: %Span{named: [version]}
+  end
+
+  pub fn of(text: String) :: Span? do
+    case bounds(text) do
+      nil ->
+        nil
+
+      found ->
+        let span = List.fold(found, everything(), fn bound, acc -> both(acc, releases(bound)) end)
+        let named = List.filter(List.map(found, &version_of/1), fn version ->
+          version.suffix != "" and List.all?(found, fn bound -> within?(version, bound) end)
+        end)
+
+        %Span{span | others: false, named: List.uniq(named)}
+    end
+  end
+
+  pub fn start(text: String) :: Version? do
+    case bounds(text) do
+      nil -> nil
+      [] -> nil
+      [first | _] -> version_of(first)
+    end
+  end
+
+  fn version_of(bound: Bound) :: Version do
+    let {_, version} = bound
+
+    version
+  end
+
+  fn bounds(text: String) :: [Bound]? do
+    let parts = String.split(text, ",")
+    let found = List.flat_map(parts, &bound/1)
+
+    if (List.length(found) == List.length(parts)), do: found, else: nil
+  end
+
+  fn bound(part: String) :: [Bound] do
+    let {sign, written} = signed(String.trim(part), signs())
+
+    case Version.short(String.trim(written)) do
+      nil -> []
+      version -> [{sign, version}]
+    end
+  end
+
+  fn signs() :: [{String, Sign}] do
+    [{">=", :from}, {"<=", :until}, {">", :above}, {"<", :below}, {"=", :equal}]
+  end
+
+  fn signed(text: String, signs: [{String, Sign}]) :: {Sign, String} do
+    case signs do
+      [] ->
+        {if (only_major?(text)), do: :major, else: :compatible, text}
+
+      [{mark, sign} | rest] ->
+        case String.strip_prefix(text, mark) do
+          nil -> signed(text, rest)
+          written -> {sign, written}
+        end
+    end
+  end
+
+  fn only_major?(text: String) :: Bool do
+    case String.split_once(text, "-") do
+      nil -> not String.contains?(text, ".")
+      {numbers, _} -> not String.contains?(numbers, ".")
+    end
+  end
+
+  fn releases(bound: Bound) :: Span do
+    let {sign, version} = bound
+    let start = release(version)
+    let next = if (version.suffix == ""), do: %Version{version | patch: version.patch + 1}, else: start
+
+    case sign do
+      :compatible -> between(start, next_incompatible(version))
+      :major -> between(start, %Version{major: version.major + 1})
+      :equal -> between(start, next)
+      :from -> changing([start])
+      :above -> changing([next])
+      :below -> between(%Version{}, start)
+      :until -> between(%Version{}, next)
+    end
+  end
+
+  fn release(version: Version) :: Version, do: %Version{version | suffix: ""}
+
+  fn next_incompatible(version: Version) :: Version do
+    if (version.major > 0), do: %Version{major: version.major + 1}, else: %Version{minor: version.minor + 1}
+  end
+
+  fn between(low: Version, high: Version) :: Span do
+    if (Version.before?(low, high)), do: changing([low, high]), else: nothing()
+  end
+
+  fn changing(points: [Version]) :: Span do
+    case points do
+      [first | rest] when first == %Version{} -> %Span{inside: true, points: rest}
+      _ -> %Span{points: points}
+    end
+  end
+
+  fn within?(version: Version, bound: Bound) :: Bool do
+    let {sign, limit} = bound
+    let order = Version.order(version, limit)
+
+    case sign do
+      :compatible -> order >= 0 and Version.before?(release(version), next_incompatible(limit))
+      :major -> order >= 0 and version.major == limit.major
+      :equal -> order == 0
+      :from -> order >= 0
+      :above -> order > 0
+      :below -> order < 0
+      :until -> order <= 0
+    end
+  end
+
+  pub fn has?(span: Span, version: Version) :: Bool do
+    if (version.suffix == "") do
+      let passed = List.count(span.points, fn point -> not Version.before?(version, point) end)
+
+      span.inside == (Int.rem(passed, 2) == 0)
+    else
+      span.others != List.member?(span.named, version)
+    end
+  end
+
+  pub fn empty?(span: Span) :: Bool, do: span == nothing()
+
+  pub fn except(span: Span) :: Span, do: %Span{span | inside: not span.inside, others: not span.others}
+
+  pub fn either(a: Span, b: Span) :: Span, do: except(both(except(a), except(b)))
+
+  pub fn both(a: Span, b: Span) :: Span do
+    let others = a.others and b.others
+    let named = List.filter(List.uniq(a.named ++ b.named), fn version ->
+      (has?(a, version) and has?(b, version)) != others
+    end)
+    let points = common(a.points, b.points, a.inside, b.inside)
+
+    %Span{inside: a.inside and b.inside, points: points, others: others, named: named}
+  end
+
+  fn common(a: [Version], b: [Version], in_a: Bool, in_b: Bool) :: [Version] do
+    case {a, b} do
+      {[], _} -> if (in_a), do: b, else: []
+
+      {_, []} -> if (in_b), do: a, else: []
+
+      {[x | more], [y | others]} ->
+        cond do
+          x == y -> kept_if(in_a == in_b, x, common(more, others, not in_a, not in_b))
+          Version.before?(x, y) -> kept_if(in_b, x, common(more, b, not in_a, in_b))
+          true -> kept_if(in_a, y, common(a, others, in_a, not in_b))
+        end
+    end
+  end
+
+  fn kept_if(kept: Bool, point: Version, rest: [Version]) :: [Version], do: if (kept), do: [point | rest], else: rest
+end

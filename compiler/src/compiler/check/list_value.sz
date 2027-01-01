@@ -1,0 +1,123 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Try, Types }
+
+mod ListValue do
+  pub fn list(context: Context, scope: Scope, items: [Ast.Expr], rest: Ast.Expr?) :: Scope.Value do
+    let {array, fixed} = case Context.wanted(context) do
+      {:list, item} -> {false, item}
+      {:array, item} -> {true, item}
+      _ -> {false, nil}
+    end
+
+    with {:ok, {values, item}, next} <- elements(context, scope, items, fixed, {[], :never}) do
+      case rest do
+        nil ->
+          let coerced = Conversion.coerce(context, values, item)
+
+          if (array) do
+            {:ok, Typed.new({:array, item}, {:array, coerced}), next}
+          else
+            {:ok, Typed.new({:list, item}, {:list, coerced, nil}), next}
+          end
+
+        tail ->
+          if (array) do
+            {:error, Ast.at(tail), Msg.of(:head_tail_only_list, [])}
+          else
+            with_tail(
+              Context.wanting(context, if (fixed == nil), do: nil, else: context.want),
+              next,
+              {values, item},
+              tail
+            )
+          end
+      end
+    end
+  end
+
+  fn with_tail(context: Context, scope: Scope, head: {[Typed.E], Type.T}, tail: Ast.Expr) :: Scope.Value do
+    let {values, item} = head
+    let at = Ast.at(tail)
+
+    with {:ok, value, next} <- Expression.check(context, scope, tail),
+         {:ok, tail_item} <- item_of(context, at, value),
+         {:ok, joined} <- joined(context, at, item, tail_item) do
+      {:ok, Typed.new({:list, joined}, {:list, Conversion.coerce(context, values, joined), value}), next}
+    end
+  end
+
+  fn elements(
+    context: Context,
+    scope: Scope,
+    items: [Ast.Expr],
+    fixed: Type.T?,
+    done: {[Typed.E], Type.T}
+  ) :: Scope.Out({[Typed.E], Type.T}) do
+    let {values, item} = done
+
+    case items do
+      [] -> {:ok, {List.reverse(values), item}, scope}
+
+      [first | rest] ->
+        with {:ok, {value, joined}, next} <- element(context, scope, first, fixed, item) do
+          elements(context, next, rest, fixed, {[value | values], joined})
+        end
+    end
+  end
+
+  fn element(
+    context: Context,
+    scope: Scope,
+    e: Ast.Expr,
+    fixed: Type.T?,
+    item: Type.T
+  ) :: Scope.Out({Typed.E, Type.T}) do
+    case fixed do
+      nil ->
+        with {:ok, value, next} <- Expression.check(context, scope, e, if (item == :never), do: nil, else: item),
+             {:ok, joined} <- joined(context, Ast.at(e), item, Typed.type_of(value)) do
+          {:ok, {value, joined}, next}
+        end
+
+      t ->
+        with {:ok, value, next} <- Expression.fitting(context, scope, e, t, :where_item) do
+          {:ok, {value, t}, next}
+        end
+    end
+  end
+
+  fn joined(context: Context, at: Int, a: Type.T, b: Type.T) :: Try.T(Type.T) do
+    case Types.join(context.program, a, b) do
+      nil -> {:error, at, Msg.of(:item_types_differ, [Type.show(a), Type.show(b)])}
+      t -> {:ok, t}
+    end
+  end
+
+  fn item_of(context: Context, at: Int, value: Typed.E) :: Try.T(Type.T) do
+    case Context.resolve(context, value) do
+      {:list, item} -> {:ok, item}
+      _ -> {:error, at, Msg.of(:expected_list, [Type.show(Typed.type_of(value))])}
+    end
+  end
+
+  pub fn appended(context: Context, at: Int, left: Operator.Side, right: Operator.Side) :: Try.T(Typed.E) do
+    let {left_at, a} = left
+    let {right_at, b} = right
+
+    case Ending.either(context, a, b) do
+      nil ->
+        with {:ok, x} <- item_of(context, left_at, a),
+             {:ok, y} <- item_of(context, right_at, b),
+             {:ok, item} <- joined(context, at, x, y) do
+          {:ok, Typed.new({:list, item}, {:list_concat, a, b})}
+        end
+
+      ended ->
+        with {:ok, _} <- if (Ending.never?(context, a)), do: {:ok, :never}, else: item_of(context, left_at, a) do
+          {:ok, ended}
+        end
+    end
+  end
+end

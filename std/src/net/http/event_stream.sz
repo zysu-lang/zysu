@@ -1,0 +1,44 @@
+# Server-sent events (WHATWG HTML 9.2). Browsers reconnect after any end, unless they get a 204.
+mod EventStream do
+  pub fn start(ex: HttpExchange, fields: [{String, String}] = [], retry_ms: Int = 0) :: HttpExchange do
+    let own = [
+      {"Content-Type", "text/event-stream"},
+      {"Cache-Control", "no-cache"},
+      # Stops nginx and others from buffering the events.
+      {"X-Accel-Buffering", "no"}
+    ]
+    let begun = Http.start(ex, 200, own ++ fields)
+
+    if (retry_ms > 0), do: Http.write_text(begun, "retry: #{retry_ms}\n\n"), else: begun
+  end
+
+  # `data` may have line breaks. In `event` or `id` they would allow event injection, so the answer is given up.
+  pub fn write(ex: HttpExchange, data: String, event: String = "", id: String = "") :: HttpExchange do
+    if (one_line?(event) and one_line?(id)) do
+      Http.write_text(ex, field("event", event) <> field("id", id) <> data_lines(data) <> "\n")
+    else
+      Http.give_up(ex)
+    end
+  end
+
+  # A comment, invisible to the page. It keeps proxies from closing, and detects a client that left.
+  pub fn keep_alive(ex: HttpExchange) :: HttpExchange, do: Http.write_text(ex, ":\n\n")
+
+  pub fn last_id(ex: HttpExchange) :: String?, do: Http.field(ex, "last-event-id")
+
+  fn field(name: String, value: String) :: String, do: if (value == ""), do: "", else: "#{name}: #{value}\n"
+
+  fn one_line?(text: String) :: Bool do
+    not (String.contains?(text, "\n") or String.contains?(text, "\r") or String.contains?(text, "\0"))
+  end
+
+  fn data_lines(data: String) :: String do
+    let unix = if (String.contains?(data, "\r")) do
+      String.replace(String.replace(data, "\r\n", "\n"), "\r", "\n")
+    else
+      data
+    end
+
+    "data: " <> String.replace(unix, "\n", "\ndata: ") <> "\n"
+  end
+end

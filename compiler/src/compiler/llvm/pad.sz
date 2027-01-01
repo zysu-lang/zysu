@@ -1,0 +1,66 @@
+from compiler.ownership import { Ids }
+from compiler.llvm import { HeldValue, Pad }
+
+mod Pad do
+  pub struct
+    label: String = "",
+    used: Bool = false,
+    ids: Ids.T,
+    live: Ids.T,
+    seen: Ids.T,
+    arms: [{Ids.T, Ids.T}] = [],
+    held: [HeldValue] = []
+
+  pub fn none() :: Pad, do: %Pad{ids: Ids.none(), live: Ids.none(), seen: Ids.none()}
+
+  pub fn covers?(pad: Pad, id: Int) :: Bool, do: pad.label != "" and Ids.has?(pad.ids, id)
+
+  pub fn quiet?(pad: Pad) :: Bool, do: pad.label == "" or Ids.empty?(pad.live)
+
+  pub fn alive(sink pad: Pad, id: Int) :: Pad, do: %Pad{pad | live: Ids.added(pad.live, id)}
+
+  pub fn dead(sink pad: Pad, id: Int) :: Pad, do: %Pad{pad | live: Ids.removed(pad.live, id)}
+
+  # Not a real variable: a block kept for reuse.
+  fn kept_block() :: Int, do: -2
+
+  pub fn block_kept(sink pad: Pad) :: Pad, do: alive(pad, kept_block())
+
+  pub fn reached(sink pad: Pad) :: Pad, do: %Pad{pad | used: true, seen: Ids.union(pad.live, pad.seen)}
+
+  pub fn entered(sink pad: Pad) :: Pad do
+    let live = copy pad.live
+
+    %Pad{pad | seen: live}
+  end
+
+  pub fn branched(sink pad: Pad) :: Pad do
+    let live = copy pad.live
+
+    %Pad{pad | arms: [{live, Ids.none()} | pad.arms]}
+  end
+
+  pub fn arm_done(sink pad: Pad, ended: Bool) :: Pad do
+    let left = if (ended), do: Ids.none(), else: copy pad.live
+
+    case copy pad.arms do
+      [] -> pad
+      [{before, passed} | rest] -> %Pad{pad | live: before, arms: [{before, Ids.union(passed, left)} | rest]}
+    end
+  end
+
+  pub fn merged(sink pad: Pad, skippable: Bool) :: Pad do
+    case copy pad.arms do
+      [] -> pad
+
+      [{before, passed} | rest] ->
+        %Pad{pad | live: if (skippable), do: Ids.union(before, passed), else: passed, arms: rest}
+    end
+  end
+
+  pub fn looped(sink pad: Pad, assigned: [Int]) :: Pad do
+    let live = Ids.union(Ids.common(Ids.from_list(assigned), pad.ids), pad.live)
+
+    branched(%Pad{pad | live: live})
+  end
+end

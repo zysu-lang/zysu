@@ -1,0 +1,174 @@
+from std.internal.runtime import { FrameWalk, LineTable }
+
+mod StackTrace do
+  # `held` returns the text instead of writing it. nil when there was no memory for it.
+  pub fn print(target: Int, reason: String, held: Bool) :: String? do
+    cold()
+    let w = FrameWalk.opened()
+    let at: Int = w
+
+    if (at == 0) do
+      nil
+    else
+      if (located(w)) do
+        CpuUnwind.capture(w)
+        FrameWalk.walked(w)
+      end
+      if (LineTable.everything?()) do
+        symbols_loaded(w)
+      end
+      FrameWalk.reason_written(w, reason)
+      if (not LineTable.written(w, loaded_after(CpuUnwind.lines()))) do
+        if (not LineTable.everything?()) do
+          symbols_loaded(w)
+        end
+        FrameWalk.frames_written(w, 0)
+      end
+      let text = FrameWalk.told(w, target, reason, held)
+
+      symbols_dropped(w)
+      FrameWalk.closed(w)
+      text
+    end
+  end
+
+  fn loaded_after(address: Pointer(UInt8)) :: Int do
+    let image: Int = CpuUnwind.image()
+    let at: Int = address
+    let size = FrameWalk.u16(image + 54)
+    let count = FrameWalk.u16(image + 56)
+    let headers = image + FrameWalk.u64(image + 32)
+    let base = first_load(headers, size, count)
+
+    cold()
+    if (base < 0), do: 0, else: left_in(headers, size, count, at - image + base)
+  end
+
+  fn left_in(at: Int, size: Int, left: Int, address: Int) :: Int do
+    cold()
+    if (left == 0) do
+      0
+    else
+      let start = FrameWalk.u64(at + 16)
+      let stop = start + FrameWalk.u64(at + 32)
+
+      if (FrameWalk.u32(at) == 1 and address >= start and address < stop) do
+        stop - address
+      else
+        left_in(at + size, size, left - 1, address)
+      end
+    end
+  end
+
+  pub fn prepared(w: Pointer(Int)) :: Bool, do: located(w)
+
+  pub fn released(w: Pointer(Int)) :: :ok, do: symbols_dropped(w)
+
+  fn located(w: Pointer(Int)) :: Bool do
+    cold()
+    let image: Int = CpuUnwind.image()
+    let phoff = FrameWalk.u64(image + 32)
+    let phentsize = FrameWalk.u16(image + 54)
+    let phnum = FrameWalk.u16(image + 56)
+    let base_vaddr = first_load(image + phoff, phentsize, phnum)
+    let header_vaddr = eh_header(image + phoff, phentsize, phnum)
+
+    if (base_vaddr < 0 or header_vaddr < 0) do
+      false
+    else
+      let bias = image - base_vaddr
+
+      w[135] = bias
+      FrameWalk.header_found(w, header_vaddr + bias)
+    end
+  end
+
+  fn first_load(at: Int, size: Int, left: Int) :: Int do
+    cold()
+    if (left == 0) do
+      -1
+    else
+      if (FrameWalk.u32(at) == 1 and FrameWalk.u64(at + 8) == 0) do
+        FrameWalk.u64(at + 16)
+      else
+        first_load(at + size, size, left - 1)
+      end
+    end
+  end
+
+  fn eh_header(at: Int, size: Int, left: Int) :: Int do
+    cold()
+    if (left == 0) do
+      -1
+    else
+      if (FrameWalk.u32(at) == 1685382480), do: FrameWalk.u64(at + 16), else: eh_header(at + size, size, left - 1)
+    end
+  end
+
+  fn symbols_loaded(w: Pointer(Int)) :: :ok do
+    cold()
+    let fd = TraceIo.open_read(FrameWalk.text_place(w, "/proc/self/exe"))
+
+    if (fd >= 0) do
+      let size = TraceIo.file_size(fd)
+
+      if (size > 64) do
+        let mapped = TraceIo.map_file(fd, size)
+        let file: Int = mapped
+
+        if (file != 0) do
+          w[142] = file
+          w[143] = size
+          sections(w, file, size)
+        end
+      end
+      TraceIo.close(fd)
+    end
+    :ok
+  end
+
+  fn sections(w: Pointer(Int), file: Int, size: Int) :: :ok do
+    cold()
+    let shoff = FrameWalk.u64(file + 40)
+    let shentsize = FrameWalk.u16(file + 58)
+    let shnum = FrameWalk.u16(file + 60)
+
+    if (shoff > 0 and shoff + shentsize * shnum <= size) do
+      symtab_found(w, file, file + shoff, shentsize, shnum, 0)
+    end
+    :ok
+  end
+
+  fn symtab_found(w: Pointer(Int), file: Int, table: Int, entry: Int, count: Int, index: Int) :: :ok do
+    cold()
+    if (index < count) do
+      let at = table + index * entry
+
+      if (FrameWalk.u32(at + 4) == 2) do
+        let strings = table + FrameWalk.u32(at + 40) * entry
+        let entsize = FrameWalk.u64(at + 56)
+
+        w[139] = file + FrameWalk.u64(at + 24)
+        w[144] = 24
+        w[140] = if (entsize == 24), do: FrameWalk.u64(at + 32) / 24, else: 0
+        w[141] = file + FrameWalk.u64(strings + 24)
+      else
+        symtab_found(w, file, table, entry, count, index + 1)
+      end
+    else
+      :ok
+    end
+  end
+
+  fn symbols_dropped(w: Pointer(Int)) :: :ok do
+    cold()
+    let at = w[142]
+
+    if (at != 0) do
+      let p: Pointer(UInt8) = address_pointer(at)
+
+      TraceIo.unmap(p, w[143])
+    end
+    :ok
+  end
+end

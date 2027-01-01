@@ -1,0 +1,63 @@
+from std.io import { File }
+from std.os import { Process }
+from compiler.text import { Text }
+
+mod Home do
+  # Where std is: ZYSU_STD, then the one installed with the executable, then `build` here, then the user's folder.
+  # `build` comes after the executable's own: it may be old or belong to another project.
+  pub fn usual() :: String do
+    case Process.env("ZYSU_STD") do
+      nil -> installed()
+      folder -> folder
+    end
+  end
+
+  # Answers `build` when it is the same folder as the executable's own, so that paths stay relative.
+  fn installed() :: String do
+    case own() do
+      nil -> if (File.exists?("build/std")), do: "build", else: user()
+      folder -> if (folder == Process.cwd() <> "/build"), do: "build", else: folder
+    end
+  end
+
+  fn user() :: String do
+    case Process.env("HOME") do
+      nil -> ""
+      home -> home <> "/.zysu"
+    end
+  end
+
+  pub fn own() :: String? do
+    let folder = Path.parent(Text.or_empty(Native.executable()))
+
+    List.find([folder, Path.parent(folder) <> "/lib/zysu"], fn place -> File.exists?(place <> "/std") end)
+  end
+
+  pub fn cache(otherwise: String) :: String do
+    case cache() do
+      nil -> otherwise
+      folder -> folder
+    end
+  end
+
+  pub fn cache() :: String? do
+    case Environment.value("ZYSU_CACHE_DIR") do
+      nil -> user_cache()
+      folder -> folder
+    end
+  end
+
+  fn user_cache() :: String? do
+    case Environment.value("HOME") do
+      nil -> nil
+      home -> if (Target.host().system == :macos), do: home <> "/Library/Caches/zysu", else: linux_cache(home)
+    end
+  end
+
+  fn linux_cache(home: String) :: String do
+    case Environment.value("XDG_CACHE_HOME") do
+      nil -> home <> "/.cache/zysu"
+      folder -> folder <> "/zysu"
+    end
+  end
+end

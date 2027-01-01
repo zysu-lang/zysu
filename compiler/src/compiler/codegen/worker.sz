@@ -1,0 +1,102 @@
+from compiler.layout import { Block, Trivial }
+from compiler.llvm import { Code, Flow, GroupFunction, Value }
+
+# Walks a value and queues the blocks of its group, so that long chains do not recurse.
+
+mod Worker do
+  # The queue is in a slot of the caller: for :drop the last entry, for :share a PendingList.
+  pub struct
+    action: GroupFunction.Action,
+    group: Int,
+    pending: String
+
+  pub fn part(context: Context, inout code: Code, worker: Worker, place: Place) :: :ok do
+    let p = context.program
+    let block = Block.at(p, place.holds, place.kind)
+
+    cond do
+      Trivial.type?(p, place.holds) -> :ok
+
+      not leads?(context, worker, place) -> alone(context, &code, worker, place)
+
+      true ->
+        case block do
+          nil -> Contents.each(context, &code, {:work, worker}, place)
+          found -> later(context, &code, worker, found, place)
+        end
+    end
+  end
+
+  # A block that contains an array of the group stays until that array is released.
+  pub fn holds_places?(context: Context, worker: Worker, blocks: [Block]) :: Bool do
+    List.any?(blocks, fn block -> block.kind == :array and mine?(context, worker, block) end)
+  end
+
+  pub fn pending(inout code: Code, worker: Worker, block: Value, at: Value, tag: String) :: :ok do
+    let given = "#{Value.show([block, at])}, i64 #{tag}, ptr #{worker.pending}"
+
+    Code.line(&code, "call void @\"#{GroupFunction.push(worker.action)}\"(#{given})")
+  end
+
+  # The block number, stored in the 16 unused bits of an address.
+  pub fn tag(context: Context, inout code: Code, worker: Worker, block: Block) :: Int do
+    let key = GroupFunction.key(worker.action, Block.key(context.program, block))
+    let number = numbered(&code, worker, key)
+    let member = %GroupFunction{action: worker.action, group: worker.group, number: number, block: block}
+
+    code.made.blocks = Map.put(code.made.blocks, key, member)
+    (number * 2) <<< 48
+  end
+
+  fn numbered(inout code: Code, worker: Worker, key: String) :: Int do
+    case Map.get(code.numbers.blocks, key) do
+      nil ->
+        let function = GroupFunction.name(worker.action, worker.group)
+
+        code.made.missing_blocks = [{function, copy key} | code.made.missing_blocks]
+        0
+
+      known ->
+        copy known
+    end
+  end
+
+  fn later(context: Context, inout code: Code, worker: Worker, block: Block, place: Place) :: :ok do
+    let tag = "#{tag(context, &code, worker, block)}"
+
+    case block.kind do
+      :array ->
+        let buffer = OwnedBuffer.of_array(&code, place.at)
+
+        pending(&code, worker, Value.pointer(buffer.data), Value.pointer(place.at), tag)
+        Flow.meet(&code, buffer.borrowed)
+
+      :closure ->
+        let env = Code.loaded(&code, "ptr", Code.field(&code, "%zy.fn", place.at, 1))
+
+        pending(&code, worker, env, env, tag)
+
+      _ ->
+        let found = Code.loaded(&code, "ptr", place.at)
+
+        pending(&code, worker, found, found, tag)
+    end
+  end
+
+  fn leads?(context: Context, worker: Worker, place: Place) :: Bool do
+    let blocks = Block.within(context.program, place.holds, place.kind)
+
+    List.any?(blocks, fn block -> mine?(context, worker, block) end)
+  end
+
+  fn mine?(context: Context, worker: Worker, block: Block) :: Bool do
+    BlockGraph.group(context.blocks, context.program, block) == worker.group
+  end
+
+  fn alone(context: Context, inout code: Code, worker: Worker, place: Place) :: :ok do
+    case worker.action do
+      :drop -> Drop.drop(context, &code, place)
+      :share -> Share.share(context, &code, place)
+    end
+  end
+end

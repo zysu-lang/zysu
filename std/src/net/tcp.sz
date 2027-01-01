@@ -1,0 +1,317 @@
+from std.internal.os import { Sockets }
+from std.internal.runtime import { Descriptors, FdTable, Memory, ProcessIo }
+
+mod Tcp do
+  # The peer address, from the system. nil when it is gone.
+  pub fn peer(fd: Int) :: {Ip.Address, Int}? do
+    let record = Memory.zeroed(136)
+    let family = if (fd < 0), do: 0, else: Sockets.peer(fd, record)
+    let port = octet(record, 2) * 256 + octet(record, 3)
+    let found = case family do
+      4 -> {{:v4, octet(record, 4), octet(record, 5), octet(record, 6), octet(record, 7)}, port}
+      6 -> {six(record), port}
+      _ -> nil
+    end
+
+    Memory.release(record, 136)
+    found
+  end
+
+  fn six(record: Pointer(UInt8)) :: Ip.Address do
+    let raw = Binary.new(16)
+
+    Memory.copy_bytes(raw.bytes, record + 8, 16)
+    let scope = octet(record, 24) + octet(record, 25) * 256 + octet(record, 26) * 65536 + octet(record, 27) * 16777216
+
+    Ip.unmapped({:v6, raw, scope})
+  end
+
+  fn octet(record: Pointer(UInt8), at: Int) :: Int do
+    let byte: Int = record[at]
+
+    byte
+  end
+
+  pub fn shutdown_fd(fd: Int) :: :ok do
+    let _ = Sockets.shutdown(fd)
+
+    :ok
+  end
+
+  pub fn listen(port: Int, backlog: Int = 4096) :: Result(TcpListeners, NetError) do
+    let fd = FdTable.placed(Sockets.tcp6())
+
+    if (fd < 0) do
+      grouped(opened(Ip.any4(), port, backlog))
+    else
+      let _ = Sockets.reuse(fd)
+
+      if (Sockets.v6_both(fd) < 0) do
+        let _ = Sockets.close(fd)
+
+        case opened(Ip.any6(), port, backlog) do
+          {:error, why} -> {:error, why}
+
+          {:ok, six} ->
+            case opened(Ip.any4(), six.port, backlog) do
+              {:ok, four} -> {:ok, %TcpListeners{members: [six, four], port: six.port}}
+
+              {:error, why} ->
+                let _ = TcpListener.close(six)
+
+                {:error, why}
+            end
+        end
+      else
+        with {:ok, listener} <- bound(fd, Ip.any6(), port, backlog) do
+          grouped({:ok, %TcpListener{listener | address: nil}})
+        end
+      end
+    end
+  end
+
+  pub fn listen(address: String, backlog: Int = 4096) :: Result(TcpListener, NetError) do
+    case host_port(address) do
+      nil -> {:error, :bad_address}
+      {host, port} -> opened(host, port, backlog)
+    end
+  end
+
+  pub fn listen(addresses: [String], backlog: Int = 4096) :: Result(TcpListeners, NetError) do
+    case addresses do
+      [] -> {:error, :bad_address}
+      _ -> listened_all(addresses, backlog, [])
+    end
+  end
+
+  pub fn listen(address: Ip.Address, port: Int, backlog: Int = 4096) :: Result(TcpListener, NetError) do
+    opened(address, port, backlog)
+  end
+
+  fn listened_all(addresses: [String], backlog: Int, sink acc: [TcpListener]) :: Result(TcpListeners, NetError) do
+    case addresses do
+      [] ->
+        let members = list_reversed(acc, [])
+
+        case members do
+          [first | _] -> {:ok, %TcpListeners{members: members, port: first.port}}
+          [] -> {:error, :bad_address}
+        end
+
+      [address | rest] ->
+        case listen(address, backlog: backlog) do
+          {:ok, one} -> listened_all(rest, backlog, [one | acc])
+
+          {:error, why} ->
+            let _ = TcpListeners.close(%TcpListeners{members: acc, port: 0})
+
+            {:error, why}
+        end
+    end
+  end
+
+  fn list_reversed(items: [TcpListener], sink acc: [TcpListener]) :: [TcpListener] do
+    case items do
+      [] -> acc
+      [first | rest] -> list_reversed(rest, [first | acc])
+    end
+  end
+
+  fn grouped(one: Result(TcpListener, NetError)) :: Result(TcpListeners, NetError) do
+    case one do
+      {:ok, listener} -> {:ok, %TcpListeners{members: [listener], port: listener.port}}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  fn host_port(text: String) :: {Ip.Address, Int}? do
+    let size = String.byte_size(text)
+
+    if (String.starts_with?(text, "[")) do
+      case String.index_of(text, "]:") do
+        nil -> nil
+
+        close ->
+          case Ip.parse(String.slice(text, 1, close - 1)) do
+            {:v6, bytes, scope} -> with_port({:v6, bytes, scope}, String.slice(text, close + 2, size - close - 2))
+            _ -> nil
+          end
+      end
+    else
+      case String.index_of(text, ":") do
+        nil -> nil
+
+        colon ->
+          case Ip.parse(String.slice(text, 0, colon)) do
+            {:v4, a, b, c, d} -> with_port({:v4, a, b, c, d}, String.slice(text, colon + 1, size - colon - 1))
+            _ -> nil
+          end
+      end
+    end
+  end
+
+  fn with_port(address: Ip.Address, digits: String) :: {Ip.Address, Int}? do
+    let size = String.byte_size(digits)
+
+    if (size < 1 or size > 5 or not decimal?(digits, 0)) do
+      nil
+    else
+      case String.to_int(digits) do
+        nil -> nil
+        port -> if (port > 65535), do: nil, else: {address, port}
+      end
+    end
+  end
+
+  fn decimal?(text: String, i: Int) :: Bool do
+    if (i >= String.byte_size(text)) do
+      true
+    else
+      let c = String.byte_at(text, i)
+
+      c >= 48 and c <= 57 and decimal?(text, i + 1)
+    end
+  end
+
+  fn opened(address: Ip.Address, port: Int, backlog: Int) :: Result(TcpListener, NetError) do
+    let fd = FdTable.placed(if (v4_address?(address)), do: Sockets.tcp(), else: Sockets.tcp6())
+
+    if (fd < 0) do
+      {:error, NetError.of(fd)}
+    else
+      let _ = Sockets.reuse(fd)
+      let _ = if (v4_address?(address)), do: 0, else: Sockets.v6_only(fd)
+
+      bound(fd, address, port, backlog)
+    end
+  end
+
+  fn bound(fd: Int, address: Ip.Address, port: Int, backlog: Int) :: Result(TcpListener, NetError) do
+    let bind = case address do
+      {:v4, a, b, c, d} -> Sockets.bind_v4(fd, a, b, c, d, port)
+      {:v6, bytes, scope} -> Sockets.bind_v6(fd, bytes.bytes, port, scope)
+    end
+    let listening = if (bind < 0), do: bind, else: Sockets.listen(fd, backlog)
+
+    if (listening < 0) do
+      let _ = Sockets.close(fd)
+
+      {:error, NetError.of(listening)}
+    else
+      {:ok, %TcpListener{handle: Descriptors.made(fd), port: Sockets.local_port(fd), address: address}}
+    end
+  end
+
+  pub fn connect(a: Int, b: Int, c: Int, d: Int, port: Int) :: Result(TcpSocket, NetError) do
+    connecting(a, b, c, d, port, 0)
+  end
+
+  pub fn connect_timeout(a: Int, b: Int, c: Int, d: Int, port: Int, ms: Int) :: Result(TcpSocket, NetError) do
+    connecting(a, b, c, d, port, if (ms < 1), do: 1, else: ms)
+  end
+
+  fn connecting(a: Int, b: Int, c: Int, d: Int, port: Int, ms: Int) :: Result(TcpSocket, NetError) do
+    let fd = FdTable.placed(Sockets.tcp())
+
+    if (fd < 0) do
+      {:error, NetError.of(fd)}
+    else
+      let record = Sockets.address_of(a, b, c, d, port)
+
+      if (empty(record)) do
+        let _ = Sockets.close(fd)
+
+        {:error, :no_memory}
+      else
+        let set = if (ms > 0), do: Sockets.timeouts(fd, 0, ms), else: 0
+        let connected = cond do
+          set < 0 -> set
+          ms > 0 -> ProcessIo.io_within(fd, ms, fn d -> ProcessIo.io_connect_until(fd, record, 16, d) end)
+          true -> ProcessIo.io_connect(fd, record, 16)
+        end
+        let _ = Sockets.release_address(record)
+
+        if (connected < 0) do
+          let _ = Sockets.close(fd)
+
+          {:error, NetError.of(connected)}
+        else
+          let _ = if (ms > 0), do: Sockets.timeouts(fd, 0, 0), else: 0
+          let _ = Sockets.no_delay(fd)
+
+          {:ok, %TcpSocket{handle: Descriptors.made(fd), read_ms: 0, write_ms: 0}}
+        end
+      end
+    end
+  end
+
+  fn empty(given: Pointer(UInt8)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+
+  pub fn connect_to(address: Ip.Address, port: Int, ms: Int) :: Result(TcpSocket, NetError) do
+    case socket_for(address) do
+      {:error, why} -> {:error, why}
+
+      {:ok, socket} ->
+        case connect_socket(socket, address, port, ms) do
+          {:ok, done} -> {:ok, done}
+
+          {:error, why} ->
+            let _ = Descriptors.closed(socket.handle)
+
+            {:error, why}
+        end
+    end
+  end
+
+  pub fn socket_for(address: Ip.Address) :: Result(TcpSocket, NetError) do
+    let fd = FdTable.placed(if (v4_address?(address)), do: Sockets.tcp(), else: Sockets.tcp6())
+
+    if (fd < 0) do
+      {:error, NetError.of(fd)}
+    else
+      {:ok, %TcpSocket{handle: Descriptors.made(fd), read_ms: 0, write_ms: 0}}
+    end
+  end
+
+  pub fn connect_socket(socket: TcpSocket, address: Ip.Address, port: Int, ms: Int) :: Result(TcpSocket, NetError) do
+    let entry = Descriptors.entered(socket.handle)
+    let fd = Descriptors.number(entry)
+    let {record, size} = case address do
+      {:v4, a, b, c, d} -> {Sockets.address_of(a, b, c, d, port), 16}
+      {:v6, bytes, scope} -> {Sockets.address6_of(bytes.bytes, port, scope), Sockets.address6_size()}
+    end
+
+    if (empty(record)) do
+      {:error, :no_memory}
+    else
+      let set = if (ms > 0), do: Sockets.timeouts(fd, 0, ms), else: 0
+      let got = cond do
+        set < 0 -> set
+        ms > 0 -> ProcessIo.io_within(fd, ms, fn d -> ProcessIo.io_connect_until(fd, record, size, d) end)
+        true -> ProcessIo.io_connect(fd, record, size)
+      end
+      let connected = Descriptors.left(entry, got)
+      let _ = Sockets.release_address(record)
+
+      if (connected < 0) do
+        {:error, NetError.of(connected)}
+      else
+        let _ = if (ms > 0), do: Sockets.timeouts(fd, 0, 0), else: 0
+        let _ = Sockets.no_delay(fd)
+
+        {:ok, socket}
+      end
+    end
+  end
+
+  fn v4_address?(address: Ip.Address) :: Bool do
+    case address do
+      {:v4, _, _, _, _} -> true
+      _ -> false
+    end
+  end
+end

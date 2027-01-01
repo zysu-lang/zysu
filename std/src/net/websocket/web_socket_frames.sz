@@ -1,0 +1,312 @@
+from std.net.http2 import { H2Frame }
+from std.internal.runtime import { Memory }
+
+# Frame parser (RFC 6455, section 5): takes bytes in pieces of any size and gives whole messages.
+mod WebSocketFrames do
+  # `whole` is read from `at`. `later` has the pieces that came after it, newest first, and `extra` their size. Nothing
+  # is parsed until `need` bytes are here. `kind` and `parts` are an unfinished fragmented message. `masked`: frames
+  # come from a client, and must have a mask; those of a server must not.
+  pub struct
+    limits: WebSocketConfig,
+    masked: Bool,
+    whole: Binary,
+    at: Int = 0,
+    later: [Binary] = [],
+    extra: Int = 0,
+    need: Int = 2,
+    kind: Int = 0,
+    parts: [Binary] = [],
+    length: Int = 0
+
+  pub type Next =
+    | {:more, WebSocketFrames}
+    | {:message, Int, Binary, WebSocketFrames}
+    | {:ping, Binary, WebSocketFrames}
+    | {:pong, WebSocketFrames}
+    | {:close, Int, String}
+    # An invalid close frame. Nothing follows it.
+    | {:spoiled, Int, String}
+    # An invalid frame, and the state after it if its end is known.
+    | {:refused, Int, String, WebSocketFrames?}
+
+  struct Head do
+    kind: Int
+    last: Bool
+    wide: Int
+    start: Int
+    size: Int
+  end
+
+  pub fn continuation() :: Int, do: 0
+  pub fn text() :: Int, do: 1
+  pub fn binary() :: Int, do: 2
+  pub fn close() :: Int, do: 8
+  pub fn ping() :: Int, do: 9
+  pub fn pong() :: Int, do: 10
+
+  pub fn normal_closure() :: Int, do: 1000
+  pub fn going_away() :: Int, do: 1001
+  pub fn protocol_error() :: Int, do: 1002
+  pub fn no_status() :: Int, do: 1005
+  pub fn abnormal_closure() :: Int, do: 1006
+  pub fn invalid_payload() :: Int, do: 1007
+  pub fn too_big() :: Int, do: 1009
+  pub fn internal_error() :: Int, do: 1011
+
+  # Codes allowed in a frame. 1005, 1006 and 1015 are only reported locally.
+  pub fn sendable?(code: Int) :: Bool do
+    (code >= 1000 and code <= 1003) or (code >= 1007 and code <= 1014) or (code >= 3000 and code <= 4999)
+  end
+
+  pub fn new(limits: WebSocketConfig, masked: Bool) :: WebSocketFrames do
+    %WebSocketFrames{limits: limits, masked: masked, whole: Binary.new(0)}
+  end
+
+  pub fn added(frames: WebSocketFrames, data: Binary) :: WebSocketFrames do
+    if (data.size == 0) do
+      frames
+    else
+      %WebSocketFrames{frames | later: gathered(frames.later, data), extra: frames.extra + data.size}
+    end
+  end
+
+  # Merges small pieces: a client that sends single bytes would otherwise make a huge list.
+  fn gathered(pieces: [Binary], piece: Binary) :: [Binary] do
+    case pieces do
+      [last | rest] when last.size < 4096 and piece.size < 4096 -> [Binary.concat(last, piece) | rest]
+      _ -> [piece | pieces]
+    end
+  end
+
+  pub fn joined(pieces: [Binary]) :: Binary do
+    case pieces do
+      [] -> Binary.new(0)
+      [one] -> one
+      many -> bytes_of(String.concat(List.reverse(List.map(many, &text_of/1))))
+    end
+  end
+
+  fn text_of(data: Binary) :: String do
+    let text: String = data
+
+    text
+  end
+
+  fn bytes_of(text: String) :: Binary do
+    let data: Binary = text
+
+    data
+  end
+
+  pub fn next(frames: WebSocketFrames) :: Next do
+    let here = frames.whole.size - frames.at
+
+    cond do
+      here + frames.extra < frames.need -> {:more, frames}
+      here < frames.need -> read(together(frames))
+      true -> read(frames)
+    end
+  end
+
+  fn together(frames: WebSocketFrames) :: WebSocketFrames do
+    let left = Binary.slice(frames.whole, frames.at, frames.whole.size - frames.at)
+
+    %WebSocketFrames{frames | whole: joined(frames.later ++ [left]), at: 0, later: [], extra: 0}
+  end
+
+  fn read(frames: WebSocketFrames) :: Next do
+    let second = byte(frames, 1)
+    let short = second &&& 127
+    let wide = if (short == 127), do: 8, else: if (short == 126), do: 2, else: 0
+    let start = 2 + wide + (if (frames.masked), do: 4, else: 0)
+    let masked = (second &&& 128) != 0
+
+    cond do
+      frames.masked and not masked -> {:refused, protocol_error(), "a frame without a mask", nil}
+      masked and not frames.masked -> {:refused, protocol_error(), "a frame with a mask", nil}
+      frames.whole.size - frames.at < start -> next(%WebSocketFrames{frames | need: start})
+      true -> headed(frames, start, wide, if (wide == 0), do: short, else: long_size(frames, 2, wide, 0))
+    end
+  end
+
+  # A 64-bit length with the top bit set is negative here, and refused as too large.
+  fn long_size(frames: WebSocketFrames, at: Int, left: Int, sum: Int) :: Int do
+    if (left == 0), do: sum, else: long_size(frames, at + 1, left - 1, (sum <<< 8) ||| byte(frames, at))
+  end
+
+  fn byte(frames: WebSocketFrames, at: Int) :: Int, do: H2Frame.byte(frames.whole, frames.at + at)
+
+  fn headed(frames: WebSocketFrames, start: Int, wide: Int, size: Int) :: Next do
+    let first = byte(frames, 0)
+    let head = %Head{kind: first &&& 15, last: (first &&& 128) != 0, wide: wide, start: start, size: size}
+    let limits = frames.limits
+
+    case wrong(frames, head, first &&& 112) do
+      nil ->
+        cond do
+          size < 0 or size > limits.frame_bytes -> {:refused, too_big(), "a frame that is too large", nil}
+
+          head.kind < close() and frames.length + size > limits.message_bytes ->
+            {:refused, too_big(), "a message that is too large", past(frames, head)}
+
+          frames.whole.size - frames.at < start + size -> next(%WebSocketFrames{frames | need: start + size})
+
+          true -> taken(frames, head)
+        end
+
+      why -> {:refused, protocol_error(), why, past(frames, head)}
+    end
+  end
+
+  fn past(frames: WebSocketFrames, head: Head) :: WebSocketFrames? do
+    let stop = head.start + head.size
+
+    if (head.size < 0 or frames.whole.size - frames.at < stop) do
+      nil
+    else
+      %WebSocketFrames{frames | at: frames.at + stop, need: 2, kind: 0, parts: [], length: 0}
+    end
+  end
+
+  fn wrong(frames: WebSocketFrames, head: Head, reserved: Int) :: String? do
+    let control = head.kind >= close()
+    let shorter = head.size >= 0 and (head.wide == 2 and head.size < 126 or head.wide == 8 and head.size < 65536)
+
+    cond do
+      reserved != 0 -> "a reserved bit"
+      shorter -> "a size that is not in its shortest form"
+      head.kind > pong() or (head.kind > binary() and not control) -> "an unknown kind of frame"
+      control and not head.last -> "a control frame in parts"
+      control and (head.size < 0 or head.size > 125) -> "a control frame that is too long"
+      head.kind == continuation() and frames.kind == 0 -> "a continuation of nothing"
+      not control and head.kind != continuation() and frames.kind != 0 -> "a message inside another"
+      true -> nil
+    end
+  end
+
+  fn taken(frames: WebSocketFrames, head: Head) :: Next do
+    let start = frames.at + head.start
+    let payload = if (frames.masked) do
+      unmasked(frames.whole, start, head.size)
+    else
+      Binary.slice(frames.whole, start, head.size)
+    end
+    let rest = %WebSocketFrames{frames | at: start + head.size, need: 2}
+
+    cond do
+      head.kind == ping() -> {:ping, payload, rest}
+      head.kind == pong() -> {:pong, rest}
+      head.kind == close() -> goodbye(payload)
+      true -> part(rest, head, payload)
+    end
+  end
+
+  fn part(frames: WebSocketFrames, head: Head, payload: Binary) :: Next do
+    let kind = if (head.kind == continuation()), do: frames.kind, else: head.kind
+    let parts = if (payload.size == 0), do: frames.parts, else: gathered(frames.parts, payload)
+
+    if (not head.last) do
+      next(%WebSocketFrames{frames | kind: kind, parts: parts, length: frames.length + payload.size})
+    else
+      let message = joined(parts)
+
+      {:message, kind, message, %WebSocketFrames{frames | kind: 0, parts: [], length: 0}}
+    end
+  end
+
+  fn goodbye(payload: Binary) :: Next do
+    cond do
+      payload.size == 0 -> {:close, no_status(), ""}
+
+      payload.size == 1 or not sendable?(H2Frame.u16(payload, 0)) ->
+        {:spoiled, protocol_error(), "a close code that may not be sent"}
+
+      true ->
+        case Binary.to_string(Binary.slice(payload, 2, payload.size - 2)) do
+          nil -> {:spoiled, invalid_payload(), "a reason that is not UTF-8"}
+          reason -> {:close, H2Frame.u16(payload, 0), reason}
+        end
+    end
+  end
+
+  fn unmasked(whole: Binary, start: Int, size: Int) :: Binary do
+    let made = Binary.new(size)
+
+    Memory.copy_bytes(made.bytes, whole.bytes + start, size)
+    turned(made, 0, mask_at(whole, start - 4))
+    made
+  end
+
+  # The mask twice in one word. Every zysu target is little-endian.
+  fn mask_at(data: Binary, at: Int) :: Int do
+    let first = H2Frame.byte(data, at) ||| (H2Frame.byte(data, at + 1) <<< 8)
+    let half = first ||| (H2Frame.byte(data, at + 2) <<< 16) ||| (H2Frame.byte(data, at + 3) <<< 24)
+
+    half ||| (half <<< 32)
+  end
+
+  fn turned(data: Binary, start: Int, mask: Int) :: :ok do
+    let words: Pointer(Int) = data.bytes + start
+    let size = data.size - start
+    let count = size / 8
+
+    words_turned(words, count, mask)
+    bytes_turned(data.bytes + start + count * 8, size - count * 8, mask)
+  end
+
+  fn words_turned(words: Pointer(Int), left: Int, mask: Int) :: :ok do
+    if (left == 0) do
+      :ok
+    else
+      words[0] = words[0] ^^^ mask
+      words_turned(words + 1, left - 1, mask)
+    end
+  end
+
+  fn bytes_turned(bytes: Pointer(UInt8), left: Int, mask: Int) :: :ok do
+    if (left == 0) do
+      :ok
+    else
+      let old: Int = bytes[0]
+
+      bytes[0] = UInt8.wrap(old ^^^ mask)
+      bytes_turned(bytes + 1, left - 1, mask >>> 8)
+    end
+  end
+
+  # One unfragmented frame. A client must pass 4 new random bytes as `mask` for each frame.
+  pub fn encoded(kind: Int, payload: Binary, mask: Binary? = nil) :: Binary do
+    let {bit, key} = case mask do
+      nil -> {0, ""}
+      bytes -> {128, text_of(bytes)}
+    end
+    let size = payload.size
+    let sized = cond do
+      size < 126 -> String.from_byte(bit ||| size)
+      size < 65536 -> String.from_byte(bit ||| 126) <> size_bytes(size, 2)
+      true -> String.from_byte(bit ||| 127) <> size_bytes(size, 8)
+    end
+    let made = bytes_of(String.concat([String.from_byte(128 ||| kind), sized, key, text_of(payload)]))
+    let start = made.size - size
+
+    if (mask != nil), do: turned(made, start, mask_at(made, start - 4))
+    made
+  end
+
+  fn size_bytes(size: Int, count: Int) :: String do
+    if (count == 0), do: "", else: size_bytes(size >>> 8, count - 1) <> String.from_byte(size &&& 255)
+  end
+
+  # The reason is cut to 123 bytes, at a character boundary.
+  pub fn farewell(code: Int, reason: String) :: Binary do
+    if (code == no_status()), do: Binary.new(0), else: bytes_of(size_bytes(code, 2) <> cut(reason, 123))
+  end
+
+  fn cut(text: String, size: Int) :: String do
+    cond do
+      String.byte_size(text) <= size -> text
+      (String.byte_at(text, size) &&& 192) == 128 -> cut(text, size - 1)
+      true -> String.slice(text, 0, size)
+    end
+  end
+end

@@ -1,0 +1,66 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+
+mod Receive do
+  pub fn receive_expr(
+    context: Context,
+    scope: Scope,
+    at: Int,
+    clauses: [Ast.Clause],
+    later: Ast.After?
+  ) :: Scope.Value do
+    case context.function.inbox do
+      nil -> {:error, at, Msg.of(:receive_without_receives, [])}
+
+      inbox ->
+        with :ok <- covered(context, at, inbox, clauses) do
+          received(context, scope, at, clauses, later)
+        end
+    end
+  end
+
+  fn covered(context: Context, at: Int, inbox: Type.T, clauses: [Ast.Clause]) :: Scope.Passed do
+    let patterns = CaseExpression.unguarded(clauses)
+
+    case Coverage.missing(context.program, inbox, patterns) do
+      nil -> :ok
+
+      example ->
+        case Coverage.missing_alternatives(context.program, inbox, patterns) do
+          [] -> {:error, at, Msg.of(:receive_not_covered, [example])}
+          missing -> {:error, at, Msg.of(:receive_not_covered, [String.join(missing, ", ")])}
+        end
+    end
+  end
+
+  fn received(context: Context, scope: Scope, at: Int, clauses: [Ast.Clause], later: Ast.After?) :: Scope.Value do
+    let inbox = ProcessLibrary.inbox(context.function)
+    let {mine, s1} = ProcessLibrary.own_pid(context, scope)
+
+    case later do
+      nil ->
+        let {subject, s2} = ProcessLibrary.called(context, s1, "await", inbox, [mine])
+
+        CaseExpression.given_case(context, s2, at, subject, clauses)
+
+      {:timeout, wait, body} ->
+        with {:ok, limit, s2} <- Expression.check(context, s1, wait, :int) do
+          let taken = ProcessLibrary.type_named(context, "Taken", [inbox])
+          let {subject, s3} = ProcessLibrary.called(context, s2, "take", taken, [mine, limit])
+
+          CaseExpression.given_case(context, s3, at, subject, timed(at, clauses, body))
+        end
+    end
+  end
+
+  fn timed(at: Int, clauses: [Ast.Clause], body: [Ast.Expr]) :: [Ast.Clause] do
+    let fresh = "received@after"
+    let taken = {:case, at, {:name, at, fresh}, clauses}
+
+    [
+      {:clause, at, {:p_tuple, at, [{:p_atom, at, "value"}, {:p_name, at, fresh}]}, nil, [taken]},
+      {:clause, at, {:p_atom, at, "empty"}, nil, body}
+    ]
+  end
+end

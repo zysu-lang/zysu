@@ -1,0 +1,106 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Frame, Oversized, Pad, Value }
+
+mod Closures do
+  pub struct
+    params: [Type.T],
+    ret: Type.T
+
+  pub fn shape(context: Context, t: Type.T) :: Closures do
+    case Types.resolve(context.program, t) do
+      {:fn, params, ret} -> %Closures{params: params, ret: ret}
+      _ -> %Closures{params: [], ret: :unit}
+    end
+  end
+
+  pub fn parameters(context: Context, shape: Closures) :: [Value] do
+    List.map_with_index(shape.params, fn t, index -> %Value{kind: Context.kind(context, t), ref: "%a#{index}"} end)
+  end
+
+  pub fn header(name: String, returned: String, params: [Value]) :: String do
+    let given = Value.show([Value.pointer("%env") | params])
+
+    "define internal #{if (returned == "{}"), do: "void", else: returned} @\"#{name}\"(#{given})"
+  end
+
+  pub fn finished(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: :ok do
+    let kind = Context.held(context, target)
+    let made = Conversion.converted(context, &code, value, source, target)
+    let result = Address.inlined(context, &code, made, target, kind)
+
+    Code.finish(&code, if (kind == "{}"), do: "ret void", else: "ret #{Value.show(result)}")
+  end
+
+  pub fn named(inout code: Code, prefix: String) :: String do
+    "zy.#{prefix}.#{Code.private_name(&code)}"
+  end
+
+  pub fn applied(context: Context, inout code: Code, target: Typed.E, args: [Typed.E], t: Type.T) :: Value do
+    let closure = Expression.value(context, &code, target)
+    let shape = shape(context, Typed.type_of(target))
+    let values = Operands.values(context, &code, args)
+
+    Handover.cleared(context, &code, args)
+    let types = List.map(args, fn arg -> Typed.type_of(arg) end)
+    let passed = Conversion.converted(context, &code, values, types, shape.params)
+    let function = Code.extract(&code, closure, 0)
+    let env = Value.pointer(Code.extract(&code, closure, 1))
+    let kind = Context.held(context, shape.ret)
+    let given = Value.show([env | passed])
+
+    if (kind == "{}") do
+      Code.invoke(&code, "call void #{function}(#{given})")
+      Value.unit()
+    else
+      let result = Code.invoke(&code, kind, "call #{kind} #{function}(#{given})")
+
+      Conversion.converted(context, &code, result, shape.ret, t)
+    end
+  end
+
+  pub fn lambda(context: Context, inout code: Code, lambda: Lambda, t: Type.T) :: Value do
+    let env = ClosureEnvironment.of(context, code, named(&code, "lambda"), lambda.captured)
+    let shape = shape(context, t)
+    let params = parameters(context, shape)
+    let pad = PadNames.pad(context, lambda.body, lambda.captured, List.zip(lambda.ids, shape.params))
+    let outer = Code.entered(&code, Frame.padded(pad))
+
+    for (pair in List.zip(List.zip(lambda.ids, params), shape.params)) do
+      let {{id, param}, holds} = pair
+
+      Variables.store(&code, id, param, holds)
+    end
+    ClosureEnvironment.unpacked(context, &code, env, lambda.captured)
+    code.frame.pad = Pad.entered(code.frame.pad)
+    let inside = %Context{context | params: [], top: ""}
+    let value = Expression.value(inside, &code, lambda.body)
+
+    finished(inside, &code, value, Typed.type_of(lambda.body), shape.ret)
+    let personality = LandingPad.closed(inside, &code)
+    let kind = Context.held(context, shape.ret)
+    let owned = PadNames.given(context, lambda.body, lambda.captured, List.zip(lambda.ids, shape.params))
+    let {body, check} = StackCheck.body(context, &code, context.symbol, true, owned)
+    let attributes = "#{Oversized.attributes(body)}#{Code.probed()}#{personality}"
+
+    let returned = if (kind == "{}"), do: "void", else: kind
+    let given = Value.show([Value.pointer("%env") | params])
+    let parts = {"internal ", returned, {env.name, ""}, given, attributes, Oversized.text(body)}
+    let text = StackCheck.definition(context, &code, FunctionPlace.anonymous_note(context), parts, check)
+
+    Code.define(&code, text)
+    code.frame = outer
+    if (lambda.captured != []) do
+      ClosureEnvironment.helpers(context, &code, env)
+    end
+    let made = ClosureEnvironment.closure(context, &code, env, lambda)
+
+    if (not lambda.lent) do
+      for (id in lambda.captured) do
+        Handover.gone(&code, id)
+      end
+    end
+    made
+  end
+end

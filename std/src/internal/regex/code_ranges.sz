@@ -1,0 +1,133 @@
+# Sets of characters as ranges of code points: sorted, and never overlapping or adjacent.
+mod CodeRanges do
+  pub type Run = {Int, Int}
+
+  pub fn last() :: Int, do: 1114111
+
+  # A merge sort on lists, because List.sort needs an Array and cannot run at compile time.
+  pub fn ordered(ranges: [Run]) :: [Run], do: joined(sorted(ranges, List.length(ranges)))
+
+  pub fn negated(ranges: [Run]) :: [Run] do
+    var done: [Run] = []
+    var free = 0
+
+    for (range in ranges) do
+      let {low, high} = range
+
+      if (low > free) do
+        done = [{free, low - 1} | done]
+      end
+      free = high + 1
+    end
+    List.reverse(if (free > last()), do: done, else: [{free, last()} | done])
+  end
+
+  pub fn joined(ranges: [Run]) :: [Run] do
+    var done: [Run] = []
+
+    for (range in ranges) do
+      let {low, high} = range
+
+      done = case done do
+        [{a, b} | rest] when low <= b + 1 -> [{a, Int.max(b, high)} | rest]
+        _ -> [range | done]
+      end
+    end
+    List.reverse(done)
+  end
+
+  # The UTF-8 byte ranges of a character range. Skips the surrogates, D800 to DFFF.
+  pub fn written(low: Int, high: Int) :: [[Run]] do
+    cond do
+      low > high -> []
+      low < 55296 and high >= 55296 -> written(low, 55295) ++ written(55296, high)
+      low >= 55296 and low < 57344 -> written(57344, high)
+      high < 128 -> [[{low, high}]]
+      low < 128 -> written(low, 127) ++ written(128, high)
+      low < 2048 and high >= 2048 -> written(low, 2047) ++ written(2048, high)
+      low < 65536 and high >= 65536 -> written(low, 65535) ++ written(65536, high)
+      true -> aligned(low, high, 63)
+    end
+  end
+
+  # Splits the range where the trailing bytes do not take all their values.
+  fn aligned(low: Int, high: Int, mask: Int) :: [[Run]] do
+    cond do
+      (low ||| mask) == (high ||| mask) -> [List.zip(bytes(low), bytes(high))]
+      (low &&& mask) != 0 -> written(low, low ||| mask) ++ written((low ||| mask) + 1, high)
+      (high &&& mask) != mask -> written(low, high - (high &&& mask) - 1) ++ written(high - (high &&& mask), high)
+      mask == 262143 -> [List.zip(bytes(low), bytes(high))]
+      true -> aligned(low, high, mask * 64 + 63)
+    end
+  end
+
+  pub fn bytes(code: Int) :: [Int] do
+    cond do
+      code < 128 -> [code]
+      code < 2048 -> [192 + (code >>> 6), tail(code)]
+      code < 65536 -> [224 + (code >>> 12), tail(code >>> 6), tail(code)]
+      true -> [240 + (code >>> 18), tail(code >>> 12), tail(code >>> 6), tail(code)]
+    end
+  end
+
+  fn tail(code: Int) :: Int, do: 128 + (code &&& 63)
+
+  fn sorted(ranges: [Run], count: Int) :: [Run] do
+    if (count < 2) do
+      ranges
+    else
+      let half = count / 2
+      let {left, right} = halves(ranges, half)
+
+      merged(sorted(left, half), sorted(right, count - half))
+    end
+  end
+
+  fn halves(ranges: [Run], count: Int) :: {[Run], [Run]} do
+    var left = count
+    var first: [Run] = []
+    var rest = ranges
+
+    while (left > 0) do
+      rest = case rest do
+        [] ->
+          []
+
+        [range | more] ->
+          first = [range | first]
+          more
+      end
+      left = left - 1
+    end
+    {first, rest}
+  end
+
+  fn merged(left: [Run], right: [Run]) :: [Run] do
+    var one = left
+    var other = right
+    var done: [Run] = []
+
+    while (one != [] or other != []) do
+      case {one, other} do
+        {[], []} ->
+          :ok
+
+        {[{a, _} | _], [{c, d} | rest]} when c < a ->
+          done = [{c, d} | done]
+          other = rest
+          :ok
+
+        {[first | rest], _} ->
+          done = [first | done]
+          one = rest
+          :ok
+
+        {[], [first | rest]} ->
+          done = [first | done]
+          other = rest
+          :ok
+      end
+    end
+    List.reverse(done)
+  end
+end

@@ -1,0 +1,223 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Named, Program, Types }
+
+mod Coverage do
+  type Row = [PatternSpace.T]
+  type Seen = %{String => Bool}
+
+  pub fn missing(program: Program, t: Type.T, patterns: [Ast.Pat]) :: String? do
+    let written = rows(program, t, patterns)
+
+    if (List.member?(written, [{:wild}])) do
+      nil
+    else
+      case useful(program, written, [t], 0) do
+        nil -> nil
+        [] -> nil
+        [first | _] -> PatternSpace.shown(first)
+      end
+    end
+  end
+
+  pub fn missing_alternatives(program: Program, t: Type.T, patterns: [Ast.Pat]) :: [String] do
+    let seen = first_keys(expanded(rows(program, t, patterns)))
+    let {all, _} = Constructors.of(program, t)
+
+    List.map(unseen(all, seen), fn constructor -> PatternSpace.shown(sample(program, constructor)) end)
+  end
+
+  # Whether the pattern can match a value that the earlier ones do not. When in doubt, yes.
+  pub fn reached?(program: Program, t: Type.T, before: [Ast.Pat], pattern: Ast.Pat) :: Bool do
+    reached?(program, rows(program, t, before), [PatternSpace.of(program, pattern, t)], [t], 0)
+  end
+
+  fn reached?(program: Program, rows: [Row], asked: Row, types: [Type.T], depth: Int) :: Bool do
+    case {asked, types} do
+      _ when depth >= 64 -> true
+
+      {[{:or, choices} | rest], _} ->
+        List.any?(choices, fn choice -> reached?(program, rows, [choice | rest], types, depth + 1) end)
+
+      {[{:ctor, key, args} | rest], [t | more]} ->
+        case arguments(program, t, key) do
+          nil -> true
+
+          inside ->
+            let left = specialized(key, List.length(args), expanded(rows))
+
+            reached?(program, left, args ++ rest, inside ++ more, depth + 1)
+        end
+
+      {[{:wild} | rest], [t | more]} -> any_reached?(program, expanded(rows), rest, {t, more}, depth)
+
+      # For a number or text, only the same literal or a wildcard can cover it.
+      {[literal | rest], [_ | more]} ->
+        let same = List.flat_map(expanded(rows), fn row ->
+          case row do
+            [{:wild} | tail] -> [tail]
+            [found | tail] when found == literal -> [tail]
+            _ -> []
+          end
+        end)
+
+        reached?(program, same, rest, more, depth + 1)
+
+      _ -> rows == []
+    end
+  end
+
+  fn any_reached?(program: Program, open: [Row], rest: Row, types: {Type.T, [Type.T]}, depth: Int) :: Bool do
+    let {t, more} = types
+    let seen = first_keys(open)
+    let {all, infinite} = constructors(program, t, seen)
+
+    if (unseen(all, seen) == [] and all != [] and not infinite) do
+      List.any?(all, fn constructor ->
+        let {key, args} = constructor
+        let asked = List.repeat({:wild}, List.length(args)) ++ rest
+
+        reached?(program, specialized(key, List.length(args), open), asked, args ++ more, depth + 1)
+      end)
+    else
+      reached?(program, defaults(open), rest, more, depth + 1)
+    end
+  end
+
+  fn constructors(program: Program, t: Type.T, seen: Seen) :: {[Constructors.T], Bool} do
+    if (Map.has?(seen, "t")), do: Constructors.resolved(program, t), else: Constructors.of(program, t)
+  end
+
+  fn arguments(program: Program, t: Type.T, key: String) :: [Type.T]? do
+    let {plain, _} = Constructors.of(program, t)
+
+    case Named.find(plain, key) do
+      nil ->
+        let {inside, _} = Constructors.resolved(program, t)
+
+        Named.find(inside, key)
+
+      found -> found
+    end
+  end
+
+  pub fn failing?(program: Program, t: Type.T) :: Bool, do: failing?(program, t, 0)
+
+  fn failing?(program: Program, t: Type.T, depth: Int) :: Bool do
+    case Types.resolve(program, t) do
+      _ when TypeParts.too_deep?(depth) -> false
+      {:atom, name} -> name == "error"
+      {:tuple, [first | _]} -> Types.resolve(program, first) == {:atom, "error"}
+      {:opt, inner} -> failing?(program, inner, depth + 1)
+      {:union, items} -> List.any?(items, fn item -> failing?(program, item, depth + 1) end)
+      _ -> false
+    end
+  end
+
+  fn rows(program: Program, t: Type.T, patterns: [Ast.Pat]) :: [Row] do
+    List.map(patterns, fn pattern -> [PatternSpace.of(program, pattern, t)] end)
+  end
+
+  fn useful(program: Program, rows: [Row], types: [Type.T], depth: Int) :: Row? do
+    case types do
+      [] -> if (rows == []), do: [], else: nil
+
+      [t | more] ->
+        let open = expanded(rows)
+        let seen = first_keys(open)
+        let {all, infinite} = constructors(program, t, seen)
+        let left = unseen(all, seen)
+
+        if (left == [] and all != [] and not infinite and depth < 64) do
+          in_each(program, all, open, more, depth)
+        else
+          case useful(program, defaults(open), more, depth + 1) do
+            nil -> nil
+            rest -> [absent(program, left) | rest]
+          end
+        end
+    end
+  end
+
+  fn in_each(program: Program, all: [Constructors.T], rows: [Row], more: [Type.T], depth: Int) :: Row? do
+    case all do
+      [] -> nil
+
+      [{key, args} | rest] ->
+        let arity = List.length(args)
+
+        case useful(program, specialized(key, arity, rows), args ++ more, depth + 1) do
+          nil -> in_each(program, rest, rows, more, depth)
+          found -> [{:ctor, key, List.take(found, arity)} | List.drop(found, arity)]
+        end
+    end
+  end
+
+  fn expanded(rows: [Row]) :: [Row] do
+    List.flat_map(rows, fn row ->
+      case row do
+        [{:or, choices} | tail] -> expanded(List.map(choices, fn choice -> [choice | tail] end))
+        _ -> [row]
+      end
+    end)
+  end
+
+  fn first_keys(rows: [Row]) :: Seen do
+    List.fold(rows, Map.new(), fn row, seen ->
+      case row do
+        [{:ctor, key, _} | _] ->
+          let marked = if (String.starts_with?(key, "t:")), do: Map.put(seen, "t", true), else: seen
+
+          Map.put(marked, key, true)
+
+        _ -> seen
+      end
+    end)
+  end
+
+  fn unseen(all: [Constructors.T], seen: Seen) :: [Constructors.T] do
+    List.filter(all, fn constructor ->
+      let {key, _} = constructor
+
+      not Map.has?(seen, key)
+    end)
+  end
+
+  fn absent(program: Program, left: [Constructors.T]) :: PatternSpace.T do
+    case left do
+      [] -> {:wild}
+      [first | _] -> sample(program, first)
+    end
+  end
+
+  fn sample(program: Program, constructor: Constructors.T) :: PatternSpace.T do
+    let {key, args} = constructor
+    let shown = List.map(args, fn arg ->
+      case Types.resolve(program, arg) do
+        {:atom, name} -> {:ctor, "a:" <> name, []}
+        _ -> {:wild}
+      end
+    end)
+
+    {:ctor, key, shown}
+  end
+
+  fn specialized(key: String, arity: Int, rows: [Row]) :: [Row] do
+    List.flat_map(rows, fn row ->
+      case row do
+        [{:wild} | tail] -> [List.repeat({:wild}, arity) ++ tail]
+        [{:ctor, found, args} | tail] -> if (found == key), do: [args ++ tail], else: []
+        _ -> []
+      end
+    end)
+  end
+
+  fn defaults(rows: [Row]) :: [Row] do
+    List.flat_map(rows, fn row ->
+      case row do
+        [{:wild} | tail] -> [tail]
+        _ -> []
+      end
+    end)
+  end
+end

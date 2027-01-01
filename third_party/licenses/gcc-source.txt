@@ -1,0 +1,9 @@
+libstdc++.so.6 and libgcc_s.so.1 are copies, not changed, of the ones of
+Ubuntu 22.04, made from the source package gcc-12 12.3.0-1ubuntu1~22.04.5.
+
+They are under the GNU General Public License, version 3 (gpl-3.0.txt), with
+the GCC Runtime Library Exception (gcc-runtime-exception.txt).
+
+Their source, with the changes and the build files of Ubuntu, is at no charge at
+
+    https://launchpad.net/ubuntu/+source/gcc-12/12.3.0-1ubuntu1~22.04.5

@@ -1,0 +1,70 @@
+from compiler.program import { Types }
+from compiler.llvm import { Code, Value }
+from compiler.types import { Numbers, Type }
+
+mod NumberConversion do
+  pub fn bits(kind: String) :: Int do
+    case String.to_int(String.slice(kind, 1, String.byte_size(kind) - 1)) do
+      nil -> 64
+      found -> found
+    end
+  end
+
+  pub fn cast(inout code: Code, instruction: String, value: Value, kind: String) :: Value do
+    Code.value(&code, kind, "#{instruction} #{Value.show(value)} to #{kind}")
+  end
+
+  pub fn converted(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let kind = Context.kind(context, target)
+    let signed = signed?(context, source)
+
+    cond do
+      value.kind == kind -> copy value
+      kind == "double" -> cast(&code, if (signed), do: "sitofp", else: "uitofp", value, kind)
+      value.kind == "double" -> cast(&code, if (signed?(context, target)), do: "fptosi", else: "fptoui", value, kind)
+      true -> resized(&code, value, kind, signed)
+    end
+  end
+
+  pub fn narrowed(context: Context, inout code: Code, value: Value, source: Type.T, target: Type.T) :: Value do
+    let wanted = OptionalConversion.inner(context, target)
+    let kind = Context.kind(context, wanted)
+    let {width, signed} = case Types.resolve(context.program, wanted) do
+      {:sized, bits, signed} -> {bits, signed}
+      _ -> {64, true}
+    end
+    let source_signed = signed?(context, source)
+    let low = if (signed), do: "#{-Numbers.most(width) - 1}", else: "0"
+    let above_test = if (source_signed), do: "sge #{Value.show(value)}, #{low}", else: "uge #{Value.show(value)}, 0"
+    let below_test = if (source_signed and signed), do: "sle", else: "ule"
+    let above = Code.set(&code, "icmp #{above_test}")
+    let below = Code.set(&code, "icmp #{below_test} #{Value.show(value)}, #{highest(width, signed)}")
+    let inside = Code.value(&code, "i1", "and i1 #{above}, #{below}")
+    let cut = if (kind == value.kind), do: copy value, else: resized(&code, value, kind, source_signed)
+
+    Code.built(&code, "{ i1, #{kind} }", [inside, cut])
+  end
+
+  fn resized(inout code: Code, value: Value, kind: String, signed: Bool) :: Value do
+    cond do
+      bits(value.kind) > bits(kind) -> cast(&code, "trunc", value, kind)
+      signed -> cast(&code, "sext", value, kind)
+      true -> cast(&code, "zext", value, kind)
+    end
+  end
+
+  fn highest(bits: Int, signed: Bool) :: String do
+    case {bits, signed} do
+      {64, false} -> "-1"
+      {_, true} -> "#{Numbers.most(bits)}"
+      _ -> "#{Numbers.mask(bits)}"
+    end
+  end
+
+  fn signed?(context: Context, t: Type.T) :: Bool do
+    case Types.resolve(context.program, t) do
+      {:sized, _, signed} -> signed
+      _ -> true
+    end
+  end
+end

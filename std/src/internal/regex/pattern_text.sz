@@ -1,0 +1,59 @@
+mod PatternText do
+  pub fn byte(text: String, at: Int) :: Int do
+    if (at < String.byte_size(text)), do: String.byte_at(text, at), else: -1
+  end
+
+  # The character and its size, or nil for invalid UTF-8.
+  pub fn character(text: String, at: Int) :: {Int, Int}? do
+    let first = byte(text, at)
+
+    cond do
+      first < 0 -> nil
+      first < 128 -> {first, 1}
+      first < 194 or first > 244 -> nil
+      first < 224 -> continued(text, at, first - 192, 2)
+      first < 240 -> continued(text, at, first - 224, 3)
+      true -> continued(text, at, first - 240, 4)
+    end
+  end
+
+  fn continued(text: String, at: Int, start: Int, width: Int) :: {Int, Int}? do
+    let code = tails(text, at + 1, width - 1, start)
+    let least = if (width == 2), do: 128, else: if (width == 3), do: 2048, else: 65536
+
+    if (code < least or code > CodeRanges.last() or (code >= 55296 and code < 57344)), do: nil, else: {code, width}
+  end
+
+  fn tails(text: String, at: Int, left: Int, sum: Int) :: Int do
+    let next = byte(text, at)
+
+    cond do
+      left == 0 -> sum
+      next < 128 or next > 191 -> -1
+      true -> tails(text, at + 1, left - 1, sum * 64 + next - 128)
+    end
+  end
+
+  # The number (-1 without digits) and where it ends. It saturates far above every limit.
+  pub fn number(text: String, start: Int, base: Int) :: {Int, Int} do
+    var at = start
+    var sum = -1
+    var digit = value(byte(text, at))
+
+    while (digit >= 0 and digit < base) do
+      sum = Int.min(16777216, Int.max(sum, 0) * base + digit)
+      at = at + 1
+      digit = value(byte(text, at))
+    end
+    {sum, at}
+  end
+
+  fn value(letter: Int) :: Int do
+    cond do
+      letter >= 48 and letter <= 57 -> letter - 48
+      letter >= 97 and letter <= 102 -> letter - 87
+      letter >= 65 and letter <= 70 -> letter - 55
+      true -> -1
+    end
+  end
+end

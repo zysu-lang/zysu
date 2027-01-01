@@ -1,0 +1,30 @@
+from std.net.tls import { TlsConfig }
+from std.internal.runtime import { Descriptor }
+
+mod QuicTls do
+  pub struct
+    conn: Descriptor,
+    name: String
+
+  pub type Step = :done | :more | {:failed, Int}
+
+  pub fn available?() :: Bool, do: false
+
+  pub fn client(_config: TlsConfig, _name: String, _params: Binary) :: QuicTls?, do: nil
+
+  pub fn server(_config: TlsConfig, _params: Binary) :: QuicTls?, do: nil
+
+  pub fn provide(_t: QuicTls, _level: Int, _data: Binary) :: Bool, do: false
+
+  pub fn advance(_t: QuicTls) :: Step, do: {:failed, 80}
+
+  pub fn post(_t: QuicTls) :: Bool, do: false
+
+  pub fn taken(_t: QuicTls, _level: Int) :: Binary, do: Binary.new(0)
+
+  pub fn secret(_t: QuicTls, _level: Int, _writing: Bool) :: {Int, Binary}?, do: nil
+
+  pub fn peer_params(_t: QuicTls) :: Binary, do: Binary.new(0)
+
+  pub fn alpn(_t: QuicTls) :: String?, do: nil
+end

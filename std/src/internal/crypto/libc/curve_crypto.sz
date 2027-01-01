@@ -1,0 +1,186 @@
+from std.internal.runtime import { Blocking, Runtime }
+
+# P-256: ECDSA with SHA-256 (FIPS 186-5) and ECDH (SP 800-56A, 5.7.1.2). A key is the address of an EC_KEY.
+mod CurveCrypto do
+  extern "C", library: "boringssl" do
+    fn curve_p256() :: Pointer(UInt8) as "EVP_pkey_ec_p256"
+    fn from_private(
+      kind: Pointer(UInt8),
+      octets: Pointer(UInt8),
+      size: Int
+    ) :: Pointer(UInt8) as "EVP_PKEY_from_ec_private_scalar"
+    fn from_public(
+      kind: Pointer(UInt8),
+      octets: Pointer(UInt8),
+      size: Int
+    ) :: Pointer(UInt8) as "EVP_PKEY_from_ec_uncompressed_point"
+    fn curve_key(key: Pointer(UInt8)) :: Pointer(UInt8) as "EVP_PKEY_get1_EC_KEY"
+    fn holder_free(key: Pointer(UInt8)) :: :ok as "EVP_PKEY_free"
+    fn key_new(curve: Int32) :: Pointer(UInt8) as "EC_KEY_new_by_curve_name"
+    fn key_drawn(key: Pointer(UInt8)) :: Int32 as "EC_KEY_generate_key"
+    fn key_free(key: Pointer(UInt8)) :: :ok as "EC_KEY_free"
+    fn key_group(key: Pointer(UInt8)) :: Pointer(UInt8) as "EC_KEY_get0_group"
+    fn key_point(key: Pointer(UInt8)) :: Pointer(UInt8) as "EC_KEY_get0_public_key"
+    fn key_scalar(key: Pointer(UInt8), out: Pointer(UInt8), max: Int) :: Int as "EC_KEY_priv2oct"
+    fn point_octets(
+      group: Pointer(UInt8),
+      point: Pointer(UInt8),
+      form: Int32,
+      out: Pointer(UInt8),
+      max: Int,
+      context: Pointer(UInt8)
+    ) :: Int as "EC_POINT_point2oct"
+    fn evp_sha256() :: Pointer(UInt8) as "EVP_sha256"
+    fn evp_digest(
+      data: Pointer(UInt8),
+      size: Int,
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      kind: Pointer(UInt8),
+      engine: Pointer(UInt8)
+    ) :: Int32 as "EVP_Digest"
+    fn sign_der(
+      kind: Int32,
+      digest: Pointer(UInt8),
+      size: Int,
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      key: Pointer(UInt8)
+    ) :: Int32 as "ECDSA_sign"
+    fn verify_der(
+      kind: Int32,
+      digest: Pointer(UInt8),
+      size: Int,
+      signature: Pointer(UInt8),
+      signature_size: Int,
+      key: Pointer(UInt8)
+    ) :: Int32 as "ECDSA_verify"
+    fn sign_raw(
+      digest: Pointer(UInt8),
+      size: Int,
+      out: Pointer(UInt8),
+      out_size: Pointer(UInt8),
+      max: Int,
+      key: Pointer(UInt8)
+    ) :: Int32 as "ECDSA_sign_p1363"
+    fn verify_raw(
+      digest: Pointer(UInt8),
+      size: Int,
+      signature: Pointer(UInt8),
+      signature_size: Int,
+      key: Pointer(UInt8)
+    ) :: Int32 as "ECDSA_verify_p1363"
+    fn compute_shared(
+      out: Pointer(UInt8),
+      size: Int,
+      point: Pointer(UInt8),
+      key: Pointer(UInt8),
+      derive: Pointer(UInt8)
+    ) :: Int32 as "ECDH_compute_key"
+    fn errors_forgotten() :: :ok as "ERR_clear_error"
+  end
+
+  pub fn available?() :: Bool, do: true
+
+  fn scalar_size() :: Int, do: 32
+
+  fn point_size() :: Int, do: 65
+
+  fn apart_from() :: Int, do: 262144
+
+  pub fn drawn() :: Int do
+    let key = key_new(415)
+    let at: Int = key
+
+    if (at == 0 or key_drawn(key) != 1), do: Runtime.out_of_memory(), else: at
+  end
+
+  pub fn private_of(octets: Binary) :: Int, do: held(from_private(curve_p256(), octets.bytes, octets.size))
+
+  pub fn public_of(octets: Binary) :: Int, do: held(from_public(curve_p256(), octets.bytes, octets.size))
+
+  pub fn released(key: Int) :: :ok, do: key_free(address_pointer(key))
+
+  pub fn scalar(key: Int) :: Binary do
+    let made = Binary.new(scalar_size())
+
+    if (key_scalar(address_pointer(key), made.bytes, made.size) != made.size), do: Runtime.no_match(), else: made
+  end
+
+  pub fn point(key: Int) :: Binary do
+    let pointer: Pointer(UInt8) = address_pointer(key)
+    let made = Binary.new(point_size())
+    let size = point_octets(key_group(pointer), key_point(pointer), 4, made.bytes, made.size, nil)
+
+    if (size != made.size), do: Runtime.no_match(), else: made
+  end
+
+  pub fn signed(key: Int, message: Binary, raw: Bool) :: Binary do
+    let digest = digest_of(message)
+    let made = Binary.new(72)
+    let cell = CipherCrypto.taken(8)
+    let size: Pointer(Int) = cell
+
+    # ECDSA_sign writes only the low 4 bytes.
+    size[0] = 0
+    let done = if (raw) do
+      sign_raw(digest.bytes, digest.size, made.bytes, cell, made.size, address_pointer(key))
+    else
+      sign_der(0, digest.bytes, digest.size, made.bytes, cell, address_pointer(key))
+    end
+    let count = size[0]
+
+    CipherCrypto.released(cell)
+    errors_forgotten()
+    if (done == 1), do: Binary.shrink(made, count), else: Runtime.no_match()
+  end
+
+  pub fn valid?(key: Int, message: Binary, signature: Binary, raw: Bool) :: Bool do
+    let digest = digest_of(message)
+    let right = if (raw) do
+      verify_raw(digest.bytes, digest.size, signature.bytes, signature.size, address_pointer(key))
+    else
+      verify_der(0, digest.bytes, digest.size, signature.bytes, signature.size, address_pointer(key))
+    end
+
+    errors_forgotten()
+    right == 1
+  end
+
+  # The x coordinate, or nil. BoringSSL refuses the point at infinity.
+  pub fn agreed(key: Int, other: Int) :: Binary? do
+    let made = Binary.new(scalar_size())
+    let size = compute_shared(made.bytes, made.size, key_point(address_pointer(other)), address_pointer(key), nil)
+
+    errors_forgotten()
+    if (size == 32), do: made, else: nil
+  end
+
+  fn digest_of(message: Binary) :: Binary do
+    if (message.size >= apart_from()), do: Blocking.perform(fn -> digest_now(message) end), else: digest_now(message)
+  end
+
+  fn digest_now(message: Binary) :: Binary do
+    let made = Binary.new(32)
+
+    if (evp_digest(message.bytes, message.size, made.bytes, nil, evp_sha256(), nil) != 1) do
+      Runtime.out_of_memory()
+    else
+      made
+    end
+  end
+
+  fn held(holder: Pointer(UInt8)) :: Int do
+    let at: Int = holder
+
+    errors_forgotten()
+    if (at == 0) do
+      0
+    else
+      let key: Int = curve_key(holder)
+
+      holder_free(holder)
+      key
+    end
+  end
+end

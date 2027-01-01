@@ -1,0 +1,118 @@
+from compiler.program import { Program }
+from compiler.check import { Body, BoundNames, Tree, Typed }
+
+mod Special do
+  pub struct
+    p: Program,
+    table: %{String => Body},
+    flags: Invariant.Marks,
+    keys: %{String => String},
+    roots: %{String => String},
+    counts: %{String => Int},
+    done: %{String => Bool},
+    order: [String],
+    serial: %{String => Int},
+    next: Int
+
+  pub fn program(p: Program, bodies: [Body]) :: [Body] do
+    let flags = Invariant.parameters(p, bodies)
+
+    if (Map.size(flags) == 0) do
+      bodies
+    else
+      let start = %Special{
+        p: p,
+        table: tabled(bodies, Map.new()),
+        flags: flags,
+        keys: Map.new(),
+        roots: Map.new(),
+        counts: Map.new(),
+        done: Map.new(),
+        order: [],
+        serial: Map.new(),
+        next: 0
+      }
+      let state = each_body(start, bodies)
+      let symbols = List.map(bodies, fn b -> b.fun.symbol end) ++ List.reverse(state.order)
+      let all = List.flat_map(symbols, fn symbol -> body_named(state, symbol) end)
+
+      Pruning.pruned(all, Pruning.candidates(Map.keys(state.keys), state.order))
+    end
+  end
+
+  pub fn ready(sink state: Special, symbol: String) :: Special do
+    let waiting = if (Map.has?(state.done, symbol)), do: nil, else: Map.get(state.table, symbol)
+
+    case waiting do
+      nil ->
+        state
+
+      b ->
+        let marked = %Special{state | done: Map.put(state.done, symbol, true)}
+
+        if (wanted?(marked, b.code)) do
+          let saved = marked.next
+          let start = %Special{marked | next: BoundNames.highest_in(b) + 1}
+          let {code, made} = SpecialCalls.rewritten(start, b.code, Scene.plain(b))
+
+          %Special{made | table: Map.put(made.table, symbol, %Body{b | code: code}), next: saved}
+        else
+          marked
+        end
+    end
+  end
+
+  pub fn callable?(state: Special, symbol: String) :: Bool do
+    case Map.get(state.table, symbol) do
+      nil -> false
+      b -> b.fun.decl != nil and not b.fun.generic and not b.fun.foreign
+    end
+  end
+
+  fn body_named(state: Special, symbol: String) :: [Body] do
+    case Map.get(state.table, symbol) do
+      nil -> []
+      b -> [b]
+    end
+  end
+
+  fn tabled(bodies: [Body], sink acc: %{String => Body}) :: %{String => Body} do
+    case bodies do
+      [] -> acc
+      [b | rest] -> tabled(rest, Map.put(acc, b.fun.symbol, b))
+    end
+  end
+
+  fn each_body(sink state: Special, bodies: [Body]) :: Special do
+    case bodies do
+      [] -> state
+      [b | rest] -> each_body(ready(state, b.fun.symbol), rest)
+    end
+  end
+
+  fn wanted?(state: Special, e: Typed.E) :: Bool do
+    let {_, _, x} = e
+    let here = case x do
+      {:call, symbol, args} -> offered?(state, Invariant.marks_of(state.flags, symbol), args)
+      {:lambda, _, _, code} -> wanted?(state, code)
+      _ -> false
+    end
+
+    here or List.any?(Tree.children(x), fn child -> wanted?(state, child) end)
+  end
+
+  fn offered?(state: Special, marks: [Bool], args: [Typed.E]) :: Bool do
+    case {marks, args} do
+      {[marked | rest], [arg | more]} -> (marked and literal?(state, arg)) or offered?(state, rest, more)
+      _ -> false
+    end
+  end
+
+  fn literal?(state: Special, e: Typed.E) :: Bool do
+    case e do
+      {_, _, {:lambda, _, _, _}} -> true
+      {_, _, {:fun_ref, symbol, _}} -> callable?(state, symbol)
+      _ -> false
+    end
+  end
+end

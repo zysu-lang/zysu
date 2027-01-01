@@ -1,0 +1,23 @@
+from std.os import { Process }
+
+# The compiler recurses as deep as the program is nested. Walks with large frames ask here whether the stack is low, and
+# if so go on in a new stack segment.
+mod Deep do
+  extern "C" do
+    fn room() :: Int as "zy_stack_room"
+  end
+
+  # Only address space; pages are used as the program needs them. With an address limit it is 1/16 of it, at least 16
+  # MiB, like the stack of any process.
+  pub fn stack() :: Int, do: Int.min(Int.max(Process.address_limit() / 16, 16777216), 67108864) &&& ~~~65535
+
+  # One nesting level of an expression takes about 21 KiB in the checker.
+  fn red() :: Int, do: 262144
+
+  fn piece() :: Int, do: 4194304
+
+  pub fn low?() :: Bool, do: room() < red()
+
+  # `held` is passed as a value, so `work` captures nothing and the caller's frame stays small.
+  pub fn grown(held: a, work: (a) -> t) :: t, do: Process.deep(red(), piece(), held, work)
+end

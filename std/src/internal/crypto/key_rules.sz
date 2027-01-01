@@ -1,0 +1,46 @@
+from std.internal.runtime import { Descriptor, Descriptors, Runtime }
+
+mod KeyRules do
+  pub type Failure = :bad_key | :encrypted | :other_algorithm | :unsupported | {:rsa_bits, Int}
+
+  # Smaller RSA keys can be broken (RFC 8301, 3.2).
+  fn fewest_bits() :: Int, do: 1024
+
+  # Keys may come from strangers, and larger ones only cost time.
+  fn most_bits() :: Int, do: 8192
+
+  pub fn accepted(look: () -> SigningCrypto.Found, least: Int) :: Result(Descriptor, Failure) do
+    if (least < fewest_bits() or least > most_bits()) do
+      Runtime.bad_argument()
+    end
+    if (not SigningCrypto.available?()) do
+      {:error, :unsupported}
+    else
+      case look() do
+        {:key, key} -> held(key, least)
+        :bad -> {:error, :bad_key}
+        :encrypted -> {:error, :encrypted}
+        :other -> {:error, :other_algorithm}
+      end
+    end
+  end
+
+  pub fn kept(key: Int) :: Descriptor, do: Descriptors.holding(key, fn made -> SigningCrypto.released(made) end)
+
+  pub fn algorithm(shared held: Descriptor) :: :rsa_sha256 | :ed25519 do
+    if (SigningCrypto.kind(Descriptors.value(held)) == SigningCrypto.rsa()), do: :rsa_sha256, else: :ed25519
+  end
+
+  fn held(key: Int, least: Int) :: Result(Descriptor, Failure) do
+    let kept_key = kept(key)
+    let kind = SigningCrypto.kind(key)
+    let bits = SigningCrypto.bits(key)
+
+    cond do
+      kind == SigningCrypto.ed25519() -> {:ok, kept_key}
+      kind != SigningCrypto.rsa() -> {:error, :other_algorithm}
+      bits < least or bits > most_bits() -> {:error, {:rsa_bits, bits}}
+      true -> {:ok, kept_key}
+    end
+  end
+end

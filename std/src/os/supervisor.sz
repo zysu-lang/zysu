@@ -1,0 +1,551 @@
+from std.os.Processes import { ExitReason }
+from std.os import { Clock, Mailbox, Processes }
+
+mod Supervisor do
+  pub type Strategy = :one_for_one | :one_for_all | :rest_for_one
+
+  pub type Restart = :permanent | :transient | :temporary
+
+  pub type StartChild = () -> AnyPid
+
+  pub struct Child do
+    id: String
+    start: StartChild
+    restart: Restart = :permanent
+    shutdown_ms: Int = 5000
+  end
+
+  pub type StartError = {:child, String, ExitReason} | {:repeated, String} | {:unknown, String}
+
+  pub type Children = [{String, AnyPid, Restart}]
+
+  pub type SupervisorMsg =
+    | {:EXIT, AnyPid, ExitReason}
+    | {:ready, Reply(:ok)}
+    | {:stop, Reply(:ok)}
+    | {:start, Child, Reply(Result(AnyPid, StartError))}
+    | {:terminate, String, Reply(Result(:ok, StartError))}
+    | {:children, Reply(Result(Children, StartError))}
+
+  pub struct Running do
+    id: String
+    start: StartChild
+    restart: Restart
+    shutdown_ms: Int
+    pid: AnyPid
+  end
+
+  pub fn start(
+    children: [Child],
+    strategy: Strategy = :one_for_one,
+    max_restarts: Int = 3,
+    max_seconds: Int = 5
+  ) :: Result(Pid(SupervisorMsg), StartError) do
+    # Children outlive the request that started them.
+    case Processes.trace_with(0, fn -> started(children, []) end) do
+      {:ok, running} ->
+        let pid: Pid(SupervisorMsg) = spawn fn -> supervising(
+          running,
+          [],
+          strategy,
+          max_restarts,
+          max_seconds,
+          0,
+          0
+        ) end
+        let probe: Pointer(:ok) = nil
+        let _ = Processes.tried(fn r -> {:ready, r} end, pid, -1, probe)
+
+        {:ok, pid}
+
+      {:error, trouble, begun} ->
+        killed(begun)
+        {:error, trouble}
+    end
+  end
+
+  pub fn stop(supervisor: Pid(SupervisorMsg)) :: :ok do
+    let probe: Pointer(:ok) = nil
+    let ended = ending(supervisor)
+    let _ = Processes.tried(fn r -> {:stop, r} end, supervisor, -1, probe)
+    let _ = Mailbox.take(ended, -1)
+
+    :ok
+  end
+
+  pub fn start_child(supervisor: Pid(SupervisorMsg), child: Child) :: Result(AnyPid, StartError) do
+    let probe: Pointer(Result(AnyPid, StartError)) = nil
+
+    Processes.called(fn r -> {:start, child, r} end, supervisor, 5000, probe)
+  end
+
+  pub fn terminate_child(supervisor: Pid(SupervisorMsg), id: String) :: Result(:ok, StartError) do
+    let probe: Pointer(Result(:ok, StartError)) = nil
+
+    Processes.called(fn r -> {:terminate, id, r} end, supervisor, 5000, probe)
+  end
+
+  pub fn which_children(supervisor: Pid(SupervisorMsg)) :: Result(Children, StartError) do
+    let probe: Pointer(Result(Children, StartError)) = nil
+
+    Processes.called(fn r -> {:children, r} end, supervisor, 5000, probe)
+  end
+
+  fn started(children: [Child], sink acc: [Running]) :: {:ok, [Running]} | {:error, StartError, [Running]} do
+    case children do
+      [] ->
+        {:ok, List.reverse(acc)}
+
+      [child | rest] ->
+        if (named(acc, child.id)) do
+          {:error, {:repeated, child.id}, List.reverse(acc)}
+        else
+          let starter = child.start
+          let pid = starter()
+
+          if (Processes.pid_key(pid) == 0) do
+            {:error, {:child, child.id, :noproc}, List.reverse(acc)}
+          else
+            case Processes.exit_reason(pid) do
+              nil ->
+                started(rest, [running_of(child, pid) | acc])
+
+              why ->
+                {:error, {:child, child.id, why}, List.reverse(acc)}
+            end
+          end
+        end
+    end
+  end
+
+  fn running_of(child: Child, pid: AnyPid) :: Running do
+    %Running{id: child.id, start: child.start, restart: child.restart, shutdown_ms: child.shutdown_ms, pid: pid}
+  end
+
+  fn named(running: [Running], id: String) :: Bool do
+    case running do
+      [] -> false
+      [r | rest] -> r.id == id or named(rest, id)
+    end
+  end
+
+  fn killed(begun: [Running]) :: :ok do
+    List.each(List.reverse(begun), fn r ->
+      Processes.exit_signal(r.pid, :cancelled)
+      Processes.kill(r.pid)
+    end)
+    :ok
+  end
+
+  fn supervising(
+    running: [Running],
+    expected: [Int],
+    strategy: Strategy,
+    max_restarts: Int,
+    max_seconds: Int,
+    restarts: Int,
+    window: Int
+  ) :: :ok receives SupervisorMsg do
+    Processes.trap_exits()
+    let _ = Processes.trace_as(0)
+    let me = self()
+
+    List.each(running, fn r -> Processes.link(r.pid, me) end)
+    keeping(running, expected, strategy, max_restarts, max_seconds, restarts, window)
+  end
+
+  fn keeping(
+    running: [Running],
+    expected: [Int],
+    strategy: Strategy,
+    max_restarts: Int,
+    max_seconds: Int,
+    restarts: Int,
+    window: Int
+  ) :: :ok receives SupervisorMsg do
+    receive do
+      {:ready, answer} ->
+        reply answer, :ok
+        keeping(running, expected, strategy, max_restarts, max_seconds, restarts, window)
+
+      {:stop, answer} ->
+        let _ = stopped(running)
+
+        reply answer, :ok
+        :ok
+
+      {:EXIT, who, why} ->
+        handling(who, why, running, expected, strategy, max_restarts, max_seconds, restarts, window)
+
+      {:start, child, answer} ->
+        adding(child, answer, running, expected, strategy, max_restarts, max_seconds, restarts, window)
+
+      {:terminate, id, answer} ->
+        terminating(id, answer, running, expected, strategy, max_restarts, max_seconds, restarts, window)
+
+      {:children, answer} ->
+        telling(answer, running, expected, strategy, max_restarts, max_seconds, restarts, window)
+    end
+  end
+
+  fn adding(
+    child: Child,
+    sink answer: Reply(Result(AnyPid, StartError)),
+    running: [Running],
+    expected: [Int],
+    strategy: Strategy,
+    max_restarts: Int,
+    max_seconds: Int,
+    restarts: Int,
+    window: Int
+  ) :: :ok receives SupervisorMsg do
+    if (named(running, child.id)) do
+      reply answer, {:error, {:repeated, child.id}}
+      keeping(running, expected, strategy, max_restarts, max_seconds, restarts, window)
+    else
+      let starter = child.start
+      let pid = starter()
+
+      if (Processes.pid_key(pid) == 0) do
+        reply answer, {:error, {:child, child.id, :noproc}}
+        keeping(running, expected, strategy, max_restarts, max_seconds, restarts, window)
+      else
+        case Processes.exit_reason(pid) do
+          nil ->
+            let me = self()
+
+            Processes.link(pid, me)
+            reply answer, {:ok, pid}
+            keeping(
+              running ++ [running_of(child, pid)],
+              expected,
+              strategy,
+              max_restarts,
+              max_seconds,
+              restarts,
+              window
+            )
+
+          why ->
+            reply answer, {:error, {:child, child.id, why}}
+            keeping(running, expected, strategy, max_restarts, max_seconds, restarts, window)
+        end
+      end
+    end
+  end
+
+  fn terminating(
+    id: String,
+    sink answer: Reply(Result(:ok, StartError)),
+    running: [Running],
+    expected: [Int],
+    strategy: Strategy,
+    max_restarts: Int,
+    max_seconds: Int,
+    restarts: Int,
+    window: Int
+  ) :: :ok receives SupervisorMsg do
+    case find_id(running, id) do
+      nil ->
+        reply answer, {:error, {:unknown, id}}
+        keeping(running, expected, strategy, max_restarts, max_seconds, restarts, window)
+
+      child ->
+        let key = Processes.pid_key(child.pid)
+        let killed = closing(child)
+        let expected_after = if (killed), do: [key | expected], else: expected
+
+        reply answer, {:ok, :ok}
+        keeping(without(running, id), expected_after, strategy, max_restarts, max_seconds, restarts, window)
+    end
+  end
+
+  fn telling(
+    sink answer: Reply(Result(Children, StartError)),
+    running: [Running],
+    expected: [Int],
+    strategy: Strategy,
+    max_restarts: Int,
+    max_seconds: Int,
+    restarts: Int,
+    window: Int
+  ) :: :ok receives SupervisorMsg do
+    reply answer, {:ok, List.map(running, fn r -> {r.id, r.pid, r.restart} end)}
+    keeping(running, expected, strategy, max_restarts, max_seconds, restarts, window)
+  end
+
+  fn handling(
+    who: AnyPid,
+    why: ExitReason,
+    running: [Running],
+    expected: [Int],
+    strategy: Strategy,
+    max_restarts: Int,
+    max_seconds: Int,
+    restarts: Int,
+    window: Int
+  ) :: :ok receives SupervisorMsg do
+    let key = Processes.pid_key(who)
+
+    if (held(expected, key)) do
+      keeping(
+        running,
+        List.filter(expected, fn other -> other != key end),
+        strategy,
+        max_restarts,
+        max_seconds,
+        restarts,
+        window
+      )
+    else
+      case find_key(running, key) do
+        nil ->
+          let _ = stopped(running)
+
+          Processes.ended_with(why)
+
+        child ->
+          if (restarts?(child.restart, why)) do
+            case budget(max_restarts, max_seconds, restarts, window, Clock.monotonic_ms()) do
+              :over ->
+                let _ = stopped(running)
+
+                exit(:max_restarts)
+
+              {:ok, count, start_at} ->
+                according(strategy, running, expected, child, count, start_at, max_restarts, max_seconds)
+            end
+          else
+            keeping(without(running, child.id), expected, strategy, max_restarts, max_seconds, restarts, window)
+          end
+      end
+    end
+  end
+
+  fn held(expected: [Int], key: Int) :: Bool do
+    case expected do
+      [] -> false
+      [k | rest] -> k == key or held(rest, key)
+    end
+  end
+
+  fn restarts?(restart: Restart, why: ExitReason) :: Bool do
+    case restart do
+      :permanent -> true
+
+      :transient ->
+        case why do
+          :normal -> false
+          _ -> true
+        end
+
+      :temporary -> false
+    end
+  end
+
+  fn budget(max_restarts: Int, max_seconds: Int, restarts: Int, window: Int, now: Int) :: {:ok, Int, Int} | :over do
+    if (window == 0 or now - window > max_seconds * 1000) do
+      {:ok, 1, now}
+    else
+      if (restarts + 1 > max_restarts) do
+        :over
+      else
+        {:ok, restarts + 1, window}
+      end
+    end
+  end
+
+  fn according(
+    strategy: Strategy,
+    running: [Running],
+    expected: [Int],
+    child: Running,
+    restarts: Int,
+    window: Int,
+    max_restarts: Int,
+    max_seconds: Int
+  ) :: :ok receives SupervisorMsg do
+    case strategy do
+      :one_for_one -> one_for_one(running, expected, child, restarts, window, max_restarts, max_seconds)
+      :one_for_all -> one_for_all(running, expected, child, restarts, window, max_restarts, max_seconds)
+      _ -> rest_for_one(running, expected, child, restarts, window, max_restarts, max_seconds)
+    end
+  end
+
+  fn one_for_one(
+    running: [Running],
+    expected: [Int],
+    child: Running,
+    restarts: Int,
+    window: Int,
+    max_restarts: Int,
+    max_seconds: Int
+  ) :: :ok receives SupervisorMsg do
+    case respawning(child) do
+      nil ->
+        let _ = stopped(running)
+
+        exit(:max_restarts)
+
+      fresh ->
+        keeping(
+          swapped(running, Processes.pid_key(child.pid), fresh),
+          expected,
+          :one_for_one,
+          max_restarts,
+          max_seconds,
+          restarts,
+          window
+        )
+    end
+  end
+
+  fn one_for_all(
+    running: [Running],
+    expected: [Int],
+    child: Running,
+    restarts: Int,
+    window: Int,
+    max_restarts: Int,
+    max_seconds: Int
+  ) :: :ok receives SupervisorMsg do
+    let left = stopped(without(running, child.id))
+    let fresh = respawning_all(running)
+
+    keeping(fresh, expected ++ left, :one_for_all, max_restarts, max_seconds, restarts, window)
+  end
+
+  fn rest_for_one(
+    running: [Running],
+    expected: [Int],
+    child: Running,
+    restarts: Int,
+    window: Int,
+    max_restarts: Int,
+    max_seconds: Int
+  ) :: :ok receives SupervisorMsg do
+    let {before, later} = split_at(running, Processes.pid_key(child.pid))
+    let left = stopped(without(later, child.id))
+    let fresh = respawning_all(later)
+
+    keeping(before ++ fresh, expected ++ left, :rest_for_one, max_restarts, max_seconds, restarts, window)
+  end
+
+  fn respawning(child: Running) :: Running? receives SupervisorMsg do
+    let starter = child.start
+    let pid = starter()
+
+    if (Processes.pid_key(pid) == 0) do
+      nil
+    else
+      let me = self()
+
+      Processes.link(pid, me)
+      %Running{child | pid: pid}
+    end
+  end
+
+  fn respawning_all(running: [Running]) :: [Running] receives SupervisorMsg do
+    case running do
+      [] ->
+        []
+
+      [child | rest] ->
+        case respawning(child) do
+          nil ->
+            let _ = stopped(rest)
+
+            exit(:max_restarts)
+
+          fresh ->
+            [fresh | respawning_all(rest)]
+        end
+    end
+  end
+
+  fn stopped(running: [Running]) :: [Int] receives SupervisorMsg do
+    killing(List.reverse(running), [])
+  end
+
+  fn killing(children: [Running], sink left: [Int]) :: [Int] receives SupervisorMsg do
+    case children do
+      [] ->
+        left
+
+      [r | rest] ->
+        let pending = case Processes.exit_reason(r.pid) do
+          nil -> closing(r)
+          why -> why != :normal
+        end
+
+        if (pending) do
+          killing(rest, [Processes.pid_key(r.pid) | left])
+        else
+          killing(rest, left)
+        end
+    end
+  end
+
+  # The end is heard in a mailbox apart, so the messages of the supervisor keep their order. True if the supervisor will
+  # also get a message of that end: for every reason but `:normal`.
+  fn closing(r: Running) :: Bool do
+    let ended = ending(r.pid)
+
+    Processes.exit_signal(r.pid, :cancelled)
+    if (Mailbox.take(ended, r.shutdown_ms) == :empty) do
+      Processes.kill(r.pid)
+      let _ = Mailbox.take(ended, -1)
+    end
+    Processes.exit_reason(r.pid) != :normal
+  end
+
+  fn ending(pid: Pid(t)) :: Mailbox(Bool) do
+    let ended: Mailbox(Bool) = Mailbox.open()
+
+    Processes.monitor(pid, Mailbox.pid(ended), fn _, _ -> true end)
+    ended
+  end
+
+  fn find_key(running: [Running], key: Int) :: Running? do
+    case running do
+      [] -> nil
+      [r | rest] -> if (Processes.pid_key(r.pid) == key), do: r, else: find_key(rest, key)
+    end
+  end
+
+  fn find_id(running: [Running], id: String) :: Running? do
+    case running do
+      [] -> nil
+      [r | rest] -> if (r.id == id), do: r, else: find_id(rest, id)
+    end
+  end
+
+  fn without(running: [Running], id: String) :: [Running] do
+    case running do
+      [] -> []
+      [r | rest] -> if (r.id == id), do: rest, else: [r | without(rest, id)]
+    end
+  end
+
+  fn swapped(running: [Running], key: Int, fresh: Running) :: [Running] do
+    case running do
+      [] -> [fresh]
+      [r | rest] -> if (Processes.pid_key(r.pid) == key), do: [fresh | rest], else: [r | swapped(rest, key, fresh)]
+    end
+  end
+
+  fn split_at(running: [Running], key: Int) :: {[Running], [Running]} do
+    case running do
+      [] -> {[], []}
+
+      [r | rest] ->
+        if (Processes.pid_key(r.pid) == key) do
+          {[], running}
+        else
+          let {before, later} = split_at(rest, key)
+
+          {[r | before], later}
+        end
+    end
+  end
+end

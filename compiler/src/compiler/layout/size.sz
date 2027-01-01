@@ -1,0 +1,67 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+mod Size do
+  pub type T = {Int, Int}
+
+  pub fn size(p: Program, t: Type.T) :: T do
+    case KnownShapes.known_of(p, t) do
+      nil -> computed(p, t)
+      known -> {known.bytes, known.align}
+    end
+  end
+
+  pub fn words(p: Program, alts: [Type.T]) :: Int do
+    List.reduce(alts, 1, fn alt, most ->
+      let {bytes, _} = inner(p, alt)
+
+      Int.max((bytes + 7) / 8, most)
+    end)
+  end
+
+  pub fn computed(p: Program, t: Type.T) :: T do
+    case Types.resolve(p, t) do
+      :bool -> {1, 1}
+      {:sized, bits, _} -> {bits / 8, bits / 8}
+      {:atom, _} -> {4, 4}
+      :string -> {24, 8}
+      :binary -> {24, 8}
+      :range -> {16, 8}
+      {:array, _} -> {24, 8}
+      {:fn, _, _} -> {16, 8}
+      :unit -> {0, 1}
+      :never -> {0, 1}
+      {:tuple, items} -> laid(p, items)
+      {:record, name, args} -> laid(p, Types.record_types(p, name, args))
+      {:opt, wrapped} -> optional(p, wrapped)
+      {:union, _} -> if (Alternatives.atoms?(p, t)), do: {4, 4}, else: {8 + 8 * words(p, Alternatives.of(p, t)), 8}
+      _ -> {8, 8}
+    end
+  end
+
+  fn inner(p: Program, t: Type.T) :: T do
+    case KnownShapes.known_of(p, t) do
+      nil -> if (Recursion.recursive?(p, t)), do: {8, 8}, else: computed(p, t)
+      known -> if (known.recursive), do: {8, 8}, else: {known.bytes, known.align}
+    end
+  end
+
+  fn optional(p: Program, wrapped: Type.T) :: T do
+    let pointer = Shape.inner(p, wrapped) == "ptr" and not Shape.nullable?(p, wrapped)
+
+    if (pointer), do: {8, 8}, else: laid(p, [:bool, wrapped])
+  end
+
+  fn laid(p: Program, items: [Type.T]) :: T do
+    let {size, align} = List.reduce(items, {0, 1}, fn t, measured ->
+      let {offset, widest} = measured
+      let {bytes, own} = inner(p, t)
+
+      {rounded(offset, own) + bytes, Int.max(own, widest)}
+    end)
+
+    {rounded(size, align), align}
+  end
+
+  fn rounded(size: Int, align: Int) :: Int, do: (size + align - 1) / align * align
+end

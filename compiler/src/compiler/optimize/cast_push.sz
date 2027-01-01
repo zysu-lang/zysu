@@ -1,0 +1,23 @@
+from compiler.types import { Type }
+from compiler.check import { Tree, Typed }
+
+mod CastPush do
+  pub fn pushed(e: Typed.E) :: Typed.E do
+    let {at, t, x} = e
+
+    case x do
+      {:cast, {_, _, inner}} when Tree.branching?(inner) -> {at, t, in_results(inner, fn item -> cast_to(item, t) end)}
+      _ -> {at, t, in_results(x, fn item -> item end)}
+    end
+  end
+
+  fn in_results(x: Typed.X, change: (Typed.E) -> Typed.E) :: Typed.X do
+    Tree.with_results(x, List.map(Tree.results(x), fn item -> pushed(change(item)) end))
+  end
+
+  pub fn cast_to(e: Typed.E, t: Type.T) :: Typed.E do
+    let {at, found, _} = e
+
+    if (found == t or found == :never), do: e, else: {at, t, {:cast, e}}
+  end
+end

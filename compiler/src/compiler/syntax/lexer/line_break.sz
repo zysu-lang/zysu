@@ -1,0 +1,88 @@
+from compiler.syntax import { Token }
+
+mod LineBreak do
+  pub fn joined(tokens: Array(Token.T), i: Int, sink found: Array(Token.T)) :: Array(Token.T) do
+    if (i >= Array.length(tokens)) do
+      found
+    else
+      case Array.at(tokens, i) do
+        {:nl, at} -> after_break(tokens, i + 1, at, false, found)
+        {:semi, at} -> after_break(tokens, i + 1, at, true, found)
+        token -> joined(tokens, i + 1, Array.push(found, token))
+      end
+    end
+  end
+
+  fn after_break(tokens: Array(Token.T), i: Int, at: Int, hard: Bool, sink found: Array(Token.T)) :: Array(Token.T) do
+    if (i >= Array.length(tokens)) do
+      found
+    else
+      case Array.at(tokens, i) do
+        {:nl, _} -> after_break(tokens, i + 1, at, hard, found)
+        {:semi, _} -> after_break(tokens, i + 1, at, true, found)
+        next -> joined(tokens, i, if (kept?(found, next, hard)), do: Array.push(found, {:nl, at}), else: found)
+      end
+    end
+  end
+
+  fn kept?(found: Array(Token.T), next: Token.T, hard: Bool) :: Bool do
+    case Array.last(found) do
+      nil -> false
+      previous -> not ended?(next) and (hard or parts?(previous, next))
+    end
+  end
+
+  pub fn parts?(previous: Token.T, next: Token.T) :: Bool do
+    not (continues_after?(previous) or continues_before?(next))
+  end
+
+  fn ended?(token: Token.T) :: Bool do
+    case token do
+      {:eof, _} -> true
+      _ -> false
+    end
+  end
+
+  fn continues_after?(token: Token.T) :: Bool do
+    case token do
+      {:interp_start, _} -> true
+
+      {:kw, _, word} -> word == :do or word == :else or word == :after or operator?(token)
+
+      {:sym, _, s} ->
+        s == :comma or s == :lparen or s == :lbracket or s == :lbrace or s == :bar or s == :assign or s == :arrow or
+          s == :larrow or s == :dcolon or s == :map_open or s == :fat_arrow or operator?(token)
+
+      _ -> false
+    end
+  end
+
+  fn continues_before?(token: Token.T) :: Bool do
+    case token do
+      {:interp_end, _} -> true
+
+      {:kw, _, word} ->
+        word == :end or word == :else or word == :after or word == :when or word == :receives or operator?(token)
+
+      {:sym, _, s} ->
+        s == :rparen or s == :rbracket or s == :rbrace or s == :dcolon or s == :bar or
+          (s != :plus and s != :minus and operator?(token))
+
+      _ -> false
+    end
+  end
+
+  fn operator?(token: Token.T) :: Bool do
+    case token do
+      {:kw, _, word} -> word == :or or word == :and
+
+      {:sym, _, s} ->
+        s == :eq or s == :ne or s == :lt or s == :le or s == :gt or s == :ge or s == :pipe or s == :concat or
+          s == :scat or s == :plus or s == :minus or s == :star or s == :power or s == :slash or s == :range or
+          s == :range_open or s == :dot or s == :band or s == :bor or s == :bxor or s == :shl or s == :shr or
+          s == :plus_wrap or s == :minus_wrap or s == :star_wrap
+
+      _ -> false
+    end
+  end
+end

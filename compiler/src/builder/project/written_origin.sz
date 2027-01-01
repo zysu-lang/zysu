@@ -1,0 +1,12 @@
+from std.text import { Toml }
+from std.codec import { Decode }
+
+mod WrittenOrigin do
+  @toml(deny_unknown)
+  pub struct
+    git: String?,
+    version: String?,
+    rev: String?,
+    path: String?
+  derive Decode
+end

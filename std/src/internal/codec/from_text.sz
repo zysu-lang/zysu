@@ -1,0 +1,40 @@
+from std.codec import { DecodeError, Decoder }
+
+# Decodes the types that formats carry as text. Values that not every program knows (infinity, NaN, years BC) are
+# accepted only when the format has them, as a database row does and JSON does not.
+mod FromText do
+  pub fn decoded(
+    inout d: dec,
+    wanted: String,
+    parse: (String) -> t?,
+    common: (t) -> Bool
+  ) :: Result(t, DecodeError) when dec: Decoder do
+    with {:ok, text} <- Decoder.string(&d) do
+      parsed(d, text, wanted, fn text -> known(parse(text), Decoder.uncommon?(d), common) end)
+    end
+  end
+
+  fn known(value: t?, uncommon: Bool, common: (t) -> Bool) :: t? do
+    case value do
+      nil -> nil
+      found -> if (uncommon or common(found)), do: found, else: nil
+    end
+  end
+
+  pub fn parsed(
+    d: dec,
+    text: String,
+    wanted: String,
+    parse: (String) -> t?
+  ) :: Result(t, DecodeError) when dec: Decoder do
+    case parse(text) do
+      nil ->
+        let found = if (String.byte_size(text) <= 40), do: "\"#{text}\"", else: "another text"
+
+        {:error, Decoder.error_for(d, {:expected, wanted, found})}
+
+      value ->
+        {:ok, value}
+    end
+  end
+end

@@ -1,0 +1,109 @@
+from compiler.syntax import { Ast }
+from compiler.program.collect import { Collect, Problem }
+from compiler.program import { Mod, Program, WrittenPackage }
+from compiler.check import { Annotation, AnnotationSite, AnnotationUse, LibraryModules, PackageOption }
+
+# Replaces the packages in annotation lists by their modules, before anything else reads the annotations.
+mod PackageLists do
+  pub struct
+    program: Program,
+    files: Collect.Files,
+    problems: [Problem] = []
+
+  type Changed = {String, Ast.Note}
+
+  pub fn opened(p: Program, files: Collect.Files, outside: [String]) :: PackageLists do
+    let named = List.filter(files, fn file ->
+      let {_, _, items} = file
+
+      WrittenPackage.any?(items)
+    end)
+
+    if (named == []) do
+      %PackageLists{program: p, files: files}
+    else
+      let paths = Map.from_pairs(List.map(named, fn file ->
+        let {path, _, _} = file
+
+        {path, true}
+      end))
+
+      in_files(%Program{p | outside: outside}, files, paths)
+    end
+  end
+
+  fn in_files(p: Program, files: Collect.Files, paths: %{String => Bool}) :: PackageLists do
+    let annotations = Annotation.all(p)
+    let modules = List.filter(Program.modules(p, p.names), fn m -> Map.has?(paths, m.file) end)
+    let uses = List.flat_map(modules, fn m -> uses(p, annotations, m) end)
+    let libraries = List.uniq(List.map(uses, &library/1))
+    let known = Map.from_pairs(List.map(libraries, fn name -> {name, LibraryModules.of(p, annotations, name)} end))
+    let {changed, problems} = List.unzip(List.flat_map(uses, fn use -> in_use(p, known, use) end))
+    let notes = Map.from_pairs(changed)
+
+    %PackageLists{
+      program: List.reduce(modules, p, fn m, all ->
+        let change = fn note: Ast.Note -> Map.get_or(notes, key(m.file, note), note) end
+
+        Program.put(all, %Mod{m | notes: List.map(m.notes, change), items: WrittenPackage.changed(m.items, change)})
+      end),
+      files: List.map(files, fn file ->
+        let {path, package, items} = file
+
+        if (Map.has?(paths, path)) do
+          {
+            path,
+            package,
+            WrittenPackage.changed(items, fn note: Ast.Note -> Map.get_or(notes, key(path, note), note) end)
+          }
+        else
+          file
+        end
+      end),
+      problems: List.flatten(problems)
+    }
+  end
+
+  fn key(file: String, note: Ast.Note) :: String do
+    let {:note, at, _, _, _} = note
+
+    "#{at} #{file}"
+  end
+
+  fn uses(p: Program, annotations: [Mod], m: Mod) :: [{Mod, Mod, Ast.Note}] do
+    List.flat_map(AnnotationSite.all(m), fn site ->
+      let named = List.filter(site.written, fn note -> WrittenPackage.in_note(note) != [] end)
+
+      List.flat_map(named, fn note ->
+        case AnnotationUse.named(p, annotations, m, site.place, note) do
+          nil -> []
+          annotation -> [{m, annotation, note}]
+        end
+      end)
+    end)
+  end
+
+  fn library(use: {Mod, Mod, Ast.Note}) :: String do
+    let {_, annotation, _} = use
+
+    annotation.scope
+  end
+
+  fn in_use(p: Program, known: %{String => LibraryModules}, use: {Mod, Mod, Ast.Note}) :: [{Changed, [Problem]}] do
+    let {m, annotation, note} = use
+    let {:note, at, qualifier, name, options} = note
+
+    case Map.get(known, annotation.scope) do
+      nil -> []
+
+      library ->
+        let place = %PackageOption{program: p, module: m, annotation: annotation, known: library}
+        let placed = PackageOption.placed(place, note)
+        let {made, faults} = List.unzip(
+          List.map(options, fn option -> PackageOption.in_option(place, placed, option) end)
+        )
+
+        [{{key(m.file, note), {:note, at, qualifier, name, made}}, Problem.all(m.file, List.flatten(faults))}]
+    end
+  end
+end

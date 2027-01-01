@@ -1,0 +1,3309 @@
+from std.net import { Ip }
+from std.os import { Random }
+from std.net.tls import { TlsConfig }
+from std.internal.crypto import { QuicCrypto }
+
+mod QuicLevel do
+  pub struct
+    read: QuicKeys?,
+    write: QuicKeys?,
+    discarded: Bool,
+    largest: Int,
+    largest_at: Int,
+    floor: Int,
+    ranges: [{Int, Int}],
+    ack_due: Bool,
+    ack_at: Int,
+    unacked: Int,
+    pending: Bool,
+    crypto_in: Int,
+    crypto_runs: QuicStreams.Runs,
+    crypto_out: [{Int, Binary}],
+    crypto_offset: Int
+end
+
+mod QuicTable do
+  pub struct
+    items: Array(QuicStream),
+    base: Int,
+    done: Int
+end
+
+mod QuicPhase do
+  pub struct
+    next_read: QuicKeys?,
+    next_write: QuicKeys?,
+    old_read: QuicKeys?,
+    key_phase: Int,
+    sealed: Int,
+    phase_acked: Bool,
+    phase_first: Int,
+    phase_sent: Int,
+    forged: Int,
+    packets: Int,
+    skip_at: Int
+end
+
+mod QuicPath do
+  pub struct
+    address: Ip.Address,
+    port: Int,
+    old_address: Ip.Address,
+    old_port: Int,
+    validated: Bool,
+    peer_validated: Bool,
+    amp_in: Int,
+    amp_out: Int,
+    challenge: Binary,
+    challenge_at: Int,
+    challenges: Int,
+    responses: [Binary]
+end
+
+mod QuicIds do
+  pub struct
+    dcid: Binary,
+    scid: Binary,
+    original_dcid: Binary,
+    retry_scid: Binary,
+    token: Binary,
+    retried: Bool,
+    peer_cid_set: Bool,
+    peer_cids: [{Int, Binary, Binary}],
+    local_cids: [{Int, Binary}],
+    next_cid: Int,
+    dcid_seq: Int,
+    retired_before: Int,
+    secret: Binary,
+    issue: Binary
+end
+
+mod QuicFlow do
+  pub struct
+    next_bidi: Int,
+    next_uni: Int,
+    peer_bidi: Int,
+    peer_uni: Int,
+    max_bidi: Int,
+    max_uni: Int,
+    local_bidi: Int,
+    local_uni: Int,
+    closed_bidi: Int,
+    closed_uni: Int,
+    data_sent: Int,
+    peer_max_data: Int,
+    data_received: Int,
+    max_data: Int,
+    data_consumed: Int,
+    data_blocked_at: Int,
+    blocked_bidi: Int,
+    blocked_uni: Int
+end
+
+mod QuicConn do
+  pub type Event =
+    | {:stream, Int}
+    | {:readable, Int}
+    | {:writable, Int}
+    | {:streams, Bool}
+    | :datagram
+    | :established
+    | {:closed, Int, Bool, String}
+    | {:cid, Binary}
+    | {:cid_retired, Binary}
+    | {:token, Binary}
+
+  pub type Read = {:data, Binary, Bool} | {:reset, Int} | :wait | :none
+
+  pub struct
+    client: Bool,
+    version: Int,
+    state: Int,
+    complete: Bool,
+    confirmed: Bool,
+    remote_known: Bool,
+    mtu: Int,
+    last_now: Int,
+    tls: QuicTls,
+    levels: Array(QuicLevel),
+    phase: Array(QuicPhase),
+    params: Array(QuicParams),
+    setup: Array(QuicConfig),
+    loss: Array(QuicRecovery),
+    window: Array(QuicCongestion),
+    way: Array(QuicPath),
+    names: Array(QuicIds),
+    flow: Array(QuicFlow),
+    t0: QuicTable,
+    t1: QuicTable,
+    t2: QuicTable,
+    t3: QuicTable,
+    control: [QuicFrame.T],
+    sendable: [Int],
+    datagrams_out: [Binary],
+    datagrams_in: [Binary],
+    out: [{Ip.Address, Int, Binary}],
+    events: [Event],
+    held: [{Binary, Int}],
+    closing: [QuicFrame.T],
+    probes: Int,
+    probe_space: Int,
+    idle_at: Int,
+    kept: [Int],
+    started_at: Int,
+    close_at: Int,
+    close_due: Bool,
+    close_count: Int,
+    sent_since_receive: Bool,
+    cheap: Int,
+    cheap_at: Int,
+    got: Read,
+    opened: Int,
+    ok: Bool,
+    taken: [Binary],
+    phase_open: Bool,
+    rank: Int
+
+  pub fn no_error() :: Int, do: 0
+  pub fn internal_error() :: Int, do: 1
+  pub fn connection_refused() :: Int, do: 2
+  pub fn flow_control_error() :: Int, do: 3
+  pub fn stream_limit_error() :: Int, do: 4
+  pub fn stream_state_error() :: Int, do: 5
+  pub fn final_size_error() :: Int, do: 6
+  pub fn frame_encoding_error() :: Int, do: 7
+  pub fn transport_parameter_error() :: Int, do: 8
+  pub fn connection_id_limit_error() :: Int, do: 9
+  pub fn protocol_violation() :: Int, do: 10
+  pub fn invalid_token() :: Int, do: 11
+  pub fn application_error() :: Int, do: 12
+  pub fn crypto_buffer_exceeded() :: Int, do: 13
+  pub fn key_update_error() :: Int, do: 14
+  pub fn aead_limit_reached() :: Int, do: 15
+  pub fn no_viable_path() :: Int, do: 16
+  pub fn version_negotiation_error() :: Int, do: 17
+  pub fn crypto_error() :: Int, do: 256
+
+  fn max_ranges() :: Int, do: 32
+  # How far ahead handshake data may arrive. RFC 9000 7.5 requires at least 4096 bytes.
+  fn max_crypto_ahead() :: Int, do: 65536
+  fn our_cid_limit() :: Int, do: 4
+  fn max_responses() :: Int, do: 4
+  fn max_held() :: Int, do: 8
+  fn max_datagrams_in() :: Int, do: 256
+  fn max_cheap() :: Int, do: 20000
+  fn cheap_window() :: Int, do: 10000000
+  pub fn write_buffer() :: Int, do: 262144
+
+  # Most unsent data of all streams before writes wait. It bounds the cost of a peer that does not read.
+  pub fn connection_buffer() :: Int, do: 1048576
+
+  pub fn unsent(c: QuicConn) :: Int, do: unsent_in(c.t0) + unsent_in(c.t1) + unsent_in(c.t2) + unsent_in(c.t3)
+
+  fn unsent_in(t: QuicTable) :: Int do
+    var total = 0
+
+    for (s in t.items) do
+      total = total + s.queued
+    end
+    total
+  end
+
+  pub fn room?(c: QuicConn, id: Int) :: Bool, do: queued_below?(c, id, write_buffer())
+
+  pub fn goes_on?(c: QuicConn, id: Int) :: Bool, do: queued_below?(c, id, write_buffer() / 2)
+
+  # A stream with nothing queued always has room: the peer may be reading only this one.
+  fn queued_below?(c: QuicConn, id: Int, most: Int) :: Bool do
+    let mine = write_queued(c, id)
+
+    mine <= 0 or (mine < most and unsent(c) < connection_buffer())
+  end
+  fn seal_limit(suite: Int) :: Int, do: QuicKeys.confidentiality_limit(suite)
+  fn forgery_limit(suite: Int) :: Int, do: QuicKeys.integrity_limit(suite)
+  fn close_margin() :: Int, do: 1024
+  fn local_ack_delay() :: Int, do: 25000
+
+  fn skip_distance() :: Int do
+    case Random.bytes(2) do
+      nil -> 1024
+
+      found ->
+        let high: Int = Binary.at(found, 0)
+        let low: Int = Binary.at(found, 1)
+
+        256 + ((high <<< 8) ||| low) / 16
+    end
+  end
+  pub fn cid_size() :: Int, do: 8
+
+  pub fn config() :: QuicConfig do
+    %QuicConfig{
+      idle_ms: 30000,
+      handshake_ms: 10000,
+      max_data: 1048576,
+      stream_window: 262144,
+      streams_bidi: 100,
+      streams_uni: 100,
+      cubic: true,
+      datagram: 1200,
+      version: 1,
+      retry: false,
+      half_open: 1024,
+      token: Binary.new(0),
+      per_address: 64
+    }
+  end
+
+  fn bin(text: String) :: Binary do
+    let b: Binary = text
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn empty() :: Binary, do: Binary.new(0)
+
+  fn smaller(a: Int, b: Int) :: Int, do: if (a < b), do: a, else: b
+  fn larger(a: Int, b: Int) :: Int, do: if (a > b), do: a, else: b
+
+  fn level() :: QuicLevel do
+    %QuicLevel{
+      read: nil,
+      write: nil,
+      discarded: false,
+      largest: -1,
+      largest_at: 0,
+      floor: -1,
+      ranges: [],
+      ack_due: false,
+      ack_at: 0,
+      unacked: 0,
+      pending: false,
+      crypto_in: 0,
+      crypto_runs: [],
+      crypto_out: [],
+      crypto_offset: 0
+    }
+  end
+
+  fn table() :: QuicTable, do: %QuicTable{items: Array.new(), base: 0, done: 0}
+
+  pub fn reset_token(secret: Binary, id: Binary) :: Binary do
+    QuicCrypto.expand(1, QuicCrypto.extract(1, secret, id), bin("quic reset"), 16)
+  end
+
+  pub fn new_cid() :: Binary do
+    case Random.bytes(cid_size()) do
+      nil -> Binary.new(cid_size())
+      found -> found
+    end
+  end
+
+  fn our_params(config: QuicConfig, scid: Binary) :: QuicParams do
+    %QuicParams{
+      QuicParams.defaults() | idle_ms: config.idle_ms,
+      max_udp: 1472,
+      max_data: config.max_data,
+      stream_bidi_local: config.stream_window,
+      stream_bidi_remote: config.stream_window,
+      stream_uni: config.stream_window,
+      streams_bidi: config.streams_bidi,
+      streams_uni: config.streams_uni,
+      id_limit: our_cid_limit(),
+      initial_scid: scid,
+      max_datagram: (if (config.datagram > 0), do: 65535, else: -1),
+      grease: true
+    }
+  end
+
+  fn made(
+    client: Bool,
+    version: Int,
+    config: QuicConfig,
+    tls: QuicTls,
+    secret: Binary,
+    local: QuicParams,
+    dcid: Binary,
+    scid: Binary,
+    original: Binary,
+    retry_scid: Binary,
+    address: Ip.Address,
+    port: Int,
+    now: Int,
+    keys: {QuicKeys, QuicKeys},
+    validated: Bool
+  ) :: QuicConn do
+    let {client_keys, server_keys} = keys
+    let first = %QuicLevel{
+      level() | read: (if (client), do: server_keys, else: client_keys),
+      write: (if (client), do: client_keys, else: server_keys)
+    }
+    let phase = %QuicPhase{
+      next_read: nil,
+      next_write: nil,
+      old_read: nil,
+      key_phase: 0,
+      sealed: 0,
+      phase_acked: false,
+      phase_first: 0,
+      phase_sent: 0,
+      forged: 0,
+      packets: 0,
+      skip_at: skip_distance()
+    }
+    let way = %QuicPath{
+      address: address,
+      port: port,
+      old_address: address,
+      old_port: 0,
+      validated: validated or client,
+      peer_validated: not client,
+      amp_in: 0,
+      amp_out: 0,
+      challenge: empty(),
+      challenge_at: 0,
+      challenges: 0,
+      responses: []
+    }
+    let names = %QuicIds{
+      dcid: dcid,
+      scid: scid,
+      original_dcid: original,
+      retry_scid: retry_scid,
+      token: empty(),
+      retried: false,
+      peer_cid_set: not client,
+      peer_cids: [],
+      local_cids: [{0, scid}],
+      next_cid: 1,
+      dcid_seq: 0,
+      retired_before: 0,
+      secret: secret,
+      issue: empty()
+    }
+    let flow = %QuicFlow{
+      next_bidi: 0,
+      next_uni: 0,
+      peer_bidi: 0,
+      peer_uni: 0,
+      max_bidi: 0,
+      max_uni: 0,
+      local_bidi: config.streams_bidi,
+      local_uni: config.streams_uni,
+      closed_bidi: 0,
+      closed_uni: 0,
+      data_sent: 0,
+      peer_max_data: 0,
+      data_received: 0,
+      max_data: config.max_data,
+      data_consumed: 0,
+      data_blocked_at: -1,
+      blocked_bidi: -1,
+      blocked_uni: -1
+    }
+
+    %QuicConn{
+      client: client,
+      version: version,
+      state: 0,
+      complete: false,
+      confirmed: false,
+      remote_known: false,
+      mtu: 1200,
+      last_now: now,
+      tls: tls,
+      levels: Array.from_list([first, level(), level()]),
+      phase: Array.from_list([phase]),
+      params: Array.from_list([local, QuicParams.defaults()]),
+      setup: Array.from_list([config]),
+      loss: Array.from_list([QuicRecovery.new()]),
+      window: Array.from_list([QuicCongestion.new(config.cubic, 1200)]),
+      way: Array.from_list([way]),
+      names: Array.from_list([names]),
+      flow: Array.from_list([flow]),
+      t0: table(),
+      t1: table(),
+      t2: table(),
+      t3: table(),
+      control: [],
+      sendable: [],
+      datagrams_out: [],
+      datagrams_in: [],
+      out: [],
+      events: [],
+      held: [],
+      closing: [],
+      probes: 0,
+      probe_space: 0,
+      idle_at: 0,
+      kept: [],
+      started_at: now,
+      close_at: 0,
+      close_due: false,
+      close_count: 0,
+      sent_since_receive: false,
+      cheap: 0,
+      cheap_at: now,
+      got: :none,
+      opened: -1,
+      ok: false,
+      taken: [],
+      phase_open: false,
+      rank: 7
+    }
+  end
+
+  fn lv(c: QuicConn, space: Int) :: QuicLevel, do: Array.at(c.levels, space)
+  fn with_lv(sink c: QuicConn, space: Int, l: QuicLevel) :: QuicConn do
+    %QuicConn{c | levels: Array.set(c.levels, space, l)}
+  end
+
+  fn ph(c: QuicConn) :: QuicPhase, do: Array.at(c.phase, 0)
+  fn with_ph(sink c: QuicConn, p: QuicPhase) :: QuicConn, do: %QuicConn{c | phase: Array.set(c.phase, 0, p)}
+
+  fn remote(c: QuicConn) :: QuicParams, do: Array.at(c.params, 1)
+  fn cfg(c: QuicConn) :: QuicConfig, do: Array.at(c.setup, 0)
+
+  fn pa(c: QuicConn) :: QuicPath, do: Array.at(c.way, 0)
+  fn with_pa(sink c: QuicConn, p: QuicPath) :: QuicConn, do: %QuicConn{c | way: Array.set(c.way, 0, p)}
+
+  fn ids(c: QuicConn) :: QuicIds, do: Array.at(c.names, 0)
+  fn with_ids(sink c: QuicConn, i: QuicIds) :: QuicConn, do: %QuicConn{c | names: Array.set(c.names, 0, i)}
+
+  fn fl(c: QuicConn) :: QuicFlow, do: Array.at(c.flow, 0)
+  fn with_fl(sink c: QuicConn, f: QuicFlow) :: QuicConn, do: %QuicConn{c | flow: Array.set(c.flow, 0, f)}
+
+  fn cc(c: QuicConn) :: QuicCongestion, do: Array.at(c.window, 0)
+  fn with_cc(sink c: QuicConn, g: QuicCongestion) :: QuicConn, do: %QuicConn{c | window: Array.set(c.window, 0, g)}
+
+  fn rec(c: QuicConn) :: QuicRecovery, do: Array.at(c.loss, 0)
+  fn hollow(sink c: QuicConn) :: QuicConn, do: %QuicConn{c | loss: Array.set(c.loss, 0, QuicRecovery.new())}
+  fn with_rec(sink c: QuicConn, r: QuicRecovery) :: QuicConn, do: %QuicConn{c | loss: Array.set(c.loss, 0, r)}
+
+  fn queued(sink c: QuicConn, f: QuicFrame.T) :: QuicConn, do: %QuicConn{c | control: c.control ++ [f]}
+
+  pub fn discarded?(c: QuicConn, space: Int) :: Bool, do: lv(c, space).discarded
+  pub fn validated?(c: QuicConn) :: Bool, do: pa(c).validated
+  pub fn peer_port(c: QuicConn) :: Int, do: pa(c).port
+  pub fn in_flight(c: QuicConn) :: Int, do: cc(c).in_flight
+  pub fn key_phase(c: QuicConn) :: Int, do: ph(c).key_phase
+
+  pub fn client(
+    config: QuicConfig,
+    tls_config: TlsConfig,
+    name: String,
+    address: Ip.Address,
+    port: Int,
+    now: Int
+  ) :: QuicConn? do
+    let scid = new_cid()
+    let dcid = new_cid()
+    let local = our_params(config, scid)
+
+    case QuicTls.client(tls_config, name, QuicParams.encoded(local)) do
+      nil -> nil
+
+      tls ->
+        let c = made(
+          true,
+          config.version,
+          config,
+          tls,
+          empty(),
+          local,
+          dcid,
+          scid,
+          dcid,
+          empty(),
+          address,
+          port,
+          now,
+          QuicKeys.initial(config.version, dcid),
+          true
+        )
+        let i = ids(c)
+
+        handshake_advanced(with_ids(c, %QuicIds{i | token: config.token}), now)
+    end
+  end
+
+  pub fn server(
+    config: QuicConfig,
+    tls_config: TlsConfig,
+    secret: Binary,
+    version: Int,
+    dcid: Binary,
+    original: Binary,
+    retry_scid: Binary,
+    peer_cid: Binary,
+    scid: Binary,
+    address: Ip.Address,
+    port: Int,
+    now: Int,
+    validated: Bool,
+    issue: Binary
+  ) :: QuicConn? do
+    let base = our_params(config, scid)
+    let retried = Binary.size(retry_scid) > 0
+    let local = %QuicParams{
+      base | original_dcid: original,
+      reset_token: reset_token(secret, scid),
+      retry_scid: (if (retried), do: retry_scid, else: nil)
+    }
+
+    case QuicTls.server(tls_config, QuicParams.encoded(local)) do
+      nil -> nil
+
+      tls ->
+        let c = made(
+          false,
+          version,
+          config,
+          tls,
+          secret,
+          local,
+          peer_cid,
+          scid,
+          original,
+          retry_scid,
+          address,
+          port,
+          now,
+          QuicKeys.initial(version, dcid),
+          validated
+        )
+        let i = ids(c)
+
+        with_ids(c, %QuicIds{i | issue: issue})
+    end
+  end
+
+  pub fn released(c: QuicConn) :: :ok do
+    level_released(lv(c, 0))
+    level_released(lv(c, 1))
+    level_released(lv(c, 2))
+    let p = ph(c)
+
+    keys_released(p.next_read)
+    keys_released(p.next_write)
+    keys_released(p.old_read)
+  end
+
+  fn level_released(l: QuicLevel) :: :ok do
+    keys_released(l.read)
+    keys_released(l.write)
+  end
+
+  fn keys_released(keys: QuicKeys?) :: :ok do
+    case keys do
+      nil -> :ok
+      found -> QuicKeys.released(found)
+    end
+  end
+
+  pub fn established?(c: QuicConn) :: Bool, do: c.state == 1
+  pub fn closed?(c: QuicConn) :: Bool, do: c.state == 4
+  pub fn open?(c: QuicConn) :: Bool, do: c.state < 2
+
+  pub fn alpn(c: QuicConn) :: String?, do: QuicTls.alpn(c.tls)
+
+  pub fn streams_allowed(c: QuicConn) :: Int, do: cfg(c).streams_bidi
+
+  fn event(sink c: QuicConn, e: QuicConn.Event) :: QuicConn, do: %QuicConn{c | events: [e | c.events]}
+
+  pub fn events_taken(sink c: QuicConn) :: {QuicConn, [QuicConn.Event]} do
+    let found = List.reverse(c.events)
+
+    {%QuicConn{c | events: []}, found}
+  end
+
+  pub fn events_cleared(sink c: QuicConn) :: QuicConn, do: %QuicConn{c | events: []}
+
+  pub fn out_cleared(sink c: QuicConn) :: QuicConn, do: %QuicConn{c | out: []}
+
+  pub fn read_into(sink c: QuicConn, id: Int, max: Int) :: QuicConn do
+    let {next, got} = read(c, id, max)
+
+    %QuicConn{next | got: got}
+  end
+
+  pub fn open_into(sink c: QuicConn, bidi: Bool) :: QuicConn do
+    let {next, id} = open_stream(c, bidi)
+
+    %QuicConn{next | opened: id}
+  end
+
+  pub fn write_into(sink c: QuicConn, id: Int, data: Binary, fin: Bool) :: QuicConn do
+    let {next, ok} = write(c, id, data, fin)
+
+    %QuicConn{next | ok: ok}
+  end
+
+  pub fn datagram_into(sink c: QuicConn) :: QuicConn do
+    let {next, found} = read_datagram(c)
+
+    %QuicConn{next | taken: found}
+  end
+
+  pub fn write_datagram_into(sink c: QuicConn, data: Binary) :: QuicConn do
+    let {next, ok} = write_datagram(c, data)
+
+    %QuicConn{next | ok: ok}
+  end
+
+  pub fn update_keys_into(sink c: QuicConn, _now: Int) :: QuicConn do
+    let {next, ok} = update_keys(c)
+
+    %QuicConn{next | ok: ok}
+  end
+
+  pub fn out_taken(sink c: QuicConn) :: {QuicConn, [{Ip.Address, Int, Binary}]} do
+    let found = List.reverse(c.out)
+
+    {%QuicConn{c | out: []}, found}
+  end
+
+  fn tls_level(space: Int) :: Int, do: if (space == 0), do: 0, else: space + 1
+
+  fn pto_us(c: QuicConn) :: Int, do: QuicRecovery.pto(rec(c))
+
+  fn failed(sink c: QuicConn, code: Int, frame_type: Int, reason: String) :: QuicConn do
+    if (c.state >= 2) do
+      c
+    else
+      let until = c.last_now + 3 * pto_us(c)
+      let told = event(c, {:closed, code, false, reason})
+
+      %QuicConn{
+        told | state: 2,
+        closing: [{:connection_close, true, code, frame_type, bin(reason)}],
+        close_due: true,
+        close_at: until
+      }
+    end
+  end
+
+  pub fn close(sink c: QuicConn, code: Int, reason: String, now: Int) :: QuicConn do
+    if (c.state >= 2) do
+      c
+    else
+      let until = now + 3 * pto_us(c)
+
+      %QuicConn{
+        c | state: 2,
+        closing: [{:connection_close, false, code, 0, bin(reason)}],
+        close_due: true,
+        close_at: until,
+        last_now: now
+      }
+    end
+  end
+
+  fn vanished(sink c: QuicConn, reason: String) :: QuicConn do
+    if (c.state == 4) do
+      c
+    else
+      let was_open = c.state < 2
+      let told = if (was_open), do: event(c, {:closed, -1, false, reason}), else: c
+
+      %QuicConn{told | state: 4, close_due: false}
+    end
+  end
+
+  fn table_get(t: QuicTable, index: Int) :: QuicStream? do
+    Array.get(t.items, index - t.base)
+  end
+
+  fn stream_at(c: QuicConn, id: Int) :: QuicStream? do
+    let kind = id &&& 3
+    let index = id >>> 2
+
+    cond do
+      kind == 0 -> table_get(c.t0, index)
+      kind == 1 -> table_get(c.t1, index)
+      kind == 2 -> table_get(c.t2, index)
+      true -> table_get(c.t3, index)
+    end
+  end
+
+  fn table_put(sink t: QuicTable, index: Int, s: QuicStream) :: QuicTable do
+    let at = index - t.base
+
+    if (at < 0) do
+      t
+    else
+      if (at < Array.length(t.items)) do
+        %QuicTable{t | items: Array.set(t.items, at, s)}
+      else
+        %QuicTable{t | items: Array.push(t.items, s)}
+      end
+    end
+  end
+
+  fn table_trimmed(sink t: QuicTable) :: QuicTable do
+    let done = t.done + 1
+
+    if ((done &&& 63) != 0) do
+      %QuicTable{t | done: done}
+    else
+      let settled = settled_prefix(t.items, 0)
+
+      if (settled >= 64 and settled * 2 >= Array.length(t.items)) do
+        let base = t.base + settled
+
+        %QuicTable{
+          items: Array.slice(t.items, settled, Array.length(t.items) - settled),
+          base: base,
+          done: done - settled
+        }
+      else
+        %QuicTable{t | done: done}
+      end
+    end
+  end
+
+  fn settled_prefix(items: Array(QuicStream), i: Int) :: Int do
+    if (i >= Array.length(items)) do
+      i
+    else
+      let s = Array.at(items, i)
+
+      if (s.open), do: i, else: settled_prefix(items, i + 1)
+    end
+  end
+
+  fn stream_put(sink c: QuicConn, s: QuicStream) :: QuicConn do
+    let kind = s.id &&& 3
+    let index = s.id >>> 2
+
+    cond do
+      kind == 0 -> %QuicConn{c | t0: table_put(c.t0, index, s)}
+      kind == 1 -> %QuicConn{c | t1: table_put(c.t1, index, s)}
+      kind == 2 -> %QuicConn{c | t2: table_put(c.t2, index, s)}
+      true -> %QuicConn{c | t3: table_put(c.t3, index, s)}
+    end
+  end
+
+  fn tables_trimmed(sink c: QuicConn, kind: Int) :: QuicConn do
+    cond do
+      kind == 0 -> %QuicConn{c | t0: table_trimmed(c.t0)}
+      kind == 1 -> %QuicConn{c | t1: table_trimmed(c.t1)}
+      kind == 2 -> %QuicConn{c | t2: table_trimmed(c.t2)}
+      true -> %QuicConn{c | t3: table_trimmed(c.t3)}
+    end
+  end
+
+  fn ours?(c: QuicConn, id: Int) :: Bool, do: QuicStreams.client_initiated?(id) == c.client
+
+  fn made_stream(c: QuicConn, id: Int) :: QuicStream do
+    let bidi = QuicStreams.bidirectional?(id)
+    let mine = ours?(c, id)
+    let theirs = remote(c)
+    let send_max = cond do
+      not bidi -> if (mine), do: theirs.stream_uni, else: 0
+      mine -> theirs.stream_bidi_remote
+      true -> theirs.stream_bidi_local
+    end
+    let s = QuicStreams.new(id, send_max, cfg(c).stream_window, bidi or mine, bidi or not mine)
+
+    if (c.rank == 7), do: s, else: %QuicStream{s | rank: c.rank}
+  end
+
+  fn settled(sink c: QuicConn, s: QuicStream) :: QuicConn do
+    if (not s.open or not QuicStreams.finished?(s)) do
+      stream_put(c, s)
+    else
+      let id = s.id
+      let put = tables_trimmed(stream_put(c, QuicStreams.gone(id)), id &&& 3)
+
+      if (ours?(put, id)) do
+        put
+      else
+        let f = fl(put)
+        let config = cfg(put)
+
+        if (QuicStreams.bidirectional?(id)) do
+          let closed = f.closed_bidi + 1
+          let seats = f.local_bidi + 1
+          let due = closed * 4 >= config.streams_bidi or config.streams_bidi < 8
+
+          if (due) do
+            queued(with_fl(put, %QuicFlow{f | closed_bidi: 0, local_bidi: seats}), {:max_streams, true, seats})
+          else
+            with_fl(put, %QuicFlow{f | closed_bidi: closed, local_bidi: seats})
+          end
+        else
+          let closed = f.closed_uni + 1
+          let seats = f.local_uni + 1
+          let due = closed * 4 >= config.streams_uni or config.streams_uni < 8
+
+          if (due) do
+            queued(with_fl(put, %QuicFlow{f | closed_uni: 0, local_uni: seats}), {:max_streams, false, seats})
+          else
+            with_fl(put, %QuicFlow{f | closed_uni: closed, local_uni: seats})
+          end
+        end
+      end
+    end
+  end
+
+  fn peer_stream(sink c: QuicConn, id: Int, sending: Bool, frame_type: Int) :: {QuicConn, QuicStream?} do
+    let bidi = QuicStreams.bidirectional?(id)
+    let mine = ours?(c, id)
+    let index = id >>> 2
+    let f = fl(c)
+
+    cond do
+      not bidi and mine and not sending -> {failed(c, stream_state_error(), frame_type, "stream is send-only"), nil}
+
+      not bidi and not mine and sending -> {failed(c, stream_state_error(), frame_type, "stream is receive-only"), nil}
+
+      mine ->
+        let opened = if (bidi), do: f.next_bidi, else: f.next_uni
+
+        if (index >= opened) do
+          {failed(c, stream_state_error(), frame_type, "stream not opened"), nil}
+        else
+          let found = stream_at(c, id)
+
+          {c, found}
+        end
+
+      true ->
+        let limit = if (bidi), do: f.local_bidi, else: f.local_uni
+        let opened = if (bidi), do: f.peer_bidi, else: f.peer_uni
+
+        cond do
+          index >= limit -> {failed(c, stream_limit_error(), frame_type, "stream limit"), nil}
+
+          index < opened ->
+            let found = stream_at(c, id)
+
+            {c, found}
+
+          true ->
+            let grown = opened_through(c, id &&& 3, opened, index)
+            let found = stream_at(grown, id)
+
+            {grown, found}
+        end
+    end
+  end
+
+  fn opened_through(sink c: QuicConn, kind: Int, index: Int, last: Int) :: QuicConn do
+    if (index > last) do
+      let f = fl(c)
+
+      with_fl(
+        c,
+        if ((kind &&& 2) == 0), do: %QuicFlow{f | peer_bidi: last + 1}, else: %QuicFlow{f | peer_uni: last + 1}
+      )
+    else
+      let id = (index <<< 2) ||| kind
+      let s = made_stream(c, id)
+
+      opened_through(event(stream_put(c, s), {:stream, id}), kind, index + 1, last)
+    end
+  end
+
+  pub fn open_stream(sink c: QuicConn, bidi: Bool) :: {QuicConn, Int} do
+    let f = fl(c)
+    let index = if (bidi), do: f.next_bidi, else: f.next_uni
+    let limit = if (bidi), do: f.max_bidi, else: f.max_uni
+
+    if (c.state != 1 or index >= limit) do
+      let said = if (bidi), do: f.blocked_bidi, else: f.blocked_uni
+
+      if (c.state != 1 or said == limit) do
+        {c, -1}
+      else
+        {
+          queued(
+            with_fl(c, if (bidi), do: %QuicFlow{f | blocked_bidi: limit}, else: %QuicFlow{f | blocked_uni: limit}),
+            {:streams_blocked, bidi, limit}
+          ),
+          -1
+        }
+      end
+    else
+      let id = (index <<< 2) ||| (if (bidi), do: 0, else: 2) ||| (if (c.client), do: 0, else: 1)
+      let s = made_stream(c, id)
+
+      {
+        with_fl(
+          stream_put(c, s),
+          if (bidi), do: %QuicFlow{f | next_bidi: index + 1}, else: %QuicFlow{f | next_uni: index + 1}
+        ),
+        id
+      }
+    end
+  end
+
+  fn queued_to_send(sink c: QuicConn, id: Int, rank: Int) :: QuicConn do
+    let entry = (id <<< 4) ||| rank
+
+    if (List.member?(c.sendable, entry)), do: c, else: %QuicConn{c | sendable: placed(c.sendable, entry, rank, [])}
+  end
+
+  fn placed(queue: [Int], entry: Int, rank: Int, sink before: [Int]) :: [Int] do
+    case queue do
+      [] -> List.reverse([entry | before])
+
+      [first | rest] ->
+        let other = first &&& 15
+
+        if (other > rank or (other == rank and (rank &&& 1) == 0 and first > entry)) do
+          if (before == []), do: [entry | queue], else: List.reverse(before) ++ [entry | queue]
+        else
+          placed(rest, entry, rank, [first | before])
+        end
+    end
+  end
+
+  pub fn prioritized(sink c: QuicConn, id: Int, urgency: Int, incremental: Bool) :: QuicConn do
+    let rank = rank_of(urgency, incremental)
+
+    case stream_at(c, id) do
+      nil -> c
+
+      s ->
+        if (not s.open or s.rank == rank) do
+          c
+        else
+          let old = (id <<< 4) ||| s.rank
+          let put = stream_put(c, %QuicStream{s | rank: rank})
+
+          if (List.member?(put.sendable, old)) do
+            queued_to_send(%QuicConn{put | sendable: List.filter(put.sendable, fn e -> e != old end)}, id, rank)
+          else
+            put
+          end
+        end
+    end
+  end
+
+  pub fn prioritized_by_default(sink c: QuicConn, urgency: Int, incremental: Bool) :: QuicConn do
+    %QuicConn{c | rank: rank_of(urgency, incremental)}
+  end
+
+  fn rank_of(urgency: Int, incremental: Bool) :: Int do
+    let u = if (urgency < 0), do: 0, else: (if (urgency > 7), do: 7, else: urgency)
+
+    u * 2 + (if (incremental), do: 1, else: 0)
+  end
+
+  # After a move it is the old address until the new one is validated: source addresses can be forged.
+  pub fn peer_address(c: QuicConn) :: {Ip.Address, Int} do
+    let p = pa(c)
+
+    if (p.validated or p.old_port == 0), do: {p.address, p.port}, else: {p.old_address, p.old_port}
+  end
+
+  pub fn peer_may_open?(c: QuicConn, id: Int) :: Bool do
+    let f = fl(c)
+
+    not ours?(c, id) and (id >>> 2) < (if (QuicStreams.bidirectional?(id)), do: f.local_bidi, else: f.local_uni)
+  end
+
+  pub fn write(sink c: QuicConn, id: Int, data: Binary, fin: Bool) :: {QuicConn, Bool} do
+    case stream_at(c, id) do
+      nil -> {c, false}
+
+      s ->
+        if (not s.open or s.fin or s.reset >= 0 or c.state >= 2) do
+          {c, false}
+        else
+          let rank = s.rank
+
+          {queued_to_send(stream_put(c, QuicStreams.write(s, data, fin)), id, rank), true}
+        end
+    end
+  end
+
+  pub fn write_queued(c: QuicConn, id: Int) :: Int do
+    case stream_at(c, id) do
+      nil -> -1
+      s -> if (not s.open or s.reset >= 0), do: -1, else: s.queued
+    end
+  end
+
+  pub fn pending?(c: QuicConn, id: Int) :: Bool do
+    case stream_at(c, id) do
+      nil -> false
+      s -> s.open and s.peer_reset < 0 and (s.ready > 0 or QuicStreams.ended?(s))
+    end
+  end
+
+  pub fn silent?(c: QuicConn, id: Int) :: Bool do
+    case stream_at(c, id) do
+      nil -> false
+      s -> s.open and s.peer_reset < 0 and s.ready == 0 and not QuicStreams.ended?(s)
+    end
+  end
+
+  pub fn written?(c: QuicConn, id: Int) :: Bool do
+    case stream_at(c, id) do
+      nil -> true
+      s -> not s.open or s.offset > 0 or s.queued > 0 or s.reset >= 0 or (s.fin and QuicStreams.bidirectional?(id))
+    end
+  end
+
+  pub fn delivered?(c: QuicConn) :: Bool, do: all_delivered?(c.t0.items, 0)
+
+  fn all_delivered?(items: Array(QuicStream), at: Int) :: Bool do
+    if (at >= Array.length(items)) do
+      true
+    else
+      let s = Array.at(items, at)
+
+      (not s.open or QuicStreams.send_done?(s)) and all_delivered?(items, at + 1)
+    end
+  end
+
+  pub fn stop_code(c: QuicConn, id: Int) :: Int do
+    case stream_at(c, id) do
+      nil -> -1
+      s -> s.stop_code
+    end
+  end
+
+  fn consumed(sink c: QuicConn, count: Int) :: QuicConn do
+    let f = fl(c)
+
+    with_fl(c, %QuicFlow{f | data_consumed: f.data_consumed + count})
+  end
+
+  pub fn read(sink c: QuicConn, id: Int, max: Int) :: {QuicConn, QuicConn.Read} do
+    case stream_at(c, id) do
+      nil -> {c, :none}
+
+      s ->
+        cond do
+          not s.open -> {c, :none}
+
+          s.peer_reset >= 0 ->
+            let code = s.peer_reset
+
+            {settled(c, %QuicStream{s | consumed: s.final, seen_end: true}), {:reset, code}}
+
+          s.ready == 0 and not QuicStreams.ended?(s) -> {c, :wait}
+
+          true ->
+            let {later, data} = QuicStreams.read(s, max)
+            let ended = QuicStreams.ended?(later)
+            let count = Binary.size(data)
+            let limit = QuicStreams.credit(later)
+            let limited = if (limit >= 0), do: QuicStreams.with_limit(later, limit), else: later
+            let credited = if (ended), do: %QuicStream{limited | seen_end: true}, else: limited
+            let counted = consumed(c, count)
+            let told = if (limit >= 0), do: queued(counted, {:max_stream_data, id, limit}), else: counted
+
+            {connection_credit(settled(told, credited)), {:data, data, ended}}
+        end
+    end
+  end
+
+  fn connection_credit(sink c: QuicConn) :: QuicConn do
+    let f = fl(c)
+    let window = cfg(c).max_data
+
+    if (f.max_data - f.data_consumed < window / 2) do
+      let limit = f.data_consumed + window
+
+      queued(with_fl(c, %QuicFlow{f | max_data: limit}), {:max_data, limit})
+    else
+      c
+    end
+  end
+
+  pub fn reset(sink c: QuicConn, id: Int, code: Int) :: QuicConn do
+    case stream_at(c, id) do
+      nil -> c
+
+      s ->
+        let usable = s.open and s.reset < 0
+        let later = QuicStreams.reset_out(s, code)
+
+        if (not usable or later.reset < 0) do
+          c
+        else
+          let final = later.offset
+
+          queued(stream_put(c, later), {:reset_stream, id, code, final})
+        end
+    end
+  end
+
+  pub fn stop(sink c: QuicConn, id: Int, code: Int) :: QuicConn do
+    case stream_at(c, id) do
+      nil -> c
+
+      s ->
+        cond do
+          not s.open or s.stopped >= 0 or s.seen_end -> c
+
+          QuicStreams.receive_done?(s) ->
+            let dropped = s.ready
+
+            connection_credit(
+              settled(
+                consumed(c, dropped),
+                %QuicStream{
+                  s | ready_front: [],
+                  ready_back: [],
+                  ready: 0,
+                  consumed: s.consumed + dropped,
+                  seen_end: true
+                }
+              )
+            )
+
+          true ->
+            let dropped = s.ready
+            let put = stream_put(
+              c,
+              %QuicStream{
+                s | stopped: code,
+                ready_front: [],
+                ready_back: [],
+                ready: 0,
+                runs: [],
+                consumed: s.consumed + dropped
+              }
+            )
+
+            connection_credit(queued(consumed(put, dropped), {:stop_sending, id, code}))
+        end
+    end
+  end
+
+  pub fn write_datagram(sink c: QuicConn, data: Binary) :: {QuicConn, Bool} do
+    let size = Binary.size(data)
+
+    if (
+      c.state != 1 or
+      remote(c).max_datagram < size + 3 or
+      size > c.mtu - 40 or
+      List.length(c.datagrams_out) >= max_datagrams_in()
+    ) do
+      {c, false}
+    else
+      {%QuicConn{c | datagrams_out: c.datagrams_out ++ [data]}, true}
+    end
+  end
+
+  pub fn read_datagram(sink c: QuicConn) :: {QuicConn, [Binary]} do
+    case c.datagrams_in do
+      [] -> {c, []}
+      [first | rest] -> {%QuicConn{c | datagrams_in: rest}, [first]}
+    end
+  end
+
+  fn same_address?(a: Ip.Address, b: Ip.Address) :: Bool, do: Ip.text(a) == Ip.text(b)
+
+  pub fn received(sink c: QuicConn, datagram: Binary, address: Ip.Address, port: Int, now: Int) :: QuicConn do
+    let timed = %QuicConn{c | last_now: now}
+
+    cond do
+      timed.state == 4 -> timed
+
+      timed.state == 3 -> timed
+
+      timed.state == 2 ->
+        let count = timed.close_count + 1
+
+        # More packets may arrive before the first CONNECTION_CLOSE goes out.
+        %QuicConn{timed | close_count: count, close_due: timed.close_due or (count &&& (count - 1)) == 0}
+
+      true ->
+        let p = pa(timed)
+        let moved = port != p.port or not same_address?(address, p.address)
+        let counted = if (moved) do
+          timed
+        else
+          with_pa(timed, %QuicPath{p | amp_in: p.amp_in + Binary.size(datagram)})
+        end
+        let routed = packets(counted, datagram, 0, address, port, moved, now)
+
+        if (moved), do: moved_by(routed, address, port, Binary.size(datagram)), else: routed
+    end
+  end
+
+  fn moved_by(sink c: QuicConn, address: Ip.Address, port: Int, size: Int) :: QuicConn do
+    let p = pa(c)
+
+    if (p.port == port and same_address?(p.address, address)) do
+      with_pa(c, %QuicPath{p | amp_in: p.amp_in + size})
+    else
+      c
+    end
+  end
+
+  fn packets(
+    sink c: QuicConn,
+    datagram: Binary,
+    at: Int,
+    address: Ip.Address,
+    port: Int,
+    moved: Bool,
+    now: Int
+  ) :: QuicConn do
+    if (at >= Binary.size(datagram) or c.state >= 2) do
+      c
+    else
+      case QuicPacket.header(datagram, at, cid_size()) do
+        nil -> c
+
+        h ->
+          cond do
+            h.kind < 0 -> c
+
+            h.kind == QuicPacket.negotiation() -> if (c.client), do: negotiated(c, datagram, h), else: c
+
+            h.kind == QuicPacket.retry() -> if (c.client), do: retried(c, datagram, h, now), else: c
+
+            h.kind == QuicPacket.zero_rtt() -> packets(c, datagram, h.stop, address, port, moved, now)
+
+            h.version != 0 and h.version != c.version -> c
+
+            h.kind == QuicPacket.initial() and not c.client and Binary.size(datagram) < 1200 ->
+              packets(c, datagram, h.stop, address, port, moved, now)
+
+            at > 0 and not same_dcid?(datagram, h) -> c
+
+            true ->
+              let space = if (h.kind == QuicPacket.initial()) do
+                0
+              else
+                (if (h.kind == QuicPacket.handshake()), do: 1, else: 2)
+              end
+              let stop = h.stop
+
+              packets(
+                packet(c, datagram, h, space, address, port, moved, now),
+                datagram,
+                stop,
+                address,
+                port,
+                moved,
+                now
+              )
+          end
+      end
+    end
+  end
+
+  fn same_dcid?(datagram: Binary, h: QuicHeader) :: Bool do
+    case QuicPacket.header(datagram, 0, cid_size()) do
+      nil -> false
+      first -> text_of(first.dcid) == text_of(h.dcid)
+    end
+  end
+
+  fn kept(sink c: QuicConn, datagram: Binary, h: QuicHeader, space: Int, moved: Bool) :: QuicConn do
+    if (List.length(c.held) >= max_held() or moved) do
+      c
+    else
+      %QuicConn{c | held: c.held ++ [{Binary.slice(datagram, h.start, h.stop - h.start), space}]}
+    end
+  end
+
+  fn packet(
+    sink c: QuicConn,
+    datagram: Binary,
+    h: QuicHeader,
+    space: Int,
+    address: Ip.Address,
+    port: Int,
+    moved: Bool,
+    now: Int
+  ) :: QuicConn do
+    let l = lv(c, space)
+
+    case l.read do
+      nil -> if (l.discarded), do: c, else: kept(c, datagram, h, space, moved)
+
+      keys ->
+        if (space == 2 and not c.complete) do
+          kept(c, datagram, h, space, moved)
+        else
+          case QuicPacket.opened(datagram, h, keys, l.largest) do
+            nil -> if (space == 2), do: other_keys(c, datagram, h, address, port, moved, now), else: c
+
+            o ->
+              accepted(
+                (if (space == 2 and c.phase_open), do: phase_seen(c, o.number), else: c),
+                h,
+                o,
+                space,
+                address,
+                port,
+                moved,
+                now
+              )
+          end
+        end
+    end
+  end
+
+  fn phase_seen(sink c: QuicConn, number: Int) :: QuicConn do
+    let p = ph(c)
+    let first = if (p.phase_first < 0 or number < p.phase_first), do: number, else: p.phase_first
+
+    with_ph(%QuicConn{c | phase_open: false}, %QuicPhase{p | phase_first: first})
+  end
+
+  fn opened_with(keys: QuicKeys?, datagram: Binary, h: QuicHeader, largest: Int) :: QuicOpened? do
+    case keys do
+      nil -> nil
+      found -> QuicPacket.opened(datagram, h, found, largest)
+    end
+  end
+
+  fn other_keys(
+    sink c: QuicConn,
+    datagram: Binary,
+    h: QuicHeader,
+    address: Ip.Address,
+    port: Int,
+    moved: Bool,
+    now: Int
+  ) :: QuicConn do
+    let largest = lv(c, 2).largest
+    let p = ph(c)
+
+    case opened_with(p.next_read, datagram, h, largest) do
+      nil ->
+        case opened_with(p.old_read, datagram, h, largest) do
+          nil ->
+            if (stateless_reset?(c, datagram)) do
+              vanished(c, "stateless reset")
+            else
+              let forged = p.forged + 1
+
+              if (forged >= forgery_limit(suite_of(c))) do
+                failed(c, aead_limit_reached(), 0, "integrity limit")
+              else
+                with_ph(c, %QuicPhase{p | forged: forged})
+              end
+            end
+
+          o ->
+            if (p.phase_first < 0 or o.number < p.phase_first) do
+              accepted(c, h, o, 2, address, port, moved, now)
+            else
+              failed(c, key_update_error(), 0, "old keys on a new packet")
+            end
+        end
+
+      o ->
+        if (o.number <= largest) do
+          c
+        else
+          accepted(phase_seen(keys_rotated(c), o.number), h, o, 2, address, port, moved, now)
+        end
+    end
+  end
+
+  fn stateless_reset?(c: QuicConn, datagram: Binary) :: Bool do
+    let size = Binary.size(datagram)
+
+    if (size < 21) do
+      false
+    else
+      let tail = String.slice(text_of(datagram), size - 16, 16)
+      let first = case remote(c).reset_token do
+        nil -> false
+        token -> text_of(token) == tail
+      end
+
+      first or List.any?(ids(c).peer_cids, fn entry -> token_is?(entry, tail) end)
+    end
+  end
+
+  fn token_is?(entry: {Int, Binary, Binary}, tail: String) :: Bool do
+    let {_, _, token} = entry
+
+    text_of(token) == tail
+  end
+
+  fn keys_rotated(sink c: QuicConn) :: QuicConn do
+    let p = ph(c)
+
+    case p.next_read do
+      nil -> c
+
+      read ->
+        case p.next_write do
+          nil -> c
+
+          write ->
+            let l = lv(c, 2)
+
+            keys_released(p.old_read)
+            keys_released(l.write)
+            let version = c.version
+            let first = QuicRecovery.next_number(rec(c), 2)
+            let next = %QuicPhase{
+              p | old_read: l.read,
+              next_read: QuicKeys.updated(version, read),
+              next_write: QuicKeys.updated(version, write),
+              key_phase: 1 - p.key_phase,
+              sealed: 0,
+              phase_acked: false,
+              phase_first: -1,
+              phase_sent: first
+            }
+            let rotated = with_ph(with_lv(c, 2, %QuicLevel{l | read: read, write: write}), next)
+
+            %QuicConn{rotated | phase_open: true}
+        end
+    end
+  end
+
+  pub fn update_keys(sink c: QuicConn) :: {QuicConn, Bool} do
+    if (c.confirmed and ph(c).phase_acked and c.state == 1), do: {keys_rotated(c), true}, else: {c, false}
+  end
+
+  fn accepted(
+    sink c: QuicConn,
+    h: QuicHeader,
+    o: QuicOpened,
+    space: Int,
+    address: Ip.Address,
+    port: Int,
+    moved: Bool,
+    now: Int
+  ) :: QuicConn do
+    cond do
+      h.kind != QuicPacket.short() and (o.first &&& 12) != 0 -> failed(c, protocol_violation(), 0, "reserved bits")
+
+      h.kind == QuicPacket.short() and (o.first &&& 24) != 0 -> failed(c, protocol_violation(), 0, "reserved bits")
+
+      level_seen?(lv(c, space), o.number) -> c
+
+      h.kind == QuicPacket.initial() and ids(c).peer_cid_set and text_of(h.scid) != text_of(ids(c).dcid) -> c
+
+      h.kind == QuicPacket.initial() and c.client and Binary.size(h.token) > 0 ->
+        failed(c, protocol_violation(), 0, "token in a server's Initial packet")
+
+      Binary.size(o.payload) == 0 -> failed(c, protocol_violation(), 0, "empty packet")
+
+      true -> processed(first_seen(c, h, space), o, space, h.kind, address, port, moved, now)
+    end
+  end
+
+  fn first_seen(sink c: QuicConn, h: QuicHeader, space: Int) :: QuicConn do
+    let i = ids(c)
+    let adopted = if (c.client and not i.peer_cid_set and space < 2) do
+      with_ids(c, %QuicIds{i | dcid: h.scid, peer_cid_set: true})
+    else
+      c
+    end
+
+    if (not adopted.client and space == 1) do
+      let p = pa(adopted)
+
+      space_discarded(with_pa(adopted, %QuicPath{p | validated: true}), 0)
+    else
+      adopted
+    end
+  end
+
+  fn processed(
+    sink c: QuicConn,
+    o: QuicOpened,
+    space: Int,
+    kind: Int,
+    address: Ip.Address,
+    port: Int,
+    moved: Bool,
+    now: Int
+  ) :: QuicConn do
+    let idle = idle_reset(%QuicConn{c | sent_since_receive: false}, now)
+    let {later, eliciting, probing} = frames(idle, o.payload, 0, space, kind, now, false, false)
+
+    if (later.state >= 2) do
+      later
+    else
+      let l = lv(later, space)
+      let noted = with_lv(later, space, level_noted(l, o.number, eliciting, now, space < 2))
+
+      if (moved and space == 2 and not probing and o.number >= l.largest) do
+        migrated(noted, address, port, now)
+      else
+        noted
+      end
+    end
+  end
+
+  fn level_seen?(l: QuicLevel, number: Int) :: Bool, do: number <= l.floor or in_ranges?(l.ranges, number)
+
+  fn in_ranges?(ranges: [{Int, Int}], number: Int) :: Bool do
+    case ranges do
+      [] -> false
+
+      [{low, high} | rest] ->
+        cond do
+          number > high -> false
+          number >= low -> true
+          true -> in_ranges?(rest, number)
+        end
+    end
+  end
+
+  fn level_noted(l: QuicLevel, number: Int, eliciting: Bool, now: Int, immediate: Bool) :: QuicLevel do
+    let out_of_order = number != l.largest + 1
+    let newest = number > l.largest
+    let all = range_added(l.ranges, number)
+    let trimmed = List.length(all) > max_ranges()
+    let ranges = if (trimmed), do: List.take(all, max_ranges()), else: all
+    let floor = if (trimmed), do: larger(l.floor, lowest_of(ranges) - 1), else: l.floor
+    let unacked = if (eliciting), do: l.unacked + 1, else: l.unacked
+    let due = l.ack_due or (eliciting and (immediate or unacked >= 2 or out_of_order))
+    let at = if (eliciting and not due and l.ack_at == 0), do: now + local_ack_delay(), else: l.ack_at
+
+    %QuicLevel{
+      l | ranges: ranges,
+      floor: floor,
+      largest: (if (newest), do: number, else: l.largest),
+      largest_at: (if (newest), do: now, else: l.largest_at),
+      unacked: unacked,
+      ack_due: due,
+      ack_at: at,
+      pending: l.pending or eliciting
+    }
+  end
+
+  fn range_added(ranges: [{Int, Int}], number: Int) :: [{Int, Int}] do
+    case ranges do
+      [] -> [{number, number}]
+
+      [{low, high} | rest] ->
+        cond do
+          number > high + 1 -> [{number, number} | ranges]
+          number == high + 1 -> [{low, number} | rest]
+          number >= low -> ranges
+          number == low - 1 -> merged_below(number, high, rest)
+          true -> [{low, high} | range_added(rest, number)]
+        end
+    end
+  end
+
+  fn merged_below(low: Int, high: Int, rest: [{Int, Int}]) :: [{Int, Int}] do
+    case rest do
+      [{next_low, next_high} | more] ->
+        if (next_high + 1 == low), do: [{next_low, high} | more], else: [{low, high} | rest]
+
+      [] -> [{low, high}]
+    end
+  end
+
+  fn lowest_of(ranges: [{Int, Int}]) :: Int do
+    case ranges do
+      [] -> 0
+      [{low, _}] -> low
+      [_ | rest] -> lowest_of(rest)
+    end
+  end
+
+  # The connection has no idle timeout while this stream is open (RFC 9000 10.1.2).
+  pub fn kept_by(sink c: QuicConn, id: Int) :: QuicConn do
+    if (List.member?(c.kept, id)), do: c, else: %QuicConn{c | kept: [id | c.kept]}
+  end
+
+  # When to send a PING, or 0: after half of the idle time. Not repeated, so that a dead client times out.
+  fn keep_at(c: QuicConn) :: Int do
+    if (c.kept == [] or c.idle_at == 0 or c.sent_since_receive or c.control != []) do
+      0
+    else
+      c.idle_at - idle_ms(c) * 500
+    end
+  end
+
+  fn keep_timer(sink c: QuicConn, now: Int) :: QuicConn do
+    let at = keep_at(c)
+
+    if (at == 0 or now < at) do
+      c
+    else
+      let open = List.filter(c.kept, fn id -> open_at?(c, id) end)
+      let left = %QuicConn{c | kept: open}
+
+      if (open == []), do: left, else: queued(left, :ping)
+    end
+  end
+
+  fn open_at?(c: QuicConn, id: Int) :: Bool do
+    case stream_at(c, id) do
+      nil -> false
+      s -> s.open
+    end
+  end
+
+  # The smaller of both idle timeouts (RFC 9000 10.1). 0 is no limit.
+  fn idle_ms(c: QuicConn) :: Int do
+    let ours = cfg(c).idle_ms
+    let theirs = if (c.remote_known), do: remote(c).idle_ms, else: 0
+
+    if (ours == 0), do: theirs, else: (if (theirs == 0), do: ours, else: smaller(ours, theirs))
+  end
+
+  fn idle_reset(sink c: QuicConn, now: Int) :: QuicConn do
+    let effective = idle_ms(c)
+
+    if (effective == 0) do
+      %QuicConn{c | idle_at: 0}
+    else
+      %QuicConn{c | idle_at: now + larger(effective * 1000, 3 * pto_us(c))}
+    end
+  end
+
+  fn frames(
+    sink c: QuicConn,
+    payload: Binary,
+    at: Int,
+    space: Int,
+    kind: Int,
+    now: Int,
+    eliciting: Bool,
+    other: Bool
+  ) :: {QuicConn, Bool, Bool} do
+    if (at >= Binary.size(payload) or c.state >= 2) do
+      {c, eliciting, not other}
+    else
+      case QuicFrame.next(payload, at, cfg(c).datagram > 0) do
+        {:error, code} -> {failed(c, code, 0, "malformed frame"), eliciting, false}
+
+        {:frame, f, next} ->
+          if (not QuicFrame.allowed?(f, kind)) do
+            {failed(c, protocol_violation(), 0, "frame not allowed in this packet type"), eliciting, false}
+          else
+            let elicits = eliciting or QuicFrame.ack_eliciting?(f)
+            let probe = case f do
+              :padding -> true
+              {:path_challenge, _} -> true
+              {:path_response, _} -> true
+              {:new_connection_id, _, _, _, _} -> true
+              _ -> false
+            end
+
+            frames(frame(c, f, space, now), payload, next, space, kind, now, elicits, other or not probe)
+          end
+      end
+    end
+  end
+
+  fn cheap(sink c: QuicConn, now: Int) :: QuicConn do
+    let fresh = now - c.cheap_at > cheap_window()
+    let count = if (fresh), do: 1, else: c.cheap + 1
+    let at = if (fresh), do: now, else: c.cheap_at
+
+    if (count > max_cheap()) do
+      failed(c, protocol_violation(), 0, "flood")
+    else
+      %QuicConn{c | cheap: count, cheap_at: at}
+    end
+  end
+
+  fn frame(sink c: QuicConn, f: QuicFrame.T, space: Int, now: Int) :: QuicConn do
+    case f do
+      :padding -> c
+      :ping -> cheap(c, now)
+      {:ack, largest, delay, ranges, _, _, _} -> acked(c, space, largest, delay, ranges, now)
+      {:crypto, at, data} -> if (Binary.size(data) == 0), do: cheap(c, now), else: crypto_in(c, space, at, data, now)
+      {:stream, id, at, data, fin} -> stream_in(c, id, at, data, fin, now)
+      {:reset_stream, id, code, final} -> reset_in(c, id, code, final)
+      {:stop_sending, id, code} -> stop_in(c, id, code)
+      {:max_stream_data, id, limit} -> max_stream_data_in(c, id, limit)
+      {:datagram, data} -> datagram_in(c, data)
+      _ -> rare_frame(c, f, now)
+    end
+  end
+
+  fn datagram_in(sink c: QuicConn, data: Binary) :: QuicConn do
+    if (List.length(c.datagrams_in) >= max_datagrams_in()) do
+      c
+    else
+      let had = c.datagrams_in == []
+      let more = %QuicConn{c | datagrams_in: c.datagrams_in ++ [data]}
+
+      if (had), do: event(more, :datagram), else: more
+    end
+  end
+
+  fn max_data_in(sink c: QuicConn, limit: Int) :: QuicConn do
+    let f = fl(c)
+
+    if (limit > f.peer_max_data), do: with_fl(c, %QuicFlow{f | peer_max_data: limit}), else: c
+  end
+
+  fn blocked_in(sink c: QuicConn, id: Int, now: Int) :: QuicConn do
+    let {later, _} = peer_stream(c, id, false, 21)
+
+    cheap(later, now)
+  end
+
+  fn challenge_in(sink c: QuicConn, data: Binary, now: Int) :: QuicConn do
+    let counted = cheap(c, now)
+    let p = pa(counted)
+
+    if (List.length(p.responses) >= max_responses()) do
+      counted
+    else
+      with_pa(counted, %QuicPath{p | responses: p.responses ++ [data]})
+    end
+  end
+
+  fn close_in(sink c: QuicConn, transport: Bool, code: Int, reason: Binary, now: Int) :: QuicConn do
+    let text = case Binary.to_string(reason) do
+      nil -> ""
+      found -> found
+    end
+    let until = now + 3 * pto_us(c)
+    let told = event(c, {:closed, code, not transport, text})
+
+    %QuicConn{told | state: 3, close_at: until, close_due: false}
+  end
+
+  fn rare_frame(sink c: QuicConn, f: QuicFrame.T, now: Int) :: QuicConn do
+    case f do
+      {:max_data, limit} -> max_data_in(c, limit)
+
+      {:max_streams, bidi, limit} -> max_streams_in(c, bidi, limit)
+
+      {:data_blocked, _} -> cheap(c, now)
+
+      {:stream_data_blocked, id, _} -> blocked_in(c, id, now)
+
+      {:streams_blocked, _, _} -> cheap(c, now)
+
+      {:new_connection_id, sequence, retire, id, token} -> new_cid_in(cheap(c, now), sequence, retire, id, token)
+
+      {:retire_connection_id, sequence} -> retire_in(cheap(c, now), sequence)
+
+      {:path_challenge, data} -> challenge_in(c, data, now)
+
+      {:path_response, data} -> path_response_in(c, data)
+
+      {:connection_close, transport, code, _, reason} -> close_in(c, transport, code, reason, now)
+
+      :handshake_done ->
+        if (c.client), do: confirmed(c, now), else: failed(c, protocol_violation(), 30, "HANDSHAKE_DONE from a client")
+
+      {:new_token, token} ->
+        if (c.client) do
+          event(c, {:token, token})
+        else
+          failed(c, protocol_violation(), 7, "NEW_TOKEN from a client")
+        end
+
+      _ -> c
+    end
+  end
+
+  fn acked(sink c: QuicConn, space: Int, largest: Int, delay: Int, ranges: [{Int, Int}], now: Int) :: QuicConn do
+    let confirmed = c.confirmed
+    let p = pa(c)
+    let validated = p.peer_validated or (c.client and space == 1)
+    let before = rec(c)
+    let open = hollow(with_pa(c, %QuicPath{p | peer_validated: validated}))
+    let r = QuicRecovery.on_ack(before, space, largest, delay, ranges, now, confirmed, validated)
+
+    if (QuicRecovery.error?(r, space)) do
+      failed(with_rec(open, r), protocol_violation(), 2, "acknowledgment of a packet never sent")
+    else
+      let acks = QuicRecovery.acked(r, space)
+      let lost = QuicRecovery.lost(r, space)
+      let rtt = r.smoothed
+      let newest = QuicRecovery.largest_lost_time(r, space)
+      let persistent = r.persistent
+      let stored = with_rec(open, r)
+      let phase = ph(stored)
+      let noted = if (space == 2 and not phase.phase_acked and newest_at_least?(acks, phase.phase_sent)) do
+        with_ph(stored, %QuicPhase{phase | phase_acked: true})
+      else
+        stored
+      end
+      let grown = with_cc(noted, grown_by(cc(noted), acks, now, rtt))
+
+      rearmed(losses(each_acked(grown, space, acks), space, lost, newest, persistent, now), now)
+    end
+  end
+
+  fn grown_by(sink g: QuicCongestion, packets: [QuicSent], now: Int, rtt: Int) :: QuicCongestion do
+    case packets do
+      [] -> g
+
+      [p | rest] ->
+        grown_by((if (p.in_flight), do: QuicCongestion.on_acked(g, p.size, p.time, now, rtt), else: g), rest, now, rtt)
+    end
+  end
+
+  fn newest_at_least?(packets: [QuicSent], number: Int) :: Bool, do: List.any?(packets, fn p -> p.number >= number end)
+
+  fn each_acked(sink c: QuicConn, space: Int, packets: [QuicSent]) :: QuicConn do
+    case packets do
+      [] -> c
+      [p | rest] -> each_acked(infos_acked(c, space, p.infos), space, rest)
+    end
+  end
+
+  fn infos_acked(sink c: QuicConn, space: Int, infos: [QuicFrame.T]) :: QuicConn do
+    case infos do
+      [] -> c
+      [f | rest] -> infos_acked(info_acked(c, space, f), space, rest)
+    end
+  end
+
+  fn info_acked(sink c: QuicConn, space: Int, f: QuicFrame.T) :: QuicConn do
+    case f do
+      {:stream, id, _, data, fin} ->
+        case stream_at(c, id) do
+          nil -> c
+          s -> if (s.open), do: settled(c, QuicStreams.on_acked(s, Binary.size(data), fin)), else: c
+        end
+
+      {:reset_stream, id, _, _} ->
+        case stream_at(c, id) do
+          nil -> c
+          s -> if (s.open), do: settled(c, %QuicStream{s | reset_acked: true}), else: c
+        end
+
+      {:ack, largest, _, _, _, _, _} ->
+        if (space != 2) do
+          c
+        else
+          let l = lv(c, 2)
+
+          with_lv(c, 2, %QuicLevel{l | ranges: above(l.ranges, largest), floor: larger(l.floor, largest)})
+        end
+
+      _ -> c
+    end
+  end
+
+  fn above(ranges: [{Int, Int}], number: Int) :: [{Int, Int}] do
+    case ranges do
+      [] -> []
+
+      [{low, high} | rest] ->
+        cond do
+          high <= number -> []
+          low <= number -> [{number + 1, high}]
+          true -> [{low, high} | above(rest, number)]
+        end
+    end
+  end
+
+  fn losses(sink c: QuicConn, space: Int, lost: [QuicSent], newest: Int, persistent: Bool, now: Int) :: QuicConn do
+    if (lost == []) do
+      c
+    else
+      let bytes = List.sum(List.map(lost, fn p -> if (p.in_flight), do: p.size, else: 0 end))
+
+      each_lost(with_cc(c, QuicCongestion.on_lost(cc(c), bytes, newest, now, persistent)), space, lost)
+    end
+  end
+
+  fn each_lost(sink c: QuicConn, space: Int, packets: [QuicSent]) :: QuicConn do
+    case packets do
+      [] -> c
+      [p | rest] -> each_lost(infos_lost(c, space, p.infos), space, rest)
+    end
+  end
+
+  fn infos_lost(sink c: QuicConn, space: Int, infos: [QuicFrame.T]) :: QuicConn do
+    case infos do
+      [] -> c
+      [f | rest] -> infos_lost(info_lost(c, space, f), space, rest)
+    end
+  end
+
+  fn info_lost(sink c: QuicConn, space: Int, f: QuicFrame.T) :: QuicConn do
+    case f do
+      {:crypto, at, data} -> crypto_requeued(c, space, at, data)
+
+      {:stream, id, at, data, fin} ->
+        case stream_at(c, id) do
+          nil -> c
+
+          s ->
+            let rank = s.rank
+
+            if (s.open), do: queued_to_send(stream_put(c, QuicStreams.on_lost(s, at, data, fin)), id, rank), else: c
+        end
+
+      {:max_data, _} -> queued(c, {:max_data, fl(c).max_data})
+
+      {:max_stream_data, id, _} ->
+        case stream_at(c, id) do
+          nil -> c
+          s -> if (s.open and s.final < 0), do: queued(c, {:max_stream_data, id, s.limit}), else: c
+        end
+
+      {:max_streams, bidi, _} -> queued(c, {:max_streams, bidi, if (bidi), do: fl(c).local_bidi, else: fl(c).local_uni})
+
+      {:stop_sending, id, _} ->
+        case stream_at(c, id) do
+          nil -> c
+          s -> if (s.open and not QuicStreams.receive_done?(s)), do: queued(c, f), else: c
+        end
+
+      {:reset_stream, _, _, _} -> queued(c, f)
+
+      {:new_connection_id, _, _, _, _} -> queued(c, f)
+
+      {:retire_connection_id, _} -> queued(c, f)
+
+      :handshake_done -> queued(c, f)
+
+      {:new_token, _} -> queued(c, f)
+
+      _ -> c
+    end
+  end
+
+  fn crypto_requeued(sink c: QuicConn, space: Int, at: Int, data: Binary) :: QuicConn do
+    let l = lv(c, space)
+
+    if (l.discarded), do: c, else: with_lv(c, space, %QuicLevel{l | crypto_out: [{at, data} | l.crypto_out]})
+  end
+
+  fn blocked?(c: QuicConn) :: Bool do
+    let p = pa(c)
+
+    not c.client and not p.validated and p.amp_out + c.mtu > 3 * p.amp_in
+  end
+
+  fn rearmed(sink c: QuicConn, now: Int) :: QuicConn do
+    let validated = pa(c).peer_validated
+    let keys = lv(c, 1).write != nil
+    let confirmed = c.confirmed
+    let stuck = blocked?(c)
+    let r = rec(c)
+
+    with_rec(hollow(c), QuicRecovery.armed(r, now, validated, keys, confirmed, stuck))
+  end
+
+  fn crypto_in(sink c: QuicConn, space: Int, at: Int, data: Binary, now: Int) :: QuicConn do
+    let l = lv(c, space)
+    let expected = l.crypto_in
+    let size = Binary.size(data)
+    let stop = at + size
+
+    cond do
+      stop <= expected -> c
+
+      stop - expected > max_crypto_ahead() -> crypto_exceeded(c)
+
+      at > expected ->
+        let runs = QuicStreams.inserted(l.crypto_runs, at, stop, data)
+
+        if (List.length(runs) > QuicStreams.max_runs()) do
+          crypto_exceeded(c)
+        else
+          with_lv(c, space, %QuicLevel{l | crypto_runs: runs})
+        end
+
+      true ->
+        let fresh = if (at == expected), do: data, else: Binary.slice(data, expected - at, stop - expected)
+        let {pieces, _, left} = QuicStreams.continued(l.crypto_runs, stop, [fresh])
+        let all = case pieces do
+          [one] -> one
+          many -> bin(String.concat(List.reverse(List.map(many, fn piece -> text_of(piece) end))))
+        end
+
+        crypto_fed(with_lv(c, space, %QuicLevel{l | crypto_runs: left}), space, all, now)
+    end
+  end
+
+  fn crypto_exceeded(sink c: QuicConn) :: QuicConn do
+    failed(c, crypto_buffer_exceeded(), 6, "handshake data out of order beyond the limit")
+  end
+
+  fn crypto_fed(sink c: QuicConn, space: Int, data: Binary, now: Int) :: QuicConn do
+    let l = lv(c, space)
+    let counted = with_lv(c, space, %QuicLevel{l | crypto_in: l.crypto_in + Binary.size(data)})
+
+    if (not QuicTls.provide(counted.tls, tls_level(space), data)) do
+      case QuicTls.advance(counted.tls) do
+        {:failed, code} -> failed(counted, crypto_error() + code, 6, "TLS alert")
+        _ -> failed(counted, protocol_violation(), 6, "handshake data at the wrong level")
+      end
+    else
+      if (counted.complete) do
+        if (QuicTls.post(counted.tls)) do
+          counted
+        else
+          failed(counted, crypto_error() + 10, 6, "post-handshake message")
+        end
+      else
+        handshake_advanced(counted, now)
+      end
+    end
+  end
+
+  fn handshake_advanced(sink c: QuicConn, now: Int) :: QuicConn do
+    let step = QuicTls.advance(c.tls)
+
+    case step do
+      {:failed, alert} -> failed(crypto_collected(c), crypto_error() + alert, 6, "TLS alert")
+
+      _ ->
+        let keyed = keys_installed(keys_installed(c, 1), 2)
+        let with_params = if (keyed.remote_known), do: keyed, else: params_read(keyed)
+
+        if (with_params.state >= 2) do
+          with_params
+        else
+          let collected = crypto_collected(with_params)
+
+          if (step == :done and not collected.complete), do: completed(collected, now), else: collected
+        end
+    end
+  end
+
+  fn keys_of(c: QuicConn, space: Int, writing: Bool) :: QuicKeys? do
+    case QuicTls.secret(c.tls, tls_level(space), writing) do
+      nil -> nil
+      {suite, secret} -> QuicKeys.from_secret(c.version, suite, secret)
+    end
+  end
+
+  fn keys_installed(sink c: QuicConn, space: Int) :: QuicConn do
+    let l = lv(c, space)
+
+    if (l.discarded) do
+      c
+    else
+      let with_read = if (l.read != nil), do: c, else: read_installed(c, space)
+
+      if (l.write != nil), do: with_read, else: write_installed(with_read, space)
+    end
+  end
+
+  fn read_installed(sink c: QuicConn, space: Int) :: QuicConn do
+    case keys_of(c, space, false) do
+      nil -> c
+
+      keys ->
+        let l = lv(c, space)
+        let version = c.version
+        let stored = with_lv(c, space, %QuicLevel{l | read: keys})
+
+        if (space == 2) do
+          with_ph(stored, %QuicPhase{ph(stored) | next_read: QuicKeys.updated(version, keys)})
+        else
+          stored
+        end
+    end
+  end
+
+  fn write_installed(sink c: QuicConn, space: Int) :: QuicConn do
+    case keys_of(c, space, true) do
+      nil -> c
+
+      keys ->
+        let l = lv(c, space)
+        let version = c.version
+        let stored = with_lv(c, space, %QuicLevel{l | write: keys})
+
+        if (space == 2) do
+          with_ph(stored, %QuicPhase{ph(stored) | next_write: QuicKeys.updated(version, keys)})
+        else
+          stored
+        end
+    end
+  end
+
+  fn crypto_collected(sink c: QuicConn) :: QuicConn do
+    let a = QuicTls.taken(c.tls, 0)
+    let b = QuicTls.taken(c.tls, 2)
+    let d = QuicTls.taken(c.tls, 3)
+
+    crypto_queued(crypto_queued(crypto_queued(c, 0, a), 1, b), 2, d)
+  end
+
+  fn crypto_queued(sink c: QuicConn, space: Int, data: Binary) :: QuicConn do
+    let l = lv(c, space)
+
+    if (Binary.size(data) == 0 or l.discarded) do
+      c
+    else
+      let at = l.crypto_offset
+
+      with_lv(c, space, %QuicLevel{l | crypto_out: l.crypto_out ++ [{at, data}], crypto_offset: at + Binary.size(data)})
+    end
+  end
+
+  fn same?(a: Binary?, b: Binary) :: Bool do
+    case a do
+      nil -> false
+      found -> text_of(found) == text_of(b)
+    end
+  end
+
+  fn params_read(sink c: QuicConn) :: QuicConn do
+    let raw = QuicTls.peer_params(c.tls)
+
+    if (Binary.size(raw) == 0) do
+      c
+    else
+      case QuicParams.decoded(raw, c.client) do
+        nil -> failed(c, transport_parameter_error(), 0, "transport parameters")
+
+        p ->
+          let i = ids(c)
+          let retry_ok = if (i.retried), do: same?(p.retry_scid, i.retry_scid), else: p.retry_scid == nil
+
+          cond do
+            not same?(p.initial_scid, i.dcid) ->
+              failed(c, transport_parameter_error(), 0, "initial_source_connection_id")
+
+            c.client and not same?(p.original_dcid, i.original_dcid) ->
+              failed(c, transport_parameter_error(), 0, "original_destination_connection_id")
+
+            c.client and not retry_ok -> failed(c, transport_parameter_error(), 0, "retry_source_connection_id")
+
+            p.chosen_version != 0 and p.chosen_version != c.version ->
+              failed(c, version_negotiation_error(), 0, "chosen version")
+
+            true -> params_stored(c, p)
+          end
+      end
+    end
+  end
+
+  fn params_stored(sink c: QuicConn, p: QuicParams) :: QuicConn do
+    let i = ids(c)
+    let seeded = case p.reset_token do
+      nil -> with_ids(c, %QuicIds{i | peer_cids: [{0, i.dcid, empty()}]})
+      found -> with_ids(c, %QuicIds{i | peer_cids: [{0, i.dcid, found}]})
+    end
+    let f = fl(seeded)
+    let flowing = with_fl(
+      seeded,
+      %QuicFlow{f | peer_max_data: p.max_data, max_bidi: p.streams_bidi, max_uni: p.streams_uni}
+    )
+    let r = rec(flowing)
+    let timed = with_rec(hollow(flowing), QuicRecovery.with_peer(r, p.max_ack_delay, p.ack_exponent))
+
+    %QuicConn{timed | remote_known: true, params: Array.set(timed.params, 1, p)}
+  end
+
+  fn completed(sink c: QuicConn, now: Int) :: QuicConn do
+    if (not c.remote_known) do
+      failed(c, transport_parameter_error(), 0, "no transport parameters")
+    else
+      let issued = cids_issued(event(%QuicConn{c | complete: true, state: 1}, :established))
+      let server = not issued.client
+      let token = ids(issued).issue
+      let first: [QuicFrame.T] = if (Binary.size(token) > 0) do
+        [:handshake_done, {:new_token, token}]
+      else
+        [:handshake_done]
+      end
+      let done = if (server), do: confirmed(%QuicConn{issued | control: first ++ issued.control}, now), else: issued
+
+      held_again(idle_reset(done, now), now)
+    end
+  end
+
+  fn confirmed(sink c: QuicConn, now: Int) :: QuicConn do
+    if (c.confirmed) do
+      c
+    else
+      let p = pa(c)
+
+      rearmed(space_discarded(with_pa(%QuicConn{c | confirmed: true}, %QuicPath{p | peer_validated: true}), 1), now)
+    end
+  end
+
+  fn space_discarded(sink c: QuicConn, space: Int) :: QuicConn do
+    let l = lv(c, space)
+
+    if (l.discarded) do
+      c
+    else
+      level_released(l)
+      let cleared = with_lv(c, space, %QuicLevel{level() | discarded: true})
+      let r = QuicRecovery.discard(rec(cleared), space)
+      let bytes = r.discarded
+      let forgotten = with_rec(hollow(cleared), r)
+
+      with_cc(forgotten, QuicCongestion.on_discarded(cc(forgotten), bytes))
+    end
+  end
+
+  fn held_again(sink c: QuicConn, now: Int) :: QuicConn do
+    let waiting = c.held
+    let p = pa(c)
+
+    each_held(%QuicConn{c | held: []}, waiting, p.address, p.port, now)
+  end
+
+  fn each_held(sink c: QuicConn, waiting: [{Binary, Int}], address: Ip.Address, port: Int, now: Int) :: QuicConn do
+    case waiting do
+      [] -> c
+      [{data, _} | rest] -> each_held(packets(c, data, 0, address, port, false, now), rest, address, port, now)
+    end
+  end
+
+  fn negotiated(sink c: QuicConn, datagram: Binary, h: QuicHeader) :: QuicConn do
+    let versions = QuicPacket.negotiated_versions(datagram, h)
+    let i = ids(c)
+
+    cond do
+      i.peer_cid_set or List.member?(versions, c.version) -> c
+      text_of(h.dcid) != text_of(i.scid) or text_of(h.scid) != text_of(i.dcid) -> c
+      true -> %QuicConn{event(c, {:closed, -2, false, "version negotiation: #{versions}"}) | state: 4, close_due: false}
+    end
+  end
+
+  fn retried(sink c: QuicConn, datagram: Binary, h: QuicHeader, now: Int) :: QuicConn do
+    let i = ids(c)
+
+    cond do
+      i.retried or i.peer_cid_set -> c
+
+      Binary.size(h.token) == 0 -> c
+
+      text_of(h.scid) == text_of(i.dcid) -> c
+
+      not QuicPacket.retry_valid?(datagram, h, i.original_dcid) -> c
+
+      true ->
+        let l = lv(c, 0)
+
+        level_released(l)
+        let {client_keys, server_keys} = QuicKeys.initial(c.version, h.scid)
+        let before = rec(c)
+        let again = List.flat_map(QuicRecovery.outstanding(before, 0), fn p -> crypto_of(p.infos) end)
+        let r = QuicRecovery.discard(before, 0)
+        let bytes = r.discarded
+        let keyed = with_lv(
+          c,
+          0,
+          %QuicLevel{l | read: server_keys, write: client_keys, crypto_out: again ++ l.crypto_out}
+        )
+        let named = with_ids(keyed, %QuicIds{i | dcid: h.scid, retry_scid: h.scid, token: h.token, retried: true})
+        let forgotten = with_rec(hollow(named), r)
+
+        rearmed(with_cc(forgotten, QuicCongestion.on_discarded(cc(forgotten), bytes)), now)
+    end
+  end
+
+  fn crypto_of(infos: [QuicFrame.T]) :: [{Int, Binary}] do
+    case infos do
+      [] -> []
+      [{:crypto, at, data} | rest] -> [{at, data} | crypto_of(rest)]
+      [_ | rest] -> crypto_of(rest)
+    end
+  end
+
+  fn received_more(sink c: QuicConn, grew: Int, dropped: Bool) :: QuicConn do
+    let f = fl(c)
+
+    with_fl(
+      c,
+      %QuicFlow{
+        f | data_received: f.data_received + grew,
+        data_consumed: f.data_consumed + (if (dropped), do: grew, else: 0)
+      }
+    )
+  end
+
+  fn stream_in(sink c: QuicConn, id: Int, at: Int, data: Binary, fin: Bool, now: Int) :: QuicConn do
+    let counted = if (Binary.size(data) == 0 and not fin), do: cheap(c, now), else: c
+    let {later, found} = peer_stream(counted, id, false, 8)
+
+    case found do
+      nil -> later
+
+      s ->
+        if (not s.open) do
+          later
+        else
+          let was_ready = s.ready > 0 or QuicStreams.ended?(s)
+          let taken = QuicStreams.incoming(s, at, data, fin)
+          let f = fl(later)
+
+          cond do
+            taken.error != 0 -> failed(later, taken.error, 8, "stream data")
+
+            f.data_received + taken.grew > f.max_data ->
+              failed(later, flow_control_error(), 8, "connection flow control")
+
+            true ->
+              let grew = taken.grew
+              let readable = taken.ready > 0 or QuicStreams.ended?(taken)
+              let dropped = taken.stopped >= 0
+              let put = settled(received_more(later, grew, dropped), taken)
+              let credited = if (dropped), do: connection_credit(put), else: put
+
+              if (readable and not was_ready), do: event(credited, {:readable, id}), else: credited
+          end
+        end
+    end
+  end
+
+  fn reset_in(sink c: QuicConn, id: Int, code: Int, final: Int) :: QuicConn do
+    let {later, found} = peer_stream(c, id, false, 4)
+
+    case found do
+      nil -> later
+
+      s ->
+        if (not s.open) do
+          later
+        else
+          let unread = s.ready
+          let taken = QuicStreams.reset_in(s, code, final)
+          let f = fl(later)
+
+          cond do
+            taken.error != 0 -> failed(later, taken.error, 4, "RESET_STREAM")
+
+            f.data_received + taken.grew > f.max_data ->
+              failed(later, flow_control_error(), 4, "connection flow control")
+
+            true ->
+              let grew = taken.grew
+              let put = settled(consumed(received_more(later, grew, true), unread), taken)
+
+              event(connection_credit(put), {:readable, id})
+          end
+        end
+    end
+  end
+
+  fn stop_in(sink c: QuicConn, id: Int, code: Int) :: QuicConn do
+    let {later, found} = peer_stream(c, id, true, 5)
+
+    case found do
+      nil -> later
+
+      s ->
+        if (not s.open or s.reset >= 0 or QuicStreams.send_done?(s)) do
+          later
+        else
+          let stopped = QuicStreams.reset_out(%QuicStream{s | stop_code: code}, code)
+          let final = stopped.offset
+
+          event(queued(stream_put(later, stopped), {:reset_stream, id, code, final}), {:writable, id})
+        end
+    end
+  end
+
+  fn max_stream_data_in(sink c: QuicConn, id: Int, limit: Int) :: QuicConn do
+    let {later, found} = peer_stream(c, id, true, 17)
+
+    case found do
+      nil -> later
+
+      s ->
+        cond do
+          not s.open or limit <= s.send_max -> later
+
+          true ->
+            let waiting = s.queued > 0
+            let rank = s.rank
+            let put = stream_put(later, %QuicStream{s | send_max: limit})
+
+            if (waiting), do: queued_to_send(put, id, rank), else: put
+        end
+    end
+  end
+
+  fn max_streams_in(sink c: QuicConn, bidi: Bool, limit: Int) :: QuicConn do
+    let f = fl(c)
+    let current = if (bidi), do: f.max_bidi, else: f.max_uni
+
+    if (limit <= current) do
+      c
+    else
+      event(
+        with_fl(c, if (bidi), do: %QuicFlow{f | max_bidi: limit}, else: %QuicFlow{f | max_uni: limit}),
+        {:streams, bidi}
+      )
+    end
+  end
+
+  fn cids_issued(sink c: QuicConn) :: QuicConn do
+    let i = ids(c)
+    let limit = smaller(remote(c).id_limit, our_cid_limit())
+
+    if (c.client or List.length(i.local_cids) >= limit or Binary.size(i.dcid) == 0) do
+      c
+    else
+      let id = new_cid()
+      let sequence = i.next_cid
+      let token = reset_token(i.secret, id)
+      let issued = queued(
+        with_ids(c, %QuicIds{i | local_cids: i.local_cids ++ [{sequence, id}], next_cid: sequence + 1}),
+        {:new_connection_id, sequence, 0, id, token}
+      )
+
+      cids_issued(event(issued, {:cid, id}))
+    end
+  end
+
+  fn new_cid_in(sink c: QuicConn, sequence: Int, retire: Int, id: Binary, token: Binary) :: QuicConn do
+    let i = ids(c)
+    let known = List.find(i.peer_cids, fn entry -> entry_sequence(entry) == sequence end)
+    let reused = List.any?(i.peer_cids, fn entry ->
+      entry_sequence(entry) != sequence and entry_id(entry) == text_of(id)
+    end)
+
+    cond do
+      c.state >= 2 -> c
+
+      known != nil ->
+        if (entry_text(known) == text_of(id)) do
+          c
+        else
+          failed(c, protocol_violation(), 24, "connection ID sequence number reused")
+        end
+
+      reused -> failed(c, protocol_violation(), 24, "connection ID issued twice")
+
+      sequence < i.retired_before or sequence < i.dcid_seq -> queued(c, {:retire_connection_id, sequence})
+
+      true ->
+        let before = larger(retire, i.retired_before)
+        let kept = List.filter([{sequence, id, token} | i.peer_cids], fn entry -> entry_sequence(entry) >= before end)
+        let gone = List.filter(i.peer_cids, fn entry -> entry_sequence(entry) < before end)
+
+        if (List.length(kept) > our_cid_limit()) do
+          failed(c, connection_id_limit_error(), 24, "too many connection IDs")
+        else
+          let moved = i.dcid_seq < before
+          let stored = with_ids(c, %QuicIds{i | peer_cids: kept, retired_before: before})
+          let retiring = List.reduce(gone, stored, fn entry, acc ->
+            queued(acc, {:retire_connection_id, entry_sequence(entry)})
+          end)
+
+          if (moved), do: next_dcid(retiring), else: retiring
+        end
+    end
+  end
+
+  fn entry_id(entry: {Int, Binary, Binary}) :: String do
+    let {_, id, _} = entry
+
+    text_of(id)
+  end
+
+  fn entry_text(entry: {Int, Binary, Binary}?) :: String do
+    case entry do
+      nil -> ""
+      found -> entry_id(found)
+    end
+  end
+
+  fn entry_sequence(entry: {Int, Binary, Binary}) :: Int do
+    let {sequence, _, _} = entry
+
+    sequence
+  end
+
+  fn next_dcid(sink c: QuicConn) :: QuicConn do
+    let i = ids(c)
+    let current = i.dcid_seq
+    let candidates = List.filter(i.peer_cids, fn entry -> entry_sequence(entry) > current end)
+
+    case List.min_by(candidates, fn entry -> entry_sequence(entry) end) do
+      nil -> c
+      {sequence, id, _} -> with_ids(c, %QuicIds{i | dcid: id, dcid_seq: sequence})
+    end
+  end
+
+  fn retire_in(sink c: QuicConn, sequence: Int) :: QuicConn do
+    let i = ids(c)
+
+    cond do
+      c.state >= 2 -> c
+
+      sequence >= i.next_cid -> failed(c, protocol_violation(), 25, "retiring a connection ID never issued")
+
+      true ->
+        case List.find(i.local_cids, fn entry -> local_sequence(entry) == sequence end) do
+          nil -> c
+
+          {_, id} ->
+            let kept = List.filter(i.local_cids, fn entry -> local_sequence(entry) != sequence end)
+
+            cids_issued(event(with_ids(c, %QuicIds{i | local_cids: kept}), {:cid_retired, id}))
+        end
+    end
+  end
+
+  fn local_sequence(entry: {Int, Binary}) :: Int do
+    let {sequence, _} = entry
+
+    sequence
+  end
+
+  fn migrated(sink c: QuicConn, address: Ip.Address, port: Int, now: Int) :: QuicConn do
+    if (c.client or not c.confirmed) do
+      c
+    else
+      let nonce = case Random.bytes(8) do
+        nil -> Binary.new(8)
+        found -> found
+      end
+      let p = pa(c)
+      let keep_old = p.validated or p.old_port == 0
+      let moved = %QuicPath{
+        p | address: address,
+        port: port,
+        old_address: (if (keep_old), do: p.address, else: p.old_address),
+        old_port: (if (keep_old), do: p.port, else: p.old_port),
+        validated: false,
+        amp_in: 0,
+        amp_out: 0,
+        challenge: nonce,
+        challenge_at: now,
+        challenges: 1
+      }
+      let fresh = QuicCongestion.new(cfg(c).cubic, 1200)
+      let old = ids(c).dcid_seq
+
+      old_dcid_retired(next_dcid(with_cc(with_pa(c, moved), fresh)), old)
+    end
+  end
+
+  fn old_dcid_retired(sink c: QuicConn, old: Int) :: QuicConn do
+    let i = ids(c)
+
+    if (i.dcid_seq == old) do
+      c
+    else
+      let kept = List.filter(i.peer_cids, fn entry -> entry_sequence(entry) != old end)
+
+      queued(with_ids(c, %QuicIds{i | peer_cids: kept}), {:retire_connection_id, old})
+    end
+  end
+
+  fn path_response_in(sink c: QuicConn, data: Binary) :: QuicConn do
+    let p = pa(c)
+
+    if (Binary.size(p.challenge) == 8 and text_of(data) == text_of(p.challenge)) do
+      with_pa(c, %QuicPath{p | validated: true, challenge: empty(), challenge_at: 0, challenges: 0, old_port: 0})
+    else
+      c
+    end
+  end
+
+  # Measures peer activity: stream bytes, and 64 more per request stream, as a request may be as small as a pong.
+  pub fn work(c: QuicConn) :: Int, do: fl(c).data_received + 64 * fl(c).peer_bidi
+
+  pub fn deadline(c: QuicConn) :: Int do
+    cond do
+      c.state == 4 -> 0
+
+      c.state >= 2 -> c.close_at
+
+      true ->
+        let config = cfg(c)
+        let p = pa(c)
+        let handshake = if (c.complete or config.handshake_ms <= 0) do
+          0
+        else
+          c.started_at + config.handshake_ms * 1000
+        end
+        let challenge = if (p.challenge_at > 0), do: p.challenge_at + 3 * pto_us(c), else: 0
+
+        soonest([rec(c).timer, lv(c, 2).ack_at, c.idle_at, keep_at(c), handshake, challenge, pace_at(c)], 0)
+    end
+  end
+
+  fn pace_at(c: QuicConn) :: Int do
+    let g = cc(c)
+    let wait = QuicCongestion.pacing_wait(g, c.mtu, rec(c).smoothed)
+
+    if (wait == 0 or QuicCongestion.room(g) < c.mtu or quiet?(c)), do: 0, else: g.budget_at + wait
+  end
+
+  fn soonest(times: [Int], best: Int) :: Int do
+    case times do
+      [] -> best
+      [t | rest] -> soonest(rest, if (t > 0 and (best == 0 or t < best)), do: t, else: best)
+    end
+  end
+
+  pub fn on_timer(sink c: QuicConn, now: Int) :: QuicConn do
+    let timed = %QuicConn{c | last_now: now}
+    let handshake_ms = cfg(timed).handshake_ms
+
+    cond do
+      timed.state == 4 -> timed
+
+      timed.state >= 2 -> if (now >= timed.close_at), do: %QuicConn{timed | state: 4}, else: timed
+
+      timed.idle_at > 0 and now >= timed.idle_at -> vanished(timed, "idle timeout")
+
+      not timed.complete and handshake_ms > 0 and now >= timed.started_at + handshake_ms * 1000 ->
+        vanished(timed, "handshake timeout")
+
+      true ->
+        let pathed = path_timer(ack_timer(keep_timer(timed, now), now), now)
+        let timer = rec(pathed).timer
+
+        if (pathed.state < 2 and timer > 0 and now >= timer), do: loss_timer(pathed, now), else: pathed
+    end
+  end
+
+  fn ack_timer(sink c: QuicConn, now: Int) :: QuicConn do
+    let l = lv(c, 2)
+
+    if (l.ack_at > 0 and now >= l.ack_at), do: with_lv(c, 2, %QuicLevel{l | ack_due: true, ack_at: 0}), else: c
+  end
+
+  fn path_timer(sink c: QuicConn, now: Int) :: QuicConn do
+    let p = pa(c)
+
+    cond do
+      p.challenge_at == 0 or now < p.challenge_at + 3 * pto_us(c) -> c
+
+      p.challenges > -3 and p.challenges < 3 ->
+        let tries = if (p.challenges < 0), do: 0 - p.challenges, else: p.challenges
+
+        with_pa(c, %QuicPath{p | challenge_at: now, challenges: tries + 1})
+
+      p.old_port != 0 ->
+        with_pa(
+          c,
+          %QuicPath{
+            p | address: p.old_address,
+            port: p.old_port,
+            old_port: 0,
+            validated: true,
+            challenge: empty(),
+            challenge_at: 0,
+            challenges: 0
+          }
+        )
+
+      true -> vanished(c, "path validation failed")
+    end
+  end
+
+  fn loss_timer(sink c: QuicConn, now: Int) :: QuicConn do
+    let before = rec(c)
+    let space = before.timer_space
+    let open = hollow(c)
+    let r = QuicRecovery.on_timeout(before, now)
+    let probe = r.probe
+
+    if (probe < 0) do
+      let lost = QuicRecovery.lost(r, space)
+      let newest = QuicRecovery.largest_lost_time(r, space)
+      let persistent = r.persistent
+
+      rearmed(losses(with_rec(open, r), space, lost, newest, persistent, now), now)
+    else
+      let sent = if (probe < 2), do: QuicRecovery.outstanding(r, probe), else: []
+      let again = List.flat_map(sent, fn p -> crypto_of(p.infos) end)
+      let stored = with_rec(open, r)
+      let requeued = List.reduce(again, stored, fn piece, acc -> crypto_piece(acc, probe, piece) end)
+
+      rearmed(%QuicConn{requeued | probes: (if (probe == 2), do: 2, else: 1), probe_space: probe}, now)
+    end
+  end
+
+  fn crypto_piece(sink c: QuicConn, space: Int, piece: {Int, Binary}) :: QuicConn do
+    let {at, data} = piece
+    let waits = List.any?(lv(c, space).crypto_out, fn queued ->
+      let {start, _} = queued
+
+      start == at
+    end)
+
+    if (waits), do: c, else: crypto_requeued(c, space, at, data)
+  end
+
+  pub fn flush(sink c: QuicConn, now: Int) :: QuicConn do
+    let timed = %QuicConn{c | last_now: now}
+
+    cond do
+      timed.state == 4 or timed.state == 3 -> timed
+
+      timed.state == 2 -> if (timed.close_due), do: close_sent(timed), else: timed
+
+      quiet?(timed) -> timed
+
+      true ->
+        let rtt = rec(timed).smoothed
+        let paced = with_cc(timed, QuicCongestion.paced(cc(timed), now, rtt))
+
+        rearmed(flushing(paced, now, 64), now)
+    end
+  end
+
+  fn quiet?(c: QuicConn) :: Bool do
+    if (not c.confirmed or c.probes > 0 or c.control != [] or c.sendable != [] or c.datagrams_out != []) do
+      false
+    else
+      let l = lv(c, 2)
+      let p = pa(c)
+
+      not l.ack_due and l.crypto_out == [] and p.responses == [] and p.challenge_at == 0
+    end
+  end
+
+  fn flushing(sink c: QuicConn, now: Int, left: Int) :: QuicConn do
+    if (left <= 0 or c.state >= 2) do
+      c
+    else
+      let before = List.length(c.out)
+      let next = datagram_built(c, now)
+
+      if (List.length(next.out) == before), do: next, else: flushing(next, now, left - 1)
+    end
+  end
+
+  pub type Plan = {Int, Int, [QuicFrame.T], String, Bool}
+
+  fn long_overhead(c: QuicConn, space: Int) :: Int do
+    let i = ids(c)
+    let token = if (space == 0), do: QuicVarint.size_of(Binary.size(i.token)) + Binary.size(i.token), else: 0
+
+    7 + Binary.size(i.dcid) + Binary.size(i.scid) + token + 2 + 16
+  end
+
+  fn short_overhead(c: QuicConn) :: Int, do: 1 + Binary.size(ids(c).dcid) + 16
+
+  fn number_size(r: QuicRecovery, space: Int) :: Int do
+    larger(QuicPacket.number_size(QuicRecovery.next_number(r, space), QuicRecovery.largest_acked(r, space)), 2)
+  end
+
+  fn datagram_built(sink c: QuicConn, now: Int) :: QuicConn do
+    let p = pa(c)
+    let limited = not c.client and not p.validated
+    let allowance = if (limited), do: 3 * p.amp_in - p.amp_out, else: c.mtu
+    let room = smaller(c.mtu, allowance)
+
+    if (room < 64) do
+      c
+    else
+      let {a, plan0, used0} = planned(c, 0, room, now)
+      let {b, plan1, used1} = planned(a, 1, room - used0, now)
+      let {d, plan2, used2} = planned(b, 2, room - used0 - used1, now)
+      let plans = plan0 ++ plan1 ++ plan2
+
+      if (plans == []) do
+        d
+      else
+        let total = used0 + used1 + used2
+        let must_pad = plan0 != [] and (d.client or List.any?(plan0, fn q -> plan_eliciting?(q) end))
+        let probing = List.any?(plan2, fn q -> plan_probes?(q) end)
+        let target = if (must_pad or probing), do: smaller(1200, room), else: 0
+        let padding = if (total < target), do: target - total, else: 0
+
+        sealed_out(d, plans, padding, now)
+      end
+    end
+  end
+
+  fn plan_eliciting?(p: Plan) :: Bool do
+    let {_, _, _, _, eliciting} = p
+
+    eliciting
+  end
+
+  fn plan_probes?(p: Plan) :: Bool do
+    let {_, _, infos, _, _} = p
+
+    List.any?(infos, fn f -> path_frame?(f) end)
+  end
+
+  fn path_frame?(f: QuicFrame.T) :: Bool do
+    case f do
+      {:path_challenge, _} -> true
+      {:path_response, _} -> true
+      _ -> false
+    end
+  end
+
+  fn planned(sink c: QuicConn, space: Int, room: Int, now: Int) :: {QuicConn, [Plan], Int} do
+    let l = lv(c, space)
+    let r = rec(c)
+    let number = QuicRecovery.next_number(r, space)
+    let overhead = (if (space == 2), do: short_overhead(c), else: long_overhead(c, space)) + number_size(r, space)
+
+    if (l.write == nil or room < overhead + 8) do
+      {c, [], 0}
+    else
+      let budget = room - overhead
+      let sending = has_content?(c, l, space)
+      let ack_frames = ack_planned(l, sending, now)
+      let ack_text = String.concat(List.map(ack_frames, fn f -> QuicFrame.encoded(f) end))
+      let acked = if (ack_frames == []) do
+        c
+      else
+        with_lv(c, space, %QuicLevel{l | ack_due: false, ack_at: 0, unacked: 0, pending: false})
+      end
+      let probing = acked.probes > 0 and acked.probe_space == space
+      let g = cc(acked)
+      let open = (QuicCongestion.room(g) >= acked.mtu and QuicCongestion.pacing_wait(g, acked.mtu, r.smoothed) == 0) or
+        probing
+      let {filled, infos, texts, eliciting} = if (open) do
+        content(acked, space, budget - String.byte_size(ack_text), now, probing)
+      else
+        {acked, [], [], false}
+      end
+
+      if (ack_frames == [] and infos == []) do
+        {filled, [], 0}
+      else
+        let text = case texts do
+          [] -> ack_text
+          [one] -> if (ack_text == ""), do: one, else: ack_text <> one
+          _ -> String.concat([ack_text | texts])
+        end
+        let probed = if (probing and eliciting), do: %QuicConn{filled | probes: filled.probes - 1}, else: filled
+
+        {probed, [{space, number, ack_frames ++ infos, text, eliciting}], overhead + String.byte_size(text)}
+      end
+    end
+  end
+
+  fn ack_planned(l: QuicLevel, sending: Bool, now: Int) :: [QuicFrame.T] do
+    if (l.ranges == [] or not (l.ack_due or (l.pending and sending))) do
+      []
+    else
+      let delay = if (now > l.largest_at), do: (now - l.largest_at) >>> 3, else: 0
+
+      [{:ack, l.largest, delay, l.ranges, -1, -1, -1}]
+    end
+  end
+
+  fn has_content?(c: QuicConn, l: QuicLevel, space: Int) :: Bool do
+    if (space < 2) do
+      l.crypto_out != []
+    else
+      l.crypto_out != [] or
+        (c.complete and (c.control != [] or c.sendable != [] or c.datagrams_out != [] or pa(c).responses != []))
+    end
+  end
+
+  fn content(
+    sink c: QuicConn,
+    space: Int,
+    room: Int,
+    _now: Int,
+    probing: Bool
+  ) :: {QuicConn, [QuicFrame.T], [String], Bool} do
+    let {a, crypto_frames, crypto_texts, left} = crypto_content(c, space, room, [], [])
+    let {b, frames1, texts1, _} = if (space == 2 and a.complete) do
+      app_content(a, left)
+    else
+      {a, [], [], left}
+    end
+    let frames_all = crypto_frames ++ frames1
+    let texts_all = crypto_texts ++ texts1
+
+    if (frames_all == [] and probing) do
+      {b, [:ping], [QuicFrame.encoded(:ping)], true}
+    else
+      {b, frames_all, texts_all, frames_all != []}
+    end
+  end
+
+  fn crypto_content(
+    sink c: QuicConn,
+    space: Int,
+    room: Int,
+    sink frames: [QuicFrame.T],
+    sink texts: [String]
+  ) :: {QuicConn, [QuicFrame.T], [String], Int} do
+    let l = lv(c, space)
+
+    case l.crypto_out do
+      [] -> {c, List.reverse(frames), List.reverse(texts), room}
+
+      [{at, data} | rest] ->
+        let size = Binary.size(data)
+        let head = 1 + QuicVarint.size_of(at) + 2
+
+        if (room < head + 1) do
+          {c, List.reverse(frames), List.reverse(texts), room}
+        else
+          let count = smaller(size, room - head)
+          let f: QuicFrame.T = {:crypto, at, if (count == size), do: data, else: Binary.slice(data, 0, count)}
+          let left = if (count == size), do: rest, else: [{at + count, Binary.slice(data, count, size - count)} | rest]
+          let text = QuicFrame.encoded(f)
+
+          crypto_content(
+            with_lv(c, space, %QuicLevel{l | crypto_out: left}),
+            space,
+            room - String.byte_size(text),
+            [f | frames],
+            [text | texts]
+          )
+        end
+    end
+  end
+
+  fn app_content(sink c: QuicConn, room: Int) :: {QuicConn, [QuicFrame.T], [String], Int} do
+    let {a, f1, t1, left1} = path_content(c, room)
+    let {b, f2, t2, left2} = control_content(a, left1, [], [])
+    let {d, f3, t3, left3} = datagram_content(b, left2, [], [])
+    let {e, f4, t4, left4} = stream_content(d, left3, [], [], List.length(d.sendable))
+
+    {e, f1 ++ f2 ++ f3 ++ f4, t1 ++ t2 ++ t3 ++ t4, left4}
+  end
+
+  fn path_content(sink c: QuicConn, room: Int) :: {QuicConn, [QuicFrame.T], [String], Int} do
+    let p = pa(c)
+    let challenge_due = Binary.size(p.challenge) == 8 and p.challenges > 0
+
+    case p.responses do
+      [data | rest] ->
+        if (room < 9) do
+          {c, [], [], room}
+        else
+          let f: QuicFrame.T = {:path_response, data}
+
+          {with_pa(c, %QuicPath{p | responses: rest}), [f], [QuicFrame.encoded(f)], room - 9}
+        end
+
+      [] ->
+        if (challenge_due and room >= 9) do
+          let f: QuicFrame.T = {:path_challenge, p.challenge}
+
+          {with_pa(c, %QuicPath{p | challenges: 0 - p.challenges}), [f], [QuicFrame.encoded(f)], room - 9}
+        else
+          {c, [], [], room}
+        end
+    end
+  end
+
+  fn control_content(
+    sink c: QuicConn,
+    room: Int,
+    sink frames: [QuicFrame.T],
+    sink texts: [String]
+  ) :: {QuicConn, [QuicFrame.T], [String], Int} do
+    case c.control do
+      [] -> {c, List.reverse(frames), List.reverse(texts), room}
+
+      [f | rest] ->
+        let text = QuicFrame.encoded(f)
+        let size = String.byte_size(text)
+
+        if (size > room) do
+          {c, List.reverse(frames), List.reverse(texts), room}
+        else
+          control_content(%QuicConn{c | control: rest}, room - size, [f | frames], [text | texts])
+        end
+    end
+  end
+
+  fn datagram_content(
+    sink c: QuicConn,
+    room: Int,
+    sink frames: [QuicFrame.T],
+    sink texts: [String]
+  ) :: {QuicConn, [QuicFrame.T], [String], Int} do
+    case c.datagrams_out do
+      [] -> {c, List.reverse(frames), List.reverse(texts), room}
+
+      [data | rest] ->
+        let f: QuicFrame.T = {:datagram, data}
+        let text = QuicFrame.encoded(f)
+        let size = String.byte_size(text)
+
+        if (size > room) do
+          {c, List.reverse(frames), List.reverse(texts), room}
+        else
+          datagram_content(%QuicConn{c | datagrams_out: rest}, room - size, [f | frames], [text | texts])
+        end
+    end
+  end
+
+  fn stream_content(
+    sink c: QuicConn,
+    room: Int,
+    sink frames: [QuicFrame.T],
+    sink texts: [String],
+    tries: Int
+  ) :: {QuicConn, [QuicFrame.T], [String], Int} do
+    streams_tried(c, room, frames, texts, tries, [])
+  end
+
+  fn streams_tried(
+    sink c: QuicConn,
+    room: Int,
+    sink frames: [QuicFrame.T],
+    sink texts: [String],
+    tries: Int,
+    sink held: [Int]
+  ) :: {QuicConn, [QuicFrame.T], [String], Int} do
+    case c.sendable do
+      [] -> {held_back(c, held), List.reverse(frames), List.reverse(texts), room}
+
+      [entry | rest] ->
+        let id = entry >>> 4
+
+        if (tries <= 0 or room < 24) do
+          {held_back(c, held), List.reverse(frames), List.reverse(texts), room}
+        else
+          case stream_at(c, id) do
+            nil -> streams_tried(%QuicConn{c | sendable: rest}, room, frames, texts, tries - 1, held)
+
+            s ->
+              let {next, made, again} = stream_frame(%QuicConn{c | sendable: rest}, s, id, room)
+
+              case made do
+                [] ->
+                  streams_tried(
+                    next,
+                    room,
+                    frames,
+                    texts,
+                    tries - 1,
+                    (if (again >= 0), do: [(id <<< 4) ||| again | held], else: held)
+                  )
+
+                [f | _] ->
+                  let text = QuicFrame.encoded(f)
+                  let queued = if (again >= 0), do: queued_to_send(next, id, again), else: next
+
+                  streams_tried(queued, room - String.byte_size(text), [f | frames], [text | texts], tries - 1, held)
+              end
+          end
+        end
+    end
+  end
+
+  fn held_back(sink c: QuicConn, held: [Int]) :: QuicConn do
+    case held do
+      [] -> c
+      _ -> List.reduce(List.reverse(held), c, fn entry, acc -> queued_to_send(acc, entry >>> 4, entry &&& 15) end)
+    end
+  end
+
+  fn stream_frame(sink c: QuicConn, sink s: QuicStream, id: Int, room: Int) :: {QuicConn, [QuicFrame.T], Int} do
+    let f = fl(c)
+    let credit = f.peer_max_data - f.data_sent
+    let was_full = s.queued >= write_buffer()
+    let {later, made, fresh} = QuicStreams.next_frame(s, room, if (credit > 0), do: credit, else: 0)
+    let more = QuicStreams.sendable?(later)
+    let rank = later.rank
+    let drained = was_full and later.queued < write_buffer()
+    let blocked = QuicStreams.blocked?(later) and later.blocked_at != later.send_max
+    let limit = later.send_max
+    let starved = credit <= 0 and f.data_blocked_at != f.peer_max_data and later.queued > 0
+    let peer_max = f.peer_max_data
+    let flowing = with_fl(
+      c,
+      %QuicFlow{
+        f | data_sent: f.data_sent + fresh,
+        data_blocked_at: (if (starved), do: peer_max, else: f.data_blocked_at)
+      }
+    )
+    let put = stream_put(flowing, if (blocked), do: %QuicStream{later | blocked_at: limit}, else: later)
+    let noted = if (blocked), do: queued(put, {:stream_data_blocked, id, limit}), else: put
+    let warned = if (starved), do: queued(noted, {:data_blocked, peer_max}), else: noted
+
+    {(if (drained), do: event(warned, {:writable, id}), else: warned), made, (if (more), do: rank, else: -1)}
+  end
+
+  fn sealed_out(sink c: QuicConn, plans: [Plan], padding: Int, now: Int) :: QuicConn do
+    let count = List.length(plans)
+    let {later, parts} = each_sealed(c, plans, padding, count, now, [])
+
+    if (parts == []) do
+      later
+    else
+      let datagram = case parts do
+        [one] -> bin(one)
+        _ -> bin(String.concat(parts))
+      end
+      let p = pa(later)
+      let sent = with_pa(later, %QuicPath{p | amp_out: p.amp_out + Binary.size(datagram)})
+
+      %QuicConn{sent | out: [{p.address, p.port, datagram} | sent.out]}
+    end
+  end
+
+  fn sealed_packet(c: QuicConn, space: Int, number: Int, size: Int, payload: Binary) :: Binary? do
+    let i = ids(c)
+
+    case lv(c, space).write do
+      nil -> nil
+
+      keys ->
+        if (space == 2) do
+          QuicPacket.short_sealed(i.dcid, 0, ph(c).key_phase, number, size, payload, keys)
+        else
+          QuicPacket.long_sealed(
+            c.version,
+            (if (space == 0), do: QuicPacket.initial(), else: QuicPacket.handshake()),
+            i.dcid,
+            i.scid,
+            i.token,
+            number,
+            size,
+            payload,
+            keys
+          )
+        end
+    end
+  end
+
+  fn each_sealed(
+    sink c: QuicConn,
+    plans: [Plan],
+    padding: Int,
+    left: Int,
+    now: Int,
+    sink parts: [String]
+  ) :: {QuicConn, [String]} do
+    case plans do
+      [] -> {c, List.reverse(parts)}
+
+      [{space, number, infos, text, eliciting} | rest] ->
+        let pad = if (left == 1), do: padding, else: 0
+        let short = 4 - String.byte_size(text)
+        let zeros = larger(pad, if (short > 0), do: short, else: 0)
+        let payload = bin(if (zeros > 0), do: text <> text_of(Binary.new(zeros)), else: text)
+        let r = rec(c)
+
+        case sealed_packet(c, space, number, number_size(r, space), payload) do
+          nil -> each_sealed(c, rest, padding, left - 1, now, parts)
+
+          bytes ->
+            let recorded = recorded(
+              hollow(c),
+              r,
+              space,
+              number,
+              Binary.size(bytes),
+              eliciting,
+              eliciting or zeros > 0,
+              infos,
+              now
+            )
+
+            each_sealed(recorded, rest, padding, left - 1, now, [text_of(bytes) | parts])
+        end
+    end
+  end
+
+  fn recorded(
+    sink c: QuicConn,
+    sink r: QuicRecovery,
+    space: Int,
+    number: Int,
+    size: Int,
+    eliciting: Bool,
+    in_flight: Bool,
+    infos: [QuicFrame.T],
+    now: Int
+  ) :: QuicConn do
+    let sent = %QuicSent{
+      number: number,
+      time: now,
+      size: size,
+      eliciting: eliciting,
+      in_flight: in_flight,
+      state: 0,
+      infos: infos
+    }
+    let stored = with_rec(c, QuicRecovery.on_sent(r, space, sent))
+    let counted = if (in_flight), do: with_cc(stored, QuicCongestion.on_sent(cc(stored), size)), else: stored
+    let dropped = if (counted.client and space == 1), do: space_discarded(counted, 0), else: counted
+    let idle = if (eliciting and not dropped.sent_since_receive) do
+      idle_reset(%QuicConn{dropped | sent_since_receive: true}, now)
+    else
+      dropped
+    end
+
+    if (space == 2), do: aged(idle), else: idle
+  end
+
+  fn aged(sink c: QuicConn) :: QuicConn do
+    let p = ph(c)
+    let skip = p.packets + 1 >= p.skip_at
+    let counted = with_ph(
+      c,
+      %QuicPhase{
+        p | sealed: p.sealed + 1,
+        packets: p.packets + 1,
+        skip_at: (if (skip), do: p.skip_at + skip_distance(), else: p.skip_at)
+      }
+    )
+    let skipped = if (skip), do: number_skipped(counted), else: counted
+    let limit = seal_limit(suite_of(skipped))
+
+    cond do
+      p.sealed + 1 >= limit - limit / 8 and p.phase_acked and skipped.confirmed -> keys_rotated(skipped)
+      p.sealed + 1 >= limit - close_margin() -> failed(skipped, aead_limit_reached(), 0, "confidentiality limit")
+      true -> skipped
+    end
+  end
+
+  fn suite_of(c: QuicConn) :: Int do
+    case lv(c, 2).write do
+      nil -> 1
+      keys -> keys.suite
+    end
+  end
+
+  fn number_skipped(sink c: QuicConn) :: QuicConn do
+    let r = rec(c)
+
+    with_rec(hollow(c), QuicRecovery.skipped(r, 2))
+  end
+
+  fn close_sent(sink c: QuicConn) :: QuicConn do
+    case c.closing do
+      [] -> %QuicConn{c | close_due: false}
+
+      [f | _] ->
+        let early: QuicFrame.T = case f do
+          {:connection_close, false, _, _, _} -> {:connection_close, true, application_error(), 0, empty()}
+          other -> other
+        end
+        let later = close_packet(c, 1, early, 0) ++ close_packet(c, 2, f, 0)
+        let parts = close_packet(c, 0, early, 1200 - String.byte_size(String.concat(later))) ++ later
+        let p = pa(c)
+
+        if (parts == [] or (not c.client and not p.validated and p.amp_out + 1200 > 3 * p.amp_in)) do
+          %QuicConn{c | close_due: false}
+        else
+          let datagram = bin(String.concat(parts))
+          let sent = with_pa(c, %QuicPath{p | amp_out: p.amp_out + Binary.size(datagram)})
+
+          %QuicConn{sent | close_due: false, out: [{p.address, p.port, datagram} | sent.out]}
+        end
+    end
+  end
+
+  fn close_packet(c: QuicConn, space: Int, f: QuicFrame.T, size: Int) :: [String] do
+    if (space == 2 and not c.complete and c.client) do
+      []
+    else
+      let number = QuicRecovery.next_number(rec(c), space) + c.close_count
+      let text = QuicFrame.encoded(f)
+      let wanted = if (space == 0 and c.client), do: size - long_overhead(c, 0) - 4, else: 4
+      let short = wanted - String.byte_size(text)
+      let payload = bin(if (short > 0), do: text <> text_of(Binary.new(short)), else: text)
+
+      case sealed_packet(c, space, number, 4, payload) do
+        nil -> []
+        bytes -> [text_of(bytes)]
+      end
+    end
+  end
+end

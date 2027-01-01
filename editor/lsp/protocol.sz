@@ -1,0 +1,395 @@
+from std.text import { Json }
+from std.text.Json import { Value }
+from std.codec import { Encode, Decode }
+
+pub struct Position do
+  line: Int
+  character: Int
+  derive Encode, Decode
+end
+
+pub struct Location do
+  uri: String
+  range: Protocol.Range
+  derive Encode, Decode
+end
+
+pub struct TextEdit do
+  range: Protocol.Range
+  newText: String
+  derive Encode, Decode
+end
+
+pub struct Diagnostic do
+  range: Protocol.Range
+  severity: Int
+  source: String
+  message: String
+  # LSP tag 1 is "unnecessary"; the editor fades it.
+  @json(omit_nil: true)
+  tags: [Int]? = nil
+  derive Encode, Decode
+end
+
+pub struct MarkupContent do
+  kind: String
+  value: String
+  derive Encode
+end
+
+pub struct Hover do
+  contents: MarkupContent
+  derive Encode
+end
+
+pub struct InlayHint do
+  position: Position
+  label: String
+  kind: Int
+  derive Encode
+end
+
+pub struct CompletionItem do
+  label: String
+  kind: Int
+  derive Encode
+end
+
+pub struct WorkspaceEdit do
+  changes: %{String => [TextEdit]}
+  derive Encode
+end
+
+pub struct CodeAction do
+  title: String
+  kind: String
+  edit: WorkspaceEdit
+  derive Encode
+end
+
+pub struct SemanticTokens do
+  data: [Int]
+  derive Encode
+end
+
+pub struct DocumentSymbol do
+  name: String
+  @json(omit_nil: true)
+  detail: String? = nil
+  kind: Int
+  range: Protocol.Range
+  selectionRange: Protocol.Range
+  @json(omit_nil: true)
+  children: [DocumentSymbol]? = nil
+  derive Encode
+end
+
+pub struct SaveOptions do
+  includeText: Bool
+  derive Encode
+end
+
+pub struct TextDocumentSync do
+  openClose: Bool
+  change: Int
+  save: SaveOptions
+  derive Encode
+end
+
+pub struct CompletionOptions do
+  triggerCharacters: [String]
+  derive Encode
+end
+
+pub struct TokenLegend do
+  tokenTypes: [String]
+  tokenModifiers: [String]
+  derive Encode
+end
+
+pub struct SemanticTokensOptions do
+  legend: TokenLegend
+  full: Bool
+  derive Encode
+end
+
+pub struct ServerCapabilities do
+  textDocumentSync: TextDocumentSync
+  inlayHintProvider: Bool
+  definitionProvider: Bool
+  hoverProvider: Bool
+  referencesProvider: Bool
+  completionProvider: CompletionOptions
+  codeActionProvider: Bool
+  documentFormattingProvider: Bool
+  documentSymbolProvider: Bool
+  semanticTokensProvider: SemanticTokensOptions
+  derive Encode
+end
+
+pub struct ServerInfo do
+  name: String
+  derive Encode
+end
+
+pub struct InitializeResult do
+  capabilities: ServerCapabilities
+  serverInfo: ServerInfo
+  derive Encode
+end
+
+pub struct ResponseError do
+  code: Int
+  message: String
+  derive Encode
+end
+
+pub struct PublishDiagnosticsParams do
+  uri: String
+  diagnostics: [Diagnostic]
+  derive Encode
+end
+
+pub struct NullReply do
+  jsonrpc: String
+  id: Value
+  result: Value
+  derive Encode
+end
+
+pub struct InitializeReply do
+  jsonrpc: String
+  id: Value
+  result: InitializeResult
+  derive Encode
+end
+
+pub struct HoverReply do
+  jsonrpc: String
+  id: Value
+  result: Hover
+  derive Encode
+end
+
+pub struct LocationReply do
+  jsonrpc: String
+  id: Value
+  result: Location
+  derive Encode
+end
+
+pub struct LocationsReply do
+  jsonrpc: String
+  id: Value
+  result: [Location]
+  derive Encode
+end
+
+pub struct CompletionReply do
+  jsonrpc: String
+  id: Value
+  result: [CompletionItem]
+  derive Encode
+end
+
+pub struct InlayHintReply do
+  jsonrpc: String
+  id: Value
+  result: [InlayHint]
+  derive Encode
+end
+
+pub struct ActionReply do
+  jsonrpc: String
+  id: Value
+  result: [CodeAction]
+  derive Encode
+end
+
+pub struct TokensReply do
+  jsonrpc: String
+  id: Value
+  result: SemanticTokens
+  derive Encode
+end
+
+pub struct EditsReply do
+  jsonrpc: String
+  id: Value
+  result: [TextEdit]
+  derive Encode
+end
+
+pub struct SymbolsReply do
+  jsonrpc: String
+  id: Value
+  result: [DocumentSymbol]
+  derive Encode
+end
+
+pub struct ErrorReply do
+  jsonrpc: String
+  id: Value
+  error: ResponseError
+  derive Encode
+end
+
+pub struct FileWatcher do
+  globPattern: String
+  derive Encode
+end
+
+pub struct WatchOptions do
+  watchers: [FileWatcher]
+  derive Encode
+end
+
+pub struct Registration do
+  id: String
+  method: String
+  registerOptions: WatchOptions
+  derive Encode
+end
+
+pub struct RegistrationParams do
+  registrations: [Registration]
+  derive Encode
+end
+
+pub struct RegistrationRequest do
+  jsonrpc: String
+  id: String
+  method: String
+  params: RegistrationParams
+  derive Encode
+end
+
+pub struct ShowMessageParams do
+  @json(name: "type")
+  kind: Int
+  message: String
+  derive Encode
+end
+
+pub struct MessageNotification do
+  jsonrpc: String
+  method: String
+  params: ShowMessageParams
+  derive Encode
+end
+
+pub struct DiagnosticsNotification do
+  jsonrpc: String
+  method: String
+  params: PublishDiagnosticsParams
+  derive Encode
+end
+
+mod Protocol do
+  pub struct Range do
+    start: Position
+    @json(name: "end")
+    stop: Position
+    derive Encode, Decode
+  end
+
+  pub type Answer =
+    | :nothing
+    | {:initialize, InitializeResult}
+    | {:hover, Hover}
+    | {:location, Location}
+    | {:locations, [Location]}
+    | {:completion, [CompletionItem]}
+    | {:inlays, [InlayHint]}
+    | {:actions, [CodeAction]}
+    | {:tokens, SemanticTokens}
+    | {:edits, [TextEdit]}
+    | {:symbols, [DocumentSymbol]}
+
+  pub fn encoded(value: t) :: String when t: Encode do
+    case Json.encode(value) do
+      {:ok, text} -> text
+      {:error, _} -> ""
+    end
+  end
+
+  pub fn respond(id: Value, answer: Answer) :: String do
+    case answer do
+      :nothing -> encoded(%NullReply{jsonrpc: "2.0", id: id, result: :null})
+
+      {:initialize, found} ->
+        encoded(%InitializeReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:hover, found} ->
+        encoded(%HoverReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:location, found} ->
+        encoded(%LocationReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:locations, found} ->
+        encoded(%LocationsReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:completion, found} ->
+        encoded(%CompletionReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:inlays, found} ->
+        encoded(%InlayHintReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:actions, found} ->
+        encoded(%ActionReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:tokens, found} ->
+        encoded(%TokensReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:edits, found} ->
+        encoded(%EditsReply{jsonrpc: "2.0", id: id, result: found})
+
+      {:symbols, found} ->
+        encoded(%SymbolsReply{jsonrpc: "2.0", id: id, result: found})
+    end
+  end
+
+  pub fn failure(id: Value, code: Int, message: String) :: String do
+    encoded(%ErrorReply{jsonrpc: "2.0", id: id, error: %ResponseError{code: code, message: message}})
+  end
+
+  pub fn watched_files() :: String do
+    let method = "workspace/didChangeWatchedFiles"
+    let sources = %FileWatcher{globPattern: "**/*.sz"}
+    let project = %FileWatcher{globPattern: "**/zysu.toml"}
+    let registration = %Registration{
+      id: "zysu-files",
+      method: method,
+      registerOptions: %WatchOptions{watchers: [sources, project]}
+    }
+
+    encoded(
+      %RegistrationRequest{
+        jsonrpc: "2.0",
+        id: "zysu-files",
+        method: "client/registerCapability",
+        params: %RegistrationParams{registrations: [registration]}
+      }
+    )
+  end
+
+  pub fn warned(text: String) :: String do
+    encoded(
+      %MessageNotification{
+        jsonrpc: "2.0",
+        method: "window/showMessage",
+        params: %ShowMessageParams{kind: 2, message: text}
+      }
+    )
+  end
+
+  pub fn published(uri: String, found: [Diagnostic]) :: String do
+    encoded(
+      %DiagnosticsNotification{
+        jsonrpc: "2.0",
+        method: "textDocument/publishDiagnostics",
+        params: %PublishDiagnosticsParams{uri: uri, diagnostics: found}
+      }
+    )
+  end
+end

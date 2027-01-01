@@ -1,0 +1,77 @@
+from std.net.tls import { TlsConfig }
+from std.net.http import { HttpClient }
+from std.internal.runtime import { Descriptor }
+
+mod DnsResolver do
+  pub struct
+    servers: [DnsServer],
+    search: [String],
+    ndots: Int,
+    timeout_ms: Int,
+    attempts: Int,
+    rotate: Bool,
+    edns_size: Int,
+    tcp_only: Bool,
+    no_aaaa: Bool,
+    hosts: [HostEntry],
+    cache: Array([{String, DnsEntry}]),
+    cache_size: Int,
+    cache_limit: Int,
+    turn: Int,
+    max_ttl: Int,
+    negative_max_ttl: Int,
+    zones: [DnsZone],
+    watch: Descriptor?,
+    servers_unread: Bool = false,
+    hosts_unread: Bool = false,
+    scratch: %{String => DnsMessage},
+    tcp_idle: [DnsConnection],
+    reach: [{String, Bool, Int}],
+    tls_servers: [DnsTlsServer],
+    tls_strict: Bool,
+    tls_roots: [Binary],
+    https_urls: [String],
+    https_client: [HttpClient],
+    https_tls: [TlsConfig],
+    https_get: Bool,
+    dnssec_mode: Int,
+    dnssec_zones: [DnssecZone],
+    dnssec_anchors: [{String, Int, Int, Int, String, Int, Int}],
+    dnssec_spent: Int,
+    dnssec_verified: Int,
+    dnssec_hashed: Int,
+    dnssec_until: Int
+end
+
+mod DnsZone do
+  pub struct
+    domain: String,
+    servers: [DnsServer],
+    mdns: Bool,
+    timeout_ms: Int
+end
+
+mod DnsEntry do
+  pub struct
+    expires: Int,
+    answer: DnsAnswer,
+    size: Int
+end
+
+mod DnsConnection do
+  pub struct
+    key: String,
+    stream: DnsStream,
+    used: Int
+end
+
+mod DnsStream do
+  pub struct
+    put: (Binary) -> Bool,
+    take: (Int, Int) -> DnsIo.Read,
+    close: () -> :ok
+end
+
+mod DnsIo do
+  pub type Read = {:ok, Binary} | :timeout | :failed
+end

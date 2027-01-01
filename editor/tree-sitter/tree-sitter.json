@@ -1,0 +1,20 @@
+{
+  "grammars": [
+    {
+      "name": "zysu",
+      "camelcase": "Zysu",
+      "scope": "source.zysu",
+      "path": ".",
+      "file-types": ["sz"],
+      "highlights": "queries/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Gramatica da linguagem zysu para o tree-sitter",
+    "links": {
+      "repository": "https://example.invalid/zysu"
+    }
+  }
+}

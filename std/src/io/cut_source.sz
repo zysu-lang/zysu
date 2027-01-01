@@ -1,0 +1,61 @@
+from std.internal.runtime import { Memory }
+
+mod CutSource do
+  pub struct
+    bytes: Binary,
+    at: Int,
+    sizes: [Int],
+    next: [Int],
+    fail_at: Int,
+    failure: ReadError,
+    reads: Int
+
+  pub fn new(sink bytes: Binary, sizes: [Int]) :: CutSource do
+    %CutSource{bytes: bytes, at: 0, sizes: sizes, next: sizes, fail_at: -1, failure: :reset, reads: 0}
+  end
+
+  pub fn failing(sink bytes: Binary, sizes: [Int], at: Int, failure: ReadError) :: CutSource do
+    %CutSource{bytes: bytes, at: 0, sizes: sizes, next: sizes, fail_at: at, failure: failure, reads: 0}
+  end
+
+  pub fn reads(source: CutSource) :: Int, do: source.reads
+end
+
+impl ByteSource, for: CutSource do
+  fn read_into(inout s, inout buffer, at, room) do
+    s.reads = s.reads + 1
+    if (at < 0 or room < 1 or at + room > buffer.size) do
+      {:error, {:failed, "no room to read into"}}
+    else
+      let piece = case s.next do
+        [] ->
+          case s.sizes do
+            [] -> room
+
+            [first | rest] ->
+              s.next = rest
+              first
+          end
+
+        [first | rest] ->
+          s.next = rest
+          first
+      end
+      let wanted = if (piece < 1), do: 1, else: piece
+      let left = s.bytes.size - s.at
+      let upto = if (s.fail_at >= 0 and s.fail_at - s.at < left), do: s.fail_at - s.at, else: left
+
+      cond do
+        s.fail_at >= 0 and s.at >= s.fail_at -> {:error, s.failure}
+
+        true ->
+          let small = if (upto < wanted), do: upto, else: wanted
+          let count = if (small < room), do: small, else: room
+
+          Memory.copy_bytes(buffer.bytes + at, s.bytes.bytes + s.at, count)
+          s.at = s.at + count
+          {:ok, count}
+      end
+    end
+  end
+end

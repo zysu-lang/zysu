@@ -1,0 +1,178 @@
+# A copy of std.crypto.Sha256, until the zysu that builds this one has it.
+mod Sha256 do
+  type Words = {Int, Int, Int, Int, Int, Int, Int, Int}
+  type Block = {Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int}
+
+  pub fn digest(bytes: Binary) :: Binary do
+    let count = (Binary.size(bytes) + 8) / 64 + 1
+    let {a, b, c, d, e, f, g, h} = blocks(bytes, 0, count, initial(), constants())
+
+    written([a, b, c, d, e, f, g, h], 0, Binary.new(32))
+  end
+
+  fn written(words: [Int], at: Int, sink made: Binary) :: Binary do
+    case words do
+      [] ->
+        made
+
+      [word | rest] ->
+        let first = Binary.set(made, at, UInt8.wrap(word >>> 24))
+        let second = Binary.set(first, at + 1, UInt8.wrap(word >>> 16))
+        let third = Binary.set(second, at + 2, UInt8.wrap(word >>> 8))
+
+        written(rest, at + 4, Binary.set(third, at + 3, UInt8.wrap(word)))
+    end
+  end
+
+  fn initial() :: Words do
+    {1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225}
+  end
+
+  fn constants() :: [Int] do
+    [
+      1116352408,
+      1899447441,
+      3049323471,
+      3921009573,
+      961987163,
+      1508970993,
+      2453635748,
+      2870763221,
+      3624381080,
+      310598401,
+      607225278,
+      1426881987,
+      1925078388,
+      2162078206,
+      2614888103,
+      3248222580,
+      3835390401,
+      4022224774,
+      264347078,
+      604807628,
+      770255983,
+      1249150122,
+      1555081692,
+      1996064986,
+      2554220882,
+      2821834349,
+      2952996808,
+      3210313671,
+      3336571891,
+      3584528711,
+      113926993,
+      338241895,
+      666307205,
+      773529912,
+      1294757372,
+      1396182291,
+      1695183700,
+      1986661051,
+      2177026350,
+      2456956037,
+      2730485921,
+      2820302411,
+      3259730800,
+      3345764771,
+      3516065817,
+      3600352804,
+      4094571909,
+      275423344,
+      430227734,
+      506948616,
+      659060556,
+      883997877,
+      958139571,
+      1322822218,
+      1537002063,
+      1747873779,
+      1955562222,
+      2024104815,
+      2227730452,
+      2361852424,
+      2428436474,
+      2756734187,
+      3204031479,
+      3329325298
+    ]
+  end
+
+  fn blocks(bytes: Binary, index: Int, count: Int, state: Words, constants: [Int]) :: Words do
+    if (index == count) do
+      state
+    else
+      let last = index == count - 1
+      let next = added(state, rounds(state, block(bytes, index * 64, last), constants))
+
+      blocks(bytes, index + 1, count, next, constants)
+    end
+  end
+
+  fn block(bytes: Binary, at: Int, last: Bool) :: Block do
+    let bits = Binary.size(bytes) * 8
+    let high = if (last), do: bits >>> 32, else: word(bytes, at + 56)
+    let low = if (last), do: low(bits), else: word(bytes, at + 60)
+    let {a, b, c, d} = four(bytes, at)
+    let {e, f, g, h} = four(bytes, at + 16)
+    let {i, j, k, l} = four(bytes, at + 32)
+
+    {a, b, c, d, e, f, g, h, i, j, k, l, word(bytes, at + 48), word(bytes, at + 52), high, low}
+  end
+
+  fn four(bytes: Binary, at: Int) :: {Int, Int, Int, Int} do
+    {word(bytes, at), word(bytes, at + 4), word(bytes, at + 8), word(bytes, at + 12)}
+  end
+
+  fn word(bytes: Binary, at: Int) :: Int do
+    let high = (byte(bytes, at) <<< 24) ||| (byte(bytes, at + 1) <<< 16)
+
+    high ||| (byte(bytes, at + 2) <<< 8) ||| byte(bytes, at + 3)
+  end
+
+  fn byte(bytes: Binary, at: Int) :: Int do
+    let size = Binary.size(bytes)
+
+    cond do
+      at < size -> UInt8.to_int(Binary.at(bytes, at))
+      at == size -> 128
+      true -> 0
+    end
+  end
+
+  fn added(first: Words, second: Words) :: Words do
+    let {a, b, c, d, e, f, g, h} = first
+    let {i, j, k, l, m, n, o, p} = second
+
+    {low(a + i), low(b + j), low(c + k), low(d + l), low(e + m), low(f + n), low(g + o), low(h + p)}
+  end
+
+  fn rounds(state: Words, words: Block, constants: [Int]) :: Words do
+    case constants do
+      [] ->
+        state
+
+      [constant | rest] ->
+        let {a, b, c, d, e, f, g, h} = state
+        let {word, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _} = words
+        let turned = rotated(e, 6) ^^^ rotated(e, 11) ^^^ rotated(e, 25)
+        let chosen = (e &&& f) ^^^ ((e ^^^ 4294967295) &&& g)
+        let first = h + turned + chosen + constant + word
+        let most = (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+        let second = (rotated(a, 2) ^^^ rotated(a, 13) ^^^ rotated(a, 22)) + most
+
+        rounds({low(first + second), a, b, c, low(d + first), e, f, g}, moved(words), rest)
+    end
+  end
+
+  fn moved(words: Block) :: Block do
+    let {a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p} = words
+    let early = rotated(b, 7) ^^^ rotated(b, 18) ^^^ (b >>> 3)
+    let late = rotated(o, 17) ^^^ rotated(o, 19) ^^^ (o >>> 10)
+
+    {b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, low(a + early + j + late)}
+  end
+
+  fn low(x: Int) :: Int, do: x &&& 4294967295
+
+  fn rotated(x: Int, count: Int) :: Int, do: (x >>> count) ||| low(x <<< (32 - count))
+end

@@ -1,0 +1,49 @@
+from std.internal.crypto import { Sha256Block }
+
+# SHA-256 (FIPS 180-4), all at once or in parts. The state is a value, so messages with a common start can share it.
+mod Sha256 do
+  pub struct
+    words: Sha256Block.Words,
+    rest: Binary,
+    size: Int
+
+  pub fn digest(bytes: Binary) :: Binary, do: finished(added(new(), bytes))
+
+  pub fn digest(text: String) :: Binary, do: digest(Binary.from_string(text))
+
+  pub fn new() :: Sha256, do: %Sha256{words: Sha256Block.initial(), rest: Binary.new(0), size: 0}
+
+  pub fn added(hash: Sha256, bytes: Binary) :: Sha256 do
+    let whole = Binary.concat(hash.rest, bytes)
+    let count = whole.size / 64
+    let words = if (count == 0) do
+      hash.words
+    else
+      Sha256Block.with_room(fn room -> Sha256Block.blocks(hash.words, whole.bytes, count, room) end)
+    end
+
+    %Sha256{words: words, rest: Binary.slice(whole, count * 64, whole.size - count * 64), size: hash.size + bytes.size}
+  end
+
+  pub fn finished(hash: Sha256) :: Binary, do: Sha256Block.to_binary(added(hash, ending(hash)).words)
+
+  fn ending(hash: Sha256) :: Binary do
+    let left = hash.rest.size
+    let count = if (left < 56), do: 64 - left, else: 128 - left
+    let made = Binary.new(count)
+    let bytes = made.bytes
+
+    bytes[0] = 128
+    sized(bytes + count - 8, hash.size * 8, 0)
+    made
+  end
+
+  fn sized(at: Pointer(UInt8), bits: Int, index: Int) :: :ok do
+    if (index == 8) do
+      :ok
+    else
+      at[index] = UInt8.wrap(bits >>> (56 - index * 8))
+      sized(at, bits, index + 1)
+    end
+  end
+end

@@ -1,0 +1,88 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Value }
+
+mod ForeignCall do
+  pub fn called(context: Context, inout code: Code, callee: Call, args: [Typed.E], kinds: [String]) :: Value do
+    let values = Operands.values(context, &code, args)
+    let passed = List.map(List.zip(values, args), fn pair ->
+      let {value, arg} = pair
+
+      extended(context, value, Typed.type_of(arg))
+    end)
+    let given = spread(&code, passed)
+    let fixed = List.index_of(kinds, "...")
+    let parameters = parameter_kinds(given, fixed)
+    let returned = returned(context, callee.returns)
+
+    Code.declare(&code, callee.symbol, "declare #{returned} @#{callee.symbol}(#{parameters})")
+    let target = if (fixed == nil), do: "@#{callee.symbol}", else: "(#{parameters}) @#{callee.symbol}"
+    let text = "#{target}(#{Value.show(given)})"
+
+    if (returned == "void") do
+      Code.line(&code, "call void #{text}")
+      nothing(context, &code, callee.returns)
+    else
+      Code.value(&code, Context.kind(context, callee.returns), "call #{returned} #{text}")
+    end
+  end
+
+  fn parameter_kinds(given: [Value], fixed: Int?) :: String do
+    let kinds = List.map(given, fn value -> value.kind end)
+
+    case fixed do
+      nil -> String.join(kinds, ", ")
+      count -> String.join(List.take(kinds, count), ", ") <> ", ..."
+    end
+  end
+
+  fn returned(context: Context, t: Type.T) :: String do
+    let kind = Context.kind(context, t)
+    let word = extension(context, t)
+
+    cond do
+      kind == "{}" or Types.head(context.program, t) == :atom -> "void"
+      word == "" -> kind
+      true -> "#{word} #{kind}"
+    end
+  end
+
+  fn nothing(context: Context, inout code: Code, t: Type.T) :: Value do
+    case Types.resolve(context.program, t) do
+      {:atom, name} -> Literals.atom(context, &code, name, t)
+      _ -> Value.unit()
+    end
+  end
+
+  fn extended(context: Context, value: Value, t: Type.T) :: Value do
+    let word = extension(context, t)
+
+    if (word == ""), do: value, else: %Value{value | kind: "#{value.kind} #{word}"}
+  end
+
+  fn extension(context: Context, t: Type.T) :: String do
+    case Types.resolve(context.program, t) do
+      {:sized, bits, true} when bits < 32 -> "signext"
+      {:sized, bits, false} when bits < 32 -> "zeroext"
+      :bool -> "zeroext"
+      _ -> ""
+    end
+  end
+
+  fn spread(inout code: Code, values: [Value]) :: [Value] do
+    case values do
+      [] ->
+        []
+
+      [value | rest] when value.kind == "%zy.text" ->
+        let address = Value.pointer(Code.extract(&code, value, 0))
+        let size = Value.int(Code.extract(&code, value, 1))
+
+        [address, size | spread(&code, rest)]
+
+      [value | rest] ->
+        [value | spread(&code, rest)]
+    end
+  end
+end

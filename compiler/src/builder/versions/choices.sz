@@ -1,0 +1,98 @@
+mod Choices do
+  pub type Met = {Term, Step}
+
+  pub struct
+    steps: %{String => [Step]},
+    order: Int = 0,
+    level: Int = 0
+
+  pub fn none() :: Choices, do: %Choices{steps: Map.new()}
+
+  pub fn known(choices: Choices, library: String) :: Term do
+    case Map.get_or(choices.steps, library, []) do
+      [] -> Term.unknown(library)
+      [last | _] -> last.known
+    end
+  end
+
+  pub fn imply?(choices: Choices, term: Term) :: Bool, do: Term.implies?(known(choices, term.library), term)
+
+  pub fn chosen(sink choices: Choices, library: String, version: Version) :: Choices do
+    let level = choices.level + 1
+
+    added(%Choices{choices | level: level}, Term.exactly(library, version), {:chosen, version})
+  end
+
+  pub fn followed(sink choices: Choices, term: Term, rule: Int) :: Choices, do: added(choices, term, {:follows, rule})
+
+  fn added(sink choices: Choices, term: Term, origin: Step.Origin) :: Choices do
+    let known = Term.both(known(choices, term.library), term)
+    let step = %Step{term: term, known: known, level: choices.level, order: choices.order, origin: origin}
+    let steps = [step | Map.get_or(choices.steps, term.library, [])]
+
+    %Choices{choices | order: step.order + 1, steps: Map.put(choices.steps, term.library, steps)}
+  end
+
+  pub fn undone(sink choices: Choices, level: Int) :: Choices do
+    let left = Map.map_values(choices.steps, fn steps -> List.drop_while(steps, fn step -> step.level > level end) end)
+
+    %Choices{choices | steps: Map.filter(left, fn _, steps -> steps != [] end), level: level}
+  end
+
+  pub fn waiting(choices: Choices) :: [String] do
+    choices.steps
+    |> Map.filter(fn _, steps -> waiting?(steps) end)
+    |> Map.keys()
+    |> List.sort(&String.before?/2)
+  end
+
+  fn waiting?(steps: [Step]) :: Bool do
+    case steps do
+      [] -> false
+      [last | _] -> last.known.positive and List.flat_map(steps, &version_in/1) == []
+    end
+  end
+
+  pub fn versions(choices: Choices) :: [{String, Version}] do
+    List.flat_map(List.sort(Map.keys(choices.steps), &String.before?/2), fn library ->
+      let chosen = List.flat_map(Map.get_or(choices.steps, library, []), &version_in/1)
+
+      List.map(chosen, fn version -> {library, version} end)
+    end)
+  end
+
+  fn version_in(step: Step) :: [Version] do
+    case step.origin do
+      {:chosen, version} -> [version]
+      {:follows, _} -> []
+    end
+  end
+
+  pub fn last_met(choices: Choices, terms: [Term]) :: Met? do
+    let met = List.flat_map(terms, fn term ->
+      case first_met(choices, term) do
+        nil -> []
+        step -> [{term, step}]
+      end
+    end)
+
+    List.max_by(met, fn both ->
+      let {_, step} = both
+
+      step.order
+    end)
+  end
+
+  pub fn level_met(choices: Choices, term: Term) :: Int do
+    case first_met(choices, term) do
+      nil -> 0
+      step -> step.level
+    end
+  end
+
+  fn first_met(choices: Choices, term: Term) :: Step? do
+    Map.get_or(choices.steps, term.library, [])
+    |> List.take_while(fn step -> Term.implies?(step.known, term) end)
+    |> List.last()
+  end
+end

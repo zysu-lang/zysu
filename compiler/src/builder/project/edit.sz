@@ -1,0 +1,187 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+
+mod Edit do
+  pub fn quoted(text: String) :: String do
+    let escaped = text |> String.replace("\\", "\\\\") |> String.replace("\"", "\\\"")
+
+    "\"#{escaped}\""
+  end
+
+  pub fn with_dependency(text: String, p: Project, dependency: Dependency) :: Compile.Result(String) do
+    let name = dependency.name
+    let others = List.filter(p.dependencies, fn one -> one.name != name end)
+    let wanted = %Project{p | dependencies: List.sort([dependency | others], &Dependency.before?/2)}
+
+    case dependency.origin do
+      {:registry, version} -> proven(from_registry(text, name, version), wanted, "#{name} = #{quoted(version)}")
+      {:version, address, version} -> proven(from_git(text, name, address, version), wanted, "[dependencies.#{name}]")
+      _ -> {:error, Msg.text(:edit_failed, [name])}
+    end
+  end
+
+  pub fn without_dependency(text: String, p: Project, name: String) :: Compile.Result(String) do
+    let others = List.filter(p.dependencies, fn one -> one.name != name end)
+
+    proven(removed(text, name), %Project{p | dependencies: others}, name)
+  end
+
+  pub fn with_version(text: String, p: Project, version: String) :: Compile.Result(String) do
+    let line = "version = #{quoted(version)}"
+    let pieces = TomlPiece.all(text)
+    let next = case TomlPiece.pair(pieces, ["project"], "version") do
+      nil -> with_new_version(text, pieces, line)
+      found -> with_value(text, found, version)
+    end
+
+    proven(next, %Project{p | version: version}, line)
+  end
+
+  fn with_new_version(text: String, pieces: [TomlPiece], line: String) :: String do
+    case TomlPiece.pair(pieces, ["project"], "name") do
+      nil -> after_piece(text, TomlPiece.table(pieces, ["project"]), line)
+      name -> after_piece(text, name, line)
+    end
+  end
+
+  # Parses the edited text again, to be sure that it says what was wanted.
+  fn proven(text: String, wanted: Project, what: String) :: Compile.Result(String) do
+    case Project.parsed("zysu.toml", text, Project.folder_name()) do
+      {:ok, found} when found == wanted -> {:ok, text}
+      _ -> {:error, Msg.text(:edit_failed, [what])}
+    end
+  end
+
+  fn from_registry(text: String, name: String, version: String) :: String do
+    let line = "#{name} = #{quoted(version)}"
+    let section = ["dependencies"]
+    let pieces = TomlPiece.all(text)
+
+    case TomlPiece.pair(pieces, section, name) do
+      nil ->
+        case TomlPiece.table(pieces, section) do
+          nil -> appended(text, ["[dependencies]", line])
+          table -> after_piece(text, TomlPiece.last_in(pieces, table), line)
+        end
+
+      found ->
+        with_value(text, found, version)
+    end
+  end
+
+  fn from_git(text: String, name: String, address: String, version: String) :: String do
+    case TomlPiece.pair(TomlPiece.all(text), ["dependencies", name], "version") do
+      nil -> appended(text, ["[dependencies.#{name}]", "git = #{quoted(address)}", "version = #{quoted(version)}"])
+      found -> with_value(text, found, version)
+    end
+  end
+
+  fn with_value(text: String, piece: TomlPiece, value: String) :: String do
+    Cursor.until(text, piece.value) <> quoted(value) <> Cursor.since(text, piece.stop)
+  end
+
+  fn after_piece(text: String, piece: TomlPiece?, line: String) :: String do
+    case piece do
+      nil ->
+        text
+
+      found ->
+        let at = Cursor.line_stop(text, found.stop)
+        let before = Cursor.until(text, at)
+        let line_start = Cursor.line_start(text, found.start)
+        let indent = if (found.key == nil), do: "", else: Cursor.between(text, line_start, found.start)
+
+        "#{ended(before, ending(text))}#{indent}#{line}#{ending(text)}#{Cursor.since(text, at)}"
+    end
+  end
+
+  fn appended(text: String, lines: [String]) :: String do
+    let ending = ending(text)
+    let closed = ended(text, ending)
+    let gap = if (closed == "" or String.ends_with?(closed, ending <> ending)), do: "", else: ending
+
+    closed <> gap <> String.concat(List.map(lines, fn line -> line <> ending end))
+  end
+
+  fn ending(text: String) :: String, do: if (String.contains?(text, "\r\n")), do: "\r\n", else: "\n"
+
+  fn ended(text: String, ending: String) :: String do
+    if (text == "" or String.ends_with?(text, "\n")), do: text, else: text <> ending
+  end
+
+  fn removed(text: String, name: String) :: String do
+    let pieces = TomlPiece.all(text)
+
+    case TomlPiece.pair(pieces, ["dependencies"], name) do
+      nil -> without_table(text, pieces, TomlPiece.table(pieces, ["dependencies", name]))
+      pair -> without_empty_section(without_lines(text, pair.start, pair.stop))
+    end
+  end
+
+  fn without_lines(text: String, start: Int, stop: Int) :: String do
+    Cursor.until(text, Cursor.line_start(text, start)) <> Cursor.since(text, Cursor.line_stop(text, stop))
+  end
+
+  fn without_table(text: String, pieces: [TomlPiece], table: TomlPiece?) :: String do
+    case table do
+      nil -> text
+      found -> joined(text, found.start, TomlPiece.last_in(pieces, found).stop)
+    end
+  end
+
+  fn joined(text: String, start: Int, stop: Int) :: String do
+    let before = Cursor.until(text, Cursor.line_start(text, start))
+    let rest = Cursor.since(text, Cursor.line_stop(text, stop))
+    let blank_before = before == "" or String.ends_with?(before, "\n\n") or String.ends_with?(before, "\n\r\n")
+
+    cond do
+      not blank_before -> before <> rest
+      rest == "" -> without_ending(before)
+      true -> before <> without_first_blank(rest)
+    end
+  end
+
+  fn without_ending(text: String) :: String do
+    let ending = if (String.ends_with?(text, "\r\n")), do: "\r\n", else: "\n"
+
+    Text.or_empty(String.strip_suffix(text, ending))
+  end
+
+  fn without_first_blank(text: String) :: String do
+    cond do
+      String.starts_with?(text, "\n") -> Cursor.since(text, 1)
+      String.starts_with?(text, "\r\n") -> Cursor.since(text, 2)
+      true -> text
+    end
+  end
+
+  fn without_empty_section(text: String) :: String do
+    let pieces = TomlPiece.all(text)
+
+    case TomlPiece.table(pieces, ["dependencies"]) do
+      nil -> text
+      table when TomlPiece.last_in(pieces, table) != table -> text
+      table -> if (noted?(text, pieces, table)), do: text, else: joined(text, table.start, table.stop)
+    end
+  end
+
+  fn noted?(text: String, pieces: [TomlPiece], table: TomlPiece) :: Bool do
+    let stop = Cursor.line_stop(text, table.stop)
+    let lines = case List.find(pieces, fn piece -> piece.key == nil and piece.start > table.start end) do
+      nil -> String.split(Cursor.since(text, stop), "\n")
+      next -> until_last_blank(String.split(Cursor.between(text, stop, next.start), "\n"))
+    end
+
+    List.any?([Cursor.between(text, table.stop, stop) | lines], fn line -> String.contains?(line, "#") end)
+  end
+
+  fn until_last_blank(lines: [String]) :: [String] do
+    let ended = List.drop(List.reverse(lines), 1)
+
+    case List.drop_while(ended, fn line -> String.trim(line) != "" end) do
+      [] -> lines
+      kept -> kept
+    end
+  end
+end

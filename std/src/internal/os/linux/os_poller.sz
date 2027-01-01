@@ -1,0 +1,100 @@
+from std.internal.runtime import { Memory }
+
+mod OsPoller do
+  var one: Int = 1
+
+  pub fn create() :: Int, do: Syscalls.poller_create()
+
+  pub fn close(fd: Int) :: :ok do
+    let _ = Syscalls.invoke_kernel(:close, fd, 0, 0, 0, 0)
+
+    :ok
+  end
+
+  pub fn signal_create() :: Int, do: Syscalls.semaphore_create()
+
+  pub fn signal_close(signal: Int) :: :ok, do: close(signal)
+
+  pub fn signal_watch(poller: Int, signal: Int) :: Int, do: armed(poller, 1, signal, 2147483649, 0)
+
+  pub fn signal_add(_poller: Int, signal: Int) :: :ok do
+    let raw: Pointer(UInt8) = static_word_address(one)
+    let _ = Syscalls.counter_add(signal, raw)
+
+    :ok
+  end
+
+  pub fn signal_take(_poller: Int, _signal: Int) :: :ok, do: :ok
+
+  pub fn watch_shared(poller: Int, fd: Int, data: Int) :: Int, do: armed(poller, 1, fd, 268435457, data)
+
+  pub fn watch_level(poller: Int, fd: Int, data: Int) :: Int, do: armed(poller, 1, fd, 1, data)
+
+  pub fn watch_edge(poller: Int, fd: Int, data: Int) :: Int, do: armed(poller, 1, fd, 2147491853, data)
+
+  # Not needed: `watch_edge` covers writing, and epoll reports it only after a write found no room.
+  pub fn watch_writing(_poller: Int, _fd: Int, _data: Int) :: Int, do: 0
+
+  pub fn watch_once(poller: Int, fd: Int, writing: Bool, data: Int) :: Int do
+    armed(poller, 1, fd, if (writing), do: 1073741828, else: 1073750017, data)
+  end
+
+  pub fn unwatch(poller: Int, fd: Int) :: :ok do
+    let _ = armed(poller, 2, fd, 0, 0)
+
+    :ok
+  end
+
+  pub fn duplicate(fd: Int) :: Int, do: Syscalls.duplicate(fd)
+
+  pub fn events_bytes() :: Int, do: 64 * EpollEvent.bytes()
+
+  pub fn poll(poller: Int, events: Pointer(UInt8), timeout: Int) :: Int do
+    Syscalls.poller_poll(poller, events, 64, timeout)
+  end
+
+  pub fn event_data(events: Pointer(UInt8), i: Int) :: Int do
+    let words: Pointer(UInt32) = events + i * EpollEvent.bytes() + EpollEvent.data_offset()
+    let low: Int = words[0]
+    let high: Int = words[1]
+
+    low ||| (high <<< 32)
+  end
+
+  pub fn event_reads?(events: Pointer(UInt8), i: Int) :: Bool do
+    let words: Pointer(UInt32) = events + i * EpollEvent.bytes()
+    let mask: Int = words[0]
+
+    (mask &&& 8217) != 0
+  end
+
+  pub fn event_writes?(events: Pointer(UInt8), i: Int) :: Bool do
+    let words: Pointer(UInt32) = events + i * EpollEvent.bytes()
+    let mask: Int = words[0]
+
+    (mask &&& 28) != 0
+  end
+
+  fn armed(poller: Int, op: Int, fd: Int, mask: Int, data: Int) :: Int do
+    let event = Memory.allocate(16)
+    let words: Pointer(UInt32) = event
+    let data_words: Pointer(UInt32) = event + EpollEvent.data_offset()
+
+    words[0] = narrowed(mask)
+    data_words[0] = narrowed(data &&& 4294967295)
+    data_words[1] = narrowed(data >>> 32)
+    let made = Syscalls.poller_control(poller, op, fd, event)
+
+    Memory.release(event, 16)
+    made
+  end
+
+  fn narrowed(value: Int) :: UInt32 do
+    let fitted: UInt32? = value &&& 4294967295
+
+    case fitted do
+      nil -> 0
+      found -> found
+    end
+  end
+end

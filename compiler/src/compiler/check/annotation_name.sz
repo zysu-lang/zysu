@@ -1,0 +1,101 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+mod AnnotationName do
+  pub fn found(
+    program: Program,
+    m: Mod,
+    all: [Mod],
+    qualifier: String?,
+    key: String
+  ) :: {:ok, [Mod]} | {:error, Msg.T} do
+    let keyed = List.filter(all, fn annotation -> Annotation.key(annotation) == key end)
+
+    case qualifier do
+      nil ->
+        let seen = List.filter(keyed, fn annotation -> visible?(program, m, annotation.scope) end)
+
+        if (seen != []), do: {:ok, seen}, else: {:error, unseen(program, m, all, keyed, key)}
+
+      name ->
+        let owner = case Program.find(program, m, name) do
+          nil -> ""
+          found -> found.name
+        end
+        let named = List.filter(keyed, fn annotation -> annotation.scope == owner end)
+
+        if (named != []), do: {:ok, named}, else: {:error, Msg.of(:annotation_none, [name <> "." <> key])}
+    end
+  end
+
+  fn visible?(program: Program, m: Mod, owner_name: String) :: Bool do
+    case Program.get(program, owner_name) do
+      nil -> false
+
+      owner ->
+        m.name == owner_name or m.scope == owner_name or owner.package == m.package or
+          List.any?(Map.values(m.aliases), fn full -> full == owner.name or full == owner.package end)
+    end
+  end
+
+  fn unseen(program: Program, m: Mod, all: [Mod], keyed: [Mod], key: String) :: Msg.T do
+    let scopes = List.uniq(List.map(keyed, fn annotation -> annotation.scope end))
+    let own = List.filter(scopes, fn scope -> not in_std?(program, scope) end)
+
+    case if (own == []), do: scopes, else: own do
+      [] -> misspelled(program, m, all, key)
+      [only] -> Msg.of(:annotation_not_visible, [key, only])
+      many -> Msg.of(:annotation_not_visible_any, [key, String.join(many, ", ")])
+    end
+  end
+
+  fn in_std?(program: Program, name: String) :: Bool do
+    case Program.get(program, name) do
+      nil -> false
+      m -> StandardLibrary.in_std?(m.package)
+    end
+  end
+
+  fn misspelled(program: Program, m: Mod, all: [Mod], key: String) :: Msg.T do
+    let near = List.filter(all, fn annotation ->
+      visible?(program, m, annotation.scope) and near?(Text.or_empty(Annotation.key(annotation)), key)
+    end)
+
+    case near do
+      [] -> Msg.of(:annotation_none, [key])
+      [first | _] -> Msg.of(:annotation_unknown, [key, Text.or_empty(Annotation.key(first)), first.scope])
+    end
+  end
+
+  pub fn near?(a: String, b: String) :: Bool do
+    let changes = distance(a, b)
+
+    changes <= 1 + String.byte_size(b) / 4 and changes < String.byte_size(b)
+  end
+
+  fn distance(a: String, b: String) :: Int do
+    let first = List.range(0, String.byte_size(b) + 1)
+    let last = List.fold(List.range(0, String.byte_size(a)), first, fn i, row ->
+      next_row(String.byte_at(a, i), b, 0, row, [i + 1])
+    end)
+
+    case List.last(last) do
+      nil -> 0
+      found -> found
+    end
+  end
+
+  fn next_row(byte: Int, text: String, at: Int, above: [Int], done: [Int]) :: [Int] do
+    case {above, done} do
+      {[corner, over | rest], [left | _]} ->
+        let changed = if (String.byte_at(text, at) == byte), do: corner, else: corner + 1
+
+        next_row(byte, text, at + 1, [over | rest], [smallest(smallest(over + 1, left + 1), changed) | done])
+
+      _ -> List.reverse(done)
+    end
+  end
+
+  fn smallest(a: Int, b: Int) :: Int, do: if (a < b), do: a, else: b
+end

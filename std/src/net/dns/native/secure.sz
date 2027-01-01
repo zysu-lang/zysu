@@ -1,0 +1,13 @@
+from std.net.tls import { TlsConfig }
+
+mod DnsSecure do
+  pub fn available?() :: Bool, do: false
+
+  pub fn config(_roots: Binary?) :: TlsConfig?, do: nil
+
+  pub fn config_for(_roots: Binary?, _protocols: [String]) :: TlsConfig?, do: nil
+
+  pub fn release(_config: TlsConfig) :: :ok, do: :ok
+
+  pub fn stream(_server: DnsServer, _auth_name: String, _config: TlsConfig, _timeout_ms: Int) :: DnsStream?, do: nil
+end

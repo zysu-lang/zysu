@@ -1,0 +1,140 @@
+from std.text.TomlCursor import { Read }
+from std.text.TomlNode import { Content, Table }
+
+mod TomlParser do
+  pub fn parse(text: String) :: Read(Table) do
+    var c = %TomlCursor{text: text}
+
+    document(&c, Map.new(), [], [])
+  end
+
+  fn document(inout c: TomlCursor, sink root: Table, path: [String], seen: [[String]]) :: Read(Table) do
+    TomlCursor.skip_blank(&c)
+    cond do
+      TomlCursor.ended?(c) -> {:ok, root}
+      TomlCursor.next?(c, "[[") -> {:error, c.line, {:unsupported, :arrays_of_tables}}
+      TomlCursor.taken?(&c, "[") -> header(&c, root, seen)
+      true -> pair(&c, root, path, seen)
+    end
+  end
+
+  fn header(inout c: TomlCursor, sink root: Table, seen: [[String]]) :: Read(Table) do
+    with {:ok, names} <- table_name(&c, []),
+         {:ok, _} <- TomlCursor.end_of_line(&c),
+         {:ok, _} <- unseen(c, seen, names),
+         {:ok, opened} <- TomlNode.opened(root, names, c.line) do
+      document(&c, opened, names, [names | seen])
+    end
+  end
+
+  fn table_name(inout c: TomlCursor, sink acc: [String]) :: Read([String]) do
+    TomlCursor.skip_space(&c)
+    with {:ok, name} <- TomlText.key(&c) do
+      TomlCursor.skip_space(&c)
+      cond do
+        TomlCursor.next?(c, ".") and List.length(acc) >= 255 -> {:error, c.line, :nesting_limit}
+        TomlCursor.taken?(&c, ".") -> table_name(&c, [name | acc])
+        TomlCursor.taken?(&c, "]") -> {:ok, List.reverse([name | acc])}
+        true -> {:error, c.line, :table_name_open}
+      end
+    end
+  end
+
+  fn unseen(c: TomlCursor, seen: [[String]], names: [String]) :: Read(:ok) do
+    if (List.member?(seen, names)) do
+      {:error, c.line, {:table_twice, String.join(names, ".")}}
+    else
+      {:ok, :ok}
+    end
+  end
+
+  fn pair(inout c: TomlCursor, sink root: Table, path: [String], seen: [[String]]) :: Read(Table) do
+    with {:ok, name} <- TomlText.key(&c),
+         {:ok, _} <- equals(&c, name),
+         {:ok, found} <- value(&c),
+         {:ok, _} <- TomlCursor.end_of_line(&c),
+         {:ok, placed} <- TomlNode.put(root, path, name, found) do
+      document(&c, placed, path, seen)
+    end
+  end
+
+  fn equals(inout c: TomlCursor, name: String) :: Read(:ok) do
+    TomlCursor.skip_space(&c)
+    cond do
+      TomlCursor.taken?(&c, "=") -> {:ok, :ok}
+      TomlCursor.next?(c, ".") -> {:error, c.line, {:unsupported, :dotted_keys}}
+      true -> {:error, c.line, {:equals_expected, name}}
+    end
+  end
+
+  fn value(inout c: TomlCursor) :: Read(TomlNode) do
+    TomlCursor.skip_space(&c)
+    let line = c.line
+
+    with {:ok, found} <- content(&c) do
+      {:ok, %TomlNode{line: line, content: found}}
+    end
+  end
+
+  fn content(inout c: TomlCursor) :: Read(Content) do
+    cond do
+      TomlCursor.next?(c, "\"\"\"") or TomlCursor.next?(c, "'''") ->
+        {:error, c.line, {:unsupported, :multi_line_strings}}
+
+      TomlCursor.next?(c, "\"") or TomlCursor.next?(c, "'") ->
+        with {:ok, found} <- TomlText.key(&c) do
+          {:ok, {:text, found}}
+        end
+
+      TomlCursor.taken?(&c, "[") -> nested(&c)
+
+      TomlCursor.next?(c, "{") -> {:error, c.line, {:unsupported, :inline_tables}}
+
+      word?(&c, "true") -> {:ok, {:bool, true}}
+
+      word?(&c, "false") -> {:ok, {:bool, false}}
+
+      TomlNumber.next?(c) -> TomlNumber.read(&c)
+
+      TomlCursor.ended?(c) or TomlCursor.next?(c, "\n") -> {:error, c.line, :value_expected}
+
+      true -> {:error, c.line, :character_in_value}
+    end
+  end
+
+  fn word?(inout c: TomlCursor, word: String) :: Bool do
+    let past = c.at + String.byte_size(word)
+    let more = past < String.byte_size(c.text) and TomlCursor.bare?(String.byte_at(c.text, past))
+
+    not more and TomlCursor.taken?(&c, word)
+  end
+
+  # The limit of JSON: the input must not choose how deep the stack goes.
+  fn nested(inout c: TomlCursor) :: Read(Content) do
+    if (c.depth >= 256) do
+      {:error, c.line, :nesting_limit}
+    else
+      c.depth = c.depth + 1
+      let found = list(&c, [])
+
+      c.depth = c.depth - 1
+      found
+    end
+  end
+
+  fn list(inout c: TomlCursor, sink acc: [TomlNode]) :: Read(Content) do
+    TomlCursor.skip_blank(&c)
+    if (TomlCursor.taken?(&c, "]")) do
+      {:ok, {:list, List.reverse(acc)}}
+    else
+      with {:ok, found} <- value(&c) do
+        TomlCursor.skip_blank(&c)
+        cond do
+          TomlCursor.taken?(&c, ",") -> list(&c, [found | acc])
+          TomlCursor.next?(c, "]") -> list(&c, [found | acc])
+          true -> {:error, c.line, :list_open}
+        end
+      end
+    end
+  end
+end

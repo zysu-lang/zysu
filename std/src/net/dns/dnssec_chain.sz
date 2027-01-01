@@ -1,0 +1,363 @@
+from std.text import { Hex }
+from std.os.Clock import { now, monotonic_ms }
+from std.internal.crypto import { DnssecCrypto }
+
+# What is known about a name: its zone (`apex`), and the keys of that zone when it is secure.
+mod DnssecZone do
+  # :unanchored: under no trust anchor. :unreachable: its chain could not be fetched.
+  pub type Trust = :secure | :insecure | :unanchored | :unreachable | :bogus
+
+  pub struct
+    name: String,
+    apex: String,
+    trust: Trust,
+    keys: [DnssecKey],
+    expires: Int
+end
+
+# The chain from a trust anchor to a zone (RFC 4035, 5.2). One rule: a DS, or the proof that there is none, must come
+# from the parent zone, which is already known. Never trust the zone name that an answer claims.
+mod DnssecChain do
+  pub fn most_queries() :: Int, do: 32
+
+  # Gives up after this many query timeouts in total. The zones found so far are kept for the next try.
+  pub fn most_waits() :: Int, do: 4
+
+  fn most_zones() :: Int, do: 16
+
+  pub fn most_keys() :: Int, do: 64
+
+  pub fn most_ds() :: Int, do: 16
+
+  fn most_kept() :: Int, do: 200
+
+  fn longest_ms() :: Int, do: 600000
+
+  # Short, because one forged packet is enough to cause it.
+  fn bogus_ms() :: Int, do: 30000
+
+  pub fn dnskey() :: Int, do: 48
+
+  # The name must be inside the zone, a DS comes from the parent, and nothing above the nearest anchor counts.
+  pub fn may_sign?(r: DnsResolver, signer: String, name: String, rtype: Int) :: Bool do
+    let from_above = rtype == DnssecDenial.ds() and name != "."
+    let inside = if (from_above), do: DnssecNames.below?(name, signer), else: DnssecNames.within?(name, signer)
+
+    case anchor_above(r, if (from_above), do: DnssecNames.parent(name), else: name) do
+      nil -> inside
+      anchor -> inside and DnssecNames.within?(signer, anchor)
+    end
+  end
+
+  # Finds the zone of a name from the anchor down. It decides whether an unsigned record should be signed.
+  pub fn enclosing(inout r: DnsResolver, name: String) :: DnssecZone do
+    case anchor_above(r, name) do
+      nil -> of(name, :unanchored)
+
+      anchor ->
+        let start = signer(&r, anchor, 0)
+        let between = List.filter(DnssecNames.upwards(name), fn n -> DnssecNames.below?(n, anchor) end)
+
+        descended(&r, start, List.reverse(between))
+    end
+  end
+
+  # The zone of a signature. If `apex` differs in the result, no zone starts at this name.
+  pub fn signer(inout r: DnsResolver, zone: String, depth: Int) :: DnssecZone do
+    let anchors = List.filter(r.dnssec_anchors, fn a -> DnssecAnchor.zone(a) == zone end)
+
+    case kept(r, zone) do
+      nil ->
+        cond do
+          anchors != [] -> anchored(&r, zone, anchors)
+          anchor_above(r, zone) == nil -> of(zone, :unanchored)
+          depth > most_zones() -> of(zone, :unreachable)
+          true -> delegated_from(&r, zone, depth)
+        end
+
+      found -> found
+    end
+  end
+
+  fn delegated_from(inout r: DnsResolver, zone: String, depth: Int) :: DnssecZone do
+    case fetched(&r, zone, DnssecDenial.ds()) do
+      nil -> of(zone, :unreachable)
+
+      m ->
+        let set = records(m, zone, DnssecDenial.ds())
+        let sigs = DnssecSignature.covering(DnssecSignature.found(m.answers), set)
+        let from_above = List.find(sigs, fn s -> may_sign?(r, s.signer, zone, DnssecDenial.ds()) end)
+
+        case from_above do
+          nil -> enclosing(&r, zone)
+
+          sig ->
+            let above = signer(&r, sig.signer, depth + 1)
+
+            cond do
+              above.trust != :secure -> %DnssecZone{above | name: zone}
+              not DnsMessage.same_name?(above.apex, sig.signer) -> of(zone, :bogus)
+              true -> remembered(&r, delegated(&r, above, zone, set, sigs))
+            end
+        end
+    end
+  end
+
+  fn descended(inout r: DnsResolver, above: DnssecZone, names: [String]) :: DnssecZone do
+    case names do
+      [] -> above
+
+      [next | rest] ->
+        if (above.trust != :secure) do
+          above
+        else
+          let zone = stepped(&r, above, next)
+
+          descended(&r, zone, rest)
+        end
+    end
+  end
+
+  fn stepped(inout r: DnsResolver, above: DnssecZone, name: String) :: DnssecZone do
+    case kept(r, name) do
+      nil ->
+        case fetched(&r, name, DnssecDenial.ds()) do
+          nil -> of(name, :unreachable)
+
+          m ->
+            let set = records(m, name, DnssecDenial.ds())
+            let sigs = DnssecSignature.found(m.answers)
+
+            if (set != []) do
+              remembered(&r, delegated(&r, above, name, set, sigs))
+            else
+              remembered(&r, undelegated(&r, above, name, m))
+            end
+        end
+
+      found -> found
+    end
+  end
+
+  fn delegated(
+    inout r: DnsResolver,
+    above: DnssecZone,
+    name: String,
+    set: [DnsRecord],
+    sigs: [DnssecSig]
+  ) :: DnssecZone do
+    case DnssecSignature.verified(&r, set, sigs, above.keys, above.apex) do
+      nil -> of(name, :bogus)
+
+      sig ->
+        let usable = DnssecAnchor.usable(set)
+        let expires = until(above, DnssecSignature.lasts(sig))
+
+        if (usable == []) do
+          %DnssecZone{of(name, :insecure) | expires: expires}
+        else
+          let zone = entered(&r, name, usable)
+
+          %DnssecZone{zone | expires: earliest(zone.expires, expires)}
+        end
+    end
+  end
+
+  fn undelegated(inout r: DnsResolver, above: DnssecZone, name: String, m: DnsMessage) :: DnssecZone do
+    let {proofs, lasts} = proofs_of(&r, m.authority, above)
+    var left = DnssecDenial.most_hashes() - r.dnssec_hashed
+    let cut = DnssecDenial.cut(proofs, above.apex, name, &left)
+
+    r = %DnsResolver{r | dnssec_hashed: DnssecDenial.most_hashes() - left}
+    case cut do
+      :unsigned -> %DnssecZone{of(name, :insecure) | expires: until(above, lasts)}
+      :none -> %DnssecZone{above | name: name, expires: until(above, lasts)}
+      :unproved -> of(name, :bogus)
+    end
+  end
+
+  # With the seconds they are valid. Records expanded from a wildcard do not count (RFC 4035, 5.4).
+  pub fn proofs_of(inout r: DnsResolver, authority: [DnsRecord], zone: DnssecZone) :: {[DnsRecord], Int} do
+    let sigs = List.filter(DnssecSignature.found(authority), fn s -> DnsMessage.same_name?(s.signer, zone.apex) end)
+    let sets = DnssecSets.of(List.filter(authority, fn p ->
+      p.rtype == DnssecDenial.nsec() or p.rtype == DnssecDenial.nsec3()
+    end))
+
+    if (List.length(sets) > DnssecSets.most()), do: {[], 0}, else: proofs_checked(&r, sets, sigs, zone, {[], 86400})
+  end
+
+  fn proofs_checked(
+    inout r: DnsResolver,
+    sets: [[DnsRecord]],
+    sigs: [DnssecSig],
+    zone: DnssecZone,
+    sink acc: {[DnsRecord], Int}
+  ) :: {[DnsRecord], Int} do
+    let {good, lasts} = acc
+
+    case sets do
+      [] -> {good, lasts}
+
+      [set | rest] ->
+        case DnssecSignature.verified(&r, set, sigs, zone.keys, zone.apex) do
+          nil -> proofs_checked(&r, rest, sigs, zone, {good, lasts})
+
+          sig ->
+            if (DnssecSignature.expanded?(sig)) do
+              proofs_checked(&r, rest, sigs, zone, {good, lasts})
+            else
+              proofs_checked(&r, rest, sigs, zone, {set ++ good, earliest(lasts, DnssecSignature.lasts(sig))})
+            end
+        end
+    end
+  end
+
+  fn anchored(inout r: DnsResolver, zone: String, anchors: [{String, Int, Int, Int, String, Int, Int}]) :: DnssecZone do
+    let moment = now()
+    let current = List.filter(anchors, fn a -> DnssecAnchor.valid?(a, moment) end)
+
+    remembered(&r, entered(&r, zone, List.map(current, fn a -> DnssecAnchor.of(a) end)))
+  end
+
+  fn entered(inout r: DnsResolver, zone: String, entries: [DnssecAnchor]) :: DnssecZone do
+    case fetched(&r, zone, dnskey()) do
+      nil -> of(zone, :unreachable)
+
+      m ->
+        let set = records(m, zone, dnskey())
+        let keys = if (List.length(set) > most_keys()), do: [], else: DnssecSignature.keys(set)
+        let trusted = List.filter(keys, fn k ->
+          List.any?(entries, fn e -> DnssecAnchor.matches?(e, k, zone, keys) end)
+        end)
+
+        case DnssecSignature.verified(&r, set, DnssecSignature.found(m.answers), trusted, zone) do
+          nil -> of(zone, :bogus)
+
+          sig ->
+            %DnssecZone{
+              name: zone,
+              apex: zone,
+              trust: :secure,
+              keys: keys,
+              expires: monotonic_ms() + DnssecSignature.lasts(sig) * 1000
+            }
+        end
+    end
+  end
+
+  fn anchor_above(r: DnsResolver, name: String) :: String? do
+    List.find(DnssecNames.upwards(name), fn z -> List.any?(r.dnssec_anchors, fn a -> DnssecAnchor.zone(a) == z end) end)
+  end
+
+  fn records(m: DnsMessage, name: String, rtype: Int) :: [DnsRecord] do
+    List.filter(m.answers, fn rec ->
+      rec.rtype == rtype and rec.class == DnsMessage.class_in() and DnsMessage.same_name?(rec.name, name)
+    end)
+  end
+
+  fn of(name: String, trust: DnssecZone.Trust) :: DnssecZone do
+    %DnssecZone{name: name, apex: name, trust: trust, keys: [], expires: monotonic_ms() + bogus_ms()}
+  end
+
+  fn earliest(a: Int, b: Int) :: Int, do: if (a < b), do: a, else: b
+
+  fn until(above: DnssecZone, seconds: Int) :: Int, do: earliest(above.expires, monotonic_ms() + seconds * 1000)
+
+  fn kept(r: DnsResolver, name: String) :: DnssecZone? do
+    let moment = monotonic_ms()
+
+    List.find(r.dnssec_zones, fn z -> z.name == name and z.expires > moment end)
+  end
+
+  # Not cached: failures to fetch, and bogus for lack of budget, with which one answer could break zones for everybody.
+  fn remembered(inout r: DnsResolver, zone: DnssecZone) :: DnssecZone do
+    let moment = monotonic_ms()
+    let limited = %DnssecZone{zone | expires: earliest(zone.expires, moment + longest_ms())}
+
+    if (zone.trust != :unreachable and not (zone.trust == :bogus and worn?(r))) do
+      let others = List.filter(r.dnssec_zones, fn z -> z.name != zone.name and z.expires > moment end)
+
+      r = %DnsResolver{r | dnssec_zones: [limited | List.take(others, most_kept())]}
+    end
+    limited
+  end
+
+  fn worn?(r: DnsResolver) :: Bool do
+    r.dnssec_verified >= DnssecSignature.most_checks() or r.dnssec_hashed > DnssecDenial.most_hashes()
+  end
+
+  # nil when nobody answers, or the answer neither has the record nor denies it.
+  fn fetched(inout r: DnsResolver, name: String, qtype: Int) :: DnsMessage? do
+    r = %DnsResolver{r | dnssec_spent: r.dnssec_spent + 1}
+    if (r.dnssec_spent > most_queries() or monotonic_ms() > r.dnssec_until) do
+      nil
+    else
+      case Dns.signed_fetch(&r, name, qtype) do
+        {:ok, m} -> if (m.rcode == DnsMessage.noerror() or m.rcode == DnsMessage.nxdomain()), do: m, else: nil
+        {:error, _} -> nil
+      end
+    end
+  end
+end
+
+mod DnssecAnchor do
+  pub struct
+    tag: Int,
+    algorithm: Int,
+    kind: Int,
+    digest: String
+
+  pub fn zone(a: {String, Int, Int, Int, String, Int, Int}) :: String do
+    let {z, _, _, _, _, _, _} = a
+
+    z
+  end
+
+  pub fn valid?(a: {String, Int, Int, Int, String, Int, Int}, moment: Int) :: Bool do
+    let {_, _, _, _, _, since, until} = a
+
+    (since < 0 or since <= moment) and (until < 0 or moment < until)
+  end
+
+  pub fn of(a: {String, Int, Int, Int, String, Int, Int}) :: DnssecAnchor do
+    let {_, tag, algorithm, kind, digest, _, _} = a
+
+    %DnssecAnchor{tag: tag, algorithm: algorithm, kind: kind, digest: digest}
+  end
+
+  # With none, the zone counts as unsigned (RFC 6840, 5.2). SHA-1 only without a better one (RFC 4509, 3).
+  pub fn usable(set: [DnsRecord]) :: [DnssecAnchor] do
+    let known = List.filter(List.map(set, fn d -> read(d.rdata) end), fn e ->
+      DnssecCrypto.supported?(e.algorithm) and (e.kind == 1 or e.kind == 2 or e.kind == 4)
+    end)
+    let better = List.filter(known, fn e -> e.kind != 1 end)
+
+    List.take(if (better == []), do: known, else: better, DnssecChain.most_ds())
+  end
+
+  # Only the first keys with this tag are hashed: many keys with one tag are an attack.
+  pub fn matches?(e: DnssecAnchor, key: DnssecKey, zone: String, keys: [DnssecKey]) :: Bool do
+    let alike = List.take(
+      List.filter(keys, fn k -> k.tag == e.tag and k.algorithm == e.algorithm end),
+      DnssecSignature.most_keys_tried()
+    )
+
+    if (not List.any?(alike, fn k -> k.rdata == key.rdata end)) do
+      false
+    else
+      case DnssecCrypto.digest(e.kind, Binary.concat(DnsMessage.name_wire(zone, true), key.rdata)) do
+        nil -> false
+        d -> Hex.encode(d) == e.digest
+      end
+    end
+  end
+
+  fn read(raw: Binary) :: DnssecAnchor do
+    %DnssecAnchor{
+      tag: DnssecOctets.u16(raw, 0),
+      algorithm: DnssecOctets.at(raw, 2),
+      kind: DnssecOctets.at(raw, 3),
+      digest: Hex.encode(DnssecOctets.rest(raw, 4))
+    }
+  end
+end

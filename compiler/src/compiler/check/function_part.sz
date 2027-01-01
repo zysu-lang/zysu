@@ -1,0 +1,67 @@
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Mod, Program, Types }
+
+mod FunctionPart do
+  type Seen = %{String => Bool}
+
+  type Search = {String?, Seen}
+
+  pub fn of(program: Program, t: Type.T) :: String? do
+    let {found, _} = searched(program, t, Map.new(), 0)
+
+    found
+  end
+
+  fn searched(program: Program, t: Type.T, sink seen: Seen, depth: Int) :: Search do
+    let key = Type.key(t)
+
+    if (Map.has?(seen, key) or TypeParts.too_deep?(depth)) do
+      {nil, seen}
+    else
+      among(program, t, parts(program, t), Map.put(seen, key, true), depth)
+    end
+  end
+
+  fn among(program: Program, whole: Type.T, parts: [Mod.Field], sink seen: Seen, depth: Int) :: Search do
+    case parts do
+      [] -> {nil, seen}
+
+      [{field, t} | rest] ->
+        case Types.resolve(program, t) do
+          {:fn, _, _} -> {shown(whole, field, t), seen}
+
+          _ ->
+            let {found, more} = searched(program, t, seen, depth + 1)
+
+            if (found != nil), do: {found, more}, else: among(program, whole, rest, more, depth)
+        end
+    end
+  end
+
+  # The parts that are compared. A Pid is compared by identity, so its message type does not count.
+  fn parts(program: Program, t: Type.T) :: [Mod.Field] do
+    case Types.resolve(program, t) do
+      {:record, name, args} -> fields(program, name, args)
+      {:pid, _} -> []
+      {:pointer, _} -> []
+      {:reply, _} -> []
+      found -> List.map(TypeParts.of(found), fn part -> {"", part} end)
+    end
+  end
+
+  fn fields(program: Program, name: String, args: [Type.T]) :: [Mod.Field] do
+    case Program.get(program, name) do
+      nil -> []
+      m -> Types.instance_fields(m, Declaration.fields(m), args)
+    end
+  end
+
+  fn shown(whole: Type.T, field: String, t: Type.T) :: String do
+    if (field == "") do
+      Msg.text(:function_inside, [Type.show(t), Type.show(whole)])
+    else
+      Msg.text(:function_field, [field, Type.show(whole), Type.show(t)])
+    end
+  end
+end

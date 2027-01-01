@@ -1,0 +1,15 @@
+from std.text import { Toml }
+from std.codec import { Decode }
+
+mod WrittenDescription do
+  @toml(deny_unknown)
+  pub struct
+    name: String?,
+    version: String = "0.1.0",
+    description: String = "",
+    authors: [String] = [],
+    license: String = "",
+    repository: String = "",
+    entry: String = "src"
+  derive Decode
+end

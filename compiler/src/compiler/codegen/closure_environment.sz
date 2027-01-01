@@ -1,0 +1,146 @@
+from compiler.layout import { Block }
+from compiler.llvm import { Code, Frame, Value }
+
+mod ClosureEnvironment do
+  pub type Dropper = :drop | :lentdrop
+
+  pub struct
+    name: String,
+    layout: String,
+    fields: [Place]
+
+  pub fn of(context: Context, code: Code, name: String, captured: [Int]) :: ClosureEnvironment do
+    let fields = List.map(captured, fn id -> captured_field(context, code, id) end)
+    let kinds = List.map(fields, fn field -> field.kind end)
+    let layout = if (fields == []), do: "{}", else: "{ #{String.join(["ptr", "ptr", "ptr" | kinds], ", ")} }"
+
+    %ClosureEnvironment{name: name, layout: layout, fields: fields}
+  end
+
+  pub fn field_index(position: Int) :: Int, do: position + 3
+
+  pub fn unpacked(context: Context, inout code: Code, env: ClosureEnvironment, captured: [Int]) :: :ok do
+    for (pair in List.with_index(List.zip(captured, env.fields))) do
+      let {{id, place}, position} = pair
+      let at = field(&code, env, "%env", position)
+
+      Variables.store(&code, id, Fields.read(context, &code, %Place{place | at: at}), place.holds)
+    end
+    :ok
+  end
+
+  pub fn closure(context: Context, inout code: Code, env: ClosureEnvironment, lambda: Lambda) :: Value do
+    let place = if (lambda.captured == []), do: "null", else: filled(context, &code, env, lambda)
+
+    Code.built(&code, "%zy.fn", [Value.pointer("@\"#{env.name}\""), Value.pointer(place)])
+  end
+
+  pub fn header(inout code: Code, env: ClosureEnvironment, place: String, dropper: Dropper) :: :ok do
+    let copier = if (dropper == :lentdrop), do: "@\"#{env.name}.copy\"", else: "null"
+    let drop = if (dropper == :lentdrop), do: "lentdrop", else: "drop"
+
+    Code.store(&code, Value.pointer("@\"#{env.name}.#{drop}\""), Code.item(&code, "ptr", place, "0"))
+    Code.store(&code, Value.pointer(copier), Code.item(&code, "ptr", place, "1"))
+    Code.store(&code, Value.pointer("@\"#{env.name}.share\""), Code.item(&code, "ptr", place, "2"))
+  end
+
+  pub fn helpers(context: Context, inout code: Code, env: ClosureEnvironment) :: :ok do
+    let outer = Code.entered(&code, Frame.new())
+
+    Code.define(&code, dropper(context, &code, env))
+    code.frame = Frame.new()
+    Code.define(&code, copier(context, &code, env))
+    code.frame = Frame.new()
+    Code.define(&code, sharer(context, &code, env))
+    code.frame = outer
+    :ok
+  end
+
+  fn captured_field(context: Context, code: Code, id: Int) :: Place do
+    let holds = Code.bound_type(code, id, :int)
+    let kind = case Code.lookup(code, id) do
+      _ when Context.by_address?(context, holds) -> Context.held(context, holds)
+      nil -> "i64"
+      variable -> variable.kind
+    end
+
+    %Place{at: "", holds: holds, kind: kind}
+  end
+
+  fn field(inout code: Code, env: ClosureEnvironment, at: String, position: Int) :: String do
+    Code.field(&code, env.layout, at, field_index(position))
+  end
+
+  fn filled(context: Context, inout code: Code, env: ClosureEnvironment, lambda: Lambda) :: String do
+    let place = HeapBlock.allocated(context, &code, Code.size_of(&code, env.layout))
+
+    header(&code, env, place, if (lambda.lent), do: :lentdrop, else: :drop)
+    for (pair in List.with_index(List.zip(lambda.captured, env.fields))) do
+      let {{id, captured}, position} = pair
+      let value = Variables.load(&code, id)
+      let at = field(&code, env, place, position)
+
+      Address.put(context, &code, value, %Place{captured | at: at})
+    end
+    place
+  end
+
+  fn dropper(context: Context, inout code: Code, env: ClosureEnvironment) :: String do
+    let size = Code.size_of(&code, env.layout)
+    let worker = %Worker{action: :drop, group: BlockGraph.closure_group(), pending: "%pending"}
+    let blocks = List.flat_map(env.fields, fn field -> Block.within(context.program, field.holds, field.kind) end)
+    let stays = Worker.holds_places?(context, worker, blocks)
+
+    if (stays) do
+      DropQueue.kept_closure(context, &code, worker, "%env", "@\"#{env.name}.lentdrop\"")
+    end
+    for (pair in List.with_index(env.fields)) do
+      let {captured, position} = pair
+      let at = field(&code, env, "%env", position)
+
+      Worker.part(context, &code, worker, %Place{captured | at: at})
+    end
+    if (not stays) do
+      HeapBlock.freed(context, &code, "%env", size)
+    end
+    Code.finish(&code, "ret void")
+    let lent = "  %b = getelementptr #{env.layout}, ptr null, i32 1\n  %n = ptrtoint ptr %b to i64\n" <>
+      "  %r = #{HeapBlock.free_text(context, "%env", "%n")}\n  ret void\n"
+
+    function(env, "void", "drop", Frame.text(code.frame)) <> function(env, "void", "lentdrop", lent)
+  end
+
+  fn copier(context: Context, inout code: Code, env: ClosureEnvironment) :: String do
+    let made = HeapBlock.allocated(context, &code, Code.size_of(&code, env.layout))
+
+    header(&code, env, made, :drop)
+    for (pair in List.with_index(env.fields)) do
+      let {captured, position} = pair
+      let source = field(&code, env, "%env", position)
+      let target = field(&code, env, made, position)
+
+      Copy.copy(context, &code, %Place{captured | at: source}, target)
+    end
+    Code.finish(&code, "ret ptr #{made}")
+    function(env, "ptr", "copy", Frame.text(code.frame))
+  end
+
+  fn sharer(context: Context, inout code: Code, env: ClosureEnvironment) :: String do
+    let worker = %Worker{action: :share, group: BlockGraph.closure_group(), pending: "%pending"}
+
+    for (pair in List.with_index(env.fields)) do
+      let {captured, position} = pair
+      let at = field(&code, env, "%env", position)
+
+      Worker.part(context, &code, worker, %Place{captured | at: at})
+    end
+    Code.finish(&code, "ret void")
+    function(env, "void", "share", Frame.text(code.frame))
+  end
+
+  fn function(env: ClosureEnvironment, returned: String, action: String, body: String) :: String do
+    let params = if (action == "copy"), do: "ptr %env", else: "ptr %env, ptr %pending"
+
+    "define internal #{returned} @\"#{env.name}.#{action}\"(#{params}) {\nentry:\n#{body}}\n\n"
+  end
+end

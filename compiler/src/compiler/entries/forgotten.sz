@@ -1,0 +1,189 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.program.collect import { Problem }
+from compiler.program import { Mod, Named, Program, WrittenPackage }
+from compiler.check import { AnnotationWord, Declaration, OptionReference }
+
+# Entries with `reached: true` in no program, such as a route in a module that no application names. Only the compiler
+# can warn: the library never sees them.
+mod Forgotten do
+  # `own` tells the project's sources. `elsewhere` reads the project files outside this program, only when needed.
+  pub struct
+    own: (Mod) -> Bool,
+    elsewhere: () -> [Ast.Item]
+
+  # One warning for each module, at its first entry. `lists` has the content of the groups.
+  pub fn all(of: Forgotten, lists: ItemLists, parts: [ModuleEntries], programs: [ProgramCode]) :: [Problem] do
+    let is_own = of.own
+    let own = List.filter(programs, fn code -> is_own(code.module) end)
+    let libraries = List.uniq(List.map(own, fn code -> code.library.name end))
+
+    List.flat_map(libraries, fn library ->
+      let wanted = List.filter(parts, fn part -> is_own(part.module) and wanted(part, library) != [] end)
+      let named = List.flat_map(programs, fn code -> if (code.library.name == library), do: code.named, else: [] end)
+      let left = without(wanted, ItemLists.modules(lists, named, library))
+      let forgotten = if (left == []), do: [], else: without(left, named_elsewhere(of, lists, parts, library))
+      let codes = List.filter(own, fn code -> code.library.name == library end)
+
+      told(lists, parts, forgotten, in_order(codes), library)
+    end)
+  end
+
+  # Names the main program first, not one from a test.
+  fn in_order(programs: [ProgramCode]) :: [ProgramCode] do
+    let sorted = List.sort(programs, fn a, b -> String.before?(a.module.name, b.module.name) end)
+    let {starting, others} = List.partition(sorted, fn code ->
+      List.any?(Ast.functions(code.module.items), fn d -> d.name == "main" end)
+    end)
+
+    starting ++ others
+  end
+
+  fn wanted(part: ModuleEntries, library: String) :: [EntryCode] do
+    List.filter(part.entries, fn e ->
+      e.library.module.name == library and AnnotationWord.reached?(e.note.annotation)
+    end)
+  end
+
+  fn without(parts: [ModuleEntries], reached: [String]) :: [ModuleEntries] do
+    List.filter(parts, fn part -> not List.member?(reached, part.module.name) end)
+  end
+
+  # Other project files were only parsed, so names match by their last part: at worst a warning is missing.
+  fn named_elsewhere(of: Forgotten, lists: ItemLists, parts: [ModuleEntries], library: String) :: [String] do
+    let elsewhere = of.elsewhere
+    let items = elsewhere()
+    let names = List.uniq(List.flat_map(items, &names_in/1))
+    let packages = WrittenPackage.all(items)
+    let found = List.filter(parts, fn part ->
+      List.member?(names, Mod.short_of(part.module.short)) or
+        List.any?(packages, fn one ->
+          let {_, package} = one
+
+          WrittenPackage.holds?(package, part.module.package)
+        end)
+    end)
+
+    ItemLists.modules(lists, List.map(found, fn part -> {part.module.name, 0} end), library)
+  end
+
+  fn names_in(item: Ast.Item) :: [String] do
+    case item do
+      {:module, _, _, _, notes} ->
+        List.flat_map(notes, fn note ->
+          let {:note, _, _, _, options} = note
+
+          List.flat_map(options, fn option ->
+            case option do
+              {_, _, value} when value != nil -> modules_in(value)
+              _ -> []
+            end
+          end)
+        end)
+
+      _ -> []
+    end
+  end
+
+  fn modules_in(value: Ast.Expr) :: [String] do
+    case value do
+      {:type_arg, _, {:t_named, _, name, []}} -> [Mod.short_of(name)]
+      {:list, _, items, _} -> List.flat_map(items, &modules_in/1)
+      _ -> []
+    end
+  end
+
+  fn told(
+    lists: ItemLists,
+    parts: [ModuleEntries],
+    forgotten: [ModuleEntries],
+    programs: [ProgramCode],
+    library: String
+  ) :: [Problem] do
+    let tops = List.map(forgotten, fn part -> {top(lists, parts, part, library).module.name, part} end)
+    let {names, _} = List.unzip(tops)
+
+    List.flat_map(List.uniq(names), fn name ->
+      let inside = List.flat_map(tops, fn pair ->
+        let {owner, part} = pair
+
+        if (owner == name), do: List.map(wanted(part, library), fn e -> {part, e} end), else: []
+      end)
+
+      warning(name, inside, programs)
+    end)
+  end
+
+  fn top(lists: ItemLists, parts: [ModuleEntries], part: ModuleEntries, library: String) :: ModuleEntries do
+    let holder = List.find(parts, fn other ->
+      List.any?(other.groups, fn group ->
+        let {inside, _} = List.unzip(NamedModules.of(lists.program, group.use))
+
+        group.library.name == library and List.member?(inside, part.module.name)
+      end)
+    end)
+
+    case holder do
+      nil -> part
+      found -> top(lists, parts, found, library)
+    end
+  end
+
+  fn warning(name: String, inside: [{ModuleEntries, EntryCode}], programs: [ProgramCode]) :: [Problem] do
+    case {inside, programs} do
+      {[{part, first} | more], [code | others]} ->
+        let shown = part.module.short <> "." <> first.decl.name
+        let who = if (more == []), do: shown, else: Msg.text(:and_more, [shown, "#{List.length(more)}"])
+        let program = [note_name(code), code.module.short]
+        let short = short(name, inside)
+        let message = case option(first.program, code) do
+          nil -> Msg.of(:entry_forgotten, [who | program])
+          found when others == [] -> Msg.of(:entry_forgotten_in, [who, short, found] ++ program)
+          found -> Msg.of(:entry_forgotten_many, [who, short, found] ++ program)
+        end
+
+        Problem.at(part.module.file, first.at, message)
+
+      _ -> []
+    end
+  end
+
+  fn short(name: String, inside: [{ModuleEntries, EntryCode}]) :: String do
+    let own = List.find(inside, fn pair ->
+      let {part, _} = pair
+
+      part.module.name == name
+    end)
+
+    case own do
+      {part, _} -> part.module.short
+      nil -> Mod.short_of(name)
+    end
+  end
+
+  fn note_name(code: ProgramCode) :: String do
+    let written = List.find(code.module.notes, fn note ->
+      let {:note, at, _, _, _} = note
+
+      at == code.at
+    end)
+
+    case written do
+      {:note, _, qualifier, key, _} -> if (qualifier == nil), do: key, else: Text.or_empty(qualifier) <> "." <> key
+      nil -> ""
+    end
+  end
+
+  # The option that lists modules, not the one that copies a program.
+  fn option(p: Program, code: ProgramCode) :: String? do
+    let copied = AnnotationWord.copies(code.use.annotation)
+    let modules = List.filter(Declaration.fields(code.use.annotation), fn field ->
+      let {name, t} = field
+
+      name != copied and OptionReference.modules?(p, t)
+    end)
+
+    List.first(Named.names(modules))
+  end
+end

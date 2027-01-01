@@ -1,0 +1,14 @@
+from std.codec import { Decode, Decoder }
+
+# Checked while it is decoded: the rest of a file in another format cannot be understood.
+mod LockFormat do
+  pub struct number: Int
+end
+
+impl Decode, for: LockFormat do
+  pub fn decode(inout d) do
+    with {:ok, number} <- Decoder.int(&d) do
+      if (number == 1), do: {:ok, %LockFormat{number: number}}, else: {:error, Decoder.error(d, "unknown format")}
+    end
+  end
+end

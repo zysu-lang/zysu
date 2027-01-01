@@ -1,0 +1,193 @@
+from std.internal.numbers import { Digits }
+
+mod IntervalText do
+  pub type Parts = {Int, Int, Int}
+
+  type Unit = :months | :days | :micros
+
+  # ISO 8601, as P1Y2M3W4DT5H6M7.5S. At least one part is required.
+  pub fn iso(text: String) :: Parts?, do: designated(text, 1, false, {0, 0, 0})
+
+  fn designated(text: String, at: Int, timed: Bool, parts: Parts) :: Parts? do
+    let size = String.byte_size(text)
+
+    cond do
+      at == size ->
+        if (at > 2 and not Digits.mark?(text, at - 1, 84)), do: parts, else: nil
+
+      Digits.mark?(text, at, 84) and not timed ->
+        designated(text, at + 1, true, parts)
+
+      true ->
+        let stop = number_end(text, at)
+        let letter = if (stop < size), do: String.byte_at(text, stop), else: 0
+        let next = part(parts, String.slice(text, at, stop - at), letter, timed)
+
+        if (next == nil), do: nil, else: designated(text, stop + 1, timed, next)
+    end
+  end
+
+  fn number_end(text: String, at: Int) :: Int do
+    let byte = if (at < String.byte_size(text)), do: String.byte_at(text, at), else: 0
+
+    if (Int.between?(byte, 48, 57) or byte == 43 or byte == 45 or byte == 46), do: number_end(text, at + 1), else: at
+  end
+
+  fn part(parts: Parts, number: String, letter: Int, timed: Bool) :: Parts? do
+    case letter do
+      89 when not timed -> more(parts, whole(number), :months, 12)
+      77 when not timed -> more(parts, whole(number), :months, 1)
+      87 when not timed -> more(parts, whole(number), :days, 7)
+      68 when not timed -> more(parts, whole(number), :days, 1)
+      72 when timed -> more(parts, whole(number), :micros, 3600000000)
+      77 when timed -> more(parts, whole(number), :micros, 60000000)
+      83 when timed -> seconds(parts, number, fn _ -> rounded(number) end)
+      _ -> nil
+    end
+  end
+
+  # The PostgreSQL format, as 1 year 2 mons -3 days +04:05:06.5.
+  pub fn spoken(text: String) :: Parts?, do: if (text == ""), do: nil, else: said(String.split(text, " "), {0, 0, 0})
+
+  fn said(words: [String], parts: Parts) :: Parts? do
+    case words do
+      [] ->
+        parts
+
+      [clock] ->
+        timed(clock, parts)
+
+      [number, unit | rest] ->
+        let next = case unit do
+          "year" -> more(parts, whole(number), :months, 12)
+          "years" -> more(parts, whole(number), :months, 12)
+          "mon" -> more(parts, whole(number), :months, 1)
+          "mons" -> more(parts, whole(number), :months, 1)
+          "day" -> more(parts, whole(number), :days, 1)
+          "days" -> more(parts, whole(number), :days, 1)
+          _ -> nil
+        end
+
+        if (next == nil), do: nil, else: said(rest, next)
+    end
+  end
+
+  # The sign applies to the whole time. May exceed 24 hours.
+  fn timed(clock: String, parts: Parts) :: Parts? do
+    let sign = if (String.starts_with?(clock, "-")), do: "-", else: ""
+    let signed = sign != "" or String.starts_with?(clock, "+")
+    let plain = if (signed), do: String.slice(clock, 1, String.byte_size(clock) - 1), else: clock
+
+    case String.split(plain, ":") do
+      [hours, minutes, last] when Digits.number(minutes, 0, 2) >= 0 and String.byte_size(minutes) == 2 ->
+        let with_hours = more(parts, whole(sign <> hours), :micros, 3600000000)
+        let with_minutes = if (with_hours == nil) do
+          nil
+        else
+          more(with_hours, whole(sign <> minutes), :micros, 60000000)
+        end
+
+        if (with_minutes == nil) do
+          nil
+        else
+          seconds(with_minutes, sign <> last, fn digits -> ClockText.fraction(digits) end)
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  fn whole(text: String) :: Int? do
+    let signed = String.starts_with?(text, "-") or String.starts_with?(text, "+")
+    let digits = if (signed), do: String.slice(text, 1, String.byte_size(text) - 1), else: text
+    let number = Digits.number(digits, 0, String.byte_size(digits))
+
+    if (number < 0), do: nil, else: if (String.starts_with?(text, "-")), do: 0 - number, else: number
+  end
+
+  # For ISO durations PostgreSQL takes the fraction from a Float of the whole number, and rounds ties towards zero.
+  fn rounded(number: String) :: Int do
+    let parsed = Float.parse(number)
+    let all = if (parsed == nil), do: 0.0, else: Float.abs(parsed)
+    let exact = (all - Float.floor(all)) * 1000000.0
+    let below = Float.to_int(Float.floor(exact))
+    let whole = if (below == nil), do: 0, else: below
+
+    if (exact - Float.floor(exact) > 0.5), do: whole + 1, else: whole
+  end
+
+  # `micros` converts the digits after the point, when there are more than six.
+  fn seconds(parts: Parts, number: String, micros: (String) -> Int) :: Parts? do
+    case String.split(number, ".") do
+      [all] ->
+        more(parts, whole(all), :micros, 1000000)
+
+      [all, fraction] when fraction != "" and Digits.only?(fraction, 0) ->
+        let next = more(parts, whole(all), :micros, 1000000)
+        let sign = if (String.starts_with?(number, "-")), do: -1, else: 1
+
+        if (next == nil), do: nil, else: after_point(next, fraction, micros, sign)
+
+      _ ->
+        nil
+    end
+  end
+
+  fn after_point(parts: Parts, digits: String, micros: (String) -> Int, sign: Int) :: Parts? do
+    more(parts, if (String.byte_size(digits) <= 6), do: ClockText.fraction(digits), else: micros(digits), :micros, sign)
+  end
+
+  fn more(parts: Parts, count: Int?, unit: Unit, each: Int) :: Parts? do
+    let {months, days, micros} = parts
+
+    if (count == nil) do
+      nil
+    else
+      case unit do
+        :months -> of(added(months, count, each, 2147483647), fn sum -> {sum, days, micros} end)
+        :days -> of(added(days, count, each, 2147483647), fn sum -> {months, sum, micros} end)
+        :micros -> of(added(micros, count, each, 9223372036854775807), fn sum -> {months, days, sum} end)
+      end
+    end
+  end
+
+  fn of(sum: Int?, made: (Int) -> Parts) :: Parts?, do: if (sum == nil), do: nil, else: made(sum)
+
+  fn added(sum: Int, count: Int, each: Int, most: Int) :: Int? do
+    let step = Int.abs(each)
+
+    if (count > most / step or count < (0 - most) / step) do
+      nil
+    else
+      let much = count * each
+
+      cond do
+        much > 0 and sum > most - much -> nil
+        much < 0 and sum < -1 - most - much -> nil
+        true -> sum + much
+      end
+    end
+  end
+
+  pub fn show(months: Int, days: Int, micros: Int) :: String do
+    let date = one(months / 12, "Y") <> one(Int.rem(months, 12), "M") <> one(days, "D")
+    let clock = one(micros / 3600000000, "H") <> one(Int.rem(micros / 60000000, 60), "M")
+    let all = clock <> shown_seconds(Int.rem(micros, 60000000))
+
+    cond do
+      date == "" and all == "" -> "PT0S"
+      all == "" -> "P" <> date
+      true -> "P#{date}T#{all}"
+    end
+  end
+
+  fn one(count: Int, letter: String) :: String, do: if (count == 0), do: "", else: "#{count}#{letter}"
+
+  fn shown_seconds(micros: Int) :: String do
+    let left = Int.abs(micros)
+    let sign = if (micros < 0), do: "-", else: ""
+
+    if (left == 0), do: "", else: "#{sign}#{left / 1000000}#{ClockText.shown_fraction(Int.rem(left, 1000000))}S"
+  end
+end

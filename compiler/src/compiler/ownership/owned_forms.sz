@@ -1,0 +1,193 @@
+from compiler.work import { Parallel }
+from compiler.check import { Body, CalledNames, Typed }
+from compiler.program import { Fun, Program, StandardLibrary }
+
+# Tail calls in a cycle must be jumps, or the stack grows. If the caller only lends a value, it would have to release it
+# after the call. So it calls a second form of the callee, which takes ownership; other callers keep the first form.
+mod OwnedForms do
+  pub struct
+    written: %{String => Body},
+    cycles: %{String => Int},
+    made: %{String => Form}
+
+  # The symbol of the new form, the original, and the extra parameters it takes.
+  pub type Form = {String, String, [Int]}
+
+  # Generated functions only walk down a value, and the runtime manages its own memory, so both are skipped.
+  pub fn of(p: Program, functions: %{String => Fun}, bodies: [Body]) :: OwnedForms do
+    let last = Parallel.map(bodies, 256, fn b ->
+      let written = String.starts_with?(b.fun.symbol, "zy_f_") and not StandardLibrary.internal?(b.fun.module)
+
+      {b.fun.symbol, if (written), do: LastCalls.called(p, functions, b), else: []}
+    end)
+    let calls = Map.from_pairs(List.filter(last, fn pair ->
+      let {_, found} = pair
+
+      found != []
+    end))
+    let cycles = Map.from_pairs(List.flat_map(List.with_index(Cycles.of(calls)), fn pair ->
+      let {members, number} = pair
+
+      List.map(members, fn symbol -> {symbol, number} end)
+    end))
+    let written = List.filter(bodies, fn b -> Map.has?(cycles, b.fun.symbol) end)
+
+    %OwnedForms{
+      written: Map.from_pairs(List.map(written, fn b -> {b.fun.symbol, b} end)),
+      cycles: cycles,
+      made: Map.new()
+    }
+  end
+
+  pub fn member?(forms: OwnedForms, symbol: String) :: Bool, do: cycle(forms, symbol) != nil
+
+  fn cycle(forms: OwnedForms, symbol: String) :: Int?, do: Map.get(forms.cycles, first(forms, symbol))
+
+  fn first(forms: OwnedForms, symbol: String) :: String do
+    let {_, function, _} = Map.get_or(forms.made, symbol, {symbol, symbol, []})
+
+    function
+  end
+
+  pub fn changed(forms: OwnedForms, context: Context, b: Body, walked: {Body, [HandedCall.Wish]}) :: {Body, [Form]}? do
+    let {made, wishes} = walked
+    let own = cycle(forms, b.fun.symbol)
+    let calls = List.filter(LastCalls.of(context.program, context.functions, b), fn last ->
+      let {_, symbol} = last
+
+      cycle(forms, symbol) == own
+    end)
+    let lost = left_of(calls, LastCalls.of(context.program, context.functions, made))
+
+    if (lost == [] and wishes == []) do
+      nil
+    else
+      let wanted = List.map(wishes, fn wish ->
+        let {number, symbol, slots} = wish
+
+        {number, form(forms, symbol, slots)}
+      end)
+      let {code, _} = LastCalls.changed(b.code, 0, fn last, number -> renewed(last, number, lost, wanted) end)
+      let {_, called} = List.unzip(wanted)
+
+      {%Body{b | code: code}, List.uniq(called)}
+    end
+  end
+
+  fn left_of(calls: [LastCalls.Call], left: [LastCalls.Call]) :: [LastCalls.Call] do
+    case calls do
+      [] ->
+        []
+
+      [last | rest] ->
+        case List.index_of(left, last) do
+          nil -> [last | left_of(rest, left)]
+          index -> left_of(rest, List.remove_at(left, index))
+        end
+    end
+  end
+
+  fn renewed(last: Typed.E, number: Int, lost: [LastCalls.Call], wanted: [{Int, Form}]) :: Typed.E do
+    let {at, t, x} = last
+
+    case x do
+      {:call, symbol, _} when List.member?(lost, {at, symbol}) -> {at, t, {:last_call, number, last}}
+
+      {:call_io, symbol, _, _} when List.member?(lost, {at, symbol}) -> {at, t, {:last_call, number, last}}
+
+      {:last_call, _, {place, ret, {:call, symbol, args}}} ->
+        {at, t, {:last_call, number, {place, ret, {:call, wanted_name(wanted, number, symbol), args}}}}
+
+      {:last_call, _, {place, ret, {:call_io, symbol, args, outs}}} ->
+        {at, t, {:last_call, number, {place, ret, {:call_io, wanted_name(wanted, number, symbol), args, outs}}}}
+
+      _ -> last
+    end
+  end
+
+  fn wanted_name(wanted: [{Int, Form}], number: Int, usual: String) :: String do
+    let found = List.find(wanted, fn pair ->
+      let {id, _} = pair
+
+      id == number
+    end)
+
+    case found do
+      nil -> usual
+      {_, {name, _, _}} -> name
+    end
+  end
+
+  # A form of a form is a form of the original, with the parameters of both.
+  fn form(forms: OwnedForms, symbol: String, slots: [Int]) :: Form do
+    let {_, function, taken} = Map.get_or(forms.made, symbol, {symbol, symbol, []})
+    let all = List.sort(List.uniq(taken ++ slots), fn a, b -> a < b end)
+    let names = List.map(all, fn slot -> if (slot == HandedCall.result()), do: "r", else: "#{slot}" end)
+
+    {"#{function}.o#{String.join(names, "_")}", function, all}
+  end
+
+  pub fn made(inout forms: OwnedForms, wanted: [Form]) :: [Body] do
+    var bodies: [Body] = []
+
+    for (form in wanted) do
+      let {name, function, _} = form
+
+      case if (Map.has?(forms.made, name)), do: nil, else: Map.get(forms.written, function) do
+        nil ->
+          :ok
+
+        b ->
+          forms.made = Map.put(forms.made, name, form)
+          bodies = [%Body{b | fun: %Fun{b.fun | symbol: name}} | bodies]
+          :ok
+      end
+    end
+    List.reverse(bodies)
+  end
+
+  pub fn slots(forms: OwnedForms, symbol: String) :: [Int] do
+    let {_, _, slots} = Map.get_or(forms.made, symbol, {symbol, symbol, []})
+
+    slots
+  end
+
+  pub fn called(forms: OwnedForms, bodies: [Body], kept: [String]) :: [Body] do
+    if (Map.empty?(forms.made)) do
+      bodies
+    else
+      let replaced = List.flat_map(Map.pairs(forms.made), fn made ->
+        let {name, {_, function, _}} = made
+        let known = String.starts_with?(function, "zy_f_") and not List.member?(kept, function)
+
+        if (known), do: [name, function], else: [name]
+      end)
+      let loose = Map.from_pairs(List.map(replaced, fn symbol -> {symbol, true} end))
+      let calls = List.filter(Parallel.map(bodies, 256, fn b -> {b.fun.symbol, named(loose, b)} end), fn found ->
+        let {_, names} = found
+
+        names != []
+      end)
+      let starts = List.flat_map(calls, fn found ->
+        let {symbol, names} = found
+
+        if (Map.has?(loose, symbol)), do: [], else: names
+      end)
+      let seen = reached(Map.from_pairs(calls), starts, Map.new())
+
+      List.filter(bodies, fn b -> not Map.has?(loose, b.fun.symbol) or Map.has?(seen, b.fun.symbol) end)
+    end
+  end
+
+  fn named(loose: %{String => Bool}, b: Body) :: [String] do
+    List.uniq(List.filter(CalledNames.of(b.code, []), fn symbol -> Map.has?(loose, symbol) end))
+  end
+
+  fn reached(calls: %{String => [String]}, left: [String], sink seen: %{String => Bool}) :: %{String => Bool} do
+    case left do
+      [] -> seen
+      [symbol | rest] when Map.has?(seen, symbol) -> reached(calls, rest, seen)
+      [symbol | rest] -> reached(calls, Map.get_or(calls, symbol, []) ++ rest, Map.put(seen, symbol, true))
+    end
+  end
+end

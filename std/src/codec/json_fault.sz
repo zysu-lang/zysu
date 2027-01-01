@@ -1,0 +1,44 @@
+mod JsonFault do
+  pub type JsonFault =
+    | :value_expected
+    | :key_expected
+    | :colon_expected
+    | :array_open
+    | :object_open
+    | :string_open
+    | :string_character
+    | :control_character
+    | :utf8
+    | :number
+    | :escape_unknown
+    | :escape_digits
+    | :low_surrogate_expected
+    | :low_surrogate_alone
+    | :text_after_value
+    | :text_ended
+    | :nesting_limit
+    | {:window_limit, Int}
+
+  pub fn message(fault: JsonFault) :: String do
+    case fault do
+      :value_expected -> "expected a JSON value"
+      :key_expected -> "expected a quoted object key"
+      :colon_expected -> "expected : after object key"
+      :array_open -> "expected , or ] after array value"
+      :object_open -> "expected , or } after object value"
+      :string_open -> "unterminated JSON string"
+      :string_character -> "invalid JSON string"
+      :control_character -> "unescaped control character in JSON string"
+      :utf8 -> "invalid UTF-8 in JSON string"
+      :number -> "invalid JSON number"
+      :escape_unknown -> "invalid JSON escape"
+      :escape_digits -> "expected four hexadecimal digits"
+      :low_surrogate_expected -> "expected a low surrogate"
+      :low_surrogate_alone -> "unexpected low surrogate"
+      :text_after_value -> "unexpected text after JSON value"
+      :text_ended -> "unexpected end of JSON"
+      :nesting_limit -> "JSON nesting limit exceeded"
+      {:window_limit, size} -> "JSON token larger than the read window (#{size} octets)"
+    end
+  end
+end

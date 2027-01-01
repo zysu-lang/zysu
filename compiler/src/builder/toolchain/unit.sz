@@ -1,0 +1,15 @@
+mod Unit do
+  pub struct
+    lto: Profile.Lto,
+    name: String,
+    ir: String,
+    output: String = ""
+
+  pub fn form(lto: Profile.Lto) :: String do
+    case lto do
+      :none -> "obj"
+      :thin -> "thin"
+      :full -> "full"
+    end
+  end
+end

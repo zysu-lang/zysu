@@ -1,0 +1,21 @@
+mod Oversized do
+  # LLVM takes minutes to optimize a huge function, such as a list of thousands of calls.
+  pub fn function?(body: String) :: Bool, do: String.byte_size(body) > 524288
+
+  pub fn attributes(body: String) :: String, do: if (function?(body)), do: " noinline optnone", else: ""
+
+  # Calls are marked noinline too: `alwaysinline` functions would be copied in here, once for each call.
+  pub fn text(body: String) :: String do
+    if (function?(body)) do
+      String.concat(List.map(String.lines(body), fn line ->
+        if (call?(line)), do: "#{line} noinline\n", else: "#{line}\n"
+      end))
+    else
+      body
+    end
+  end
+
+  fn call?(line: String) :: Bool do
+    String.ends_with?(line, ")") and String.contains?(line, "call ") and String.contains?(line, " @\"zy_")
+  end
+end

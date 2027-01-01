@@ -1,0 +1,58 @@
+from std.internal.regex import { Search }
+from std.codec import { Decode, DecodeError }
+
+mod RegexReader do
+  pub struct RegexReader(t) do
+    regex: Regex
+  end
+
+  # Only its decoder knows the annotation of a type, so an empty decode asks for the pattern.
+  pub fn new(type t) :: RegexReader(t) when t: Decode do
+    var asked = GroupDecoder.asking()
+    let _: Result(t, DecodeError) = Decode.decode(&asked)
+
+    case Regex.new(asked.pattern, steps: asked.steps, memory: asked.memory) do
+      {:ok, regex} -> %RegexReader{regex: regex}
+      {:error, why} -> raise(:bad_pattern, RegexError.show(why))
+    end
+  end
+
+  pub fn read(reader: RegexReader(t), text: String) :: Result(t?, DecodeError) when t: Decode do
+    let code = reader.regex.code
+
+    case Search.first(code, text, code.slots, reader.regex.memory) do
+      nil -> {:ok, nil}
+      slots -> decoded(Match.of(text, slots, reader.regex.names))
+    end
+  end
+
+  pub fn all(reader: RegexReader(t), text: String) :: Result([t], DecodeError) when t: Decode do
+    collected(Regex.all(reader.regex, text), [])
+  end
+
+  fn collected(matches: [Match], sink done: [t]) :: Result([t], DecodeError) when t: Decode do
+    case matches do
+      [] ->
+        {:ok, List.reverse(done)}
+
+      [first | rest] ->
+        let read: Result(t?, DecodeError) = decoded(first)
+
+        case read do
+          {:ok, nil} -> collected(rest, done)
+          {:ok, value} -> collected(rest, [value | done])
+          {:error, why} -> {:error, why}
+        end
+    end
+  end
+
+  fn decoded(match: Match) :: Result(t?, DecodeError) when t: Decode do
+    var groups = GroupDecoder.of(match)
+    let read: Result(t, DecodeError) = Decode.decode(&groups)
+
+    case read do
+      {:ok, value} -> {:ok, value}
+      {:error, why} -> {:error, why}
+    end
+  end
+end

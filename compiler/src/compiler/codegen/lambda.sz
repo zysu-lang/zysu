@@ -1,0 +1,9 @@
+from compiler.check import { Typed }
+
+mod Lambda do
+  pub struct
+    ids: [Int],
+    captured: [Int],
+    body: Typed.E,
+    lent: Bool
+end

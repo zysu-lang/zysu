@@ -1,0 +1,22 @@
+from std.internal.crypto import { CurveCrypto }
+from std.internal.runtime import { Descriptor, Descriptors }
+
+mod HpkePublicKey do
+  pub type Failure = HpkeKey.Failure
+
+  pub struct held: Descriptor
+
+  # An uncompressed P-256 point of 65 bytes.
+  pub fn from_bytes(octets: Binary) :: Result(HpkePublicKey, Failure) do
+    if (not CurveCrypto.available?()) do
+      {:error, :unsupported}
+    else
+      case CurveCrypto.public_of(octets) do
+        0 -> {:error, :bad_key}
+        key -> {:ok, %HpkePublicKey{held: Descriptors.holding(key, fn made -> CurveCrypto.released(made) end)}}
+      end
+    end
+  end
+
+  pub fn to_bytes(key: HpkePublicKey) :: Binary, do: CurveCrypto.point(Descriptors.value(key.held))
+end

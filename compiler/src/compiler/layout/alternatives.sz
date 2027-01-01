@@ -1,0 +1,70 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+mod Alternatives do
+  pub fn of(p: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(p, t) do
+      {:union, alts} -> flat(p, alts)
+      _ -> []
+    end
+  end
+
+  pub fn enum?(p: Program, t: Type.T) :: Bool do
+    case Types.resolve(p, t) do
+      {:union, alts} -> not all_atoms?(p, alts)
+      _ -> false
+    end
+  end
+
+  pub fn atoms?(p: Program, t: Type.T) :: Bool do
+    case Types.resolve(p, t) do
+      {:atom, _} -> true
+      {:union, alts} -> all_atoms?(p, alts)
+      _ -> false
+    end
+  end
+
+  fn all_atoms?(p: Program, alts: [Type.T]) :: Bool do
+    List.all?(alts, fn alt ->
+      case alt do
+        {:atom, _} -> true
+        {:tuple, _} -> false
+        _ -> atoms?(p, alt)
+      end
+    end)
+  end
+
+  fn flat(p: Program, alts: [Type.T]) :: [Type.T] do
+    if (List.any?(alts, fn alt -> union?(p, alt) end)), do: once(opened(p, alts)), else: alts
+  end
+
+  fn union?(p: Program, alt: Type.T) :: Bool do
+    case alt do
+      {:atom, _} -> false
+      {:tuple, _} -> false
+      _ -> Types.head(p, alt) == :union
+    end
+  end
+
+  fn opened(p: Program, alts: [Type.T]) :: [Type.T] do
+    List.flat_map(alts, fn alt ->
+      case Types.resolve(p, alt) do
+        {:union, inner} -> opened(p, inner)
+        _ -> [alt]
+      end
+    end)
+  end
+
+  # Without repetitions, in order. A union may have thousands of atoms and this runs at each use, so atoms use a map.
+  fn once(alts: [Type.T]) :: [Type.T], do: List.reverse(kept(alts, %{}, [], []))
+
+  fn kept(alts: [Type.T], sink atoms: %{String => Bool}, others: [Type.T], acc: [Type.T]) :: [Type.T] do
+    case alts do
+      [] -> acc
+      [{:atom, name} | rest] when Map.has?(atoms, name) -> kept(rest, atoms, others, acc)
+      [{:atom, name} | rest] -> kept(rest, Map.put(atoms, name, true), others, [{:atom, name} | acc])
+      [alt | rest] when List.member?(others, alt) -> kept(rest, atoms, others, acc)
+      [alt | rest] -> kept(rest, atoms, [alt | others], [alt | acc])
+    end
+  end
+end

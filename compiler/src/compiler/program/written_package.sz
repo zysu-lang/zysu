@@ -1,0 +1,141 @@
+from compiler.syntax import { Ast, Decl }
+
+# Packages named in annotations decide which files to read, before any module is known.
+mod WrittenPackage do
+  pub type Placed = {Int, String}
+
+  pub fn path(value: Ast.Expr) :: String? do
+    case value do
+      {:name, _, name} -> name
+
+      {:field, _, owner, name} ->
+        case path(owner) do
+          nil -> nil
+          before -> before <> "." <> name
+        end
+
+      _ -> nil
+    end
+  end
+
+  # Resolves the path with the imports of the file. Several results when two imports have the same name.
+  pub fn meant(loads: [Ast.Item], path: String) :: [String] do
+    let {local, inside} = case String.split_once(path, ".") do
+      nil -> {path, ""}
+      {first, rest} -> {first, "." <> rest}
+    end
+
+    List.uniq(List.flat_map(loads, fn load ->
+      case load do
+        {:load, _, package, nil, renamed} ->
+          let name = if (renamed == nil), do: Mod.short_of(package), else: renamed
+
+          if (name == local), do: [package <> inside], else: []
+
+        _ -> []
+      end
+    end))
+  end
+
+  pub fn holds?(package: String, other: String) :: Bool do
+    other == package or String.starts_with?(other, package <> ".")
+  end
+
+  pub fn all(items: [Ast.Item]) :: [Placed] do
+    let found = List.flat_map(in_lists(items), fn one ->
+      let {at, path} = one
+
+      List.map(meant(items, path), fn package -> {at, package} end)
+    end)
+
+    List.reduce(found, [], fn one, all ->
+      if (List.any?(all, fn other -> same?(one, other) end)), do: all, else: all ++ [one]
+    end)
+  end
+
+  fn same?(one: Placed, other: Placed) :: Bool do
+    let {{_, package}, {_, before}} = {one, other}
+
+    package == before
+  end
+
+  pub fn any?(items: [Ast.Item]) :: Bool, do: in_lists(items) != []
+
+  fn in_lists(items: [Ast.Item]) :: [Placed], do: List.flat_map(notes_of(items), &in_note/1)
+
+  pub fn in_note(note: Ast.Note) :: [Placed] do
+    let {:note, _, _, _, options} = note
+
+    List.flat_map(options, fn option ->
+      case option do
+        {_, _, {:list, _, items, _}} -> in_list(items)
+        _ -> []
+      end
+    end)
+  end
+
+  pub fn in_list(items: [Ast.Expr]) :: [Placed] do
+    List.flat_map(items, fn item ->
+      case path(item) do
+        nil -> []
+        found -> [{Ast.start(item), found}]
+      end
+    end)
+  end
+
+  fn notes_of(items: [Ast.Item]) :: [Ast.Note] do
+    List.flat_map(items, fn item ->
+      case item do
+        {:module, _, _, inner, notes} -> notes ++ notes_of(inner)
+        {:function, d} -> d.notes ++ of_members(d.param_notes)
+        {:struct, _, _, _, _, {own, members, _}} -> own ++ of_members(members)
+        {:named_struct, _, _, _, _, _, _, {own, members, _}, inner} -> own ++ of_members(members) ++ notes_of(inner)
+        {:type, _, _, _, _, _, {own, members, _}} -> own ++ of_members(members)
+        _ -> []
+      end
+    end)
+  end
+
+  fn of_members(members: [{t, [Ast.Note]}]) :: [Ast.Note] do
+    List.flat_map(members, fn member ->
+      let {_, notes} = member
+
+      notes
+    end)
+  end
+
+  pub fn changed(items: [Ast.Item], change: (Ast.Note) -> Ast.Note) :: [Ast.Item] do
+    List.map(items, fn item ->
+      case item do
+        {:module, at, name, inner, notes} -> {:module, at, name, changed(inner, change), List.map(notes, change)}
+
+        {:function, d} ->
+          {:function, %Decl{d | notes: List.map(d.notes, change), param_notes: in_members(d.param_notes, change)}}
+
+        {:struct, at, private, fields, defaults, notes} ->
+          {:struct, at, private, fields, defaults, in_type(notes, change)}
+
+        {:named_struct, at, private, name, vars, fields, defaults, notes, inner} ->
+          {:named_struct, at, private, name, vars, fields, defaults, in_type(notes, change), changed(inner, change)}
+
+        {:type, at, private, name, vars, t, notes} -> {:type, at, private, name, vars, t, in_type(notes, change)}
+
+        _ -> item
+      end
+    end)
+  end
+
+  fn in_type(notes: Ast.Notes, change: (Ast.Note) -> Ast.Note) :: Ast.Notes do
+    let {own, members, hidden} = notes
+
+    {List.map(own, change), in_members(members, change), hidden}
+  end
+
+  fn in_members(members: [{t, [Ast.Note]}], change: (Ast.Note) -> Ast.Note) :: [{t, [Ast.Note]}] do
+    List.map(members, fn member ->
+      let {place, notes} = member
+
+      {place, List.map(notes, change)}
+    end)
+  end
+end

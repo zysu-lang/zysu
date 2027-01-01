@@ -1,0 +1,20 @@
+from compiler.syntax import { Ast }
+from compiler.program import { StandardLibrary }
+
+mod Builtins do
+  # Compiler types that appear as types of a std module.
+  pub fn exported(package: String, unit: String) :: [Ast.Item] do
+    case unit do
+      _ when not StandardLibrary.in_std?(package) -> []
+      "List" -> [generic(unit, ["t"], "t")]
+      "Array" -> [generic(unit, ["t"], "t")]
+      "Map" -> [generic(unit, ["k", "v"], "v")]
+      "Result" -> [generic(unit, ["t", "e"], "t")]
+      _ -> []
+    end
+  end
+
+  fn generic(name: String, variables: [String], body: String) :: Ast.Item do
+    {:type, 0, false, name, variables, {:t_var, 0, body}, Ast.none()}
+  end
+end

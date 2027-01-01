@@ -1,0 +1,51 @@
+from compiler.types import { Type }
+from compiler.llvm import { Numbers }
+from compiler.work import { Parallel }
+from compiler.program import { Program }
+from compiler.check import { Body, Tree, Typed }
+from compiler.layout import { Alternatives, Shape }
+
+mod AtomNames do
+  pub fn of(p: Program, types: [Type.T], bodies: [Body]) :: [String] do
+    let written = Parallel.parts(bodies, 1024, fn part ->
+      newest(List.reduce(part, none(), fn b, known -> of_code(b.code, of_types([b.fun.ret | b.fun.params], known)) end))
+    end)
+    let held = newest(List.reduce(types, none(), fn t, known -> of_types(held(p, t), known) end))
+
+    List.flat_map(written ++ [held], fn names -> List.reverse(names) end)
+  end
+
+  fn none() :: Numbers, do: Numbers.new()
+
+  fn newest(known: Numbers) :: [String], do: copy known.names
+
+  fn held(p: Program, t: Type.T) :: [Type.T], do: Alternatives.of(p, t) ++ Shape.items(p, t)
+
+  fn of_code(e: Typed.E, sink known: Numbers) :: Numbers do
+    let {_, t, x} = e
+    let more = of_type(t, known)
+
+    case x do
+      {:atom, name} -> Numbers.with_atom(more, name)
+      _ -> Tree.fold_children(x, more, fn child, found -> of_code(child, found) end)
+    end
+  end
+
+  fn of_types(types: [Type.T], sink known: Numbers) :: Numbers do
+    List.reduce(types, known, fn t, found -> of_type(t, found) end)
+  end
+
+  fn of_type(t: Type.T, sink known: Numbers) :: Numbers do
+    case t do
+      {:atom, name} -> Numbers.with_atom(known, name)
+      {:union, alternatives} -> of_types(alternatives, known)
+      {:tuple, items} -> of_types(items, known)
+      {:opt, wrapped} -> of_type(wrapped, known)
+      {:list, item} -> of_type(item, known)
+      {:array, item} -> of_type(item, known)
+      {:map, item} -> of_type(item, known)
+      {:fn, params, ret} -> of_types([ret | params], known)
+      _ -> known
+    end
+  end
+end

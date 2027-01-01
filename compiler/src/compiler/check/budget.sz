@@ -1,0 +1,56 @@
+from compiler.messages import { Msg }
+
+mod Budget do
+  pub struct
+    steps: Int = 0,
+    step_limit: Int = 10000000,
+    bytes: Int = 0,
+    byte_limit: Int = 67108864,
+    depth: Int = 0,
+    depth_limit: Int = 50000
+
+  pub fn step(inout budget: Budget) :: Msg.T? do
+    if (budget.steps >= budget.step_limit) do
+      Msg.of(:compile_stop_steps, [])
+    else
+      budget.steps = budget.steps + 1
+      nil
+    end
+  end
+
+  pub fn work(inout budget: Budget, steps: Int) :: Msg.T? do
+    if (steps > budget.step_limit - budget.steps) do
+      budget.steps = budget.step_limit
+      Msg.of(:compile_stop_steps, [])
+    else
+      budget.steps = budget.steps + steps
+      nil
+    end
+  end
+
+  pub fn copy(inout budget: Budget, bytes: Int) :: Msg.T? do
+    case work(&budget, bytes / 64) do
+      nil -> grow(&budget, bytes)
+      why -> why
+    end
+  end
+
+  pub fn enter(inout budget: Budget) :: Msg.T? do
+    if (budget.steps < budget.step_limit and budget.depth >= budget.depth_limit) do
+      Msg.of(:compile_stop_depth, [])
+    else
+      budget.depth = budget.depth + 1
+      step(&budget)
+    end
+  end
+
+  pub fn leave(inout budget: Budget) :: :ok do
+    budget.depth = budget.depth - 1
+    :ok
+  end
+
+  pub fn grow(inout budget: Budget, size: Int) :: Msg.T? do
+    budget.bytes = budget.bytes + size
+    if (budget.bytes <= budget.byte_limit), do: nil, else: Msg.of(:compile_stop_memory, [])
+  end
+end

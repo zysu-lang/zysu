@@ -1,0 +1,11 @@
+# A function that the library runs. The first note is the annotation that says so.
+mod FunctionShape do
+  pub struct FunctionShape(f, p) do
+    info: FnInfo
+    notes: [f]
+    params: [ParamShape(p)]
+    # The alternatives of `why` in its `{:error, why}`, as written: `:not_found`, `{:late, Int}`.
+    reasons: [String]
+    at: SourceAt
+  end
+end

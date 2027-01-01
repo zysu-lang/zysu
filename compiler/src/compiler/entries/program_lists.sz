@@ -1,0 +1,106 @@
+# Item lists for programs that run differently: with replaced providers, or their own function for reasons. Each kind is
+# written once and shared by the programs that agree. Replacements that only affect start-up need nothing new.
+mod ProgramLists do
+  pub struct
+    base: ItemLists,
+    others: [{Kind, ItemLists}],
+    refusing: [{Provider, ProviderGraph}]
+
+  pub type Pair = {String, String}
+
+  # The library, the replacements in runs, and the function for reasons if the programs differ.
+  pub type Kind = {String, [Pair], String}
+
+  pub fn plain(base: ItemLists) :: ProgramLists, do: %ProgramLists{base: base, others: [], refusing: []}
+
+  pub fn of(base: ItemLists, programs: [ProgramCode]) :: ProgramLists do
+    let kinds = List.filter(List.uniq(List.map(programs, fn code -> kind(base, code) end)), &other?/1)
+    let names = List.uniq(List.map(programs, &ProgramCode.answer_name/1))
+    let others = List.map_with_index(kinds, fn wanted, index ->
+      let same = List.filter(programs, fn code -> kind(base, code) == wanted end)
+
+      {wanted, made(base, same, "@s#{index + 1}", names)}
+    end)
+
+    %ProgramLists{base: base, others: others, refusing: refusing(base, programs, names)}
+  end
+
+  fn kind(base: ItemLists, code: ProgramCode) :: Kind do
+    let library = code.library.name
+    let pairs = List.map(ProgramCode.run_swaps(code, base.graph), fn swap -> {swap.old, swap.new} end)
+
+    # "@" even without a function, so that it differs from libraries where all agree.
+    {library, pairs, if (List.member?(base.split, library)), do: "@" <> ProgramCode.answer_name(code), else: ""}
+  end
+
+  fn other?(kind: Kind) :: Bool do
+    let {_, pairs, answer} = kind
+
+    pairs != [] or answer != ""
+  end
+
+  fn made(base: ItemLists, programs: [ProgramCode], suffix: String, names: [String]) :: ItemLists do
+    case programs do
+      [] -> base
+
+      [first | _] ->
+        let library = first.library.name
+        let swaps = ProgramCode.run_swaps(first, base.graph)
+        let modules = List.flat_map(programs, fn code -> ItemLists.modules(base, code.named, library) end)
+
+        %ItemLists{
+          base | graph: ProviderGraph.swapped(graph(base, first, names), swaps),
+          swapped: List.map(swaps, fn swap -> swap.old end),
+          suffix: suffix,
+          library: library,
+          modules: List.uniq(modules)
+        }
+    end
+  end
+
+  fn graph(base: ItemLists, code: ProgramCode, names: [String]) :: ProviderGraph do
+    if (List.member?(base.split, code.library.name)) do
+      let index = List.index_of(names, ProgramCode.answer_name(code))
+
+      ProviderGraph.answering(base.graph, code.library.name, ProgramCode.answers(code), "@a#{index}")
+    else
+      base.graph
+    end
+  end
+
+  # Only those that a program uses: others may have reasons that it does not answer.
+  fn refusing(base: ItemLists, programs: [ProgramCode], names: [String]) :: [{Provider, ProviderGraph}] do
+    let split = List.filter(programs, fn code -> List.member?(base.split, code.library.name) end)
+    let found = List.flat_map(split, fn code ->
+      let own = graph(base, code, names)
+      let swapped = ProviderGraph.swapped(own, code.swaps)
+      let asked = ProviderGraph.named(swapped, ProgramCode.asked(code, %ItemLists{base | graph: swapped}))
+      let keys = List.map(List.filter(asked, fn one -> one.suffix != "" end), &Provider.own_key/1)
+
+      List.map(ProviderGraph.named(own, keys), fn one -> {one.key <> one.suffix, {one, own}} end)
+    end)
+
+    Map.values(Map.from_pairs(found))
+  end
+
+  pub fn all(lists: ProgramLists) :: [ItemLists] do
+    let {_, others} = List.unzip(lists.others)
+
+    [lists.base | others]
+  end
+
+  pub fn for_program(lists: ProgramLists, code: ProgramCode) :: ItemLists do
+    let wanted = kind(lists.base, code)
+    let own = List.find(lists.others, fn one ->
+      let {kind, _} = one
+
+      kind == wanted
+    end)
+    let found = case own do
+      nil -> lists.base
+      {_, some} -> some
+    end
+
+    %ItemLists{found | graph: ProviderGraph.swapped(lists.base.graph, code.swaps)}
+  end
+end

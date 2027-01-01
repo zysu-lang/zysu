@@ -1,0 +1,20 @@
+# What `pub compile fn check_program(shape: ProgramShape(N, G, F, P)) :: [CompileError]` of a library gets. It runs for
+# each module with an annotation that has `builds:`.
+#
+# N is that annotation, and G, F and P are those of modules, functions and parameters: one as its name, several as
+# `{:key, Name} | {:other, Other}`, and none as `Never`.
+mod ProgramShape do
+  pub struct ProgramShape(n, g, f, p) do
+    # `name` is the full name of the module, and `doc` the `#` lines right above it.
+    name: String
+    doc: String
+    note: n
+    # In the order of the options of the annotation. A package stands for all its modules.
+    modules: [ModuleShape(g, f, p)]
+    at: SourceAt
+  end
+
+  pub fn functions(shape: ProgramShape(n, g, f, p)) :: [FunctionShape(f, p)] do
+    List.flat_map(shape.modules, fn one -> ModuleShape.all_functions(one) end)
+  end
+end

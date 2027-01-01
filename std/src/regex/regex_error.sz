@@ -1,0 +1,49 @@
+# `at` is in bytes of the pattern.
+mod RegexError do
+  pub type Reason =
+    | :unclosed_group | :unopened_group | :unclosed_set | :range_order | :bad_count | :count_order | :count_too_large
+    | :nothing_to_repeat | :repeated_repeat | :unknown_escape | :unknown_class | :unknown_group | :bad_group_name
+    | :repeated_name | :not_utf8 | :back_reference | :look_around | :atomic_group | :too_deep | :too_many_groups
+    | :too_many_steps | :too_long | :bad_limit
+
+  pub struct
+    reason: Reason,
+    at: Int = 0
+
+  pub fn show(error: RegexError) :: String do
+    case error.reason do
+      :too_many_steps -> message(error.reason)
+      :too_long -> message(error.reason)
+      :bad_limit -> message(error.reason)
+      _ -> "#{message(error.reason)}, at #{error.at}"
+    end
+  end
+
+  fn message(reason: Reason) :: String do
+    case reason do
+      :unclosed_group -> "a ( that nothing closes"
+      :unopened_group -> "a ) that nothing opens"
+      :unclosed_set -> "a [ that nothing closes"
+      :range_order -> "a range that is not from a lower to a higher character"
+      :bad_count -> "a { that starts no count; the sign itself is \\{"
+      :count_order -> "a count from more to less"
+      :count_too_large -> "a count above 1000"
+      :nothing_to_repeat -> "a repetition of nothing"
+      :repeated_repeat -> "a repetition of a repetition; put the first one in (?:)"
+      :unknown_escape -> "an unknown escape"
+      :unknown_class -> "an unknown class of characters"
+      :unknown_group -> "an unknown kind of group"
+      :bad_group_name -> "a name of a group that is not of a to z, 0 to 9 and _, or does not end with >"
+      :repeated_name -> "a second group with the same name"
+      :not_utf8 -> "a byte that is not UTF-8"
+      :back_reference -> "a reference to what a group matched, which has no quick way to be found"
+      :look_around -> "a look ahead or behind, which patterns do not have here"
+      :atomic_group -> "an atomic group, which is not needed here: no text makes a pattern slow"
+      :too_deep -> "groups inside more than 200 others"
+      :too_many_groups -> "more than 100 groups that keep what they match"
+      :too_many_steps -> "more steps than the limit allows"
+      :too_long -> "more bytes than the limit allows"
+      :bad_limit -> "a limit out of its range"
+    end
+  end
+end

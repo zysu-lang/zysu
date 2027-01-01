@@ -1,0 +1,34 @@
+from std.internal.runtime import { Blocking }
+from std.internal.crypto import { ScryptCrypto }
+
+# scrypt (RFC 7914): derives a key from a password, slowly and with much memory, to make guessing expensive.
+mod Scrypt do
+  # N, r and p of the RFC; N is a power of two. Uses 128 * cost * block bytes of memory.
+  pub struct
+    cost: Int,
+    block: Int = 8,
+    lanes: Int = 1
+
+  # nil on invalid numbers, without memory, or without BoringSSL. It runs on a separate thread and blocks only the
+  # calling process. Nothing limits how many run at once: a server must do that itself.
+  pub fn key(numbers: Scrypt, password: Binary, salt: Binary, size: Int) :: Binary? do
+    let %Scrypt{cost: cost, block: block, lanes: lanes} = numbers
+
+    if (good?(numbers) and size > 0) do
+      Blocking.perform(fn -> ScryptCrypto.key({cost, block, lanes}, password, salt, size) end)
+    else
+      nil
+    end
+  end
+
+  # Keeps the size arithmetic within an Int. BoringSSL checks the rest.
+  fn good?(numbers: Scrypt) :: Bool do
+    let limits = [{numbers.cost, 1 <<< 32}, {numbers.block, 4096}, {numbers.lanes, 4096}]
+
+    List.all?(limits, fn one ->
+      let {number, most} = one
+
+      number > 0 and number <= most
+    end)
+  end
+end

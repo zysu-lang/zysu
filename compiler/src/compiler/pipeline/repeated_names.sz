@@ -1,0 +1,208 @@
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.program.collect import { Collect }
+from compiler.syntax import { Ast, Bound, Decl }
+
+# A name repeated in the parameters or in a pattern: only the last can be read. Also finds repeated arms.
+mod RepeatedNames do
+  pub type Found = {Int, String}
+
+  pub fn found(files: Collect.Files) :: [Warnings.Warning] do
+    List.flatten(Parallel.map(files, 32, fn file ->
+      let {path, _, items} = file
+
+      List.map(of_items(items), fn repeated ->
+        let {at, text} = repeated
+
+        {path, at, text}
+      end)
+    end))
+  end
+
+  pub fn of_items(items: [Ast.Item]) :: [Found], do: List.sort_by(in_items(items, []), fn found -> place(found) end)
+
+  fn place(found: Found) :: Int do
+    let {at, _} = found
+
+    at
+  end
+
+  fn in_items(items: [Ast.Item], sink acc: [Found]) :: [Found] do
+    List.reduce(items, acc, fn item, found -> in_item(item, found) end)
+  end
+
+  fn in_item(item: Ast.Item, sink acc: [Found]) :: [Found] do
+    case item do
+      {:function, d} -> in_function(d, acc)
+      {:asm_function, d, _} -> in_function(d, acc)
+      {:unsupported, d, _} -> in_function(d, acc)
+      {:extern, _, _, _, decls} -> in_functions(decls, acc)
+      {:protocol, _, _, decls, _} -> in_functions(decls, acc)
+      {:impl, _, _, _, _, decls, _, items} -> in_items(items, in_functions(decls, acc))
+      {:module, _, _, items, _} -> in_items(items, acc)
+      {:struct, _, _, _, defaults, _} -> in_fields(defaults, acc)
+      {:named_struct, _, _, _, _, _, defaults, _, items} -> in_items(items, in_fields(defaults, acc))
+      {:global, _, _, _, value, _} -> in_expression(value, acc)
+      {:const, c} -> in_expression(c.value, acc)
+      _ -> acc
+    end
+  end
+
+  fn in_functions(decls: [Decl], sink acc: [Found]) :: [Found] do
+    List.reduce(decls, acc, fn d, found -> in_function(d, found) end)
+  end
+
+  fn in_function(d: Decl, sink acc: [Found]) :: [Found] do
+    let inside = in_fields(d.defaults, in_parameters(d.params, acc))
+
+    case d.body do
+      nil -> inside
+      body -> in_expression(body, inside)
+    end
+  end
+
+  fn in_parameters(params: [Ast.Param], sink acc: [Found]) :: [Found] do
+    let names = List.map(params, fn param ->
+      let {:param, at, name, _, _} = param
+
+      {at, name}
+    end)
+
+    repeated(names, :parameter_repeated, acc)
+  end
+
+  fn in_expressions(items: [Ast.Expr], sink acc: [Found]) :: [Found] do
+    List.reduce(items, acc, fn item, found -> in_expression(item, found) end)
+  end
+
+  fn in_fields(fields: [Ast.Field], sink acc: [Found]) :: [Found] do
+    List.reduce(fields, acc, fn field, found ->
+      let {_, value} = field
+
+      in_expression(value, found)
+    end)
+  end
+
+  fn in_expression(e: Ast.Expr, sink acc: [Found]) :: [Found] do
+    case e do
+      {:string, _, parts} -> in_expressions(parts, acc)
+      {:tuple, _, items} -> in_expressions(items, acc)
+      {:list, _, items, rest} -> in_expressions(present(rest), in_expressions(items, acc))
+      {:record, _, _, base, fields} -> in_fields(fields, in_expressions(present(base), acc))
+      {:map, _, pairs} -> in_expressions(Ast.in_pairs(pairs), RepeatedKeys.found(pairs, acc))
+      {:unary, _, _, value} -> in_expression(value, acc)
+      {:binary, _, _, left, right} -> in_expression(right, in_expression(left, acc))
+      {:call, _, target, args} -> in_expressions(args, in_expression(target, acc))
+      {:remote, _, _, _, args} -> in_expressions(args, acc)
+      {:field, _, value, _} -> in_expression(value, acc)
+      {:copy, _, value} -> in_expression(value, acc)
+      {:index, _, value, position} -> in_expression(position, in_expression(value, acc))
+      {:assign, _, target, value} -> in_expression(value, in_expression(target, acc))
+      {:typed, _, value, _} -> in_expression(value, acc)
+      {:piped, _, value} -> in_expression(value, acc)
+      {:block, _, items} -> in_expressions(items, acc)
+      _ -> in_control(e, acc)
+    end
+  end
+
+  fn in_control(e: Ast.Expr, sink acc: [Found]) :: [Found] do
+    case e do
+      {:lambda, _, params, body} -> in_expression(body, in_parameters(params, acc))
+
+      {:case, _, subject, clauses} -> in_clauses(clauses, in_expression(subject, acc))
+
+      {:if, _, test, yes, no} -> in_expressions([test, yes | present(no)], acc)
+
+      {:cond, _, tests} -> in_tests(tests, acc)
+
+      {:with, _, steps, body, otherwise} ->
+        in_clauses(or_none(otherwise), in_expression(body, in_steps(steps, acc)))
+
+      {:receive, _, clauses, nil} -> in_clauses(clauses, acc)
+
+      {:receive, _, clauses, {:timeout, wait, body}} -> in_expressions([wait | body], in_clauses(clauses, acc))
+
+      {:bind, _, _, pattern, value} -> in_expression(value, in_pattern(pattern, acc))
+
+      {:while, _, test, body} -> in_expression(body, in_expression(test, acc))
+
+      {:for, _, _, source, body} -> in_expression(body, in_expression(source, acc))
+
+      _ -> acc
+    end
+  end
+
+  fn in_clauses(clauses: [Ast.Clause], sink acc: [Found]) :: [Found] do
+    List.reduce(clauses, RepeatedArms.found(clauses, acc), fn clause, found ->
+      let {:clause, _, pattern, guard, body} = clause
+
+      in_expressions(body, in_expressions(present(guard), in_pattern(pattern, found)))
+    end)
+  end
+
+  fn in_tests(tests: [Ast.Test], sink acc: [Found]) :: [Found] do
+    List.reduce(tests, acc, fn test, found ->
+      let {:test, condition, body} = test
+
+      in_expressions(body, in_expression(condition, found))
+    end)
+  end
+
+  fn in_steps(steps: [Ast.Step], sink acc: [Found]) :: [Found] do
+    List.reduce(steps, acc, fn step, found ->
+      case step do
+        {:match, pattern, guard, value} ->
+          in_expression(value, in_expressions(present(guard), in_pattern(pattern, found)))
+
+        {:let, pattern, value} -> in_expression(value, in_pattern(pattern, found))
+      end
+    end)
+  end
+
+  fn in_pattern(pattern: Ast.Pat, sink acc: [Found]) :: [Found] do
+    case pattern do
+      {:p_tuple, _, _} -> repeated(Bound.names(pattern), :pattern_name_repeated, acc)
+      {:p_list, _, _, _} -> repeated(Bound.names(pattern), :pattern_name_repeated, acc)
+      {:p_record, _, _, _} -> repeated(Bound.names(pattern), :pattern_name_repeated, acc)
+      _ -> acc
+    end
+  end
+
+  fn repeated(names: [Bound.Named], key: Msg.Key, sink acc: [Found]) :: [Found] do
+    case names do
+      [] -> acc
+
+      [{_, name} | rest] ->
+        case List.find(rest, fn other -> named?(other, name) end) do
+          nil -> repeated(rest, key, acc)
+
+          {at, _} ->
+            let others = List.filter(rest, fn other -> not named?(other, name) end)
+
+            repeated(others, key, if (ignored?(name)), do: acc, else: [{at, Msg.text(key, [name])} | acc])
+        end
+    end
+  end
+
+  fn named?(named: Bound.Named, name: String) :: Bool do
+    let {_, found} = named
+
+    found == name
+  end
+
+  fn ignored?(name: String) :: Bool, do: String.starts_with?(name, "_")
+
+  fn or_none(clauses: [Ast.Clause]?) :: [Ast.Clause] do
+    case clauses do
+      nil -> []
+      found -> found
+    end
+  end
+
+  fn present(e: Ast.Expr?) :: [Ast.Expr] do
+    case e do
+      nil -> []
+      found -> [found]
+    end
+  end
+end

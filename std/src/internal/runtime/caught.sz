@@ -1,0 +1,48 @@
+from std.internal.os import { CpuStack }
+
+# A call that stops failures. The frames below it are released, and the caller continues on its own stack.
+mod Caught do
+  pub type Work = () -> :ok
+
+  extern "C", library: "tsan" do
+    fn switch_to_fiber(fiber: Pointer(Int), flags: UInt32) :: :ok as "__tsan_switch_to_fiber"
+  end
+
+  # Runs the function in `place`, which stays there. Returns 0, or the code of the failure (`Runtime.failure_closed`).
+  pub fn run(place: Pointer(Work)) :: Int do
+    let {code, note} = noted(place)
+
+    Runtime.note_gone(note)
+    code
+  end
+
+  # Also returns the note of the failure, which the caller must release.
+  pub fn noted(place: Pointer(Work)) :: {Int, Pointer(String)} do
+    let words: Pointer(Pointer(Int)) = place
+    let limit = StackSegments.limit_now()
+
+    # ThreadSanitizer counts the calls that a failure unwinds as still running, so they get a fiber of their own.
+    let fiber = if (sanitizing_threads?()), do: ThreadSanitizer.created(), else: nil
+    let before = if (sanitizing_threads?()), do: SchedulerCore.fiber_given(fiber), else: nil
+
+    if (sanitizing_threads?()), do: switch_to_fiber(fiber, 0)
+    let record = CpuStack.caught(words[0], words[1])
+
+    if (sanitizing_threads?()) do
+      switch_to_fiber(before, 0)
+      let _ = SchedulerCore.fiber_given(before)
+
+      ThreadSanitizer.destroyed(fiber)
+    end
+    if (record == 0) do
+      {0, nil}
+    else
+      let w: Pointer(Int) = ProcessCore.word_at(record)
+      let note = Runtime.failure_note(w)
+
+      StackSegments.limit_again(limit)
+      Output.abandoned()
+      {Runtime.failure_closed(w), note}
+    end
+  end
+end

@@ -1,0 +1,58 @@
+from compiler.program import { Mod }
+from compiler.syntax import { Ast, Decl }
+from compiler.program.collect import { Collect }
+
+mod SampleFiles do
+  pub type Written = {RecordSamples?, String, Decl}
+
+  pub fn written(files: Collect.Files, functions: [Written]) :: Collect.Files do
+    if (functions == []), do: files, else: List.map(files, fn file -> in_file(file, functions) end)
+  end
+
+  fn in_file(file: {String, String, [Ast.Item]}, functions: [Written]) :: {String, String, [Ast.Item]} do
+    let {path, package, items} = file
+    let inside = List.map(items, fn item ->
+      case item do
+        {:module, at, name, inner, notes} ->
+          let more = List.flat_map(functions, fn one ->
+            if (goes_in?(one, Mod.full(package, name))), do: [function(one)], else: []
+          end)
+
+          if (more == []), do: item, else: {:module, at, name, inner ++ more, notes}
+
+        _ -> item
+      end
+    end)
+
+    let loose = if (Ast.functions(items) == []) do
+      []
+    else
+      List.filter(functions, fn one -> goes_in?(one, Mod.full(package, "Main")) end)
+    end
+
+    {path, package, inside ++ List.map(loose, &function/1) ++ apart(path, functions)}
+  end
+
+  fn goes_in?(one: Written, module: String) :: Bool do
+    let {_, home, _} = one
+
+    home == module
+  end
+
+  fn function(one: Written) :: Ast.Item do
+    let {_, _, d} = one
+
+    {:function, d}
+  end
+
+  fn apart(path: String, functions: [Written]) :: [Ast.Item] do
+    List.flat_map(functions, fn one ->
+      case one do
+        {samples, _, d} when samples != nil and samples.record.file == path and RecordSamples.apart?(samples.record) ->
+          [{:module, d.at, samples.record.short <> "@Samples", [{:function, d}], []}]
+
+        _ -> []
+      end
+    end)
+  end
+end

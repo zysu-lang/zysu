@@ -1,0 +1,118 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Flow, IndexLoop }
+from compiler.layout import { Alternatives, Shape, Trivial }
+
+mod Contents do
+  pub type Action = :drop | :share | {:copy, String} | {:work, Worker}
+
+  pub fn each(context: Context, inout code: Code, action: Action, place: Place) :: :ok do
+    case Types.resolve(context.program, place.holds) do
+      {:opt, wrapped} -> optional(context, &code, action, place, wrapped)
+      {:union, _} -> union(context, &code, action, place)
+      _ -> fields(context, &code, action, place, Context.items(context, place.holds))
+    end
+  end
+
+  pub fn items(context: Context, inout code: Code, action: Action, buffer: OwnedBuffer, item: Type.T) :: :ok do
+    if (not Trivial.type?(context.program, item)) do
+      let kind = Context.held(context, item)
+      let loop = IndexLoop.open(&code, IndexLoop.counter(&code), buffer.count)
+      let at = Code.item(&code, kind, buffer.data, loop.index)
+
+      done(context, &code, action, %Place{at: at, holds: item, kind: kind})
+      IndexLoop.close(&code, loop)
+    end
+    :ok
+  end
+
+  pub fn entries(context: Context, inout code: Code, action: Action, map: MapParts, item: Type.T) :: :ok do
+    let loop = EntryLoop.open(&code, map)
+
+    key(context, &code, action, Code.item(&code, "%zy.text", map.keys, loop.index))
+    if (not Trivial.type?(context.program, item)) do
+      let missing = Flow.only_if(&code, map.has_values)
+      let kind = Context.held(context, item)
+      let at = Code.item(&code, kind, map.values, loop.index)
+
+      done(context, &code, action, %Place{at: at, holds: item, kind: kind})
+      Flow.meet(&code, missing)
+    end
+    EntryLoop.close(&code, loop)
+  end
+
+  fn key(context: Context, inout code: Code, action: Action, at: String) :: :ok do
+    case action do
+      :drop -> Drop.text(context, &code, at)
+      :share -> Share.text(&code, at)
+      {:copy, _} -> :ok
+      {:work, worker} -> key(context, &code, if (worker.action == :drop), do: :drop, else: :share, at)
+    end
+  end
+
+  fn done(context: Context, inout code: Code, action: Action, place: Place) :: :ok do
+    case action do
+      :drop -> Drop.drop(context, &code, place)
+      :share -> Share.share(context, &code, place)
+      {:copy, target} -> Copy.copy(context, &code, place, target)
+      {:work, worker} -> Worker.part(context, &code, worker, place)
+    end
+  end
+
+  fn within(inout code: Code, action: Action, kind: String, index: Int) :: Action do
+    case action do
+      {:copy, target} -> {:copy, Code.field(&code, kind, target, index)}
+      other -> other
+    end
+  end
+
+  fn fields(context: Context, inout code: Code, action: Action, place: Place, types: [Type.T]) :: :ok do
+    for (pair in List.with_index(types)) do
+      let {t, index} = pair
+
+      if (not Trivial.type?(context.program, t)) do
+        let field = Place.field(&code, place, index, t)
+
+        done(context, &code, within(&code, action, place.kind, index), field)
+      end
+    end
+    :ok
+  end
+
+  fn optional(context: Context, inout code: Code, action: Action, place: Place, wrapped: Type.T) :: :ok do
+    if (place.kind == "ptr") do
+      let missing = Flow.present(&code, Code.load(&code, "ptr", place.at))
+
+      done(context, &code, action, %Place{place | holds: wrapped})
+      Flow.meet(&code, missing)
+    else
+      let flag = Code.load(&code, "i1", Code.field(&code, place.kind, place.at, 0))
+      let missing = Flow.only_if(&code, flag)
+      let content = Place.field(&code, place, 1, wrapped)
+
+      done(context, &code, within(&code, action, place.kind, 1), content)
+      Flow.meet(&code, missing)
+    end
+  end
+
+  fn union(context: Context, inout code: Code, action: Action, place: Place) :: :ok do
+    if (not Alternatives.atoms?(context.program, place.holds)) do
+      let tag = Code.load(&code, "i32", Code.field(&code, place.kind, place.at, 0))
+      let payload = Code.field(&code, place.kind, place.at, 1)
+      let inside = within(&code, action, place.kind, 1)
+
+      for (pair in List.with_index(Alternatives.of(context.program, place.holds))) do
+        let {alt, index} = pair
+
+        if (not Trivial.type?(context.program, alt)) do
+          let other = Flow.only_if(&code, Code.set(&code, "icmp eq i32 #{tag}, #{index}"))
+          let kind = Shape.inner(context.program, alt)
+
+          done(context, &code, inside, %Place{at: payload, holds: alt, kind: kind})
+          Flow.meet(&code, other)
+        end
+      end
+    end
+    :ok
+  end
+end

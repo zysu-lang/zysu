@@ -1,0 +1,3 @@
+mod PayloadShape do
+  pub type PayloadShape = :bare | :one | :many | :record
+end

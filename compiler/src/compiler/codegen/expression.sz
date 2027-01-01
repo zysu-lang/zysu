@@ -1,0 +1,210 @@
+from compiler.work import { Deep }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Constants, Flow, Value }
+
+mod Expression do
+  pub fn value(context: Context, inout code: Code, e: Typed.E, destination: Destination?) :: Value do
+    case destination do
+      nil -> value(context, &code, e)
+
+      # With a low stack, the value is computed elsewhere and then stored.
+      wanted when wanted.contract == nil and Deep.low?() -> value(context, &code, e)
+
+      found -> Placement.value(context, &code, e, found)
+    end
+  end
+
+  # Recurses as deep as the expression is nested.
+  pub fn value(context: Context, inout code: Code, e: Typed.E) :: Value do
+    let {at, _, _} = e
+    let around = Code.moved_to(&code, at)
+    let answer = if (Deep.low?()), do: apart(context, &code, e), else: made(context, &code, e)
+
+    Code.moved_to(&code, around)
+    answer
+  end
+
+  # A lambda cannot change outer variables, so `code` is passed in and returned.
+  fn apart(context: Context, inout code: Code, e: Typed.E) :: Value do
+    let {answer, written} = Deep.grown({context, code, e}, fn held ->
+      let {inner, before, part} = held
+      var mine = before
+      let answer = made(inner, &mine, part)
+
+      {answer, mine}
+    end)
+
+    code = written
+    answer
+  end
+
+  fn made(context: Context, inout code: Code, e: Typed.E) :: Value do
+    let {_, t, x} = e
+
+    case x do
+      {:var, id} -> Variables.shaped(context, &code, id, t)
+
+      {:take_var, id} -> Variables.taken(context, &code, id, t)
+
+      {:let, id, inner} -> bound(context, &code, id, inner)
+
+      {:assign, id, inner} -> assigned(context, &code, id, inner)
+
+      {:block, items} -> Statements.value(context, &code, items, nil)
+
+      {:match, pat, inner} -> Statements.matched(context, &code, pat, inner)
+
+      {:if, _, _, _} -> Conditional.value(context, &code, e, nil)
+
+      {:cond, _} -> Conditional.value(context, &code, e, nil)
+
+      {:case, _, _} -> Conditional.value(context, &code, e, nil)
+
+      {:while, test, body} -> Loops.repeat(context, &code, test, body)
+
+      {:for, id, true, source, body} -> Loops.array(context, &code, id, source, body)
+
+      {:for, id, false, source, body} -> Loops.list(context, &code, id, source, body)
+
+      {:for_range, id, source, body} -> Loops.range(context, &code, id, source, body)
+
+      {:tuple, _, items} -> Composite.tuple(context, &code, items, t)
+
+      {:record, _, _, _, slots} -> Composite.record(context, &code, slots, t)
+
+      {:update, base, _, slots} -> Composite.updated(context, &code, base, slots, t)
+
+      {:update_lent, base, _, slots} -> Composite.updated_copy(context, &code, base, slots, t)
+
+      {:take_field, id, whole, place} -> Fields.taken(context, &code, id, {whole, place}, t)
+
+      {:list, items, rest} -> Lists.list(context, &code, items, rest, t)
+
+      {:map_data, pairs} -> FixedMap.of(context, &code, pairs, t)
+
+      {:list_concat, a, b} -> Lists.joined(context, &code, a, b, t)
+
+      {:array, items} ->
+        let made = Arrays.array(context, &code, items, t)
+
+        Handover.cleared(context, &code, items)
+        made
+
+      _ -> called(context, &code, e)
+    end
+  end
+
+  fn called(context: Context, inout code: Code, e: Typed.E) :: Value do
+    let {_, t, x} = e
+
+    case x do
+      {:call, symbol, args} ->
+        case ThreadedResult.base(context, symbol) do
+          nil -> Calls.called(context, &code, Call.to(symbol, t), args)
+          base -> Placement.whole_call(context, &code, Call.to(base, t), args)
+        end
+
+      {:concat, a, b} ->
+        Calls.called(context, &code, Call.to(Context.library(context, "Runtime", "concat_into"), t), [a, b])
+
+      {:call_io, symbol, args, outs} -> LentCall.called(context, &code, Call.to(symbol, t), args, outs)
+
+      {:call_c, symbol, args, kinds, _} -> ForeignCall.called(context, &code, Call.to(symbol, t), args, kinds)
+
+      {:native, operation, args} -> NativeOperation.value(context, &code, operation, args)
+
+      {:tail_call, symbol, args, outs} -> TailCall.jumped(context, &code, symbol, args, outs)
+
+      {:again, args} -> LoopJump.again(context, &code, args)
+
+      {:apply, target, args} -> Closures.applied(context, &code, target, args, t)
+
+      {:lambda, ids, captured, body} ->
+        Closures.lambda(context, &code, %Lambda{ids: ids, captured: captured, body: body, lent: false}, t)
+
+      {:lambda_lent, ids, captured, body} ->
+        Closures.lambda(context, &code, %Lambda{ids: ids, captured: captured, body: body, lent: true}, t)
+
+      {:fun_ref, symbol, _} -> FunctionReference.value(context, &code, symbol, t)
+
+      {:drop, id, dropped} ->
+        Variables.drop(context, &code, id, dropped)
+        Value.unit()
+
+      {:release_rest, id, subject, pat} ->
+        PatternRest.released(context, &code, id, subject, pat)
+        Value.unit()
+
+      {:copy, inner} ->
+        Copy.counted(context, &code, value(context, &code, inner), Typed.type_of(inner))
+
+      _ -> literal(context, &code, e)
+    end
+  end
+
+  fn literal(context: Context, inout code: Code, e: Typed.E) :: Value do
+    let {_, t, x} = e
+
+    case x do
+      {:int, negative, digits} -> Literals.int(context, negative, digits, t)
+      {:bool, on} -> Value.flag(on)
+      {:atom, name} -> Literals.atom(context, &code, name, t)
+      {:nothing} -> Value.pointer("null")
+      {:unit} -> Value.unit()
+      {:text, data} -> Constants.text(&code, data)
+      {:float, digits} -> Literals.float(digits)
+      {:global_address, name} -> Value.pointer("@\"#{name}\"")
+      {:global, symbol} -> Code.loaded(&code, Context.kind(context, t), "@\"#{symbol}\"")
+      _ -> operation(context, &code, e)
+    end
+  end
+
+  fn operation(context: Context, inout code: Code, e: Typed.E) :: Value do
+    let {_, _, x} = e
+
+    case x do
+      {:both, a, b} -> Comparison.lazy(context, &code, :both, a, b)
+
+      {:either, a, b} -> Comparison.lazy(context, &code, :either, a, b)
+
+      {:stride, pointer} -> Memory.stride(context, &code, Typed.type_of(pointer))
+
+      _ ->
+        var given: [Operand] = []
+
+        for (operand in Operation.operands(x)) do
+          given = [Operand.of(context, &code, operand) | given]
+        end
+        if (given == []) do
+          Flow.fail(&code, Context.failure(context, "no_match"))
+        end
+        Operation.value(context, &code, e, List.reverse(given))
+    end
+  end
+
+  fn bound(context: Context, inout code: Code, id: Int, inner: Typed.E) :: Value do
+    case {inner, ThreadedCall.whole_parameter(context, inner)} do
+      {_, nil} ->
+        assigned(context, &code, id, inner)
+
+      {{at, t, {:call, symbol, args}}, _} ->
+        let around = Code.moved_to(&code, at)
+        let value = Placement.whole_call(context, &code, Call.to(symbol, t), args)
+
+        Code.moved_to(&code, around)
+        Variables.store(&code, id, value, t)
+        value
+
+      _ ->
+        Value.unit()
+    end
+  end
+
+  fn assigned(context: Context, inout code: Code, id: Int, inner: Typed.E) :: Value do
+    let source = Variables.source(code, id, inner)
+    let value = value(context, &code, source)
+
+    Variables.assign(context, &code, id, source, value)
+    value
+  end
+end

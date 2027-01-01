@@ -1,0 +1,116 @@
+from builder.project import { Edit }
+from builder.system import { Shell }
+from builder.packages import { Lock }
+from compiler.messages import { Msg }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+
+mod VersionCommit do
+  pub type LockChange = :same | :changed | :new
+
+  pub fn made(p: Publication) :: Compile.Result(String) do
+    with {:ok, lock} <- or_restored(p, lock_change(p)) do
+      cond do
+        p.step != nil ->
+          or_restored(p, created(p, lock))
+
+        lock == :same ->
+          {:ok, p.repository.head}
+
+        Repository.tagged(p.store, p.version) == p.repository.head ->
+          LockFile.restored(p.locked)
+          {:ok, p.repository.head}
+
+        true ->
+          or_restored(p, created(p, lock))
+      end
+    end
+  end
+
+  fn or_restored(p: Publication, result: Compile.Result(t)) :: Compile.Result(t) do
+    case result do
+      {:ok, _} -> :ok
+      {:error, _} -> LockFile.restored(p.locked)
+    end
+    result
+  end
+
+  fn lock_change(p: Publication) :: Compile.Result(LockChange) do
+    with {:ok, changes} <- Repository.changes(p.store) do
+      let {locks, others} = List.partition(changes, fn change -> Repository.path(change) == Lock.file() end)
+
+      with :ok <- Repository.unchanged(others) do
+        case locks do
+          [] -> {:ok, :same}
+          [{"??", _} | _] -> {:ok, :new}
+          _ -> {:ok, :changed}
+        end
+      end
+    end
+  end
+
+  fn created(p: Publication, lock: LockChange) :: Compile.Result(String) do
+    let before = p.manifest.text
+
+    with {:ok, text} <- text(p), {:ok, _} <- Manifest.saved(before, text) do
+      case committed(p, lock) do
+        {:ok, _} ->
+          Repository.head(p.store)
+
+        {:error, why} ->
+          if (lock == :new) do
+            let _ = Repository.asked(p.store, "reset -q -- " <> Lock.file())
+          end
+          let _ = Manifest.saved(text, before)
+
+          {:error, Msg.text(:publish_git, ["commit", why])}
+      end
+    end
+  end
+
+  fn text(p: Publication) :: Compile.Result(String) do
+    if (p.step == nil) do
+      {:ok, p.manifest.text}
+    else
+      Edit.with_version(p.manifest.text, p.manifest.project, Version.show(p.version))
+    end
+  end
+
+  fn committed(p: Publication, lock: LockChange) :: Compile.Result(String) do
+    let manifest = if (p.step == nil), do: [], else: ["zysu.toml"]
+    let files = if (lock == :same), do: manifest, else: manifest ++ [Lock.file()]
+
+    with {:ok, _} <- (if (lock == :new), do: Repository.asked(p.store, "add -- " <> Lock.file()), else: {:ok, ""}) do
+      let title = Shell.quoted(Publication.title(p))
+
+      Repository.asked(p.store, "commit -q -m #{title} -- #{String.join(files, " ")}")
+    end
+  end
+
+  pub fn tagged(p: Publication, commit: String) :: Shell.Done do
+    if (Repository.tagged(p.store, p.version) == commit) do
+      :ok
+    else
+      let tag = Shell.quoted("v" <> Version.show(p.version))
+
+      case Repository.asked(p.store, "tag -a -m #{Shell.quoted(Publication.title(p))} #{tag} #{commit}") do
+        {:ok, _} -> :ok
+        {:error, why} -> {:error, Msg.text(:publish_git, ["tag", why])}
+      end
+    end
+  end
+
+  pub fn files(p: Publication, commit: String) :: String? do
+    let subject = Repository.asked(p.store, "-c log.showSignature=false show -s --format=%s #{commit}")
+    let names = Repository.asked(p.store, "diff-tree --root --no-commit-id --name-only -r #{commit}")
+
+    case {subject, names} do
+      {{:ok, title}, {:ok, said}} when title == Publication.title(p) and said != "" ->
+        Screen.line(String.join(String.split(said, "\n"), ", "))
+
+      _ ->
+        nil
+    end
+  end
+end

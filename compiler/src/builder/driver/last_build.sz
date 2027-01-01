@@ -1,0 +1,96 @@
+from std.text import { Json }
+from compiler.text import { Text }
+from compiler.parts import { Hash }
+from std.io import { Console, File }
+from std.codec import { Decode, Encode }
+from builder.system import { ContentHash, Native, Shell, Unique }
+
+# What the last build read and made. If nothing changed and the program is still there, the build does nothing. When
+# this file is missing or cannot be read, everything is built.
+mod LastBuild do
+  pub struct
+    front: String,
+    back: String,
+    program: String,
+    warnings: [String]
+  derive Encode, Decode
+
+  pub type Looked = {:same, LastBuild} | {:other, Inputs}
+
+  # `:other` has the inputs with what was read so far, for the build to reuse.
+  pub fn looked(i: Inputs) :: Looked do
+    case read(place(i)) do
+      nil -> {:other, i}
+      last when last.front != i.front -> {:other, i}
+      last -> compared(last, Inputs.with_back(i))
+    end
+  end
+
+  fn compared(last: LastBuild, i: Inputs) :: Looked do
+    let program = Plan.program(i.options, i.target)
+    let there = library?(last) or (Native.runs?(program) and ContentHash.of(program) == last.program)
+
+    if (last.back == i.back and there), do: {:same, last}, else: {:other, i}
+  end
+
+  pub fn library?(last: LastBuild) :: Bool, do: last.program == ""
+
+  pub fn said(last: LastBuild) :: :ok do
+    for (warning in last.warnings) do
+      Console.error(warning)
+    end
+    :ok
+  end
+
+  # `program` is the draft of this build: another build may have replaced the final path.
+  pub fn kept(inputs: Inputs?, warnings: [String], program: String?) :: :ok do
+    case inputs do
+      nil ->
+        :ok
+
+      i ->
+        let hash = case program do
+          nil -> ""
+          path -> ContentHash.of(path)
+        end
+
+        let back = Text.or_empty(Inputs.with_back(i).back)
+
+        if (Inputs.still?(i) and (program == nil or hash != "")) do
+          written(place(i), %LastBuild{front: i.front, back: back, program: hash, warnings: warnings})
+        end
+        :ok
+    end
+  end
+
+  fn place(i: Inputs) :: String do
+    let program = Plan.program(i.options, i.target)
+
+    "#{Plan.cache(i.options, i.target)}/#{Plan.name(i.options)}.#{Hash.short(program)}.last"
+  end
+
+  fn read(place: String) :: LastBuild? do
+    case File.read(place) do
+      {:error, _} -> nil
+
+      {:ok, text} ->
+        case Json.decode(LastBuild, text) do
+          {:ok, last} -> last
+          {:error, _} -> nil
+        end
+    end
+  end
+
+  fn written(place: String, last: LastBuild) :: :ok do
+    with {:ok, text} <- Json.encode(last), :ok <- Shell.made_folder(place) do
+      let draft = "#{place}.#{Unique.name()}"
+
+      if (File.write(draft, text) != {:ok, :ok} or File.rename(draft, place) != {:ok, :ok}) do
+        let _ = File.rm(draft)
+      end
+    end
+    :ok
+  end
+
+  # The hash of the hashes of its pieces, which are computed in parallel.
+end

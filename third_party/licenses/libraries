@@ -1,0 +1,59 @@
+# What each file of the toolchain of a release is, for tools/licenses.sh:
+#
+#   system  version  file  texts of this folder
+#
+# The version is the SHA-256 of the file, or a text that is inside it where the
+# file changes when it is packed, or - where the file does not say it. A
+# library of another version may have another license: read it, bring its text
+# here, and only then change the version.
+
+linux sha256:db811757c7a365fd15b44a7cd3015affc8781c9b3bd82a84070b83b9341a938e libLLVM.so.23.1 llvm polly isl imath blake3 llvm-regex llvm-notices
+linux sha256:4dfefe0e8cdb71e78a355e840ac2010cfc1ee5101ac0f81bb62a946492516287 libLLVM.so.23.1 llvm polly isl imath blake3 llvm-regex llvm-notices
+linux sha256:e4ad21c203d8e8b9b7f49071311339af6b438026e1ad236403e3b379b022f23d libbsd.so.0 libbsd
+linux sha256:71d59d1c5daf452f3b8c44c7000507aa2e0dbc1d48e354781d4d25be041c716b libbsd.so.0 libbsd
+linux sha256:81dbdf431b1d828bad9e2511b562310bd3f0bdb1bad998775406d2784426fd66 libedit.so.2 libedit
+linux sha256:18de997ab0c3c2a22f0a3ea44129167c79131ec06e4ffbfa44493515b29d7c3b libedit.so.2 libedit
+linux sha256:247da4d5d34a91cadcdd6282be4c4644fcb8af001334d2b8a82ecda435418cbf libffi.so.8 libffi
+linux sha256:b0c75d5a51c7ee793f7b8ac587a32fcf6d7c6ae08864581b6577478f75ff61f0 libffi.so.8 libffi
+linux sha256:468a4f6044579838e12406288d53355cbcebe512b28ef2ad1811d3e8c64f6043 libgcc_s.so.1 gcc gpl-3.0 gcc-runtime-exception gcc-source
+linux sha256:9d5cbf1236f205449959f4400b3786f0cadc50929b8fbf8b1a5be6e8d2f7d396 libgcc_s.so.1 gcc gpl-3.0 gcc-runtime-exception gcc-source
+linux sha256:eaa4e0ce0ff86a483353b28697f3eaa16b138f1c0b9d7588bebb662489932683 libicudata.so.70 icu
+linux sha256:89cc3c28aa4b12f9c39fb993a8c6617e6d761526d6bf667dc508ad20cb3e0f7b libicudata.so.70 icu
+linux sha256:17c315b3d7bfde0b52ca109164eb5371924dba54bce98873ba887c6bffeb18b8 libicuuc.so.70 icu
+linux sha256:7a0b28524b7562730a45c0b0ce4f3d7abfd9b336118af3743211e9ad90f547e4 libicuuc.so.70 icu
+linux sha256:3147e2cb512d17a4064d34f61e69591b6473543db2ec63cd797f766cd3b09037 liblzma.so.5 liblzma
+linux sha256:56469ac7786588ebdb34f803472b8d2eb8193c6a8da6f494ec8c2d5cddf34efb liblzma.so.5 liblzma
+linux sha256:bb376813876bb214535bbbdac70f2c0c4b00baecb81557dab78a79518248df06 libmd.so.0 libmd
+linux sha256:852d6d5ee1fe6f375911baa68cdab8c98c4cc51c816eae8790c2f6830e297187 libmd.so.0 libmd
+linux sha256:6cfbefda6c025c3ccdaba811c981e243b0eabd983ea85109db4043c3591cdd27 libstdc++.so.6 gcc gpl-3.0 gcc-runtime-exception gcc-source fast_float
+linux sha256:d0c8104883b2c7dfa4a82d2ac002b4d8aae7f644df570dd6235ed0ba1da5a30c libstdc++.so.6 gcc gpl-3.0 gcc-runtime-exception gcc-source fast_float
+linux sha256:27077a423f6913f5deac7e36af835dd6b17e660414789836fc4cdc684f88dab0 libtinfo.so.6 ncurses
+linux sha256:f40733d5d1d86eb60eb51fea3089fb189286b6f24fcd8a94d943b35486d811c5 libtinfo.so.6 ncurses
+linux sha256:8c2a993fe42a16e94f9054f1b9cbeccea50b6ed377359e9d3da04cbb2470f225 libxml2.so.2 libxml2
+linux sha256:c9adda411cb0f1b13396d31491360b5f168b3576edf842c001560e06159c1750 libxml2.so.2 libxml2
+linux sha256:64c206f0146cc58bbddc4f22054436f4ff278f5a554aa3ce6921ddf7e9133370 libz.so.1 zlib
+linux sha256:8cd4dd1e893bc67102bbe7d2f0e895a98dd142857228c70bef7878a55eb58bb6 libz.so.1 zlib
+linux sha256:110399eb5b056236772889505fce7a9e862a81653f941e20da2d213d2a02d8a5 libz3.so.4 z3
+linux sha256:368f8ec0e0111773f5405986dddfdfc78dda5756cbdf659eefb4be67b9508786 libz3.so.4 z3
+linux sha256:5df4f4df42d76270bb6981fabc7c1fdccd8ad28a23d84d67f73203fb3f537667 libzstd.so.1 zstd-1.4.8 zstd-notices
+linux sha256:a1561916ef6f9bfdcf3246b4cb1eab98771a9f689422cae645d89e3cc589035d libzstd.so.1 zstd-1.4.8 zstd-notices
+linux sha256:d59af1206db80fb997125546a1b1055d05370e022603b9a5e510a42be18591f2 libclang_rt.asan-x86_64.a compiler-rt
+linux - libclang_rt.asan-x86_64.a.syms compiler-rt
+linux sha256:0caf9f61229d789958af9eddc6659d77132a7ac2965974d0df2c701a7dd68bc8 libclang_rt.asan_static-x86_64.a compiler-rt
+linux sha256:42e8be930fb157ce039086392545313396fc0a4ad69728f738ae224a933ec7aa libclang_rt.tsan-x86_64.a compiler-rt
+linux - libclang_rt.tsan-x86_64.a.syms compiler-rt
+linux sha256:6f36c302b98f6f6d98b7412b2e46b78bf7de875403917acd2f6ed1a215e75fb2 libclang_rt.asan-aarch64.a compiler-rt
+linux - libclang_rt.asan-aarch64.a.syms compiler-rt
+linux sha256:71fad8ebab6c397962a2e480497219857636f7da7ef0df66fe765c2b930e6522 libclang_rt.asan_static-aarch64.a compiler-rt
+linux sha256:23704f48bb4b57bb9c48decb5f072fce490f0c1bd451fb712afd259e2b7fc121 libclang_rt.tsan-aarch64.a compiler-rt
+linux - libclang_rt.tsan-aarch64.a.syms compiler-rt
+linux text:e3402e4cd501 libzysu_toolchain.so lld llvm polly isl imath blake3 llvm-regex llvm-notices
+macos text:23.1.8 libLLVM.23.1.dylib llvm polly isl imath blake3 llvm-regex llvm-notices
+macos - liblldCommon.23.1.dylib lld
+macos - liblldELF.23.1.dylib lld
+macos - liblldMachO.23.1.dylib lld
+macos text:23.1.8 libzysu_toolchain.dylib lld llvm polly isl imath blake3 llvm-regex llvm-notices
+macos text:5.5.0.0 libz3.5.5.dylib z3
+macos text:1.6.0 libzstd.1.dylib zstd-1.6.0 zstd-notices
+macos - libclang_rt.asan_osx_dynamic.dylib compiler-rt
+macos - libclang_rt.tsan_osx_dynamic.dylib compiler-rt

@@ -1,0 +1,32 @@
+mod OtherLanguage do
+  pub fn word(written: String) :: String? do
+    case written do
+      "def" -> "fn"
+      "defp" -> "fn"
+      "func" -> "fn"
+      "function" -> "fn"
+      "defmodule" -> "mod"
+      "class" -> "mod"
+      "module" -> "mod"
+      "True" -> "true"
+      "False" -> "false"
+      "None" -> "nil"
+      "none" -> "nil"
+      "null" -> "nil"
+      _ -> nil
+    end
+  end
+
+  pub fn type_name(written: String) :: String? do
+    case written do
+      "int" -> "Int"
+      "integer" -> "Int"
+      "float" -> "Float"
+      "str" -> "String"
+      "string" -> "String"
+      "bool" -> "Bool"
+      "boolean" -> "Bool"
+      _ -> nil
+    end
+  end
+end

@@ -1,0 +1,499 @@
+mod QpackTables do
+  pub fn static_entry(index: Int) :: {String, String}? do
+    case index do
+      0 -> {":authority", ""}
+      1 -> {":path", "/"}
+      2 -> {"age", "0"}
+      3 -> {"content-disposition", ""}
+      4 -> {"content-length", "0"}
+      5 -> {"cookie", ""}
+      6 -> {"date", ""}
+      7 -> {"etag", ""}
+      8 -> {"if-modified-since", ""}
+      9 -> {"if-none-match", ""}
+      10 -> {"last-modified", ""}
+      11 -> {"link", ""}
+      12 -> {"location", ""}
+      13 -> {"referer", ""}
+      14 -> {"set-cookie", ""}
+      15 -> {":method", "CONNECT"}
+      16 -> {":method", "DELETE"}
+      17 -> {":method", "GET"}
+      18 -> {":method", "HEAD"}
+      19 -> {":method", "OPTIONS"}
+      20 -> {":method", "POST"}
+      21 -> {":method", "PUT"}
+      22 -> {":scheme", "http"}
+      23 -> {":scheme", "https"}
+      24 -> {":status", "103"}
+      25 -> {":status", "200"}
+      26 -> {":status", "304"}
+      27 -> {":status", "404"}
+      28 -> {":status", "503"}
+      29 -> {"accept", "*/*"}
+      30 -> {"accept", "application/dns-message"}
+      31 -> {"accept-encoding", "gzip, deflate, br"}
+      32 -> {"accept-ranges", "bytes"}
+      33 -> {"access-control-allow-headers", "cache-control"}
+      34 -> {"access-control-allow-headers", "content-type"}
+      35 -> {"access-control-allow-origin", "*"}
+      36 -> {"cache-control", "max-age=0"}
+      37 -> {"cache-control", "max-age=2592000"}
+      38 -> {"cache-control", "max-age=604800"}
+      39 -> {"cache-control", "no-cache"}
+      40 -> {"cache-control", "no-store"}
+      41 -> {"cache-control", "public, max-age=31536000"}
+      42 -> {"content-encoding", "br"}
+      43 -> {"content-encoding", "gzip"}
+      44 -> {"content-type", "application/dns-message"}
+      45 -> {"content-type", "application/javascript"}
+      46 -> {"content-type", "application/json"}
+      47 -> {"content-type", "application/x-www-form-urlencoded"}
+      48 -> {"content-type", "image/gif"}
+      49 -> {"content-type", "image/jpeg"}
+      50 -> {"content-type", "image/png"}
+      51 -> {"content-type", "text/css"}
+      52 -> {"content-type", "text/html; charset=utf-8"}
+      53 -> {"content-type", "text/plain"}
+      54 -> {"content-type", "text/plain;charset=utf-8"}
+      55 -> {"range", "bytes=0-"}
+      56 -> {"strict-transport-security", "max-age=31536000"}
+      57 -> {"strict-transport-security", "max-age=31536000; includesubdomains"}
+      58 -> {"strict-transport-security", "max-age=31536000; includesubdomains; preload"}
+      59 -> {"vary", "accept-encoding"}
+      60 -> {"vary", "origin"}
+      61 -> {"x-content-type-options", "nosniff"}
+      62 -> {"x-xss-protection", "1; mode=block"}
+      63 -> {":status", "100"}
+      64 -> {":status", "204"}
+      65 -> {":status", "206"}
+      66 -> {":status", "302"}
+      67 -> {":status", "400"}
+      68 -> {":status", "403"}
+      69 -> {":status", "421"}
+      70 -> {":status", "425"}
+      71 -> {":status", "500"}
+      72 -> {"accept-language", ""}
+      73 -> {"access-control-allow-credentials", "FALSE"}
+      74 -> {"access-control-allow-credentials", "TRUE"}
+      75 -> {"access-control-allow-headers", "*"}
+      76 -> {"access-control-allow-methods", "get"}
+      77 -> {"access-control-allow-methods", "get, post, options"}
+      78 -> {"access-control-allow-methods", "options"}
+      79 -> {"access-control-expose-headers", "content-length"}
+      80 -> {"access-control-request-headers", "content-type"}
+      81 -> {"access-control-request-method", "get"}
+      82 -> {"access-control-request-method", "post"}
+      83 -> {"alt-svc", "clear"}
+      84 -> {"authorization", ""}
+      85 -> {"content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'"}
+      86 -> {"early-data", "1"}
+      87 -> {"expect-ct", ""}
+      88 -> {"forwarded", ""}
+      89 -> {"if-range", ""}
+      90 -> {"origin", ""}
+      91 -> {"purpose", "prefetch"}
+      92 -> {"server", ""}
+      93 -> {"timing-allow-origin", "*"}
+      94 -> {"upgrade-insecure-requests", "1"}
+      95 -> {"user-agent", ""}
+      96 -> {"x-forwarded-for", ""}
+      97 -> {"x-frame-options", "deny"}
+      98 -> {"x-frame-options", "sameorigin"}
+      _ -> nil
+    end
+  end
+
+  pub fn static_name(name: String) :: Int do
+    case String.byte_size(name) do
+      3 ->
+        cond do
+          name == "age" -> 2
+          true -> -1
+        end
+
+      4 ->
+        cond do
+          name == "date" -> 6
+          name == "etag" -> 7
+          name == "link" -> 11
+          name == "vary" -> 59
+          true -> -1
+        end
+
+      5 ->
+        cond do
+          name == ":path" -> 1
+          name == "range" -> 55
+          true -> -1
+        end
+
+      6 ->
+        cond do
+          name == "cookie" -> 5
+          name == "accept" -> 29
+          name == "origin" -> 90
+          name == "server" -> 92
+          true -> -1
+        end
+
+      7 ->
+        cond do
+          name == "referer" -> 13
+          name == ":method" -> 15
+          name == ":scheme" -> 22
+          name == ":status" -> 24
+          name == "alt-svc" -> 83
+          name == "purpose" -> 91
+          true -> -1
+        end
+
+      8 ->
+        cond do
+          name == "location" -> 12
+          name == "if-range" -> 89
+          true -> -1
+        end
+
+      9 ->
+        cond do
+          name == "expect-ct" -> 87
+          name == "forwarded" -> 88
+          true -> -1
+        end
+
+      10 ->
+        cond do
+          name == ":authority" -> 0
+          name == "set-cookie" -> 14
+          name == "early-data" -> 86
+          name == "user-agent" -> 95
+          true -> -1
+        end
+
+      12 ->
+        cond do
+          name == "content-type" -> 44
+          true -> -1
+        end
+
+      13 ->
+        cond do
+          name == "if-none-match" -> 9
+          name == "last-modified" -> 10
+          name == "accept-ranges" -> 32
+          name == "cache-control" -> 36
+          name == "authorization" -> 84
+          true -> -1
+        end
+
+      14 ->
+        cond do
+          name == "content-length" -> 4
+          true -> -1
+        end
+
+      15 ->
+        cond do
+          name == "accept-encoding" -> 31
+          name == "accept-language" -> 72
+          name == "x-forwarded-for" -> 96
+          name == "x-frame-options" -> 97
+          true -> -1
+        end
+
+      16 ->
+        cond do
+          name == "content-encoding" -> 42
+          name == "x-xss-protection" -> 62
+          true -> -1
+        end
+
+      17 ->
+        cond do
+          name == "if-modified-since" -> 8
+          true -> -1
+        end
+
+      19 ->
+        cond do
+          name == "content-disposition" -> 3
+          name == "timing-allow-origin" -> 93
+          true -> -1
+        end
+
+      22 ->
+        cond do
+          name == "x-content-type-options" -> 61
+          true -> -1
+        end
+
+      23 ->
+        cond do
+          name == "content-security-policy" -> 85
+          true -> -1
+        end
+
+      25 ->
+        cond do
+          name == "strict-transport-security" -> 56
+          name == "upgrade-insecure-requests" -> 94
+          true -> -1
+        end
+
+      27 ->
+        cond do
+          name == "access-control-allow-origin" -> 35
+          true -> -1
+        end
+
+      28 ->
+        cond do
+          name == "access-control-allow-headers" -> 33
+          name == "access-control-allow-methods" -> 76
+          true -> -1
+        end
+
+      29 ->
+        cond do
+          name == "access-control-expose-headers" -> 79
+          name == "access-control-request-method" -> 81
+          true -> -1
+        end
+
+      30 ->
+        cond do
+          name == "access-control-request-headers" -> 80
+          true -> -1
+        end
+
+      32 ->
+        cond do
+          name == "access-control-allow-credentials" -> 73
+          true -> -1
+        end
+
+      _ -> -1
+    end
+  end
+
+  pub fn static_full(name: String, value: String) :: Int do
+    case String.byte_size(name) do
+      3 ->
+        cond do
+          name == "age" and value == "0" -> 2
+          true -> -1
+        end
+
+      4 ->
+        cond do
+          name == "date" and value == "" -> 6
+          name == "etag" and value == "" -> 7
+          name == "link" and value == "" -> 11
+          name == "vary" and value == "accept-encoding" -> 59
+          name == "vary" and value == "origin" -> 60
+          true -> -1
+        end
+
+      5 ->
+        cond do
+          name == ":path" and value == "/" -> 1
+          name == "range" and value == "bytes=0-" -> 55
+          true -> -1
+        end
+
+      6 ->
+        cond do
+          name == "cookie" and value == "" -> 5
+          name == "accept" and value == "*/*" -> 29
+          name == "accept" and value == "application/dns-message" -> 30
+          name == "origin" and value == "" -> 90
+          name == "server" and value == "" -> 92
+          true -> -1
+        end
+
+      7 ->
+        cond do
+          name == "referer" and value == "" -> 13
+          name == ":method" and value == "CONNECT" -> 15
+          name == ":method" and value == "DELETE" -> 16
+          name == ":method" and value == "GET" -> 17
+          name == ":method" and value == "HEAD" -> 18
+          name == ":method" and value == "OPTIONS" -> 19
+          name == ":method" and value == "POST" -> 20
+          name == ":method" and value == "PUT" -> 21
+          name == ":scheme" and value == "http" -> 22
+          name == ":scheme" and value == "https" -> 23
+          name == ":status" and value == "103" -> 24
+          name == ":status" and value == "200" -> 25
+          name == ":status" and value == "304" -> 26
+          name == ":status" and value == "404" -> 27
+          name == ":status" and value == "503" -> 28
+          name == ":status" and value == "100" -> 63
+          name == ":status" and value == "204" -> 64
+          name == ":status" and value == "206" -> 65
+          name == ":status" and value == "302" -> 66
+          name == ":status" and value == "400" -> 67
+          name == ":status" and value == "403" -> 68
+          name == ":status" and value == "421" -> 69
+          name == ":status" and value == "425" -> 70
+          name == ":status" and value == "500" -> 71
+          name == "alt-svc" and value == "clear" -> 83
+          name == "purpose" and value == "prefetch" -> 91
+          true -> -1
+        end
+
+      8 ->
+        cond do
+          name == "location" and value == "" -> 12
+          name == "if-range" and value == "" -> 89
+          true -> -1
+        end
+
+      9 ->
+        cond do
+          name == "expect-ct" and value == "" -> 87
+          name == "forwarded" and value == "" -> 88
+          true -> -1
+        end
+
+      10 ->
+        cond do
+          name == ":authority" and value == "" -> 0
+          name == "set-cookie" and value == "" -> 14
+          name == "early-data" and value == "1" -> 86
+          name == "user-agent" and value == "" -> 95
+          true -> -1
+        end
+
+      12 ->
+        cond do
+          name == "content-type" and value == "application/dns-message" -> 44
+          name == "content-type" and value == "application/javascript" -> 45
+          name == "content-type" and value == "application/json" -> 46
+          name == "content-type" and value == "application/x-www-form-urlencoded" -> 47
+          name == "content-type" and value == "image/gif" -> 48
+          name == "content-type" and value == "image/jpeg" -> 49
+          name == "content-type" and value == "image/png" -> 50
+          name == "content-type" and value == "text/css" -> 51
+          name == "content-type" and value == "text/html; charset=utf-8" -> 52
+          name == "content-type" and value == "text/plain" -> 53
+          name == "content-type" and value == "text/plain;charset=utf-8" -> 54
+          true -> -1
+        end
+
+      13 ->
+        cond do
+          name == "if-none-match" and value == "" -> 9
+          name == "last-modified" and value == "" -> 10
+          name == "accept-ranges" and value == "bytes" -> 32
+          name == "cache-control" and value == "max-age=0" -> 36
+          name == "cache-control" and value == "max-age=2592000" -> 37
+          name == "cache-control" and value == "max-age=604800" -> 38
+          name == "cache-control" and value == "no-cache" -> 39
+          name == "cache-control" and value == "no-store" -> 40
+          name == "cache-control" and value == "public, max-age=31536000" -> 41
+          name == "authorization" and value == "" -> 84
+          true -> -1
+        end
+
+      14 ->
+        cond do
+          name == "content-length" and value == "0" -> 4
+          true -> -1
+        end
+
+      15 ->
+        cond do
+          name == "accept-encoding" and value == "gzip, deflate, br" -> 31
+          name == "accept-language" and value == "" -> 72
+          name == "x-forwarded-for" and value == "" -> 96
+          name == "x-frame-options" and value == "deny" -> 97
+          name == "x-frame-options" and value == "sameorigin" -> 98
+          true -> -1
+        end
+
+      16 ->
+        cond do
+          name == "content-encoding" and value == "br" -> 42
+          name == "content-encoding" and value == "gzip" -> 43
+          name == "x-xss-protection" and value == "1; mode=block" -> 62
+          true -> -1
+        end
+
+      17 ->
+        cond do
+          name == "if-modified-since" and value == "" -> 8
+          true -> -1
+        end
+
+      19 ->
+        cond do
+          name == "content-disposition" and value == "" -> 3
+          name == "timing-allow-origin" and value == "*" -> 93
+          true -> -1
+        end
+
+      22 ->
+        cond do
+          name == "x-content-type-options" and value == "nosniff" -> 61
+          true -> -1
+        end
+
+      23 ->
+        cond do
+          name == "content-security-policy" and value == "script-src 'none'; object-src 'none'; base-uri 'none'" -> 85
+          true -> -1
+        end
+
+      25 ->
+        cond do
+          name == "strict-transport-security" and value == "max-age=31536000" -> 56
+          name == "strict-transport-security" and value == "max-age=31536000; includesubdomains" -> 57
+          name == "strict-transport-security" and value == "max-age=31536000; includesubdomains; preload" -> 58
+          name == "upgrade-insecure-requests" and value == "1" -> 94
+          true -> -1
+        end
+
+      27 ->
+        cond do
+          name == "access-control-allow-origin" and value == "*" -> 35
+          true -> -1
+        end
+
+      28 ->
+        cond do
+          name == "access-control-allow-headers" and value == "cache-control" -> 33
+          name == "access-control-allow-headers" and value == "content-type" -> 34
+          name == "access-control-allow-headers" and value == "*" -> 75
+          name == "access-control-allow-methods" and value == "get" -> 76
+          name == "access-control-allow-methods" and value == "get, post, options" -> 77
+          name == "access-control-allow-methods" and value == "options" -> 78
+          true -> -1
+        end
+
+      29 ->
+        cond do
+          name == "access-control-expose-headers" and value == "content-length" -> 79
+          name == "access-control-request-method" and value == "get" -> 81
+          name == "access-control-request-method" and value == "post" -> 82
+          true -> -1
+        end
+
+      30 ->
+        cond do
+          name == "access-control-request-headers" and value == "content-type" -> 80
+          true -> -1
+        end
+
+      32 ->
+        cond do
+          name == "access-control-allow-credentials" and value == "FALSE" -> 73
+          name == "access-control-allow-credentials" and value == "TRUE" -> 74
+          true -> -1
+        end
+
+      _ -> -1
+    end
+  end
+end

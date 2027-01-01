@@ -1,0 +1,9 @@
+mod DnssecCrypto do
+  pub fn available?() :: Bool, do: false
+
+  pub fn digest(_kind: Int, _data: Binary) :: Binary?, do: nil
+
+  pub fn supported?(_algorithm: Int) :: Bool, do: false
+
+  pub fn verify(_algorithm: Int, _key: Binary, _data: Binary, _sig: Binary) :: Bool, do: false
+end

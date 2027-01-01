@@ -1,0 +1,156 @@
+from std.io import { File }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from std.os import { Process, Processes }
+from builder.system import { Environment, Home, Native, Path, Shell, Target }
+
+mod Toolchain do
+  pub struct
+    entry: Int,
+    folder: String,
+    llvm: String,
+    cpu: String,
+    features: String
+
+  pub fn accepted(target: Target) :: Shell.Done do
+    case Environment.value("ZYSU_TOOLCHAIN") do
+      nil -> :ok
+      "clang" -> if (needs_sysroot?(target)), do: {:error, Msg.text(:toolchain_sysroot, [])}, else: :ok
+      "embedded" -> if (builds?(target)), do: :ok, else: {:error, Msg.text(:toolchain_target, [Target.name(target)])}
+      mode -> {:error, Msg.text(:toolchain_unknown, [mode])}
+    end
+  end
+
+  fn needs_sysroot?(target: Target) :: Bool, do: target.system == :linux_gnu and Target.sysroot() != nil
+
+  pub fn embeds?(target: Target) :: Bool do
+    case Environment.value("ZYSU_TOOLCHAIN") do
+      nil -> builds?(target)
+      mode -> mode == "embedded"
+    end
+  end
+
+  fn builds?(target: Target) :: Bool do
+    case {target.arch, target.system} do
+      {:aarch64, system} -> system != :linux
+      {:x86_64, system} -> system != :macos
+    end
+  end
+
+  pub fn opened(home: String) :: Compile.Result(Toolchain) do
+    let path = library(home)
+
+    if (not File.exists?(path)) do
+      {:error, Msg.text(:toolchain_missing, [path])}
+    else
+      case Native.function(path, "zysu_toolchain") do
+        {:error, why} -> {:error, not_loaded(why)}
+        {:ok, entry} -> described(entry, path)
+      end
+    end
+  end
+
+  # With an address limit the library may not fit. It is not broken, so do not say to build it again.
+  fn not_loaded(why: String) :: String do
+    let refused = String.contains?(why, "failed to map") or String.contains?(why, "annot allocate memory")
+    let full = refused and Process.address_limit() < 9223372036854775807
+
+    if (full), do: Msg.text(:out_of_memory, []), else: Msg.text(:toolchain_not_loaded, [why])
+  end
+
+  pub fn library(home: String) :: String do
+    case Environment.value("ZYSU_TOOLCHAIN_LIBRARY") do
+      nil -> usual_library(home)
+      given -> if (String.contains?(given, "/")), do: given, else: "./" <> given
+    end
+  end
+
+  fn usual_library(home: String) :: String do
+    let usual = library_in(home)
+
+    case Home.own() do
+      nil -> usual
+      own -> if (File.exists?(usual) or not File.exists?(library_in(own))), do: usual, else: library_in(own)
+    end
+  end
+
+  fn library_in(home: String) :: String do
+    let host = Target.host()
+    let extension = if (host.system == :macos), do: "dylib", else: "so"
+
+    "#{home}/lib/#{Target.name(host)}/toolchain/libzysu_toolchain.#{extension}"
+  end
+
+  fn described(entry: Int, path: String) :: Compile.Result(Toolchain) do
+    with {:ok, said} <- asked(entry, ["describe", "4"]) do
+      case String.split(said, "\n") do
+        ["zysu-toolchain 4", llvm, cpu, features] ->
+          {:ok, %Toolchain{entry: entry, folder: folder_of(path), llvm: llvm, cpu: cpu, features: features}}
+
+        _ ->
+          {:error, Msg.text(:toolchain_other_version, [path])}
+      end
+    end
+  end
+
+  fn folder_of(path: String) :: String do
+    let folder = Path.parent(path)
+
+    if (String.starts_with?(folder, "/")), do: folder, else: Process.cwd() <> "/" <> folder
+  end
+
+  pub fn compiled(t: Toolchain, settings: [String], units: [Unit]) :: Shell.Done do
+    let fields = List.flat_map(units, fn unit -> [Unit.form(unit.lto), unit.name, unit.ir, unit.output] end)
+
+    done(asked(t.entry, ["compile"] ++ settings ++ fields))
+  end
+
+  pub fn linked(t: Toolchain, format: String, arguments: [String]) :: Shell.Done do
+    done(asked(t.entry, ["link", format | arguments]))
+  end
+
+  pub fn with_lines(t: Toolchain, made: LineObject, files: [String]) :: Shell.Done do
+    done(asked(t.entry, ["lines", made.triple, made.functions, made.kept, made.object | files]))
+  end
+
+  pub fn placed(t: Toolchain, program: String, names: String) :: Compile.Result({Int, Int}) do
+    with {:ok, said} <- asked(t.entry, ["place", program, names]) do
+      case List.map(String.split(said, " "), fn number -> String.to_int(number) end) do
+        [start, size] when start != nil and size != nil -> {:ok, {start, size}}
+        _ -> {:error, said}
+      end
+    end
+  end
+
+  # How many jobs fit in the address limit of the process, after what the compiler itself needs. 0 means out of memory.
+  pub fn jobs(most: Int) :: Int do
+    let room = Process.address_limit() - kept_bytes()
+
+    Int.max(0, Int.min(most, room / job_bytes()))
+  end
+
+  # The stack of an LLVM thread and the arena that malloc reserves for it.
+  fn job_bytes() :: Int, do: 268435456
+
+  # Addresses of the compiler itself: code, heap, LLVM, and a stack and malloc arena for each worker. If this is too
+  # low, LLVM starts and aborts instead of reporting that memory is missing.
+  fn kept_bytes() :: Int, do: 536870912 + Processes.workers() * 33554432
+
+  fn done(answer: Native.Answer) :: Shell.Done do
+    with {:ok, _} <- answer do
+      :ok
+    end
+  end
+
+  # LLVM aborts the whole compiler when memory runs out, so check before the call.
+  fn asked(entry: Int, fields: [String]) :: Native.Answer do
+    let room = 65536
+    let zero = String.from_byte(0)
+
+    if (jobs(1) == 0) do
+      {:error, Msg.text(:out_of_memory, []) <> "\n"}
+    else
+      Native.called(entry, String.join(["#{List.length(fields)}", "#{room}" | fields], zero) <> zero, room)
+    end
+  end
+end

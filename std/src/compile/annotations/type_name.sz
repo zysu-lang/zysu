@@ -1,0 +1,12 @@
+# A name is full, `shop.Page(shop.User)`, and equals the `full` of a shape that comes with it.
+mod TypeName do
+  pub type TypeName =
+    # `Int`, `UInt8`, `Float`, `Bool`, `String` or `Binary`.
+    | {:simple, String} | {:named, String} | {:optional, TypeName} | {:list, TypeName}
+    # The keys are always text.
+    | {:map, TypeName} | {:tuple, [TypeName]}
+    # A union without a name, `:leaf | {:size, Int}`: each atom and what it holds.
+    | {:choice, [{String, [TypeName]}]}
+    # What cannot leave the program, as a function or a process, or a type that is not `pub`.
+    | {:other, String}
+end

@@ -1,0 +1,79 @@
+from compiler.syntax import { Ast, Decl }
+
+mod UnionCodec do
+  pub fn implementation(c: Codec, name: String, vars: [String], types: {Ast.Type, Ast.Type}) :: Ast.Item do
+    let {target, t} = types
+    let held = List.map(vars, fn variable -> {variable, c.written} end)
+    let variants = Variant.all(c, name, t)
+    let functions = if (c.encodes), do: [encode(c, name, variants)], else: UnionDecoder.functions(c, name, variants)
+
+    {:impl, c.at, c.written, target, held, functions, [], []}
+  end
+
+  fn encode(c: Codec, name: String, variants: [Variant]) :: Decl do
+    let enum = Variant.enum?(variants)
+    let clauses = List.map(variants, fn variant ->
+      let body = if (enum), do: encoded_name(c, name, variant), else: encoded(c, name, variant)
+
+      {:clause, c.at, pattern(c, variant), nil, body}
+    end)
+
+    FunctionNode.encode(
+      c,
+      [Node.bound(c, "u", Node.note(c, name, {"type", -1})), {:case, c.at, Node.name(c, "value"), clauses}]
+    )
+  end
+
+  fn pattern(c: Codec, variant: Variant) :: Ast.Pat do
+    let tag = Node.atom_pattern(c, variant.tag)
+    let names = List.map(Variant.names(variant, "a"), fn name -> Node.named(c, name) end)
+
+    if (names == []), do: tag, else: {:p_tuple, c.at, [tag | names]}
+  end
+
+  fn encoded_name(c: Codec, name: String, variant: Variant) :: [Ast.Expr] do
+    let spot = {"variant", variant.index}
+
+    [
+      Node.helped(
+        c,
+        "enum",
+        [
+          Node.changed(c, "e"),
+          Node.key(c, name, spot),
+          Node.int(c, variant.index),
+          Node.name(c, "u"),
+          Node.note(c, name, spot)
+        ]
+      )
+    ]
+  end
+
+  fn encoded(c: Codec, name: String, variant: Variant) :: [Ast.Expr] do
+    let spot = {"variant", variant.index}
+    let form = Node.atom(c, Variant.form_text(variant))
+    let begun = Node.helped(
+      c,
+      "begin_variant",
+      [
+        Node.changed(c, "e"),
+        Node.key(c, name, spot),
+        Node.int(c, variant.index),
+        form,
+        Node.int(c, List.length(variant.payloads)),
+        Node.name(c, "u"),
+        Node.note(c, name, spot)
+      ]
+    )
+    let values = List.map_with_index(variant.payloads, fn t, index ->
+      let value = AtomCodec.encoded(c, Variant.place(variant, name, index), Node.name(c, "a#{index}"), t)
+      let element = Node.helped(c, "element", [Node.changed(c, "e"), Node.int(c, index)])
+
+      if (variant.form == :many), do: {:if, c.at, element, Node.block(c, [value]), nil}, else: value
+    end)
+
+    let inside = if (values == []), do: begun, else: {:if, c.at, begun, Node.block(c, values), nil}
+
+    [inside, Node.helped(c, "end_variant", [Node.changed(c, "e"), form, Node.name(c, "u")])]
+  end
+end

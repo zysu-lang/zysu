@@ -1,0 +1,64 @@
+from compiler.syntax import { Ast }
+
+# Normal names that can also be called without parentheses, as `send pid, 5`.
+mod ProcessWord do
+  pub fn is?(name: String) :: Bool do
+    case name do
+      "send" -> true
+      "reply" -> true
+      "call" -> true
+      "try_call" -> true
+      "spawn" -> true
+      "spawn_link" -> true
+      "spawn_monitor" -> true
+      _ -> false
+    end
+  end
+
+  # One of the names followed by an argument. A minus after it is a subtraction, as after any name.
+  pub fn bare?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:name, at, name}, next | _] when is?(name) ->
+        let stop = at + String.byte_size(name)
+
+        Unary.opens_operand?(next, stop) and (not Tokens.at?(Tokens.drop(tokens), :lparen) or listed?(tokens))
+
+      _ -> false
+    end
+  end
+
+  # `send (a), b`, not `send (a, b)`: another argument follows the parenthesis.
+  fn listed?(tokens: Tokens) :: Bool, do: Tokens.at?(closed(Tokens.drop(Tokens.drop(tokens)), 0), :comma)
+
+  fn closed(tokens: Tokens, inner: Int) :: Tokens do
+    case tokens do
+      [{:sym, _, :rparen} | rest] when inner == 0 -> rest
+      [{:sym, _, :rparen} | rest] -> closed(rest, inner - 1)
+      [{:sym, _, :lparen} | rest] -> closed(rest, inner + 1)
+      [{:eof, _} | _] -> tokens
+      [_ | rest] -> closed(rest, inner)
+      [] -> tokens
+    end
+  end
+
+  # The same inside an expression, where its arguments would be ambiguous.
+  pub fn loose?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:name, _, name}, {:name, _, "with_timeout"} | _] when is?(name) -> false
+      [{:name, _, name}, {:sym, _, :lparen} | _] when is?(name) -> false
+      [{:name, _, name}, {:sym, _, :lbracket} | _] when is?(name) -> false
+      _ -> bare?(tokens)
+    end
+  end
+
+  pub fn operation(tokens: Tokens) :: Parsed(Ast.Expr) do
+    case tokens do
+      [{:name, at, name} | rest] ->
+        with {:ok, arguments, rest} <- Arguments.list(rest, &Expression.parse/1, []) do
+          {:ok, {:call, at, {:name, at, name}, arguments}, rest}
+        end
+
+      _ -> Parsed.unexpected(tokens, :expected_expression)
+    end
+  end
+end

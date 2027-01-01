@@ -1,0 +1,409 @@
+from std.regex import { RegexError }
+
+# Parses a pattern one item at a time. Open groups are in a list and not on the stack, so nesting depth is safe.
+mod PatternReader do
+  pub type Names = [{String, Int}]
+  pub type Read = {:ok, Pattern} | {:error, RegexError}
+
+  # `groups`: number of capturing groups. `optional`: ranges of groups that may be missing from a match.
+  pub struct Pattern do
+    tree: RegexTree
+    groups: Int
+    names: Names
+    optional: [{Int, Int}]
+  end
+
+  pub struct Flags do
+    fold: Bool = false
+    lines: Bool = false
+    dot_all: Bool = false
+    spaced: Bool = false
+  end
+
+  # An open group: position, number (0 if not capturing), and the state around it. `before`: groups before it.
+  pub struct Open do
+    at: Int
+    index: Int
+    before: Int
+    items: [RegexTree]
+    choices: [RegexTree]
+    flags: Flags
+  end
+
+  # `items` (since the last |) and `choices` are in reverse. `rows` and `ranges` bound the sets before they are built.
+  # `work` is the work done. `before`: capturing groups before the last item.
+  pub struct State do
+    text: String
+    limit: Int
+    at: Int = 0
+    rows: Int = 0
+    ranges: Int = 100000
+    work: Int = 0
+    depth: Int = 0
+    groups: Int = 0
+    before: Int = 0
+    names: Names = []
+    optional: [{Int, Int}] = []
+    flags: Flags
+    items: [RegexTree] = []
+    choices: [RegexTree] = []
+    opened: [Open] = []
+    answer: Read? = nil
+  end
+
+  type Found = {:ok, RegexTree, State} | {:error, RegexError}
+
+  pub fn start(text: String, limit: Int) :: State, do: %State{text: text, limit: limit, flags: %Flags{}}
+
+  pub fn read(text: String, limit: Int) :: Read do
+    var state = start(text, limit)
+    var answer: Read? = nil
+
+    while (answer == nil) do
+      state = step(state)
+      answer = state.answer
+    end
+    if (answer == nil), do: {:error, %RegexError{reason: :unclosed_group}}, else: answer
+  end
+
+  pub fn step(before: State) :: State do
+    let state = past_spaces(%State{before | work: before.work + 1})
+    let letter = here(state)
+
+    case letter do
+      -1 -> ended(state)
+      124 -> %State{moved(state, 1) | choices: [together(state.items) | state.choices], items: []}
+      41 -> closed(state)
+      40 -> group(state)
+      _ -> with_item(%State{state | before: state.groups}, item(%State{state | before: state.groups}, letter))
+    end
+  end
+
+  fn left_out(state: State, before: Int) :: State do
+    if (state.groups > before), do: %State{state | optional: [{before + 1, state.groups} | state.optional]}, else: state
+  end
+
+  pub fn optional?(pattern: Pattern, group: Int) :: Bool do
+    List.any?(pattern.optional, fn groups ->
+      let {first, last} = groups
+
+      group >= first and group <= last
+    end)
+  end
+
+  fn answered(state: State, reason: RegexError.Reason, at: Int) :: State do
+    %State{state | answer: {:error, %RegexError{reason: reason, at: at}}}
+  end
+
+  fn refused(reason: RegexError.Reason, at: Int) :: Found, do: {:error, %RegexError{reason: reason, at: at}}
+
+  fn here(state: State) :: Int, do: PatternText.byte(state.text, state.at)
+
+  fn moved(state: State, count: Int) :: State, do: %State{state | at: state.at + count}
+
+  fn together(items: [RegexTree]) :: RegexTree, do: RegexTree.all(List.reverse(items))
+
+  fn whole(state: State) :: RegexTree do
+    let last = together(state.items)
+
+    if (state.choices == []), do: last, else: RegexTree.any(List.reverse([last | state.choices]))
+  end
+
+  fn ended(state: State) :: State do
+    case state.opened do
+      [group | _] ->
+        answered(state, :unclosed_group, group.at)
+
+      [] ->
+        let read = if (state.choices == []), do: state, else: left_out(state, 0)
+        let pattern = %Pattern{
+          tree: whole(read),
+          groups: read.groups,
+          names: List.reverse(read.names),
+          optional: read.optional
+        }
+
+        %State{read | answer: {:ok, pattern}}
+    end
+  end
+
+  fn closed(state: State) :: State do
+    case state.opened do
+      [] ->
+        answered(state, :unopened_group, state.at)
+
+      [group | others] ->
+        let tree = if (group.index > 0), do: RegexTree.group(group.index, whole(state)), else: whole(state)
+        let inside = if (group.index > 0), do: group.index, else: group.before
+        let read = if (state.choices == []), do: state, else: left_out(state, inside)
+        let outside = %State{
+          read | at: state.at + 1,
+          before: group.before,
+          depth: state.depth - 1,
+          flags: group.flags,
+          items: group.items,
+          choices: group.choices,
+          opened: others
+        }
+
+        with_item(outside, {:ok, tree, outside})
+    end
+  end
+
+  fn with_item(state: State, found: Found) :: State do
+    case found do
+      {:error, why} ->
+        %State{state | answer: {:error, why}}
+
+      {:ok, item, next} ->
+        case repeated(item, past_spaces(next)) do
+          {:error, why} -> %State{state | answer: {:error, why}}
+          {:ok, tree, rest} -> if (RegexTree.empty?(tree)), do: rest, else: %State{rest | items: [tree | rest.items]}
+        end
+    end
+  end
+
+  # (?x) ignores spaces, and comments from # to the end of the line.
+  fn past_spaces(state: State) :: State do
+    var at = state.at
+    var comment = false
+    var going = state.flags.spaced
+
+    while (going) do
+      let letter = PatternText.byte(state.text, at)
+
+      comment = letter == 35 or (comment and letter != 10)
+      going = letter >= 0 and (comment or letter == 32 or (letter >= 9 and letter <= 13))
+      if (going) do
+        at = at + 1
+      end
+    end
+    %State{state | at: at}
+  end
+
+  fn item(state: State, letter: Int) :: Found do
+    case letter do
+      91 -> set(state)
+      92 -> escaped(state)
+      46 -> placed(moved(state, 1), if (state.flags.dot_all), do: [{0, 1114111}], else: [{0, 9}, {11, 1114111}])
+      94 -> {:ok, RegexTree.look(if (state.flags.lines), do: :line_start, else: :start), moved(state, 1)}
+      36 -> {:ok, RegexTree.look(if (state.flags.lines), do: :line_stop, else: :stop), moved(state, 1)}
+      42 -> refused(:nothing_to_repeat, state.at)
+      43 -> refused(:nothing_to_repeat, state.at)
+      63 -> refused(:nothing_to_repeat, state.at)
+      123 -> refused(:bad_count, state.at)
+      _ -> character(state)
+    end
+  end
+
+  fn character(state: State) :: Found do
+    case PatternText.character(state.text, state.at) do
+      nil -> refused(:not_utf8, state.at)
+      {code, width} -> lettered(moved(state, width), code)
+    end
+  end
+
+  fn lettered(state: State, code: Int) :: Found do
+    placed(state, SetReader.cased([{code, code}], state.flags.fold).ranges)
+  end
+
+  fn placed(state: State, ranges: [CodeRanges.Run]) :: Found do
+    let set = ByteSet.of(ranges)
+    let rows = state.rows + set.count
+
+    if (rows > state.limit) do
+      refused(:too_many_steps, 0)
+    else
+      {:ok, RegexTree.set(set), %State{state | rows: rows}}
+    end
+  end
+
+  fn classed(state: State, class: SetReader.Class) :: Found do
+    if (class.work > state.ranges) do
+      refused(:too_many_steps, 0)
+    else
+      placed(
+        %State{state | work: state.work + class.work, ranges: state.ranges - class.work},
+        CodeRanges.ordered(class.ranges)
+      )
+    end
+  end
+
+  fn set(state: State) :: Found do
+    case SetReader.read(state.text, state.at, state.flags.fold, state.ranges) do
+      {:ok, ranges, count, stop} ->
+        placed(%State{state | at: stop, ranges: state.ranges - count, work: state.work + count}, ranges)
+
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  fn escaped(state: State) :: Found do
+    case PatternEscape.read(state.text, state.at) do
+      {:code, code, stop} -> lettered(%State{state | at: stop}, code)
+
+      {:exact, ranges, stop} -> placed(%State{state | at: stop}, ranges)
+
+      {:class, ranges, outside, stop} ->
+        let fold = state.flags.fold
+
+        classed(
+          %State{state | at: stop},
+          if (outside), do: SetReader.all_but(ranges, fold), else: SetReader.cased(ranges, fold)
+        )
+
+      {:look, look, stop} -> {:ok, RegexTree.look(look), %State{state | at: stop}}
+
+      {:error, reason} -> refused(reason, state.at)
+    end
+  end
+
+  fn repeated(tree: RegexTree, state: State) :: Found do
+    case here(state) do
+      42 -> greedy(tree, 0, -1, moved(state, 1))
+      43 -> greedy(tree, 1, -1, moved(state, 1))
+      63 -> greedy(tree, 0, 1, moved(state, 1))
+      123 -> counted(tree, state)
+      _ -> {:ok, tree, state}
+    end
+  end
+
+  fn greedy(tree: RegexTree, least: Int, most: Int, state: State) :: Found do
+    let lazy = here(state) == 63
+    let next = if (lazy), do: moved(state, 1), else: state
+    let letter = here(next)
+
+    if (letter == 42 or letter == 43 or letter == 63 or letter == 123) do
+      refused(:repeated_repeat, next.at)
+    else
+      let read = if (least == 0), do: left_out(next, next.before), else: next
+
+      {:ok, RegexTree.repeat(tree, least, most, not lazy), read}
+    end
+  end
+
+  fn counted(tree: RegexTree, state: State) :: Found do
+    let {least, middle} = PatternText.number(state.text, state.at + 1, 10)
+    let open = PatternText.byte(state.text, middle) == 44
+    let {most, stop} = if (open), do: PatternText.number(state.text, middle + 1, 10), else: {least, middle}
+
+    cond do
+      least < 0 or PatternText.byte(state.text, stop) != 125 -> refused(:bad_count, state.at)
+      least > 1000 or most > 1000 -> refused(:count_too_large, state.at)
+      most >= 0 and most < least -> refused(:count_order, state.at)
+      true -> greedy(tree, least, most, %State{state | at: stop + 1})
+    end
+  end
+
+  fn group(state: State) :: State do
+    let next = PatternText.byte(state.text, state.at + 2)
+    let third = PatternText.byte(state.text, state.at + 3)
+
+    cond do
+      PatternText.byte(state.text, state.at + 1) != 63 -> kept(state, state.at + 1, state.names)
+      next == 58 -> opened(state, state.at + 3, 0, state.flags)
+      next == 61 or next == 33 -> answered(state, :look_around, state.at)
+      next == 60 and (third == 61 or third == 33) -> answered(state, :look_around, state.at)
+      next == 60 -> named(state, state.at + 3)
+      next == 80 and third == 60 -> named(state, state.at + 4)
+      next == 62 -> answered(state, :atomic_group, state.at)
+      true -> flagged(state)
+    end
+  end
+
+  fn opened(state: State, at: Int, index: Int, flags: Flags) :: State do
+    let group = %Open{
+      at: state.at,
+      index: index,
+      before: if (index > 0), do: index - 1, else: state.groups,
+      items: state.items,
+      choices: state.choices,
+      flags: state.flags
+    }
+
+    if (state.depth >= 200) do
+      answered(state, :too_deep, state.at)
+    else
+      %State{
+        state | at: at,
+        depth: state.depth + 1,
+        flags: flags,
+        items: [],
+        choices: [],
+        opened: [group | state.opened]
+      }
+    end
+  end
+
+  fn kept(state: State, at: Int, names: Names) :: State do
+    let index = state.groups + 1
+
+    if (index > 100) do
+      answered(state, :too_many_groups, state.at)
+    else
+      opened(%State{state | groups: index, names: names}, at, index, state.flags)
+    end
+  end
+
+  fn named(state: State, start: Int) :: State do
+    let stop = name_end(state.text, start)
+    let name = String.slice(state.text, start, stop - start)
+
+    cond do
+      stop == start or PatternText.byte(state.text, stop) != 62 -> answered(state, :bad_group_name, start)
+      List.any?(state.names, fn pair -> same?(pair, name) end) -> answered(state, :repeated_name, start)
+      true -> kept(state, stop + 1, [{name, state.groups + 1} | state.names])
+    end
+  end
+
+  fn same?(pair: {String, Int}, name: String) :: Bool do
+    let {other, _} = pair
+
+    other == name
+  end
+
+  fn name_end(text: String, start: Int) :: Int do
+    var at = start
+    var inside = true
+
+    while (inside) do
+      let letter = PatternText.byte(text, at)
+
+      inside = (letter >= 97 and letter <= 122) or letter == 95 or (letter >= 48 and letter <= 57 and at > start)
+      if (inside) do
+        at = at + 1
+      end
+    end
+    at
+  end
+
+  # `(?i)` applies to the end of the enclosing group, and `(?i:x)` only to x. Flags after - are turned off.
+  fn flagged(state: State) :: State do
+    var flags = state.flags
+    var on = true
+    var at = state.at + 2
+    var letter = PatternText.byte(state.text, at)
+
+    while (letter == 105 or letter == 109 or letter == 115 or letter == 120 or (letter == 45 and on)) do
+      flags = turned(flags, letter, on)
+      on = on and letter != 45
+      at = at + 1
+      letter = PatternText.byte(state.text, at)
+    end
+    cond do
+      letter == 41 and at > state.at + 2 -> %State{state | at: at + 1, flags: flags}
+      letter == 58 -> opened(state, at + 1, 0, flags)
+      true -> answered(state, :unknown_group, state.at)
+    end
+  end
+
+  fn turned(flags: Flags, letter: Int, on: Bool) :: Flags do
+    case letter do
+      105 -> %Flags{flags | fold: on}
+      109 -> %Flags{flags | lines: on}
+      115 -> %Flags{flags | dot_all: on}
+      120 -> %Flags{flags | spaced: on}
+      _ -> flags
+    end
+  end
+end

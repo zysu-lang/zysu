@@ -1,0 +1,71 @@
+from compiler.types import { Type }
+from compiler.llvm import { Code, Frame, Pad, Value }
+from compiler.ownership import { Ids, ParameterMode }
+
+mod FunctionReference do
+  pub fn value(context: Context, inout code: Code, symbol: String, t: Type.T) :: Value do
+    let shape = Closures.shape(context, t)
+    let params = Closures.parameters(context, shape)
+    let name = Closures.named(&code, "ref")
+    let modes = Context.modes_of(context, symbol)
+    let pad = %Pad{Pad.none() | label: "zypad", live: Ids.one(-1)}
+    let outer = Code.entered(&code, Frame.padded(pad))
+    let result = called(context, &code, symbol, shape.ret, params)
+    let kept = if (Handover.lends?(context, symbol)), do: Copy.copy(context, &code, result, shape.ret), else: result
+
+    code.frame.pad.label = ""
+    lent_dropped(context, &code, params, shape.params, modes)
+    Code.finish(&code, if (Value.unit?(result)), do: "ret void", else: "ret #{Value.show(kept)}")
+    let personality = if (code.frame.pad.used), do: LandingPad.personality(), else: ""
+
+    if (code.frame.pad.used) do
+      code.frame.pad.label = pad.label
+      let caught = LandingPad.open(&code)
+
+      lent_dropped(context, &code, params, shape.params, modes)
+      LandingPad.resume(&code, caught)
+    end
+    let header = Closures.header(name, result.kind, params)
+
+    Code.define(&code, "#{header}#{personality} {\nentry:\n#{Frame.text(code.frame)}}\n\n")
+    code.frame = outer
+    Code.built(&code, "%zy.fn", [Value.pointer("@\"#{name}\""), Value.pointer("null")])
+  end
+
+  fn called(context: Context, inout code: Code, symbol: String, ret: Type.T, params: [Value]) :: Value do
+    let kind = Context.held(context, ret)
+
+    cond do
+      ReturnPlace.by_address?(context, symbol) ->
+        Code.line(&code, "%out = alloca #{kind}")
+        Code.invoke(&code, "call void @\"#{symbol}\"(#{Value.show([Value.pointer("%out") | params])})")
+        Code.set(&code, "%r", "load #{kind}, ptr %out")
+        %Value{kind: kind, ref: "%r"}
+
+      kind == "{}" ->
+        Code.invoke(&code, "call void @\"#{symbol}\"(#{Value.show(params)})")
+        Value.unit()
+
+      true ->
+        Code.invoke(&code, "%r = call #{kind} @\"#{symbol}\"(#{Value.show(params)})")
+        %Value{kind: kind, ref: "%r"}
+    end
+  end
+
+  fn lent_dropped(
+    context: Context,
+    inout code: Code,
+    params: [Value],
+    types: [Type.T],
+    modes: [ParameterMode.T]
+  ) :: :ok do
+    for (pair in List.with_index(List.zip(params, types))) do
+      let {{param, t}, index} = pair
+
+      if (ParameterMode.at(modes, index) == :lent) do
+        Drop.drop(context, &code, param, t)
+      end
+    end
+    :ok
+  end
+end

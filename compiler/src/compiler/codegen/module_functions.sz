@@ -1,0 +1,119 @@
+from compiler.check import { Body }
+from compiler.work import { Parallel }
+from compiler.llvm import { Code, Helper, ModulePart, Numbers }
+
+# Writes the functions in parallel, in parts. The split and the names do not depend on the number of processors.
+
+mod ModuleFunctions do
+  type Unit = {[Body], Int}
+
+  pub struct
+    numbers: Numbers,
+    made: ModulePart
+
+  # If too many blocks are foreseen, only those really used get numbers.
+  pub fn all(context: Context, sink known: Numbers, bodies: [Body]) :: ModuleFunctions do
+    let units = List.with_index(units(context, bodies))
+    let foreseen = Numbers.with_foreseen(copy known, BlockGraph.members(context.blocks))
+    let made = named(context, foreseen, units)
+
+    if (Numbers.fit?(made.numbers)), do: made, else: named(context, known, units)
+  end
+
+  # Name clashes between helpers show only at the end; then the text is written again with distinct names.
+  fn named(context: Context, sink numbers: Numbers, units: [Unit]) :: ModuleFunctions do
+    let found = numbered(context, numbers, units)
+
+    case Helper.clashing(Map.values(found.made.helpers)) do
+      [] -> found
+      same -> named(context, Numbers.with_names(copy found.numbers, same), units)
+    end
+  end
+
+  fn numbered(context: Context, sink numbers: Numbers, units: [Unit]) :: ModuleFunctions do
+    # Counted copies are numbered across functions, so they must all be in one part.
+    let size = if (context.settings.counting), do: List.length(units), else: 128
+    let chunks = List.chunk(units, size)
+    let first = Parallel.map(chunks, 1, fn some -> written(context, numbers, some) end)
+    let {known, parts} = completed(context, numbers, chunks, first)
+
+    with_shared(context, known, ModulePart.joined(ModulePart.new(), parts))
+  end
+
+  # Writes again only the parts that needed unknown numbers. Numbers already given do not change.
+  fn completed(
+    context: Context,
+    sink numbers: Numbers,
+    chunks: [[Unit]],
+    sink made: [ModulePart]
+  ) :: {Numbers, [ModulePart]} do
+    let lacking = List.filter(made, fn part -> not ModulePart.complete?(part) end)
+
+    if (lacking == []) do
+      {numbers, made}
+    else
+      let more = List.reduce(lacking, numbers, fn part, known -> Numbers.with_missing(known, part) end)
+      let again = Parallel.map(List.zip(chunks, made), 1, fn pair ->
+        let {some, part} = pair
+
+        if (ModulePart.complete?(part)), do: copy part, else: written(context, more, some)
+      end)
+
+      completed(context, more, chunks, again)
+    end
+  end
+
+  fn with_shared(context: Context, sink numbers: Numbers, sink own: ModulePart) :: ModuleFunctions do
+    let shared = SharedFunctions.asked(context, numbers, own)
+
+    if (ModulePart.complete?(shared)) do
+      %ModuleFunctions{numbers: numbers, made: ModulePart.joined(own, [shared])}
+    else
+      with_shared(context, Numbers.with_missing(numbers, shared), own)
+    end
+  end
+
+  fn written(context: Context, numbers: Numbers, units: [Unit]) :: ModulePart do
+    var code = Code.new(numbers, first_index(units), context.spawning)
+
+    for (pair in units) do
+      Code.define(&code, text(context, &code, Pair.first(pair)))
+    end
+    code.made
+  end
+
+  fn first_index(units: [Unit]) :: Int do
+    case units do
+      [] -> 0
+      [{_, index} | _] -> index
+    end
+  end
+
+  fn text(context: Context, inout code: Code, bodies: [Body]) :: String do
+    case bodies do
+      [b] when not Map.has?(context.tails.fused, b.fun.symbol) -> FunctionCode.text(context, &code, b)
+      _ -> FusedGroup.text(context, &code, bodies)
+    end
+  end
+
+  fn units(context: Context, bodies: [Body]) :: [[Body]] do
+    let {library, own} = List.partition(bodies, fn b -> String.starts_with?(b.fun.module, "std.") end)
+    let table = List.reduce(bodies, Map.new(), fn b, acc -> Map.put(acc, b.fun.symbol, b) end)
+
+    List.flat_map(library ++ own, fn b ->
+      case Map.get(context.tails.fused, b.fun.symbol) do
+        nil -> [[b]]
+        member -> if (member.index == 0), do: [members(table, member.group)], else: []
+      end
+    end)
+  end
+
+  fn members(table: %{String => Body}, symbols: [String]) :: [Body] do
+    List.flat_map(symbols, fn symbol ->
+      case Map.get(table, symbol) do
+        nil -> []
+        b -> [b]
+      end
+    end)
+  end
+end

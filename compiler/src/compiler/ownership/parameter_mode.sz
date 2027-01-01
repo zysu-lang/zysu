@@ -1,0 +1,11 @@
+# What a function does with a parameter. A taken value may also be held by several processes.
+mod ParameterMode do
+  pub type T = :lent | :sunk | :changed | :shared
+
+  pub fn at(modes: [T], index: Int) :: T do
+    case List.at(modes, index) do
+      nil -> :lent
+      mode -> mode
+    end
+  end
+end

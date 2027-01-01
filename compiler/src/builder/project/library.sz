@@ -1,0 +1,12 @@
+mod Library do
+  pub struct
+    name: String,
+    version: String,
+    origin: String,
+    folder: String,
+    place: String,
+    file: String,
+    asked: String,
+    root: String,
+    asks: [Dependency]
+end

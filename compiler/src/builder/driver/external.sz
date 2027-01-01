@@ -1,0 +1,129 @@
+from std.os import { Process }
+from compiler.parts import { Parts }
+from compiler.messages import { Msg }
+from builder.project import { Attempt }
+from builder.system import { Cache, Shell, Target, Unique }
+from builder.toolchain import { Clang, Libraries, Mark, Profile }
+
+mod External do
+  struct
+    clang: Clang,
+    store: Cache,
+    cache: String,
+    jobs: Int
+
+  pub fn made(plan: Plan, ll: String) :: Shell.Done do
+    case plan.form do
+      :object -> object(plan, ll)
+      :program -> program(plan, ll)
+    end
+  end
+
+  fn object(plan: Plan, ll: String) :: Shell.Done do
+    with :ok <- Shell.made_folder(plan.out) do
+      Shell.placed(plan.out, fn draft -> object(plan, ll, draft) end)
+    end
+  end
+
+  fn object(plan: Plan, ll: String, out: String) :: Shell.Done do
+    let base = "#{plan.cache}/#{plan.name}.#{Unique.name()}"
+    let source = "source_filename = \"zysu.ll\"\n" <> ll
+
+    with :ok <- Shell.written(base <> ".ll", source) do
+      let clang = clang(plan, :none)
+      let errors = base <> ".clang"
+      let command = Clang.object_command(clang, base <> ".ll", out)
+      let code = Process.run("#{command} 2> #{Shell.quoted(errors)}")
+      let said = Shell.read(errors) <> Msg.text(:command_failed, [command])
+      let result = if (code == 0), do: :ok, else: {:error, explained(clang, base, ll, said)}
+
+      Process.run("rm -f " <> Shell.quoted([base <> ".ll", errors, base <> ".asm.ll", base <> ".asm.err"]))
+      result
+    end
+  end
+
+  fn program(plan: Plan, ll: String) :: Shell.Done do
+    with {:ok, libraries} <- Libraries.flags(plan.target, plan.home, ll) do
+      let lto = if (plan.lto != :none and Clang.links_lto?(plan.target)), do: plan.lto, else: :none
+      let clang = clang(plan, lto)
+      let e = %External{clang: clang, store: Plan.store(plan), cache: plan.cache, jobs: plan.jobs}
+      let identity = "zysu part 1\n#{Target.name(plan.target)}\n#{Clang.identity(clang)}"
+      let parts = Mark.parts(plan.target) ++ Parts.split(ll)
+      let objects = Object.all(parts, e.store, identity, fn native -> Clang.part_command(clang, native) end)
+      let weak = List.map(Libraries.weak_symbols(plan.target, ll), fn symbol -> "-Wl,-U," <> symbol end)
+
+      Store.used(e.store, fn ->
+        with :ok <- Shell.made_folder(plan.out), :ok <- compiled(e, Object.missing(objects), ll) do
+          linked(e, plan, Object.paths(objects), libraries ++ weak)
+        end
+      end)
+    end
+  end
+
+  fn clang(plan: Plan, lto: Profile.Lto) :: Clang do
+    %Clang{program: plan.clang, target: plan.target, profile: plan.profile, lto: lto, sanitizer: plan.sanitizer}
+  end
+
+  fn linked(e: External, plan: Plan, objects: [String], libraries: [String]) :: Shell.Done do
+    let list = e.store.scratch <> "/link.objects"
+
+    Store.touched(objects)
+    with :ok <- Shell.written(list, Clang.arguments(objects)) do
+      Shell.placed(plan.out, fn draft ->
+        let command = Clang.link_command(e.clang, draft, ["@" <> list | libraries], Store.lto(e.store), e.jobs)
+        let errors = e.store.scratch <> "/link.err"
+
+        case Shell.run("#{command} 2> #{Shell.quoted(errors)}") do
+          :ok -> Mark.written(plan.target, draft, [])
+          {:error, why} -> {:error, Shell.read(errors) <> why}
+        end
+      end)
+    end
+  end
+
+  fn compiled(e: External, missing: [Object], ll: String) :: Shell.Done do
+    if (missing == []) do
+      :ok
+    else
+      let scratch = e.store.scratch
+
+      with :ok <- Shell.run("mkdir -p " <> Shell.quoted(Object.folders(missing))),
+           :ok <- Attempt.each(missing, fn part -> source_written(scratch, part) end) do
+        all_compiled(e, scratch, missing, ll)
+      end
+    end
+  end
+
+  fn source_written(scratch: String, object: Object) :: Shell.Done do
+    Shell.written("#{scratch}/#{object.key}.ll", Object.source(object))
+  end
+
+  fn all_compiled(e: External, scratch: String, objects: [Object], ll: String) :: Shell.Done do
+    let commands = List.map(objects, fn object -> compiling(scratch, object) end)
+    let code = Shell.over(scratch <> "/jobs", commands, "-P #{e.jobs} -n 1 sh -c")
+    let failed = List.filter(objects, fn object -> not Object.made?(object) end)
+
+    if (code == 0 and failed == []) do
+      :ok
+    else
+      let errors = List.map(failed, fn object -> Shell.read("#{scratch}/#{object.key}.err") end)
+
+      let said = String.concat(errors)
+      let explained = explained(e.clang, scratch <> "/asm", ll, said)
+      let sources = List.map(failed, fn object -> {object.key <> ".ll", Object.source(object)} end)
+
+      {:error, if (explained == said), do: RefusedCode.told(said, sources, e.cache), else: explained}
+    end
+  end
+
+  fn compiling(scratch: String, object: Object) :: String do
+    let base = Shell.quoted("#{scratch}/#{object.key}")
+    let compiled = "#{object.settings} -o #{base}.o #{base}.ll 2> #{base}.err"
+
+    "#{compiled} && mv -f #{base}.o #{Shell.quoted(object.path)}"
+  end
+
+  fn explained(clang: Clang, base: String, ll: String, said: String) :: String do
+    Assembly.explained(ll, said, fn block -> Clang.refusal(clang, base, block) end)
+  end
+end

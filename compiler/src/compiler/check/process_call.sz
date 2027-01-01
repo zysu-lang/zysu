@@ -1,0 +1,81 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax.parser import { ProcessWord }
+from compiler.program import { Assignable, Fun, Program }
+
+# Calls to `send`, `call`, `spawn` and the like. Their types depend on the calling process and on messages and replies,
+# which no signature can express.
+mod ProcessCall do
+  pub fn found(context: Context, candidates: [Fun]) :: Fun? do
+    case candidates do
+      [f | _] -> if (ours?(context, f)), do: f, else: nil
+      [] -> nil
+    end
+  end
+
+  fn ours?(context: Context, f: Fun) :: Bool, do: f.module == ProcessLibrary.module(context)
+
+  pub fn called(context: Context, scope: Scope, at: Int, f: Fun, written: [Ast.Expr]) :: Scope.Value? do
+    let args = case written do
+      [{:piped, _, inner} | rest] -> [inner | rest]
+      _ -> written
+    end
+
+    let name = case f.decl do
+      nil -> f.name
+      decl -> decl.name
+    end
+
+    case {name, args} do
+      {"send", _} -> Messaging.send_expr(context, scope, at, args)
+      {"reply", _} -> Messaging.reply_expr(context, scope, at, args)
+      {"call", _} -> Messaging.call_expr(context, scope, at, :call, args)
+      {"try_call", _} -> Messaging.call_expr(context, scope, at, :try_call, args)
+      {"spawn", _} -> Spawn.spawn_expr(context, scope, at, :spawn, args)
+      {"spawn_link", _} -> Spawn.spawn_expr(context, scope, at, :spawn_link, args)
+      {"spawn_monitor", _} -> Spawn.spawn_expr(context, scope, at, :spawn_monitor, args)
+      {"self", []} -> CurrentProcess.self_expr(context, scope)
+      {"exit", [reason]} -> CurrentProcess.exit_expr(context, scope, at, reason)
+      _ -> nil
+    end
+  end
+
+  # An unqualified call to a function of the program that the one of `Processes` would also accept: ambiguous to a
+  # reader.
+  pub fn hides?(context: Context, f: Fun, name: String, values: [Typed.E]) :: Bool do
+    let types = List.map(values, fn value -> Context.resolve(context, value) end)
+
+    if (ours?(context, f)) do
+      false
+    else
+      case {name, types} do
+        {"send", [{:pid, inbox}, message]} -> takes?(context, inbox, message)
+        {"reply", [{:reply, wanted}, value]} -> takes?(context, wanted, value)
+        {"call", [{:pid, inbox}, {:fn, [{:reply, _}], message} | _]} -> takes?(context, inbox, message)
+        {"try_call", [{:pid, inbox}, {:fn, [{:reply, _}], message} | _]} -> takes?(context, inbox, message)
+        {"spawn", [{:fn, [], {:atom, "ok"}} | _]} -> true
+        {"spawn_link", [{:fn, [], {:atom, "ok"}} | _]} -> true
+        {"spawn_monitor", [{:fn, [], {:atom, "ok"}} | _]} -> true
+        _ -> false
+      end
+    end
+  end
+
+  pub fn meant?(context: Context, invocation: Invocation) :: Bool do
+    ProcessWord.is?(invocation.name) and not invocation.remote and found(context, invocation.candidates) == nil
+  end
+
+  fn takes?(context: Context, wanted: Type.T, given: Type.T) :: Bool do
+    wanted != :nothing and wanted != :never and Assignable.assignable?(context.program, given, wanted)
+  end
+
+  pub fn warning(context: Context, f: Fun, name: String) :: String do
+    let owner = case Program.get(context.program, f.module) do
+      nil -> f.module
+      m -> m.short
+    end
+
+    Msg.text(:process_call_hidden, [name, owner])
+  end
+end

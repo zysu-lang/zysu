@@ -1,0 +1,144 @@
+from compiler.syntax import { Ast }
+from compiler.check import { Body, Tree, Typed }
+
+mod CallSites do
+  pub type Step = :same | :other | {:shift, Interval.T}
+  pub type Site = {[Interval.T], [Step]}
+  pub type Found = {%{String => [Interval.T]}, %{String => Bool}, [Site]}
+
+  pub fn sites(context: RangeContext, b: Body, bounds: [Interval.T]) :: [Site] do
+    let {_, _, found} = scanned(context, b.code, RangeContext.given(context, bounds), {Map.new(), Map.new(), []})
+
+    found
+  end
+
+  pub fn scanned(context: RangeContext, e: Typed.E, facts: Facts.T, sink acc: Found) :: Found do
+    let {at, t, x} = e
+
+    case x do
+      {:block, items} ->
+        block(context, items, facts, acc)
+
+      {:if, test, yes, no} ->
+        let first = scanned(context, test, facts, acc)
+        let second = scanned(context, yes, RangeContext.learned(context, test, true, facts), first)
+
+        case no do
+          nil -> second
+          other -> scanned(context, other, RangeContext.learned(context, test, false, facts), second)
+        end
+
+      {:cond, [{test, body} | rest]} ->
+        scanned(context, {at, t, {:if, test, body, {at, t, {:cond, rest}}}}, facts, acc)
+
+      {:both, a, b} ->
+        scanned(context, b, RangeContext.learned(context, a, true, facts), scanned(context, a, facts, acc))
+
+      {:either, a, b} ->
+        scanned(context, b, RangeContext.learned(context, a, false, facts), scanned(context, a, facts, acc))
+
+      {:call, symbol, args} -> called(context, symbol, args, facts, all(context, args, facts, acc))
+
+      {:again, args} -> called(context, context.symbol, args, facts, all(context, args, facts, acc))
+
+      {:call_io, symbol, args, _} -> escaping(symbol, all(context, args, facts, acc))
+
+      {:fun_ref, symbol, _} -> escaping(symbol, acc)
+
+      {:lambda, _, _, code} -> scanned(context, code, facts, acc)
+
+      _ -> all(context, Tree.children(x), facts, acc)
+    end
+  end
+
+  fn all(context: RangeContext, items: [Typed.E], facts: Facts.T, sink acc: Found) :: Found do
+    case items do
+      [] -> acc
+      [item | rest] -> all(context, rest, facts, scanned(context, item, facts, acc))
+    end
+  end
+
+  fn block(context: RangeContext, items: [Typed.E], facts: Facts.T, sink acc: Found) :: Found do
+    case items do
+      [] -> acc
+      [item | rest] -> block(context, rest, Span.bound_by(context, item, facts), scanned(context, item, facts, acc))
+    end
+  end
+
+  fn called(context: RangeContext, symbol: String, args: [Typed.E], facts: Facts.T, sink acc: Found) :: Found do
+    let {calls, escaped, sites} = acc
+
+    cond do
+      symbol == context.symbol and context.tracked ->
+        let steps = List.zip_with(context.ids, args, fn id, arg -> step(context, id, arg, facts) end)
+
+        {calls, escaped, [{spans(context, args, facts), steps} | sites]}
+
+      symbol != context.symbol and Map.has?(context.open, symbol) ->
+        let bounds = spans(context, args, facts)
+        let joined = case Map.get(calls, symbol) do
+          nil -> bounds
+          before -> LoopRange.joined(before, bounds)
+        end
+
+        {Map.put(calls, symbol, joined), escaped, sites}
+
+      true ->
+        {calls, escaped, sites}
+    end
+  end
+
+  fn escaping(symbol: String, sink acc: Found) :: Found do
+    let {calls, escaped, sites} = acc
+
+    {calls, Map.put(escaped, symbol, true), sites}
+  end
+
+  fn spans(context: RangeContext, args: [Typed.E], facts: Facts.T) :: [Interval.T] do
+    List.map(args, fn arg -> Span.of(context, arg, facts) end)
+  end
+
+  fn step(context: RangeContext, id: Int, e: Typed.E, facts: Facts.T) :: Step do
+    let {_, _, x} = e
+
+    case x do
+      {:var, found} -> if (found == id), do: :same, else: :other
+      {:int_op, op, a, b} -> shift(context, id, {op, a, b}, facts)
+      {:bit_op, :wadd, 64, true, a, b} -> shift(context, id, {:add, a, b}, facts)
+      {:bit_op, :wsub, 64, true, a, b} -> shift(context, id, {:sub, a, b}, facts)
+      _ -> :other
+    end
+  end
+
+  fn shift(context: RangeContext, id: Int, given: {Ast.Op, Typed.E, Typed.E}, facts: Facts.T) :: Step do
+    let {op, a, b} = given
+
+    cond do
+      op == :add and named?(a, id) and not mentions?(b, id) -> {:shift, Span.of(context, b, facts)}
+
+      op == :add and named?(b, id) and not mentions?(a, id) -> {:shift, Span.of(context, a, facts)}
+
+      op == :sub and named?(a, id) and not mentions?(b, id) ->
+        {:shift, Interval.negated(Span.of(context, b, facts))}
+
+      true -> :other
+    end
+  end
+
+  fn named?(e: Typed.E, id: Int) :: Bool do
+    case e do
+      {_, _, {:var, found}} -> found == id
+      _ -> false
+    end
+  end
+
+  fn mentions?(e: Typed.E, id: Int) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:var, found} -> found == id
+      {:lambda, _, _, code} -> mentions?(code, id)
+      _ -> Tree.fold_children(x, false, fn child, found -> found or mentions?(child, id) end)
+    end
+  end
+end

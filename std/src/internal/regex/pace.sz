@@ -1,0 +1,20 @@
+from std.internal.runtime import { Tasks }
+
+# Counts search work, so that a long search lets the other processes of its worker run.
+mod Pace do
+  pub struct
+    done: Int = 0,
+    next: Int = 65536,
+    far: Int = 0
+
+  pub fn spent(inout pace: Pace, steps: Int) :: :ok do
+    pace.done = pace.done + steps
+    if (pace.done >= pace.next) do
+      pace.next = pace.done + 65536
+      Tasks.yield()
+    end
+    :ok
+  end
+
+  pub fn stretch() :: Int, do: 65536
+end

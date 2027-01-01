@@ -1,0 +1,489 @@
+from std.internal.arch import { CpuSpin }
+from std.internal.os import { CpuTls, OsThreads, OsWait }
+
+mod Blocking do
+  type Work = () -> :ok
+
+  fn capacity() :: Int, do: OsWait.io_capacity()
+
+  fn header() :: Int, do: 22
+
+  fn pool_bytes() :: Int, do: (header() + 2 * capacity()) * 8
+
+  fn keep_alive_ns() :: Int, do: 10000000000
+
+  fn waited_ns() :: Int, do: 50000
+
+  fn search_most() :: Int, do: 512
+
+  fn search_least() :: Int, do: 4
+
+  fn lock_rounds() :: Int, do: 10
+
+  fn searchers() :: Int, do: 2
+
+  fn create_pool() :: Pointer(Int) do
+    let storage: Pointer(Int) = Memory.zeroed(pool_bytes())
+
+    storage[13] = search_least()
+    storage[20] = 1
+    storage[21] = 1
+    storage[16] = keep_alive_ns() / 1000000000
+    storage[17] = keep_alive_ns() - storage[16] * 1000000000
+    storage[18] = waited_ns() / 1000000000
+    storage[19] = waited_ns() - storage[18] * 1000000000
+    storage
+  end
+
+  pub fn perform(work: () -> t) :: t do
+    let task = CpuTls.task_current()
+
+    if (empty?(task)) do
+      work()
+    else
+      let pool = pool_of(task)
+      let layout: Pointer(Work) = nil
+      let result_layout: Pointer(t) = nil
+      let result_start = 32 + layout.stride
+      let size = result_start + result_layout.stride
+      let raw = Memory.allocate(size)
+      let job: Pointer(Int) = raw
+      let callback: Pointer(Work) = raw + 32
+      let result: Pointer(t) = raw + result_start
+
+      put(job, 1, task)
+      job[2] = 0
+      callback[0] = fn ->
+        result[0] = work()
+        :ok
+      end
+      if (not submit(pool, job)) do
+        Memory.discard(callback, 0)
+        Memory.release(raw, size)
+        Runtime.out_of_memory()
+      end
+      CpuTls.task_set(nil)
+      SchedulerCore.park_io(task, job + 2, 0)
+      CpuTls.task_set(task)
+      let value = Memory.take(result, 0)
+
+      Memory.release(raw, size)
+      value
+    end
+  end
+
+  # As `perform`, and acts on exit signals. What the work opens must be owned by a value whose drop closes it.
+  pub fn waited(work: () -> t) :: t do
+    ProcessIo.pending_exit()
+    let done = perform(work)
+
+    ProcessIo.pending_exit()
+    done
+  end
+
+  fn pool_of(task: Pointer(Int)) :: Pointer(Int) do
+    let known = SchedulerCore.io_pool(task, nil)
+
+    if (not empty?(known)) do
+      known
+    else
+      let made = create_pool()
+      let kept = SchedulerCore.io_pool(task, made)
+
+      if (kept != made) do
+        let storage: Pointer(UInt8) = made
+
+        Memory.release(storage, pool_bytes())
+      end
+      kept
+    end
+  end
+
+  fn submit(pool: Pointer(Int), job: Pointer(Int)) :: Bool do
+    lock(pool)
+    let started = pool[6] != 0 or spawned(pool)
+    let signal = if (not started) do
+      0
+    else
+      put(job, 0, nil)
+      job[3] = pool[14]
+      let tail = get(pool, 4)
+
+      if (empty?(tail)) do
+        head_set(pool, job)
+      else
+        put(tail, 0, job)
+      end
+      put(pool, 4, job)
+      called(pool)
+    end
+
+    unlock(pool)
+    signalled(pool, signal)
+    started
+  end
+
+  fn called(pool: Pointer(Int)) :: Int do
+    cond do
+      pool[8] != 0 or pool[9] != 0 -> 0
+      pool[7] > 0 -> woken(pool)
+      true -> armed(pool)
+    end
+  end
+
+  fn spawned(pool: Pointer(Int)) :: Bool do
+    if (pool[6] >= capacity()) do
+      false
+    else
+      let worker = OsThreads.start_io(pool)
+
+      if (empty?(worker)) do
+        false
+      else
+        put(pool, header() + pool[6], worker)
+        pool[6] = pool[6] + 1
+        pool[8] = pool[8] + 1
+        Counters.pool_thread_started(pool[6])
+        true
+      end
+    end
+  end
+
+  fn woken(pool: Pointer(Int)) :: Int do
+    pool[9] = pool[9] + 1
+    pool[2] = (pool[2] + 1) &&& 4294967295
+    Counters.pool_woken()
+    2
+  end
+
+  fn armed(pool: Pointer(Int)) :: Int do
+    if (pool[12] != 0 or pool[6] >= capacity()) do
+      0
+    else
+      if (pool[10] == 0) do
+        let monitor = OsThreads.start_io(pool)
+
+        if (empty?(monitor)) do
+          let _ = spawned(pool)
+
+          :ok
+        else
+          put(pool, 10, monitor)
+        end
+      end
+      if (pool[10] == 0) do
+        0
+      else
+        pool[12] = 1
+        pool[11] = (pool[11] + 1) &&& 4294967295
+        11
+      end
+    end
+  end
+
+  fn signalled(pool: Pointer(Int), word: Int) :: :ok do
+    if (word != 0) do
+      let _ = OsWait.wake_word(pool + word, 1)
+    end
+    :ok
+  end
+
+  pub fn run(pool: Pointer(Int), me: Pointer(Int)) :: :ok do
+    lock(pool)
+    let mine: Int = me
+
+    if (pool[10] == mine) do
+      monitor(pool)
+    else
+      pool[8] = pool[8] - 1
+      drive(pool, me, false)
+    end
+  end
+
+  fn drive(pool: Pointer(Int), me: Pointer(Int), searched: Bool) :: :ok do
+    let job = get(pool, 3)
+
+    cond do
+      not empty?(job) ->
+        let next = get(job, 0)
+
+        head_set(pool, next)
+        let signal = if (empty?(next)) do
+          put(pool, 4, nil)
+          0
+        else
+          called(pool)
+        end
+
+        unlock(pool)
+        signalled(pool, signal)
+        execute(job)
+        SchedulerCore.complete_io(get(job, 1), job + 2)
+        lock(pool)
+        drive(pool, me, false)
+
+      pool[5] != 0 ->
+        unlock(pool)
+
+      not searched and pool[8] < searchers() ->
+        pool[8] = pool[8] + 1
+        let budget = pool[13]
+        let probing = budget <= search_least() and pool[20] <= 1
+
+        if (budget <= search_least()) do
+          pool[20] = pool[20] - 1
+        end
+        unlock(pool)
+        let used = search(pool, if (probing), do: search_most(), else: budget, 0)
+
+        lock(pool)
+        pool[8] = pool[8] - 1
+        if (used >= 0) do
+          pool[13] = min(max(used * 2, search_least()), search_most())
+          pool[21] = 1
+        else
+          pool[13] = max(budget / 2, search_least())
+          if (probing) do
+            pool[21] = min(pool[21] * 2, 1024)
+            pool[20] = pool[21]
+          end
+        end
+        drive(pool, me, true)
+
+      true ->
+        let activity: Pointer(UInt32) = pool + 2
+        let observed = atomic_load_u32(activity)
+
+        pool[7] = pool[7] + 1
+        unlock(pool)
+        Counters.pool_slept()
+        let timed_out = OsWait.wait_word_for(pool + 2, observed, pool + 16)
+
+        lock(pool)
+        pool[7] = pool[7] - 1
+        let called = pool[9] > 0
+
+        if (called) do
+          pool[9] = pool[9] - 1
+        end
+        if (timed_out and not called and empty?(get(pool, 3)) and pool[5] == 0) do
+          retire(pool, me)
+        else
+          drive(pool, me, false)
+        end
+    end
+  end
+
+  fn search(pool: Pointer(Int), left: Int, used: Int) :: Int do
+    cond do
+      atomic_load_relaxed(pool + 3) != 0 -> used
+
+      used >= left -> -1
+
+      true ->
+        CpuSpin.pause()
+        search(pool, left, used + 1)
+    end
+  end
+
+  fn min(a: Int, b: Int) :: Int, do: if (a < b), do: a, else: b
+
+  fn max(a: Int, b: Int) :: Int, do: if (a > b), do: a, else: b
+
+  fn retire(pool: Pointer(Int), me: Pointer(Int)) :: :ok do
+    let count = pool[6]
+    let at = slot_of(pool, me, 0, count)
+
+    put(pool, header() + at, get(pool, header() + count - 1))
+    put(pool, header() + count - 1, nil)
+    pool[6] = count - 1
+    let retired = pool[15]
+    let base = header() + capacity()
+    let earlier = Memory.allocate(8 * (retired + 1))
+    let kept: Pointer(Pointer(Int)) = earlier
+
+    copied(pool, base, kept, 0, retired)
+    put(pool, base, me)
+    pool[15] = 1
+    Counters.pool_thread_left()
+    unlock(pool)
+    joined_list(kept, retired)
+    Memory.release(earlier, 8 * (retired + 1))
+  end
+
+  fn slot_of(pool: Pointer(Int), me: Pointer(Int), at: Int, count: Int) :: Int do
+    let seen: Int = get(pool, header() + at)
+    let mine: Int = me
+
+    if (at >= count - 1 or seen == mine), do: at, else: slot_of(pool, me, at + 1, count)
+  end
+
+  fn copied(pool: Pointer(Int), base: Int, kept: Pointer(Pointer(Int)), at: Int, count: Int) :: :ok do
+    if (at < count) do
+      kept[at] = get(pool, base + at)
+      put(pool, base + at, nil)
+      copied(pool, base, kept, at + 1, count)
+    end
+    :ok
+  end
+
+  fn joined_list(kept: Pointer(Pointer(Int)), left: Int) :: :ok do
+    if (left > 0) do
+      OsThreads.join(kept[left - 1])
+      joined_list(kept, left - 1)
+    end
+    :ok
+  end
+
+  fn monitor(pool: Pointer(Int)) :: :ok do
+    let head = get(pool, 3)
+
+    cond do
+      pool[5] != 0 ->
+        unlock(pool)
+
+      pool[12] == 0 ->
+        let word: Pointer(UInt32) = pool + 11
+        let observed = atomic_load_u32(word)
+
+        unlock(pool)
+        let _ = OsWait.wait_word(pool + 11, observed)
+
+        lock(pool)
+        monitor(pool)
+
+      empty?(head) or pool[8] != 0 or pool[9] != 0 or pool[7] != 0 or pool[6] >= capacity() ->
+        pool[12] = 0
+        monitor(pool)
+
+      true ->
+        Counters.pool_ticked()
+        if (head[3] < pool[14]) do
+          let _ = spawned(pool)
+        end
+        pool[14] = pool[14] + 1
+        let word: Pointer(UInt32) = pool + 11
+        let observed = atomic_load_u32(word)
+
+        unlock(pool)
+        let _ = OsWait.wait_word_for(pool + 11, observed, pool + 18)
+
+        lock(pool)
+        monitor(pool)
+    end
+  end
+
+  fn execute(job: Pointer(Int)) :: :ok do
+    let callback: Pointer(Work) = job + 4
+    let work = Memory.take(callback, 0)
+
+    work()
+  end
+
+  pub fn close_pool(pool: Pointer(Int)) :: :ok do
+    lock(pool)
+    pool[5] = 1
+    let count = pool[6]
+    let retired = pool[15]
+
+    pool[2] = (pool[2] + 1) &&& 4294967295
+    pool[11] = (pool[11] + 1) &&& 4294967295
+    unlock(pool)
+    let _ = OsWait.wake_word(pool + 2, 2147483647)
+
+    signalled(pool, 11)
+    join(pool, header(), count)
+    join(pool, header() + capacity(), retired)
+    if (pool[10] != 0) do
+      OsThreads.join(get(pool, 10))
+    end
+    let storage: Pointer(UInt8) = pool
+
+    Memory.release(storage, pool_bytes())
+  end
+
+  fn join(pool: Pointer(Int), base: Int, remaining: Int) :: :ok do
+    if (remaining == 0) do
+      :ok
+    else
+      OsThreads.join(get(pool, base + remaining - 1))
+      join(pool, base, remaining - 1)
+    end
+  end
+
+  fn lock(pool: Pointer(Int)) :: :ok do
+    if (atomic_compare_exchange(pool, 0, 1) != 0 and not spun(pool, lock_rounds(), 1)) do
+      added(pool + 1, 1)
+      slept(pool)
+      added(pool + 1, -1)
+    end
+    :ok
+  end
+
+  fn spun(pool: Pointer(Int), left: Int, pauses: Int) :: Bool do
+    cond do
+      atomic_load_relaxed(pool) == 0 and atomic_compare_exchange(pool, 0, 1) == 0 -> true
+
+      left == 0 -> false
+
+      true ->
+        paused(pauses)
+        spun(pool, left - 1, if (pauses < 8), do: pauses * 2, else: pauses)
+    end
+  end
+
+  fn paused(left: Int) :: :ok do
+    if (left > 0) do
+      CpuSpin.pause()
+      paused(left - 1)
+    end
+    :ok
+  end
+
+  fn slept(pool: Pointer(Int)) :: :ok do
+    if (atomic_compare_exchange(pool, 0, 1) != 0) do
+      let _ = OsWait.wait_word(pool, 1)
+
+      slept(pool)
+    end
+    :ok
+  end
+
+  fn unlock(pool: Pointer(Int)) :: :ok do
+    atomic_exchange(pool, 0)
+    if (atomic_load(pool + 1) != 0) do
+      let _ = OsWait.wake_word(pool, 1)
+    end
+    :ok
+  end
+
+  fn added(word: Pointer(Int), delta: Int) :: :ok do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, seen + delta) != seen), do: added(word, delta), else: :ok
+  end
+
+  fn head_set(pool: Pointer(Int), job: Pointer(Int)) :: :ok do
+    let address: Int = job
+
+    atomic_store_release(pool + 3, address)
+  end
+
+  fn empty?(pointer: Pointer(Int)) :: Bool do
+    let address: Int = pointer
+
+    address == 0
+  end
+
+  fn get(base: Pointer(Int), index: Int) :: Pointer(Int) do
+    let pointers: Pointer(Pointer(Int)) = base
+
+    pointers[index]
+  end
+
+  fn put(base: Pointer(Int), index: Int, value: Pointer(Int)) :: :ok do
+    let pointers: Pointer(Pointer(Int)) = base
+
+    pointers[index] = value
+  end
+end

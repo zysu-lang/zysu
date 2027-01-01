@@ -1,0 +1,172 @@
+from compiler.types import { Type }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Named, Program, Types }
+from compiler.check import { AnnotationUse, AnnotationValue, Comment, FunctionAnswer, ProgramSignature }
+
+# The `ProgramShape` given to a library, as code.
+mod ProgramValue do
+  pub struct
+    program: Program,
+    annotations: [Mod],
+    lists: ItemLists,
+    signature: ProgramSignature,
+    # A `SourceAt` refers to a file by its index here. If empty, the value has no positions.
+    files: [String]
+
+  pub fn of(value: ProgramValue, code: ProgramCode) :: Ast.Expr do
+    let at = code.at
+    let use = code.note
+
+    record(
+      at,
+      "ProgramShape",
+      [
+        {"name", WrittenCode.text(at, code.module.name)},
+        {"doc", WrittenCode.text(at, doc(value, code.module))},
+        {"note", tagged(at, use, Named.find(value.signature.programs, use.annotation.name))},
+        {"modules", modules(value, at, code.named, code.library.name)},
+        {"at", place(value, code.module, at)}
+      ]
+    )
+  end
+
+  fn record(at: Int, name: String, fields: [Ast.Field]) :: Ast.Expr do
+    {:record, at, AnnotationValue.full_name(name), nil, fields}
+  end
+
+  fn tagged(at: Int, use: AnnotationUse, key: String?) :: Ast.Expr do
+    let note = AnnotationUse.value(use, at)
+
+    if (key == nil), do: note, else: {:tuple, at, [{:atom, at, key}, note]}
+  end
+
+  fn noted(at: Int, uses: [AnnotationUse], wanted: ProgramSignature.Notes) :: Ast.Expr do
+    let known = List.filter(uses, fn use -> Named.has?(wanted, use.annotation.name) end)
+
+    {:list, at, List.map(known, fn use -> tagged(at, use, Named.find(wanted, use.annotation.name)) end), nil}
+  end
+
+  fn place(value: ProgramValue, m: Mod, at: Int) :: Ast.Expr do
+    let found = List.index_of(value.files, m.file)
+    let file: Int = if (found == nil), do: 0, else: found
+    let offset = if (value.files == []), do: 0, else: at
+
+    record(at, "SourceAt", [{"file", number(at, file)}, {"offset", number(at, offset)}])
+  end
+
+  fn number(at: Int, n: Int) :: Ast.Expr, do: {:int, at, false, "#{n}"}
+
+  fn doc(value: ProgramValue, m: Mod) :: String, do: Comment.of_module(value.program, m)
+
+  # The modules of a program or group, recursively. Cycles were excluded before.
+  fn modules(value: ProgramValue, at: Int, named: [NamedModules.Found], library: String) :: Ast.Expr do
+    let made = List.flat_map(named, fn one ->
+      let {name, _} = one
+
+      case {Program.get(value.program, name), Map.get(value.lists.parts, name)} do
+        {nil, _} -> []
+        {m, part} -> [module(value, m, part, library)]
+      end
+    end)
+
+    {:list, at, made, nil}
+  end
+
+  fn module(value: ProgramValue, m: Mod, part: ModuleEntries?, library: String) :: Ast.Expr do
+    let notes = List.flat_map(m.notes, fn note ->
+      case AnnotationUse.of(value.program, value.annotations, m, "mod", note) do
+        {:ok, use} when use.annotation.scope == library -> [{note, use}]
+        _ -> []
+      end
+    end)
+    let at = case notes do
+      [{{:note, first, _, _, _}, _} | _] -> first
+      [] -> m.at
+    end
+    let {_, uses} = List.unzip(notes)
+    let group = if (part == nil), do: nil, else: List.find(part.groups, fn one -> one.library.name == library end)
+    let inside = if (group == nil), do: [], else: NamedModules.of(value.program, group.use)
+
+    record(
+      at,
+      "ModuleShape",
+      [
+        {"name", WrittenCode.text(at, m.name)},
+        {"doc", WrittenCode.text(at, doc(value, m))},
+        {"notes", noted(at, uses, value.signature.modules)},
+        {"functions", {:list, at, if (part == nil), do: [], else: functions(value, part, library), nil}},
+        {"modules", modules(value, at, inside, library)},
+        {"at", place(value, m, at)}
+      ]
+    )
+  end
+
+  fn functions(value: ProgramValue, part: ModuleEntries, library: String) :: [Ast.Expr] do
+    let own = List.filter(part.entries, fn e -> e.library.module.name == library end)
+
+    List.map(own, fn e -> function(value, e) end)
+  end
+
+  fn function(value: ProgramValue, e: EntryCode) :: Ast.Expr do
+    let at = e.at
+    let others = List.flat_map(e.decl.notes, fn note ->
+      case AnnotationUse.on_function(value.program, value.annotations, e.module, e.decl, note) do
+        {:ok, use} when use.annotation.scope == e.library.module.name and
+          use.annotation.name != e.note.annotation.name ->
+          [use]
+
+        _ -> []
+      end
+    end)
+    let info = FunctionInfo.complete(value.program, value.lists.graph, {e.module, e.decl, at}, e.sources)
+
+    record(
+      at,
+      "FunctionShape",
+      [
+        {"info", info},
+        {"notes", noted(at, [e.note | others], value.signature.functions)},
+        {"params", {:list, at, List.map(e.sources, fn source -> param(value, e, source) end), nil}},
+        {"reasons", {:list, at, List.map(reasons(value.program, e), fn text -> WrittenCode.text(at, text) end), nil}},
+        {"at", place(value, e.module, at)}
+      ]
+    )
+  end
+
+  fn param(value: ProgramValue, e: EntryCode, source: ParameterSource) :: Ast.Expr do
+    let at = source.noted
+    let others = List.flat_map(Decl.notes_of(e.decl, source.name), fn note ->
+      case AnnotationUse.of(value.program, value.annotations, e.module, "param", note) do
+        {:ok, use} when use.annotation.scope == e.library.module.name and
+          use.annotation.name != source.use.annotation.name ->
+          [use]
+
+        _ -> []
+      end
+    end)
+
+    record(
+      at,
+      "ParamShape",
+      [
+        {"info", FunctionInfo.of_parameter(value.program, value.lists.graph, source)},
+        {"notes", noted(at, [source.use | others], value.signature.params)},
+        {"at", place(value, e.module, at)}
+      ]
+    )
+  end
+
+  fn reasons(p: Program, e: EntryCode) :: [String] do
+    case FunctionAnswer.of(p, e.module, e.decl) do
+      {:result, _, bad} ->
+        let found = case Types.resolve(p, bad) do
+          {:union, items} -> items
+          _ -> [bad]
+        end
+
+        List.map(found, fn t -> Type.show(t) end)
+
+      _ -> []
+    end
+  end
+end

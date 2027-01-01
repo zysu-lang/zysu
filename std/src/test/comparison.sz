@@ -1,0 +1,76 @@
+mod Comparison do
+  pub struct
+    op: String,
+    # The text of the left side, and of the whole assert.
+    before: String,
+    text: String,
+    left: String,
+    right: String
+
+  # `column` is where the text begins in its line, or nil when it takes more than one line.
+  pub fn shown(paper: Paper, c: Comparison, column: Int?) :: [String] do
+    let second = String.length(c.before) + String.length(c.op) + 2
+
+    case String.strip_prefix(c.text, "#{c.before} #{c.op} ") do
+      after_op when after_op != nil and column != nil and fits?(c, column, second) ->
+        let room = String.repeat(" ", column)
+        let lines = beside(marked(c.before, c.left), marked(after_op, c.right), second)
+        let found = beside(valued(c.before, c.left), valued(after_op, c.right), second)
+
+        if (lines == "") do
+          [room <> Paper.colored(paper, :red, Paper.said(paper, "is false", "deu false"))]
+        else
+          [room <> Paper.colored(paper, :gray, lines), room <> Paper.colored(paper, :red, found)]
+        end
+
+      _ -> stacked(paper, c)
+    end
+  end
+
+  fn fits?(c: Comparison, column: Int, second: Int) :: Bool do
+    String.length(c.left) <= second - 2 and 9 + column + second + String.length(c.right) <= Paper.width()
+  end
+
+  fn marked(text: String, value: String) :: String do
+    if (text == value), do: "", else: String.repeat("─", String.length(text))
+  end
+
+  fn valued(text: String, value: String) :: String, do: if (text == value), do: "", else: copy value
+
+  fn beside(left: String, right: String, second: Int) :: String do
+    String.trim_end(String.pad_end(left, second, " ") <> right)
+  end
+
+  fn stacked(paper: Paper, c: Comparison) :: [String] do
+    let equal = c.op == "=="
+    let one = if (equal), do: Paper.said(paper, "found", "veio"), else: Paper.said(paper, "left", "esquerda")
+    let other = if (equal), do: Paper.said(paper, "expected", "esperado"), else: Paper.said(paper, "right", "direita")
+    let width = Int.max(String.length(one), String.length(other)) + 2
+    let lines = [
+      String.pad_end(one, width, " ") <> Paper.colored(paper, :red, c.left),
+      String.pad_end(other, width, " ") <> Paper.colored(paper, :green, c.right)
+    ]
+
+    if (equal), do: lines ++ difference(paper, c, width), else: lines
+  end
+
+  fn difference(paper: Paper, c: Comparison, width: Int) :: [String] do
+    let left = String.chars(c.left)
+    let right = String.chars(c.right)
+    let same = alike(left, right, 0)
+    let tail = Int.min(
+      alike(List.reverse(left), List.reverse(right), 0),
+      Int.min(List.length(left), List.length(right)) - same
+    )
+    let size = Int.max(List.length(right) - same - tail, 1)
+
+    [String.repeat(" ", width + same) <> Paper.colored(paper, :red, String.repeat("^", size))]
+  end
+
+  fn alike(a: [String], b: [String], count: Int) :: Int do
+    case {a, b} do
+      {[x | more], [y | rest]} when x == y -> alike(more, rest, count + 1)
+      _ -> count
+    end
+  end
+end

@@ -1,0 +1,31 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Assignable, Mod, Named, Program, TypeVariables }
+
+mod FieldDefaults do
+  pub fn wrong(program: Program, m: Mod) :: [Problem.T] do
+    let defaults = Declaration.defaults(m)
+
+    List.flat_map(Declaration.fields(m), fn field ->
+      let {name, _} = field
+
+      case Named.find(defaults, name) do
+        nil -> []
+        value -> of_field(program, m, field, value)
+      end
+    end)
+  end
+
+  # Defaults of generic fields can only be checked at each use. An unknown type was already reported.
+  fn of_field(program: Program, m: Mod, field: Mod.Field, value: Ast.Expr) :: [Problem.T] do
+    let {_, t} = field
+
+    if (TypeVariables.open?(t) or Assignable.unsaid?(t)) do
+      []
+    else
+      case Check.constant(program, m, value, t) do
+        {:ok, _} -> []
+        {:error, at, message} -> Problem.of(m.file, at, message)
+      end
+    end
+  end
+end

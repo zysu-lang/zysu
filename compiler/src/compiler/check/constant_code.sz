@@ -1,0 +1,174 @@
+from compiler.types import { Type }
+from compiler.layout import { Alternatives }
+from compiler.program import { Layout, Program, Types }
+
+mod ConstantCode do
+  pub fn refused(program: Program, t: Type.T) :: Type.T? do
+    if (TypeCycle.any?(program, t)), do: t, else: refused_part(program, t)
+  end
+
+  fn refused_part(program: Program, t: Type.T) :: Type.T? do
+    case Types.resolve(program, t) do
+      :int -> nil
+      :float -> nil
+      :bool -> nil
+      :string -> nil
+      :binary -> nil
+      :nothing -> nil
+      {:sized, _, _} -> nil
+      {:atom, _} -> nil
+      {:opt, inner} -> refused_part(program, inner)
+      {:list, item} -> refused_part(program, item)
+      {:map, item} -> refused_part(program, item)
+      {:union, types} -> first_refused(program, types)
+      {:tuple, types} -> first_refused(program, types)
+      {:record, name, args} -> first_refused(program, DoubtfulUnion.record_types(program, name, args))
+      _ -> t
+    end
+  end
+
+  fn first_refused(program: Program, types: [Type.T]) :: Type.T? do
+    case types do
+      [] -> nil
+
+      [t | rest] ->
+        case refused_part(program, t) do
+          nil -> first_refused(program, rest)
+          found -> found
+        end
+    end
+  end
+
+  pub fn undecided(program: Program, value: Value.T, t: Type.T) :: Type.T? do
+    case {Types.resolve(program, t), value} do
+      {{:opt, inner}, _} -> if (value == Value.or_nil(nil)), do: nil, else: undecided(program, value, inner)
+
+      {{:union, _}, _} ->
+        case alternative(program, value, t) do
+          nil -> t
+          one -> undecided(program, value, one)
+        end
+
+      {{:list, item}, {:list, items}} -> first_undecided(program, List.map(items, fn one -> {one, item} end))
+
+      {{:map, item}, {:map, entries}} ->
+        first_undecided(program, List.map(Map.values(entries), fn one -> {one, item} end))
+
+      {{:tuple, types}, _} ->
+        let {places, _} = Layout.tuple(program, types)
+
+        first_undecided(program, List.zip(slots(value, places), types))
+
+      {{:record, name, args}, _} ->
+        let types = DoubtfulUnion.record_types(program, name, args)
+        let {places, _} = Layout.record(program, types)
+
+        first_undecided(program, List.zip(slots(value, places), types))
+
+      _ -> nil
+    end
+  end
+
+  fn first_undecided(program: Program, parts: [{Value.T, Type.T}]) :: Type.T? do
+    case parts do
+      [] -> nil
+
+      [{value, t} | rest] ->
+        case undecided(program, value, t) do
+          nil -> first_undecided(program, rest)
+          found -> found
+        end
+    end
+  end
+
+  fn slots(value: Value.T, places: [Layout.Place]) :: [Value.T] do
+    List.map(places, fn place -> Value.slot(value, place) end)
+  end
+
+  pub fn of(program: Program, value: Value.T, t: Type.T) :: Typed.E do
+    case {Types.resolve(program, t), value} do
+      {{:opt, inner}, _} ->
+        let missing = value == Value.or_nil(nil)
+        let held = if (missing), do: Typed.new(:nothing, {:nothing}), else: of(program, value, inner)
+
+        converted(program, held, t)
+
+      {{:union, _}, _} ->
+        case alternative(program, value, t) do
+          nil -> Tree.unit()
+          one -> converted(program, of(program, value, one), t)
+        end
+
+      {{:list, item}, {:list, items}} ->
+        Typed.new({:list, item}, {:list, List.map(items, fn one -> of(program, one, item) end), nil})
+
+      {{:map, item}, {:map, entries}} ->
+        let pairs = {:list, Value.pairs(entries)}
+
+        Typed.new(t, {:map_data, of(program, pairs, {:list, {:tuple, [:string, item]}})})
+
+      {{:tuple, types}, _} ->
+        let {places, bytes} = Layout.tuple(program, types)
+
+        converted(program, Typed.new({:tuple, types}, {:tuple, bytes, parts(program, value, places, types)}), t)
+
+      {{:record, name, args}, _} ->
+        let types = DoubtfulUnion.record_types(program, name, args)
+        let {places, bytes} = Layout.record(program, types)
+        let placed = parts(program, value, places, types)
+
+        Typed.new(t, {:record, name, List.length(types), bytes, placed})
+
+      {found, _} -> plain(value, found)
+    end
+  end
+
+  # For nested unions, answers the innermost alternative, so that the value is converted once. Static lists need this.
+  fn alternative(program: Program, value: Value.T, t: Type.T) :: Type.T? do
+    if (DoubtfulUnion.is?(program, t)) do
+      ValueCast.alternative(program, value, t)
+    else
+      List.find(Alternatives.of(program, t), fn one -> ValueType.fits?(program, value, one) end)
+    end
+  end
+
+  fn parts(program: Program, value: Value.T, places: [Layout.Place], types: [Type.T]) :: [Typed.Placed] do
+    List.zip_with(places, types, fn place, t -> {place, of(program, Value.slot(value, place), t)} end)
+  end
+
+  fn plain(value: Value.T, t: Type.T) :: Typed.E do
+    case value do
+      {:int, n} -> Typed.new(t, whole(n, t))
+      {:float, n} -> float(n)
+      {:bool, flag} -> Typed.new(:bool, {:bool, flag})
+      {:atom, name} -> Typed.new({:atom, name}, {:atom, name})
+      {:text, text} -> Typed.new(t, {:text, text})
+      _ -> Typed.new(:nothing, {:nothing})
+    end
+  end
+
+  # An Int holds the 64 bits of a UInt64.
+  fn whole(n: Int, t: Type.T) :: Typed.X do
+    let digits = if (t == {:sized, 64, false}), do: "#{UInt64.wrap(n)}", else: "#{n}"
+
+    case String.strip_prefix(digits, "-") do
+      nil -> {:int, false, digits}
+      positive -> {:int, true, positive}
+    end
+  end
+
+  fn float(n: Float) :: Typed.E do
+    let shown = "#{n}"
+
+    case String.strip_prefix(shown, "-") do
+      nil -> Typed.new(:float, {:float, shown})
+      positive -> Typed.new(:float, {:float_neg, Typed.new(:float, {:float, positive})})
+    end
+  end
+
+  fn converted(program: Program, value: Typed.E, t: Type.T) :: Typed.E do
+    let same = Types.resolve(program, Typed.type_of(value)) == Types.resolve(program, t)
+
+    if (same), do: value, else: Typed.new(t, {:cast, value})
+  end
+end

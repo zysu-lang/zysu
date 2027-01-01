@@ -1,0 +1,50 @@
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program }
+
+mod SimilarName do
+  pub fn missing(p: Program, package: String, short: String) :: Msg.T do
+    let alike = List.find(Program.modules(p, p.names), fn m ->
+      m.package == package and m.scope == m.name and near?(folded(m.short), folded(short))
+    end)
+
+    case alike do
+      nil -> Msg.of(:module_missing, [Mod.full(package, short)])
+      m -> Msg.of(:module_missing_like, [package, short, m.short])
+    end
+  end
+
+  fn folded(name: String) :: String, do: String.lower(String.replace(name, "_", ""))
+
+  fn near?(a: String, b: String) :: Bool do
+    let start = shared(a, b, 0)
+
+    case String.byte_size(a) - String.byte_size(b) do
+      0 -> after_byte(a, start + 1) == after_byte(b, start + 1)
+      1 -> after_byte(a, start + 1) == after_byte(b, start)
+      -1 -> after_byte(a, start) == after_byte(b, start + 1)
+      _ -> false
+    end
+  end
+
+  fn shared(a: String, b: String, i: Int) :: Int do
+    let inside = i < String.byte_size(a) and i < String.byte_size(b)
+
+    if (inside and String.byte_at(a, i) == String.byte_at(b, i)), do: shared(a, b, i + 1), else: i
+  end
+
+  fn after_byte(text: String, start: Int) :: String do
+    let size = String.byte_size(text)
+
+    if (start >= size), do: "", else: String.slice(text, start, size - start)
+  end
+
+  pub fn lowercase?(name: String) :: Bool do
+    let first = String.byte_at(name, 0)
+
+    first >= 97 and first <= 122
+  end
+
+  pub fn capitalized(name: String) :: String do
+    String.join(List.map(String.split(name, "_"), &String.capitalize/1), "")
+  end
+end

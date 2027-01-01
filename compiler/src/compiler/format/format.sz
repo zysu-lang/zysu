@@ -1,0 +1,54 @@
+from compiler.messages import { Msg }
+
+mod Format do
+  # The result with its parse. `:unsafe` means that the formatted text would not be the same program.
+  pub type Result = {:ok, String, SameProgram.Parsed} | {:faults, [Msg.Fault]} | :unsafe
+
+  # Formatting repeats until the text is stable, at most this many times.
+  fn most_times() :: Int, do: 6
+
+  pub fn run(source: String) :: Result do
+    case SameProgram.read(source) do
+      {:faults, faults} -> {:faults, faults}
+
+      {:ok, program} ->
+        case arranged(source, most_times()) do
+          nil -> :unsafe
+          made -> if (made == source), do: {:ok, made, program}, else: checked(source, made)
+        end
+    end
+  end
+
+  fn checked(source: String, made: String) :: Result do
+    case SameProgram.read(made) do
+      {:ok, program} -> if (SameProgram.same?(source, made)), do: {:ok, made, program}, else: :unsafe
+      _ -> :unsafe
+    end
+  end
+
+  fn arranged(source: String, times: Int) :: String? do
+    case SourceLines.of(source) do
+      {:error, _, _} -> nil
+
+      {:ok, lines} ->
+        let made = String.join(List.map(shaped(lines), &Line.text/1), "\n")
+
+        cond do
+          made == source -> made
+          times == 0 -> nil
+          true -> arranged(made, times - 1)
+        end
+    end
+  end
+
+  fn shaped(lines: [Line]) :: [Line] do
+    lines
+    |> Margins.settled()
+    |> StructFields.arranged()
+    |> ImportOrder.arranged()
+    |> Statements.arranged()
+    |> Arms.arranged()
+    |> Names.arranged()
+    |> EmptyLines.arranged()
+  end
+end

@@ -1,0 +1,49 @@
+from std.io import { Console }
+from builder.system import { Shell }
+from builder.reporting import { Screen }
+from builder.project import { Dependencies, Dependency, Library }
+
+mod Tree do
+  pub type Seen = %{String => Bool}
+
+  pub fn run(args: [String]) :: Shell.Done do
+    with {:ok, {project, found}} <- Command.libraries(args, "tree", false) do
+      let {lines, _} = branches(found, project.dependencies, "", Map.new())
+
+      List.each(["#{project.name} #{project.version}" | lines], fn line -> Console.print(Screen.line(line)) end)
+    end
+  end
+
+  fn branches(d: Dependencies, wanted: [Dependency], before: String, sink seen: Seen) :: {[String], Seen} do
+    case wanted do
+      [] ->
+        {[], seen}
+
+      [first | rest] ->
+        case Dependencies.owner(d, first.name) do
+          nil ->
+            branches(d, rest, before, seen)
+
+          library ->
+            let {own, now} = branch(d, library, {before, rest == []}, seen)
+            let {others, all} = branches(d, rest, before, now)
+
+            {own ++ others, all}
+        end
+    end
+  end
+
+  fn branch(d: Dependencies, library: Library, place: {String, Bool}, sink seen: Seen) :: {[String], Seen} do
+    let {before, last} = place
+    let line = "#{before}#{if (last), do: "└── ", else: "├── "}#{library.name} #{library.version} (#{library.origin})"
+
+    if (Map.has?(seen, library.name) and library.asks != []) do
+      {[line <> " (*)"], seen}
+    else
+      let deeper = before <> (if (last), do: "    ", else: "│   ")
+      let {inside, now} = branches(d, library.asks, deeper, Map.put(seen, library.name, true))
+
+      {[line | inside], now}
+    end
+  end
+end

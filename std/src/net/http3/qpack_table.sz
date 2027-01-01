@@ -1,0 +1,8 @@
+from std.net.http2 import { FieldTable }
+
+mod QpackTable do
+  pub struct
+    fields: FieldTable,
+    capacity: Int,
+    inserted: Int
+end

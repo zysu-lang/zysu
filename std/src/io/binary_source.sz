@@ -1,0 +1,26 @@
+from std.internal.runtime import { Memory }
+
+mod BinarySource do
+  pub struct
+    bytes: Binary,
+    at: Int
+
+  pub fn new(sink bytes: Binary) :: BinarySource, do: %BinarySource{bytes: bytes, at: 0}
+
+  pub fn rest(source: BinarySource) :: Binary, do: Binary.slice(source.bytes, source.at, source.bytes.size - source.at)
+end
+
+impl ByteSource, for: BinarySource do
+  fn read_into(inout s, inout buffer, at, room) do
+    if (at < 0 or room < 1 or at + room > buffer.size) do
+      {:error, {:failed, "no room to read into"}}
+    else
+      let left = s.bytes.size - s.at
+      let count = if (left < room), do: left, else: room
+
+      Memory.copy_bytes(buffer.bytes + at, s.bytes.bytes + s.at, count)
+      s.at = s.at + count
+      {:ok, count}
+    end
+  end
+end

@@ -1,0 +1,66 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+mod ImportForm do
+  pub fn loads_of(p: Program, items: [Ast.Item]) :: [Ast.Item] do
+    List.flat_map(items, fn item ->
+      case item do
+        {:load, _, _, _, _} -> normals(p, item)
+        {:pick, _, _, _, _} -> normals(p, item)
+        _ -> []
+      end
+    end)
+  end
+
+  # Only when all modules are known can a name be told to be a module and not a package.
+  pub fn settled(p: Program, m: Mod) :: Mod, do: %Mod{m | loads: loads_of(p, m.loads)}
+
+  pub fn single(loads: [Ast.Item]) :: [Ast.Item] do
+    List.flat_map(loads, fn load ->
+      case load do
+        {:pick, at, package, module, picks} -> List.map(picks, fn pick -> {:pick, at, package, module, [pick]} end)
+        _ -> [load]
+      end
+    end)
+  end
+
+  fn normals(p: Program, item: Ast.Item) :: [Ast.Item] do
+    case item do
+      {:load, at, package, nil, renamed} ->
+        case std_unit(p, package) do
+          nil -> [item]
+          {home, short} -> [{:load, at, home, short, renamed}]
+        end
+
+      {:pick, at, package, nil, picks} ->
+        case std_unit(p, package) do
+          nil -> [item]
+
+          {home, short} ->
+            let {modules, others} = List.partition(picks, fn pick -> module?(p, package, pick) end)
+
+            picks_from(at, package, nil, modules) ++ picks_from(at, home, short, others)
+        end
+
+      _ ->
+        [item]
+    end
+  end
+
+  fn picks_from(at: Int, package: String, module: String?, picks: [Ast.Pick]) :: [Ast.Item] do
+    if (picks == []), do: [], else: [{:pick, at, package, module, picks}]
+  end
+
+  fn module?(p: Program, package: String, pick: Ast.Pick) :: Bool do
+    let {_, name, _} = pick
+
+    Program.get(p, Mod.full(package, name)) != nil
+  end
+
+  fn std_unit(p: Program, name: String) :: {String, String}? do
+    case Program.get(p, name) do
+      nil -> nil
+      m -> if (StandardLibrary.in_std?(m.package)), do: {m.package, m.short}, else: nil
+    end
+  end
+end

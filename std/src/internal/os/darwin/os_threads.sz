@@ -1,0 +1,261 @@
+from std.internal.runtime import {
+  Blocking,
+  Counters,
+  HeapSync,
+  Intrinsics,
+  KeptMaps,
+  Memory,
+  SchedulerCore,
+  StackChunks,
+  StackGuard,
+  StackGuards,
+  StackSize
+}
+
+mod OsThreads do
+  extern "C" do
+    fn pthread_create(
+      thread: Pointer(Int),
+      attributes: Pointer(UInt8),
+      start: Pointer(Int),
+      argument: Pointer(Int)
+    ) :: Int32
+    fn pthread_join(thread: Int, result: Pointer(Int)) :: Int32
+    fn pthread_self() :: Int
+    fn sched_yield() :: Int32
+    fn pthread_attr_init(attributes: Pointer(UInt8)) :: Int32
+    fn pthread_attr_setstack(attributes: Pointer(UInt8), low: Pointer(UInt8), size: Int) :: Int32
+    fn pthread_attr_destroy(attributes: Pointer(UInt8)) :: Int32
+    fn pthread_mach_thread_np(thread: Int) :: UInt32
+    fn task_self_trap() :: UInt32
+    fn mach_port_type(task: UInt32, name: UInt32, kind: Pointer(UInt32)) :: Int32
+    fn pthread_get_stackaddr_np(thread: Int) :: Int
+    fn pthread_get_stacksize_np(thread: Int) :: Int
+  end
+
+  fn guard_bytes() :: Int, do: OsMemory.page_size()
+
+  # Whole pages, so that the task data shares a page with the first frames.
+  fn mapping_bytes() :: Int, do: guard_bytes() + StackSize.usual_bytes()
+
+  # For code without a stack check: small functions (up to eight deep), the runtime, and cleanup after an overflow.
+  pub fn margin_bytes() :: Int, do: 49152
+
+  pub fn stack_limit(top: Pointer(Int), reserved: Int) :: Int do
+    let at: Int = top
+
+    at + reserved - mapping_bytes() + guard_bytes() + margin_bytes()
+  end
+
+  pub fn main_prepared() :: :ok, do: StackSize.prepared()
+
+  pub fn main_limit() :: Int do
+    let me = pthread_self()
+    let top = pthread_get_stackaddr_np(me)
+    let size = pthread_get_stacksize_np(me)
+
+    if (top == 0 or size <= 0), do: 0, else: top - size + guard_bytes() + margin_bytes()
+  end
+
+  pub fn main_bounds() :: {Int, Int} do
+    let me = pthread_self()
+    let top = pthread_get_stackaddr_np(me)
+    let size = pthread_get_stacksize_np(me)
+
+    if (top == 0 or size <= 0), do: {0, 0}, else: {top - size, size}
+  end
+
+  pub fn stack(reserved: Int) :: Pointer(Int) do
+    if (reserved < 32 or reserved > 262128 or (reserved &&& 15) != 0) do
+      nil
+    else
+      let size = mapping_bytes()
+      let base = StackChunks.taken(size)
+      let address: Int = base
+
+      if (address == -1 or address == 0) do
+        nil
+      else
+        Counters.stack_made()
+        let top: Pointer(Int) = base + (size - reserved)
+
+        if (not StackGuards.made?(base, guard_bytes())) do
+          StackChunks.back(base, size)
+          Counters.stack_released()
+          nil
+        else
+          top
+        end
+      end
+    end
+  end
+
+  pub fn release_stack(top: Pointer(Int), reserved: Int) :: :ok do
+    let bytes: Pointer(UInt8) = top
+    let size = mapping_bytes()
+
+    StackChunks.given(bytes - (size - reserved), size)
+    Counters.stack_released()
+  end
+
+  pub fn usual_stack_bytes() :: Int, do: mapping_bytes()
+
+  fn kept_bytes() :: Int, do: 16384
+
+  # Returns the used pages to the system, except the top 16 KiB.
+  pub fn trim_stack(top: Pointer(Int), reserved: Int) :: :ok do
+    let bytes: Pointer(UInt8) = top
+    let low = bytes - (mapping_bytes() - reserved) + guard_bytes()
+    let deep = StackSize.usual_bytes() - kept_bytes()
+
+    if (deep > 0) do
+      let _ = OsMemory.release_pages(low, deep)
+    end
+    :ok
+  end
+
+  pub fn large_stack(bytes: Int, reserved: Int) :: Pointer(Int) do
+    if (bytes < 32 or reserved < 32) do
+      nil
+    else
+      let size = guard_bytes() + bytes + reserved + margin_bytes()
+      let base = OsMemory.map_stack(size)
+      let address: Int = base
+
+      if (address == -1 or address == 0) do
+        nil
+      else
+        Counters.stack_made()
+        let top: Pointer(Int) = base + (size - reserved)
+
+        if (not StackGuards.made?(base, guard_bytes())) do
+          KeptMaps.unmapped(base, size)
+          Counters.stack_released()
+          nil
+        else
+          top
+        end
+      end
+    end
+  end
+
+  pub fn large_stack_limit(top: Pointer(Int), bytes: Int) :: Int do
+    let at: Int = top
+
+    at - bytes
+  end
+
+  pub fn release_large_stack(top: Pointer(Int), bytes: Int, reserved: Int) :: :ok do
+    let block: Pointer(UInt8) = top
+    let size = guard_bytes() + bytes + reserved + margin_bytes()
+
+    KeptMaps.unmapped(block - (size - reserved), size)
+    StackGuards.released()
+    Counters.stack_released()
+  end
+
+  pub fn start(scheduler: Pointer(Int)) :: Pointer(Int), do: start_thread(scheduler, false)
+
+  pub fn start_io(pool: Pointer(Int)) :: Pointer(Int), do: start_thread(pool, true)
+
+  fn start_thread(argument: Pointer(Int), for_io: Bool) :: Pointer(Int) do
+    let entry = if (for_io), do: CpuEntries.io_worker_entry(), else: CpuEntries.worker_entry()
+
+    start_entry(argument, entry)
+  end
+
+  fn start_entry(argument: Pointer(Int), entry: Pointer(Int)) :: Pointer(Int) do
+    let worker = stack(32)
+    let address: Int = worker
+
+    if (address == 0) do
+      nil
+    else
+      let pointers: Pointer(Pointer(Int)) = worker
+
+      pointers[0] = argument
+      if (launch(worker, entry)) do
+        worker
+      else
+        release_stack(worker, 32)
+        nil
+      end
+    end
+  end
+
+  pub fn process_entry() :: Pointer(Int), do: CpuEntries.process_entry()
+
+  pub fn id() :: Int, do: pthread_self()
+
+  pub fn relax() :: :ok do
+    let _ = sched_yield()
+
+    :ok
+  end
+
+  pub fn launch(worker: Pointer(Int), entry: Pointer(Int)) :: Bool do
+    HeapSync.threads_started()
+    atomic_exchange(worker + 2, 0)
+    let attributes = OsMemory.allocate(128)
+    let room: Int = attributes
+    let top: Pointer(UInt8) = worker
+    let low = top - (mapping_bytes() - 32) + guard_bytes()
+
+    # The system needs whole pages, and the last one holds the worker data.
+    let usable = mapping_bytes() - guard_bytes() - OsMemory.page_size()
+    let ready = room != 0 and pthread_attr_init(attributes) == 0 and pthread_attr_setstack(attributes, low, usable) == 0
+    let made = ready and pthread_create(worker + 1, attributes, entry, worker) == 0
+
+    if (room != 0) do
+      let _ = pthread_attr_destroy(attributes)
+    end
+    OsMemory.release(attributes)
+    made
+  end
+
+  pub fn join(worker: Pointer(Int)) :: :ok do
+    let handles: Pointer(Int) = worker + 1
+    let port = pthread_mach_thread_np(handles[0])
+
+    if (pthread_join(handles[0], nil) != 0 or atomic_load(worker + 2) == 0) do
+      Intrinsics.trap()
+    end
+    let kind = Memory.allocate(8)
+    let seen: Pointer(UInt32) = kind
+
+    departed(port, seen, 1000000)
+    Memory.release(kind, 8)
+    release_stack(worker, 32)
+  end
+
+  fn departed(port: UInt32, seen: Pointer(UInt32), tries: Int) :: :ok do
+    if (tries > 0 and mach_port_type(task_self_trap(), port, seen) == 0) do
+      let _ = sched_yield()
+
+      departed(port, seen, tries - 1)
+    end
+    :ok
+  end
+
+  fn io_worker_main(worker: Pointer(Int)) :: :ok as "zy_io_worker_main" do
+    let pointers: Pointer(Pointer(Int)) = worker
+
+    CpuTls.thread_limit_set(stack_limit(worker, 32))
+    StackGuard.thread_prepared()
+    SchedulerCore.worker_stack_set(worker)
+    Blocking.run(pointers[0], worker)
+    atomic_exchange(worker + 2, 1)
+    Memory.finish_worker()
+  end
+
+  fn worker_main(worker: Pointer(Int)) :: :ok as "zy_worker_main" do
+    let pointers: Pointer(Pointer(Int)) = worker
+
+    CpuTls.thread_limit_set(stack_limit(worker, 32))
+    StackGuard.thread_prepared()
+    SchedulerCore.worker_stack_set(worker)
+    SchedulerCore.run_to_end(pointers[0])
+    atomic_exchange(worker + 2, 1)
+    Memory.finish_worker()
+  end
+end

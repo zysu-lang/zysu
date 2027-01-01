@@ -1,0 +1,90 @@
+from std.internal.runtime import { Runtime }
+
+mod Slice do
+  pub type Slice(t) = {:slice, Array(t), Int, Int}
+
+  pub fn of(items: Array(t)) :: Slice(t), do: {:slice, items, 0, Array.length(items)}
+
+  pub fn view(items: Array(t), start: Int, count: Int) :: Slice(t) do
+    if (start < 0 or count < 0 or start + count > Array.length(items)) do
+      Runtime.out_of_bounds()
+    else
+      {:slice, items, start, count}
+    end
+  end
+
+  pub fn length(s: Slice(t)) :: Int do
+    let {:slice, _, _, size} = s
+
+    size
+  end
+
+  pub fn empty?(s: Slice(t)) :: Bool, do: length(s) == 0
+
+  pub fn at(s: Slice(t), index: Int) :: t do
+    let {:slice, items, start, size} = s
+
+    if (index < 0 or index >= size), do: Runtime.out_of_bounds(), else: Array.at(items, start + index)
+  end
+
+  pub fn to_list(s: Slice(t)) :: [t], do: gathered(s, length(s) - 1, [])
+
+  fn gathered(s: Slice(t), i: Int, sink acc: [t]) :: [t] do
+    if (i < 0), do: acc, else: gathered(s, i - 1, [at(s, i) | acc])
+  end
+
+  pub fn to_array(s: Slice(t)) :: Array(t) do
+    let {:slice, items, start, size} = s
+
+    Array.slice(items, start, size)
+  end
+
+  pub fn reduce(s: Slice(t), start: b, join: (t, b) -> b) :: b do
+    let {:slice, items, first, size} = s
+
+    folded(items, first, first + size, start, join)
+  end
+
+  pub fn reduce(s: Slice(t), combine: (t, t) -> t) :: t? do
+    let {:slice, items, first, size} = s
+
+    if (size == 0) do
+      nil
+    else
+      let found = combined(items, first + 1, first + size, Array.at(items, first), combine)
+
+      found
+    end
+  end
+
+  pub fn fold(s: Slice(t), start: b, join: (t, b) -> b) :: b, do: reduce(s, start, join)
+
+  fn combined(items: Array(t), i: Int, stop: Int, acc: t, combine: (t, t) -> t) :: t do
+    if (i >= stop), do: acc, else: combined(items, i + 1, stop, combine(Array.at(items, i), acc), combine)
+  end
+
+  fn folded(items: Array(t), i: Int, stop: Int, acc: b, join: (t, b) -> b) :: b do
+    if (i >= stop), do: acc, else: folded(items, i + 1, stop, join(Array.at(items, i), acc), join)
+  end
+
+  pub fn each(s: Slice(t), visit: (t) -> a) :: :ok do
+    let {:slice, items, first, size} = s
+
+    visited(items, first, first + size, visit)
+  end
+
+  fn visited(items: Array(t), i: Int, stop: Int, visit: (t) -> a) :: :ok do
+    if (i >= stop) do
+      :ok
+    else
+      visit(Array.at(items, i))
+      visited(items, i + 1, stop, visit)
+    end
+  end
+
+  pub fn sum(s: Slice(Int)) :: Int, do: reduce(s, 0, fn x, acc -> acc + x end)
+
+  pub fn map(s: Slice(a), change: (a) -> b) :: Array(b), do: Array.map(to_array(s), change)
+
+  pub fn filter(s: Slice(t), keep: (t) -> Bool) :: Array(t), do: Array.filter(to_array(s), keep)
+end

@@ -1,0 +1,17 @@
+from compiler.format import { Format }
+
+mod Formatting do
+  pub fn edits(src: String) :: [TextEdit] do
+    case Format.run(src) do
+      {:ok, made, _} -> if (made == src), do: [], else: [whole(src, made)]
+      _ -> []
+    end
+  end
+
+  fn whole(src: String, made: String) :: TextEdit do
+    let start = %Position{line: 0, character: 0}
+    let stop = Place.position(src, String.byte_size(src))
+
+    %TextEdit{range: %Protocol.Range{start: start, stop: stop}, newText: made}
+  end
+end

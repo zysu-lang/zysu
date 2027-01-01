@@ -1,0 +1,52 @@
+from compiler.syntax import { Ast }
+from compiler.layout import { Shape }
+from compiler.program import { Mod, Program }
+from compiler.program.collect import { FunctionSymbol, TypeReference }
+
+mod Globals do
+  pub fn text(p: Program) :: String do
+    String.concat(List.map(Program.modules(p, p.names), fn m ->
+      String.concat(List.map(m.items, fn item -> definition(p, m, item) end))
+    end))
+  end
+
+  pub fn of_threads(p: Program) :: %{String => Bool} do
+    let own = List.filter(Program.modules(p, p.names), fn m -> List.any?(m.items, fn item -> of_thread?(item) end) end)
+
+    List.reduce(own, Map.new(), fn m, table -> Map.put(table, m.name, true) end)
+  end
+
+  fn of_thread?(item: Ast.Item) :: Bool do
+    case item do
+      {:global, _, _, _, _, thread} -> thread
+      _ -> false
+    end
+  end
+
+  fn definition(p: Program, m: Mod, item: Ast.Item) :: String do
+    case item do
+      {:global, _, name, written, start, thread} ->
+        case TypeReference.type_of(p, m, [], written) do
+          {:ok, t} ->
+            let kind = Shape.of(p, t)
+            let storage = if (thread), do: "internal thread_local global", else: "internal global"
+
+            "@\"#{FunctionSymbol.global_symbol(m.name, name)}\" = #{storage} #{kind} #{starting(kind, start)}\n"
+
+          _ -> ""
+        end
+
+      _ ->
+        ""
+    end
+  end
+
+  fn starting(kind: String, start: Ast.Expr) :: String do
+    case start do
+      {:int, _, negative, digits} -> if (negative), do: "-" <> digits, else: digits
+      {:bool, _, on} -> if (on), do: "true", else: "false"
+      {:nothing, _} -> if (kind == "ptr"), do: "null", else: "zeroinitializer"
+      _ -> "zeroinitializer"
+    end
+  end
+end

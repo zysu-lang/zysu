@@ -1,0 +1,214 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Flow, Value }
+from compiler.layout import { Alternatives, LayoutChange, Shape }
+
+mod PatternMatch do
+  pub fn matched(context: Context, inout code: Code, pat: Typed.Pat, subject: Operand, off: String) :: :ok do
+    case pat do
+      {:any} -> :ok
+      {:bind, id, t} -> bound(context, &code, id, t, subject)
+      {:word, literal} -> word(context, &code, literal, subject, off)
+      {:text_is, literal} -> text(context, &code, literal, text_content(context, &code, subject, off), off)
+      {:text_starts, start, rest} -> text_start(context, &code, {start, rest}, subject, off)
+      {:tuple, _, count, parts} -> tuple(context, &code, {count, parts}, content(context, &code, subject, off), off)
+      {:record, _, t, parts} -> shaped(context, &code, %PatternShape{alternative: t, parts: parts}, subject, off)
+      {:list, _, _} -> sequence(context, &code, pat, content(context, &code, subject, off), off)
+      {:alternative, t} -> Flow.required(&code, Equality.alternative?(context, &code, subject, t), off)
+    end
+  end
+
+  fn present(context: Context, inout code: Code, subject: Operand, off: String) :: Operand do
+    Flow.required(&code, OptionalConversion.present?(&code, subject.value), off)
+    OptionalConversion.present(context, &code, subject)
+  end
+
+  fn content(context: Context, inout code: Code, subject: Operand, off: String) :: Operand do
+    let optional = OptionalConversion.optional?(context, subject.holds)
+
+    if (optional), do: present(context, &code, subject, off), else: copy subject
+  end
+
+  # The tag of an atom is its value. In the `else` of a `with` the value may have any type: the tag only says that it is
+  # a number, so the content is compared too.
+  fn constant_content(context: Context, inout code: Code, wanted: Type.T, given: Operand, off: String) :: Operand do
+    let found = content(context, &code, given, off)
+    let tagged = Alternatives.enum?(context.program, found.holds) and Types.head(context.program, wanted) != :atom
+
+    if (tagged), do: alternative(context, &code, wanted, found, off), else: found
+  end
+
+  # In the `else` of a `with` the value may not be text.
+  fn text_content(context: Context, inout code: Code, subject: Operand, off: String) :: Operand do
+    let found = content(context, &code, subject, off)
+    let several = Alternatives.enum?(context.program, found.holds)
+
+    if (several), do: alternative(context, &code, :string, found, off), else: found
+  end
+
+  fn bound(context: Context, inout code: Code, id: Int, t: Type.T, subject: Operand) :: :ok do
+    cond do
+      t == subject.holds ->
+        Variables.store(&code, id, Address.pinned(context, &code, subject.value, t), t)
+
+      LayoutChange.fresh?(context.program, subject.holds, t) ->
+        let copy = Copy.copy(context, &code, subject.value, subject.holds)
+
+        Variables.store(&code, id, Conversion.consumed(context, &code, copy, subject.holds, t), t)
+        code.frame.fresh_binds = [id | code.frame.fresh_binds]
+        :ok
+
+      true ->
+        Variables.store(&code, id, Conversion.converted(context, &code, subject.value, subject.holds, t), t)
+    end
+  end
+
+  fn word(context: Context, inout code: Code, literal: Typed.E, subject: Operand, off: String) :: :ok do
+    let wanted = Types.resolve(context.program, Typed.type_of(literal))
+    let known = Types.resolve(context.program, subject.holds) == wanted
+
+    if (not known or Types.head(context.program, subject.holds) != :atom) do
+      let found = if (wanted == :nothing), do: subject, else: constant_content(context, &code, wanted, subject, off)
+      let word = Operand.of(context, &code, literal)
+
+      Flow.required(&code, Equality.equal(context, &code, found, word), off)
+    end
+    :ok
+  end
+
+  fn text(context: Context, inout code: Code, literal: Typed.E, subject: Operand, off: String) :: :ok do
+    let wanted = Expression.value(context, &code, literal)
+
+    Flow.required(&code, Comparison.texts(&code, context.text_equal, subject.value, wanted).ref, off)
+  end
+
+  # The prefix and the rest are views into the subject; nothing is copied.
+  fn text_start(context: Context, inout code: Code, pat: {String, Typed.Pat}, given: Operand, off: String) :: :ok do
+    let {start, rest} = pat
+    let subject = text_content(context, &code, given, off)
+    let count = String.byte_size(start)
+    let bytes = Code.extract(&code, subject.value, 0)
+    let size = Code.extract(&code, subject.value, 1)
+
+    Flow.required(&code, Code.set(&code, "icmp sge i64 #{size}, #{count}"), off)
+    text(context, &code, Typed.text(start), viewed(&code, subject, bytes, "#{count}"), off)
+    if (rest != {:any}) do
+      let after_start = Code.set(&code, "getelementptr i8, ptr #{bytes}, i64 #{count}")
+      let left = Code.set(&code, "sub i64 #{size}, #{count}")
+
+      matched(context, &code, rest, viewed(&code, subject, after_start, left), off)
+    end
+    :ok
+  end
+
+  # Capacity 0: a view that is never freed. Copying it makes its own bytes.
+  fn viewed(inout code: Code, text: Operand, bytes: String, size: String) :: Operand do
+    let placed = Code.insert(&code, text.value, Value.pointer(bytes), 0)
+    let sized = Code.insert(&code, placed, %Value{kind: "i64", ref: size}, 1)
+
+    %Operand{text | value: Code.insert(&code, sized, %Value{kind: "i64", ref: "0"}, 2)}
+  end
+
+  fn tuple(context: Context, inout code: Code, pat: {Int, [Typed.PatPlaced]}, subject: Operand, off: String) :: :ok do
+    let {count, parts} = pat
+
+    case PatternAlternative.shapes(context, subject.holds, parts, count) do
+      [one] -> shaped(context, &code, one, subject, off)
+      many -> any_shape(context, &code, many, subject, off)
+    end
+  end
+
+  fn any_shape(context: Context, inout code: Code, shapes: [PatternShape], subject: Operand, off: String) :: :ok do
+    let fine = Code.label(&code)
+
+    for (shape in shapes) do
+      let next = Code.label(&code)
+
+      shaped(context, &code, shape, subject, next)
+      Code.jump(&code, fine)
+      Code.start(&code, next)
+    end
+    Code.jump(&code, off)
+    Code.start(&code, fine)
+  end
+
+  fn shaped(context: Context, inout code: Code, shape: PatternShape, given: Operand, off: String) :: :ok do
+    let alt = shape.alternative
+    let subject = content(context, &code, given, off)
+
+    cond do
+      Alternatives.enum?(context.program, subject.holds) ->
+        parts(context, &code, shape.parts, alternative(context, &code, alt, subject, off), off)
+
+      Types.head(context.program, subject.holds) == :union ->
+        parts(context, &code, shape.parts, %Operand{subject | holds: alt}, off)
+
+      true ->
+        parts(context, &code, shape.parts, subject, off)
+    end
+  end
+
+  fn alternative(context: Context, inout code: Code, alt: Type.T, subject: Operand, off: String) :: Operand do
+    let union = subject.holds
+    let inside = %Operand{value: Boxing.opened(context, &code, subject.value, union), holds: union}
+
+    Flow.required(&code, Equality.alternative?(context, &code, inside, alt), off)
+    %Operand{value: UnionConversion.payload(context, &code, inside.value, alt), holds: alt}
+  end
+
+  fn parts(context: Context, inout code: Code, parts: [Typed.PatPlaced], whole: Operand, off: String) :: :ok do
+    for (pair in parts) do
+      let {place, pat} = pair
+
+      case pat do
+        {:any} -> :ok
+
+        _ ->
+          let index = Fields.index_of(context, whole.holds, place)
+          let holds = Shape.nth(Context.items(context, whole.holds), index)
+          let value = Fields.value(context, &code, whole, index)
+
+          matched(context, &code, pat, %Operand{value: value, holds: holds}, off)
+      end
+    end
+    :ok
+  end
+
+  fn sequence(context: Context, inout code: Code, pat: Typed.Pat, subject: Operand, off: String) :: :ok do
+    case Types.slice_item(context.program, subject.holds) do
+      nil -> list(context, &code, pat, subject, off)
+      item -> SliceMatch.matched(context, &code, SliceMatch.of(pat, item), subject, off)
+    end
+  end
+
+  fn list_end(context: Context, inout code: Code, rest: Typed.Pat?, subject: Operand, off: String) :: :ok do
+    case rest do
+      nil -> Flow.required(&code, Code.set(&code, "icmp eq ptr #{subject.value.ref}, null"), off)
+      pat -> matched(context, &code, pat, subject, off)
+    end
+  end
+
+  fn list(context: Context, inout code: Code, pat: Typed.Pat, subject: Operand, off: String) :: :ok do
+    let cell = subject.value.ref
+
+    case pat do
+      {:list, [], rest} ->
+        list_end(context, &code, rest, subject, off)
+
+      {:list, [first | others], rest} ->
+        let item = Lists.item(context, subject.holds)
+
+        Flow.required(&code, Code.set(&code, "icmp ne ptr #{cell}, null"), off)
+        let head = Lists.head(context, &code, cell, item)
+
+        matched(context, &code, first, %Operand{value: head, holds: item}, off)
+        let tail = Lists.tail(context, &code, cell, item)
+
+        list(context, &code, {:list, others, rest}, %Operand{subject | value: tail}, off)
+
+      _ ->
+        :ok
+    end
+  end
+end

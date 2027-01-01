@@ -1,0 +1,61 @@
+mod Ring do
+  pub struct fd: Int
+end
+
+mod IoUring do
+  pub fn create(_entries: Int) :: Ring? do
+    nil
+  end
+
+  pub fn close(_ring: Ring) :: :ok do
+    :ok
+  end
+
+  pub fn room(_ring: Ring) :: Int, do: 0
+
+  pub fn prepare(_ring: Ring, _op: Int, _fd: Int, _buffer: Pointer(UInt8), _count: Int, _data: Int) :: :ok do
+    :ok
+  end
+
+  pub fn prepare_linked(_ring: Ring, _op: Int, _fd: Int, _buffer: Pointer(UInt8), _count: Int, _data: Int) :: :ok do
+    :ok
+  end
+
+  pub fn cancel(_ring: Ring, _target: Int) :: :ok do
+    :ok
+  end
+
+  pub fn cancel_fd(_ring: Ring, _fd: Int) :: :ok do
+    :ok
+  end
+
+  pub fn link_timeout(_ring: Ring, _timespec: Pointer(UInt8)) :: :ok do
+    :ok
+  end
+
+  pub fn submit(_ring: Ring, _count: Int, _wait: Int) :: Int, do: 0
+
+  pub fn pending(_ring: Ring) :: Int, do: 0
+
+  pub fn prepare_words(
+    _ring: Ring,
+    _head: Int,
+    _offset: Int,
+    _address: Int,
+    _length: Int,
+    _data: Int,
+    _group: Int
+  ) :: :ok do
+    :ok
+  end
+
+  pub fn register(_ring: Ring, _op: Int, _argument: Pointer(UInt8), _count: Int) :: Int, do: -38
+
+  pub fn peek_flagged(_ring: Ring) :: {Int, Int, Int}? do
+    nil
+  end
+
+  pub fn peek(_ring: Ring) :: {Int, Int}? do
+    nil
+  end
+end

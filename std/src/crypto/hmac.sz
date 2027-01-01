@@ -1,0 +1,34 @@
+# HMAC with SHA-256 (RFC 2104). Prepare the key once to sign many messages.
+mod Hmac do
+  pub struct
+    inner: Sha256,
+    outer: Sha256
+
+  pub fn sha256(key: Binary, message: Binary) :: Binary, do: signed(ready(key), message)
+
+  pub fn ready(key: Binary) :: Hmac do
+    let short = if (Binary.size(key) > 64), do: Sha256.digest(key), else: key
+
+    %Hmac{inner: Sha256.added(Sha256.new(), padded(short, 54)), outer: Sha256.added(Sha256.new(), padded(short, 92))}
+  end
+
+  pub fn signed(key: Hmac, message: Binary) :: Binary do
+    Sha256.finished(Sha256.added(key.outer, Sha256.finished(Sha256.added(key.inner, message))))
+  end
+
+  fn padded(key: Binary, mark: UInt8) :: Binary do
+    let made = Binary.new(64)
+
+    mixed(made.bytes, key, mark, 0)
+    made
+  end
+
+  fn mixed(made: Pointer(UInt8), key: Binary, mark: UInt8, at: Int) :: :ok do
+    if (at == 64) do
+      :ok
+    else
+      made[at] = if (at < Binary.size(key)), do: Binary.at(key, at) ^^^ mark, else: mark
+      mixed(made, key, mark, at + 1)
+    end
+  end
+end

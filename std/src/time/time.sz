@@ -1,0 +1,56 @@
+from std.internal.codec import { FromText }
+from std.internal.time import { ClockText }
+from std.internal.runtime import { Runtime }
+from std.codec import { Decode, Encode, Encoder }
+
+# A time of day, as the `time` of PostgreSQL: 00:00:00 to 24:00:00, which is the end of a day.
+mod Time do
+  pub struct micros: Int
+
+  fn day() :: Int, do: 86400000000
+
+  # nil for a time that does not exist. Second 60 becomes the start of the next minute.
+  pub fn new(hour: Int, minute: Int, second: Int, micros: Int = 0) :: Time? do
+    if (Int.between?(micros, 0, 999999)), do: of(ClockText.whole(hour, minute, second, micros)), else: nil
+  end
+
+  fn of(micros: Int?) :: Time?, do: if (micros == nil), do: nil, else: %Time{micros: micros}
+
+  pub fn parts(time: Time) :: {Int, Int, Int, Int} do
+    let seconds = time.micros / 1000000
+
+    {seconds / 3600, Int.rem(seconds / 60, 60), Int.rem(seconds, 60), Int.rem(time.micros, 1000000)}
+  end
+
+  # Reads 10:30, 10:30:00 and 10:30:00.123456. Digits beyond microseconds are rounded.
+  pub fn parse(text: String) :: Time?, do: of(ClockText.read(text))
+
+  pub fn show(time: Time) :: String, do: ClockText.show(time.micros)
+
+  pub fn compare(a: Time, b: Time) :: Int, do: Int.sign(a.micros - b.micros)
+
+  pub fn before?(a: Time, b: Time) :: Bool, do: a.micros < b.micros
+
+  # Wraps at midnight. The months and days of `much` are ignored.
+  pub fn add(time: Time, much: Interval) :: Time do
+    if (Int.between?(time.micros, 0, day())) do
+      %Time{micros: Int.modulo(time.micros + much.micros, day())}
+    else
+      Runtime.bad_argument()
+    end
+  end
+
+  pub fn diff(a: Time, b: Time) :: Interval, do: %Interval{micros: a.micros - b.micros}
+end
+
+impl Encode, for: Time do
+  pub fn encode(value, inout e), do: Encoder.scalar(&e, :time, Time.show(value), value.micros < 86400000000)
+end
+
+impl Decode, for: Time do
+  pub fn decode(inout d) do
+    FromText.decoded(&d, "a time as 10:30:00", fn text -> Time.parse(text) end, fn time ->
+      time.micros < 86400000000
+    end)
+  end
+end

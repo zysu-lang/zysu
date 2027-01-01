@@ -1,0 +1,20 @@
+# One data block of a TZif file: its counts and positions.
+mod TzifBlock do
+  # `marks`: indicators of how changes were written, which we skip. `wide`: bytes per time.
+  pub struct
+    marks: Int,
+    leaps: Int,
+    times: Int,
+    kinds: Int,
+    letters: Int,
+    at: Int,
+    wide: Int
+
+  pub fn kinds_at(block: TzifBlock) :: Int, do: block.at + block.times * (block.wide + 1)
+
+  pub fn letters_at(block: TzifBlock) :: Int, do: kinds_at(block) + block.kinds * 6
+
+  pub fn stop(block: TzifBlock) :: Int do
+    letters_at(block) + block.letters + block.leaps * (block.wide + 4) + block.marks
+  end
+end

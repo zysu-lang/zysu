@@ -1,0 +1,97 @@
+from std.internal.os import { OsClock }
+from std.internal.codec import { FromText }
+from std.codec import { Decode, Encode, Encoder }
+from std.internal.time import { Era, OffsetText }
+
+# An instant, as the `timestamptz` of PostgreSQL. It is stored in UTC, and the offset of a parsed text is not kept.
+mod Timestamptz do
+  # Microseconds since 2000-01-01T00:00:00Z, as PostgreSQL stores them. The infinities are the two ends of an Int.
+  pub struct micros: Int
+
+  pub fn now() :: Timestamptz, do: %Timestamptz{micros: OsClock.wall_ns() / 1000 - 946684800000000}
+
+  pub fn from_unix_ms(ms: Int) :: Timestamptz do
+    from_timestamp(Timestamp.add(%Timestamp{micros: -946684800000000}, Interval.ms(ms)))
+  end
+
+  pub fn to_unix_ms(at: Timestamptz) :: Int? do
+    if (finite?(at)), do: (at.micros - Int.modulo(at.micros, 1000)) / 1000 + 946684800000, else: nil
+  end
+
+  pub fn infinity() :: Timestamptz, do: from_timestamp(Timestamp.infinity())
+
+  pub fn minus_infinity() :: Timestamptz, do: from_timestamp(Timestamp.minus_infinity())
+
+  pub fn finite?(at: Timestamptz) :: Bool, do: Timestamp.finite?(%Timestamp{micros: at.micros})
+
+  # Reads 2026-12-25T10:30:00Z, offsets as +05:30, +0530 or +05, and the infinities. Digits beyond microseconds are
+  # rounded. Without an offset it is nil: use Timestamp.
+  pub fn parse(text: String) :: Timestamptz? do
+    let {plain, before} = Era.taken(text)
+    let size = String.byte_size(plain)
+    let stop = OffsetText.start(plain, 11)
+    let seconds = OffsetText.read(String.slice(plain, stop, size - stop))
+    let clock = String.slice(plain, 0, stop) <> (if (before), do: " BC", else: "")
+
+    case Timestamp.parse(if (Era.infinite(text) == 0), do: clock, else: text) do
+      nil -> nil
+      at when not Timestamp.finite?(at) -> %Timestamptz{micros: at.micros}
+      at -> if (seconds == nil), do: nil, else: instant(Timestamp.of(at.micros - seconds * 1000000))
+    end
+  end
+
+  fn instant(at: Timestamp?) :: Timestamptz?, do: if (at == nil), do: nil, else: %Timestamptz{micros: at.micros}
+
+  # `offset` is in minutes ahead of UTC: -180 gives 07:30:00-03:00.
+  pub fn show(at: Timestamptz, offset: Int = 0) :: String do
+    let zone = if (offset == 0), do: "Z", else: OffsetText.show(offset * 60)
+
+    Timestamp.shown(to_timestamp(at, offset: offset), zone)
+  end
+
+  pub fn to_timestamp(at: Timestamptz, offset: Int = 0) :: Timestamp do
+    Timestamp.add(%Timestamp{micros: at.micros}, Interval.minutes(offset))
+  end
+
+  pub fn from_timestamp(at: Timestamp, offset: Int = 0) :: Timestamptz do
+    %Timestamptz{micros: Timestamp.add(at, Interval.minutes(0 - offset)).micros}
+  end
+
+  pub fn compare(a: Timestamptz, b: Timestamptz) :: Int do
+    Timestamp.compare(%Timestamp{micros: a.micros}, %Timestamp{micros: b.micros})
+  end
+
+  pub fn before?(a: Timestamptz, b: Timestamptz) :: Bool, do: a.micros < b.micros
+
+  # As `Timestamp.add`, in the local calendar where clocks are `offset` minutes ahead of UTC.
+  pub fn add(at: Timestamptz, much: Interval, offset: Int = 0) :: Timestamptz do
+    from_timestamp(Timestamp.add(to_timestamp(at, offset: offset), much), offset: offset)
+  end
+
+  # Time from `b` to `a`, in days of 24 hours and the rest. Fails with an infinity.
+  pub fn diff(a: Timestamptz, b: Timestamptz) :: Interval do
+    Timestamp.diff(%Timestamp{micros: a.micros}, %Timestamp{micros: b.micros})
+  end
+end
+
+impl Encode, for: Timestamptz do
+  pub fn encode(value, inout e) do
+    Encoder.scalar(
+      &e,
+      :timestamptz,
+      Timestamptz.show(value),
+      Date.common?(Timestamp.date(Timestamptz.to_timestamp(value)))
+    )
+  end
+end
+
+impl Decode, for: Timestamptz do
+  pub fn decode(inout d) do
+    FromText.decoded(
+      &d,
+      "an instant with its offset, as 2026-12-25T10:30:00Z",
+      fn text -> Timestamptz.parse(text) end,
+      fn at -> Date.common?(Timestamp.date(Timestamptz.to_timestamp(at))) end
+    )
+  end
+end

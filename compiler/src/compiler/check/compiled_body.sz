@@ -1,0 +1,238 @@
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Fun, Mod, Program }
+
+mod CompiledBody do
+  pub type Step = {:function, String} | {:const, String}
+  pub type Made = {:ok, {Body, [Need.T]}} | {:error, Msg.T}
+
+  # A body ready to run at compile time, and what it uses. `needs` describes functions that are not in the program.
+  # `refusal` says why it cannot run.
+  pub struct
+    body: Body,
+    needs: [Need.T],
+    steps: [Step],
+    # Kept as checked, only to find the refused code for the message.
+    refusal: {Msg.T, Typed.E}?
+
+  pub type Ready = {:ok, CompiledBody} | {:error, Msg.T}
+
+  # Each function is prepared once; the symbol includes its types.
+  pub fn ready(program: Program, graph: CallGraph, symbol: String) :: Ready do
+    case Map.get(program.ready, symbol) do
+      nil -> fresh(program, graph, symbol)
+      known -> known
+    end
+  end
+
+  pub fn fresh(program: Program, graph: CallGraph, symbol: String) :: Ready do
+    with {:ok, {body, needs}} <- of(program, graph, symbol) do
+      let refusal = forbidden(body.code)
+
+      {
+        :ok,
+        %CompiledBody{
+          body: %Body{body | code: ValueCast.prepared(program, body.code)},
+          needs: needs,
+          steps: needed(body.code, []),
+          refusal: if (refusal == nil), do: nil, else: {refusal, body.code}
+        }
+      }
+    end
+  end
+
+  fn of(program: Program, graph: CallGraph, symbol: String) :: Made do
+    let need = Map.get(graph.needs, symbol)
+
+    case CallGraph.function(program, graph, symbol) do
+      nil -> derived(program, need)
+
+      f ->
+        case Program.get(program, f.module) do
+          nil -> {:error, Msg.of(:compile_reason_body, [])}
+          m -> checked(program, m, f, need)
+        end
+    end
+  end
+
+  pub fn outside(program: Program, f: Fun) :: Msg.T? do
+    let m = Program.get(program, f.module)
+    let reason = if (m == nil), do: nil, else: refusal(m, f)
+
+    if (reason == nil), do: nil, else: Msg.of(reason, [])
+  end
+
+  fn derived(program: Program, need: Need.T?) :: Made do
+    case need do
+      nil -> {:error, Msg.of(:compile_reason_body, [])}
+      found -> {:ok, Derive.body(program, found)}
+    end
+  end
+
+  fn checked(program: Program, m: Mod, f: Fun, need: Need.T?) :: Made do
+    let env = case need do
+      {:instance, _, found} -> found
+      _ -> []
+    end
+
+    let {_, types} = List.unzip(env)
+
+    case {refusal(m, f), List.find(types, &TypeParts.endless?/1)} do
+      {nil, nil} -> compiled(program, m, f, env)
+      {nil, t} when t != nil -> {:error, Msg.of(:instance_endless, [f.name, Text.shortened(Type.show(t), 40)])}
+      {reason, _} when reason != nil -> {:error, Msg.of(reason, [])}
+      _ -> {:error, Msg.of(:compile_reason_body, [])}
+    end
+  end
+
+  fn compiled(program: Program, m: Mod, f: Fun, env: Unify.Env) :: Made do
+    case f.decl do
+      nil -> {:error, Msg.of(:compile_reason_extern, [])}
+
+      decl ->
+        case Check.running(program, m, f, decl, env) do
+          {:ok, made} -> {:ok, made}
+          {:error, _, message} -> {:error, message}
+        end
+    end
+  end
+
+  fn refusal(m: Mod, f: Fun) :: Msg.Key? do
+    cond do
+      f.foreign or f.unsupported != nil -> :compile_reason_extern
+      f.module == "std.os.Clock" -> :compile_reason_clock
+      f.module == "std.os.Random" -> :compile_reason_chance
+      f.module == "std.os.Process" and f.name == "env" -> :compile_reason_environment
+      under?(m.package, "std.os") and process?(f.module) -> :compile_reason_process
+      List.any?(["std.io", "std.os", "std.net"], fn root -> under?(m.package, root) end) -> :compile_reason_io
+      assembly?(m, f) -> :compile_reason_asm
+      bodiless?(f) -> :compile_reason_extern
+      true -> nil
+    end
+  end
+
+  fn under?(package: String, root: String) :: Bool, do: package == root or String.starts_with?(package, root <> ".")
+
+  fn process?(module: String) :: Bool do
+    List.any?(["Process", "Task", "Scheduler"], fn word -> String.contains?(module, word) end)
+  end
+
+  fn assembly?(m: Mod, f: Fun) :: Bool do
+    List.any?(m.asms, fn pair ->
+      let {written, _} = pair
+
+      written.symbol == f.symbol
+    end)
+  end
+
+  fn bodiless?(f: Fun) :: Bool do
+    case f.decl do
+      nil -> true
+      decl -> decl.body == nil
+    end
+  end
+
+  pub fn needed(e: Typed.E, sink acc: [Step]) :: [Step] do
+    let {_, _, x} = e
+    let here = case x do
+      {:call, symbol, _} -> [{:function, symbol} | acc]
+      {:call_io, symbol, _, _} -> [{:function, symbol} | acc]
+      {:fun_ref, symbol, _} -> [{:function, symbol} | acc]
+      {:const, symbol} -> [{:const, symbol} | acc]
+      _ -> acc
+    end
+
+    List.fold(parts(x), here, fn part, found -> needed(part, found) end)
+  end
+
+  pub fn place_of(e: Typed.E, symbol: String) :: Int? do
+    let {at, _, x} = e
+
+    case x do
+      {:call, called, _} when called == symbol -> at
+      {:call_io, called, _, _} when called == symbol -> at
+      {:fun_ref, called, _} when called == symbol -> at
+      _ -> place_in(parts(x), symbol)
+    end
+  end
+
+  fn place_in(parts: [Typed.E], symbol: String) :: Int? do
+    case parts do
+      [] -> nil
+
+      [part | rest] ->
+        case place_of(part, symbol) do
+          nil -> place_in(rest, symbol)
+          at -> at
+        end
+    end
+  end
+
+  fn parts(x: Typed.X) :: [Typed.E] do
+    case x do
+      {:lambda, _, _, code} -> [code]
+      _ -> Tree.children(x)
+    end
+  end
+
+  pub fn forbidden(e: Typed.E) :: Msg.T? do
+    case first(e, fn x -> refusal(x) end) do
+      nil -> nil
+      reason -> Msg.of(reason, [])
+    end
+  end
+
+  pub fn c_name(e: Typed.E) :: String? do
+    first(e, fn x ->
+      case x do
+        {:call_c, name, _, _, _} -> name
+        _ -> nil
+      end
+    end)
+  end
+
+  fn first(e: Typed.E, pick: (Typed.X) -> t?) :: t? do
+    let {_, _, x} = e
+
+    case pick(x) do
+      nil -> first(parts(x), pick)
+      found -> found
+    end
+  end
+
+  fn first(parts: [Typed.E], pick: (Typed.X) -> t?) :: t? do
+    case parts do
+      [] -> nil
+
+      [part | rest] ->
+        case first(part, pick) do
+          nil -> first(rest, pick)
+          found -> found
+        end
+    end
+  end
+
+  fn refusal(x: Typed.X) :: Msg.Key? do
+    case x do
+      {:load, _, _} -> :compile_reason_pointer
+      {:store, _, _, _} -> :compile_reason_pointer
+      {:offset, _, _} -> :compile_reason_pointer
+      {:address, _} -> :compile_reason_pointer
+      {:text_part, _, _} -> :compile_reason_pointer
+      {:text_make, _, _, _} -> :compile_reason_pointer
+      {:array_part, _, _} -> :compile_reason_pointer
+      {:array_make, _, _, _} -> :compile_reason_pointer
+      {:stride, _} -> :compile_reason_pointer
+      {:reinterpret, _} -> :compile_reason_pointer
+      {:array, _} -> :compile_reason_array
+      {:global, _} -> :compile_reason_global
+      {:global_address, _} -> :compile_reason_global
+      {:global_set, _, _} -> :compile_reason_global
+      {:call_c, _, _, _, _} -> :compile_reason_extern
+      {:native, _, _} -> :compile_reason_native
+      {:float_pow, _, _} -> :compile_reason_inexact
+      _ -> nil
+    end
+  end
+end

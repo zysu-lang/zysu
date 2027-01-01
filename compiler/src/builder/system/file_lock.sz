@@ -1,0 +1,85 @@
+from std.io import { File }
+from compiler.text import { Text }
+
+# The system releases the lock when the process ends, however it ends. A child process, such as git, shares the open
+# file and keeps the lock until it ends too.
+mod FileLock do
+  pub struct stream: Int
+
+  pub type Kind = :alone | :shared
+  pub type Tried = {:ok, FileLock} | :busy | :refused
+
+  extern "C" do
+    fn opened(path: Int, mode: Int) :: Int as "fopen"
+    fn closed(stream: Int) :: Int32 as "fclose"
+    fn descriptor(stream: Int) :: Int32 as "fileno"
+    fn locked(file: Int32, operation: Int32) :: Int32 as "flock"
+    fn written(file: Int32, bytes: Binary) :: Int as "write"
+    fn read_at(file: Int32, into: Binary, offset: Int) :: Int as "pread"
+  end
+
+  pub fn tried(path: String, kind: Kind) :: Tried do
+    let stream = Native.with_text(path, fn name -> Native.with_text("a+", fn mode -> opened(name, mode) end) end)
+
+    cond do
+      stream == 0 -> :refused
+
+      takes?(stream, kind) and in_place?(descriptor(stream), path) -> {:ok, %FileLock{stream: stream}}
+
+      true ->
+        closed(stream)
+        :busy
+    end
+  end
+
+  fn takes?(stream: Int, kind: Kind) :: Bool do
+    let {shared, alone, without_waiting} = {1, 2, 4}
+
+    locked(descriptor(stream), Int32.wrap((if (kind == :shared), do: shared, else: alone) + without_waiting)) == 0
+  end
+
+  # `zysu clean` may delete the file before we get the lock, which then protects nothing. Each file has its own mark, so
+  # equal marks mean that the path still has this file.
+  fn in_place?(file: Int32, path: String) :: Bool do
+    if (mark_in(file) == "") do
+      written(file, Binary.from_string(Unique.name()))
+    end
+    let mark = mark_in(file)
+
+    mark != "" and File.read(path) == {:ok, mark}
+  end
+
+  fn mark_in(file: Int32) :: String do
+    let bytes = Binary.new(1024)
+
+    Text.or_empty(Binary.to_string(Binary.slice(bytes, 0, Int.max(read_at(file, bytes, 0), 0))))
+  end
+
+  # Nobody else can have this new file, so a refused lock means that the disk has no locks.
+  pub fn supported?(path: String) :: Bool do
+    let probe = "#{path}.#{Unique.name()}"
+    let answer = tried(probe, :alone)
+    let _ = File.rm(probe)
+
+    case answer do
+      {:ok, lock} ->
+        released(lock)
+        true
+
+      other -> other == :refused
+    end
+  end
+
+  pub fn released(lock: FileLock?) :: :ok do
+    case lock do
+      nil -> :ok
+
+      held ->
+        let unlock = 8
+
+        locked(descriptor(held.stream), Int32.wrap(unlock))
+        closed(held.stream)
+        :ok
+    end
+  end
+end

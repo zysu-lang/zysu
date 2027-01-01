@@ -1,0 +1,233 @@
+from compiler.messages import { Msg }
+from compiler.program import { Layout }
+from compiler.types import { Numbers, Type }
+
+mod Value do
+  pub type T =
+    | {:int, Int}
+    | {:float, Float}
+    | {:bool, Bool}
+    | {:atom, String}
+    | {:nil}
+    | {:unit}
+    | {:text, String}
+    | {:list, [T]}
+    | {:tuple, [Slot]}
+    # A tuple whose alternative is not clear from its content.
+    | {:chosen, Type.T, [Slot]}
+    | {:record, String, [Slot]}
+    | {:map, %{String => T}}
+    | {:closure, [Int], Bindings, Typed.E}
+    | {:fun, String}
+
+  pub type Slot = {Layout.Place, T}
+  pub type Bindings = [{Int, T}]
+  pub type Result = {:ok, T} | {:stop, Msg.T}
+
+  pub fn unsupported(what: String) :: {:stop, Msg.T}, do: {:stop, Msg.of(:compile_stop_unsupported, [what])}
+
+  pub fn or_nil(value: T?) :: T do
+    case value do
+      nil -> {:nil}
+      found -> found
+    end
+  end
+
+  pub fn literal(x: Typed.X) :: T? do
+    case x do
+      {:int, negative, digits} -> {:int, Numbers.bits_of(negative, digits)}
+      {:float, digits} -> {:float, Numbers.float(digits)}
+      {:bool, flag} -> {:bool, flag}
+      {:atom, name} -> {:atom, name}
+      {:text, written} -> {:text, written}
+      {:nothing} -> {:nil}
+      {:unit} -> {:unit}
+      _ -> nil
+    end
+  end
+
+  pub fn converted(t: Type.T, value: T) :: T do
+    case {value, t} do
+      {{:int, n}, :float} -> {:float, Float.from_int(n)}
+      {{:int, n}, {:sized, bits, signed}} -> {:int, wrapped(n, bits, signed)}
+      {{:float, _}, :float} -> value
+      {{:float, f}, _} -> converted(t, int_or_nil(Float.to_int(f)))
+      _ -> value
+    end
+  end
+
+  fn wrapped(n: Int, bits: Int, signed: Bool) :: Int do
+    let low = n &&& Numbers.mask(bits)
+
+    cond do
+      bits == 64 -> n
+      signed and low > Numbers.most(bits) -> low - Numbers.mask(bits) - 1
+      true -> low
+    end
+  end
+
+  pub fn int_or_nil(found: Int?) :: T do
+    case found do
+      nil -> {:nil}
+      n -> {:int, n}
+    end
+  end
+
+  pub fn truth(value: T) :: Bool do
+    case value do
+      {:bool, flag} -> flag
+      _ -> false
+    end
+  end
+
+  pub fn int(value: T) :: Int do
+    case value do
+      {:int, n} -> n
+      _ -> 0
+    end
+  end
+
+  pub fn float(value: T) :: Float do
+    case value do
+      {:float, f} -> f
+      {:int, n} -> Float.from_int(n)
+      _ -> 0.0
+    end
+  end
+
+  pub fn text(value: T) :: String do
+    case value do
+      {:text, found} -> found
+      _ -> ""
+    end
+  end
+
+  pub fn items(value: T) :: [T] do
+    case value do
+      {:list, found} -> found
+      _ -> []
+    end
+  end
+
+  pub fn entries(value: T) :: %{String => T} do
+    case value do
+      {:map, found} -> found
+      _ -> Map.new()
+    end
+  end
+
+  pub fn texts(found: [String]) :: T, do: {:list, List.map(found, fn text -> {:text, text} end)}
+
+  pub fn pairs(map: %{String => T}) :: [T], do: List.map(Map.pairs(map), &pair/1)
+
+  pub fn pairs_like(map: %{String => T}, order: %{String => T}) :: [T] do
+    let known = List.filter(Map.keys(order), fn key -> Map.has?(map, key) end)
+
+    List.map(known, fn key -> pair({key, or_nil(Map.get(map, key))}) end)
+  end
+
+  fn pair(entry: {String, T}) :: T do
+    let {key, value} = entry
+
+    {:tuple, [{{0, 8}, {:text, key}}, {{8, 8}, value}]}
+  end
+
+  pub fn slot(value: T, place: Layout.Place) :: T do
+    let slots = case value do
+      {:record, _, found} -> found
+      {:tuple, found} -> found
+      {:chosen, _, found} -> found
+      _ -> []
+    end
+
+    case List.find(slots, fn slot -> at?(slot, place) end) do
+      nil -> {:nil}
+      {_, found} -> found
+    end
+  end
+
+  pub fn replaced(slots: [Slot], given: [Slot]) :: [Slot] do
+    List.map(slots, fn slot ->
+      let {place, _} = slot
+
+      case List.find(given, fn other -> at?(other, place) end) do
+        nil -> slot
+        newer -> newer
+      end
+    end)
+  end
+
+  # Replaces an existing binding, so that loops do not grow the list.
+  pub fn bound(bindings: Bindings, id: Int, value: T) :: Bindings do
+    let known = List.any?(bindings, fn binding ->
+      let {found, _} = binding
+
+      found == id
+    end)
+
+    if (not known) do
+      [{id, value} | bindings]
+    else
+      List.map(bindings, fn binding ->
+        let {found, _} = binding
+
+        if (found == id), do: {id, value}, else: binding
+      end)
+    end
+  end
+
+  # Compares only the offset: the width may be unknown here.
+  fn at?(slot: Slot, place: Layout.Place) :: Bool do
+    let {{offset, _}, _} = slot
+    let {wanted, _} = place
+
+    offset == wanted
+  end
+
+  pub fn same?(a: T, b: T) :: Bool do
+    case {a, b} do
+      {{:tuple, xs}, {:tuple, ys}} -> same?(values(xs), values(ys))
+      {{:chosen, one, xs}, {:chosen, other, ys}} -> one == other and same?(values(xs), values(ys))
+      {{:record, name, xs}, {:record, other, ys}} -> name == other and same?(values(xs), values(ys))
+      {{:list, xs}, {:list, ys}} -> same?(xs, ys)
+      {{:map, xs}, {:map, ys}} -> same_pairs?(xs, ys)
+      _ -> a == b
+    end
+  end
+
+  pub fn weight(value: T) :: Int do
+    case value do
+      {:text, text} -> 1 + String.byte_size(text) / 64
+      {:list, items} -> weight(items)
+      {:map, entries} -> weight(Map.values(entries))
+      {:tuple, slots} -> weight(values(slots))
+      {:chosen, _, slots} -> weight(values(slots))
+      {:record, _, slots} -> weight(values(slots))
+      _ -> 1
+    end
+  end
+
+  fn weight(items: [T]) :: Int, do: List.fold(items, 1, fn item, sum -> sum + weight(item) end)
+
+  fn same_pairs?(a: %{String => T}, b: %{String => T}) :: Bool do
+    Map.size(a) == Map.size(b) and List.all?(Map.pairs(a), fn pair ->
+      let {key, value} = pair
+
+      Map.has?(b, key) and same?(value, or_nil(Map.get(b, key)))
+    end)
+  end
+
+  fn same?(a: [T], b: [T]) :: Bool do
+    case {a, b} do
+      {[], []} -> true
+      {[x | more], [y | others]} -> same?(x, y) and same?(more, others)
+      _ -> false
+    end
+  end
+
+  fn values(slots: [Slot]) :: [T] do
+    let {_, found} = List.unzip(slots)
+
+    found
+  end
+end

@@ -1,0 +1,241 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.codegen import { Codegen, Settings, Unit }
+from compiler.program import { Fun, Program, WrittenPackage }
+from compiler.program.derived import { Derived, UnheldField }
+from compiler.program.collect import { Collect, ForeignFunction }
+from compiler.entries import { Entries, FilledOption, Forgotten, PackageLists, ProgramCheck }
+from compiler.check import { Body, Comptime, ConstantValues, Noted, Notes, ReadyBodies, ShapeCode }
+
+mod Compile do
+  pub type Source = {String, String}
+  pub type Parse = {:ok, [Ast.Item], [Msg.Fault]} | {:error, Int, Msg.T}
+  pub type Parsed = {String, Parse}
+  pub type Loaded = {[Source], [Parsed]}
+  pub type Result(t) = {:ok, t} | {:error, String}
+  pub type Output = :program | :ownership | :counted
+  pub type Problem = {String, Msg.Fault}
+  pub type Reachable = {:ok, {[Body], Fun, [{String, [String]}]}} | {:error, [Problem]}
+  pub type Done = {[Warnings.Warning], {:ok, String} | {:error, [Problem]}}
+  pub type Checked = {[Warnings.Warning], [Problem], {Program, [Body], Fun, [String]}?}
+
+  pub fn project(loaded: Loaded, plain: [Source], request: Request) :: {[String], Result(String)} do
+    let {given, _} = loaded
+    let library = RaisedReasons.written(given, plain)
+    let sources = given ++ library
+    let {warnings, problems, ready} = check(loaded, library, request)
+    let shown = Diagnostics.shown(sources, warnings)
+    let found = case ready do
+      nil -> {:error, problems}
+      {p, bodies, start, atoms} -> generated(sources, p, {bodies, start}, atoms, request)
+    end
+
+    case found do
+      {:ok, text} -> {shown, {:ok, text}}
+      {:error, problems} -> {shown, {:error, Diagnostics.rendered(sources, problems)}}
+    end
+  end
+
+  pub fn check(loaded: Loaded, plain: [Source], request: Request) :: Checked do
+    let {given, known} = loaded
+    let library = RaisedReasons.written(given, plain)
+    let sources = given ++ library
+    let {shared, atoms} = ParsedSources.library(library)
+    let own = ParsedSources.program(given, known)
+    let files = ParsedSources.files(shared, fn path -> library_package(path, request.library_root) end) ++
+      ParsedSources.files(own, fn path -> Package.among(path, request.roots) end)
+    let syntax = ParsedSources.problems(shared) ++ ParsedSources.problems(own)
+
+    assessed(sources, files, syntax, atoms, request)
+  end
+
+  fn library_package(path: String, root: String) :: String do
+    if (root != "" and String.starts_with?(path, root <> "/")) do
+      Package.std_at(path, root)
+    else
+      Package.library(path)
+    end
+  end
+
+  fn assessed(
+    sources: [Source],
+    files: Collect.Files,
+    syntax: [Problem],
+    atoms: [String],
+    request: Request
+  ) :: Checked do
+    let {filled, unfilled} = FilledOption.all(files)
+    let {expanded, read, collected, entries} = derived(filled, Map.from_pairs(sources), scope(request), request.outside)
+    let p = ReadyBodies.known(%Program{read | outside: request.outside})
+    let {noted, marked} = Notes.run(p)
+    let modules = CheckedModules.of(p)
+    let untyped = ConstantValues.untyped(p)
+    let declared = syntax ++ unfilled ++ certain(syntax, collected ++ marked ++ untyped)
+    let named = HiddenConstants.found(p, files) ++ modules.problems
+    let early = declared ++ certain(syntax ++ collected ++ marked, known(untyped, named))
+
+    # These two are independent.
+    let {{found, constants}, asked} = if (early == []) do
+      Parallel.beside(fn -> computed(p, noted, entries, request) end, fn -> InstanceBodies.requested(p, modules) end)
+    else
+      {{early, ConstantValues.none()}, {:error, []}}
+    end
+
+    case if (found == []), do: reachable(p, asked, noted, request, first_path(sources)), else: {:error, found} do
+      {:error, problems} ->
+        {[], problems, nil}
+
+      {:ok, {made, start, annotated}} ->
+        let bodies = ConstantValues.placed(constants.values, made)
+        let unused = UnusedImports.found(p, sources, expanded)
+        let warnings = unused ++ RepeatedNames.found(files) ++ UnusedNames.found(files) ++
+          Warnings.without_effect(p, noted, annotated) ++ Warnings.of_bodies(p, bodies) ++
+          GrowingCalls.found(p, bodies) ++ Warnings.of_problems(entries.forgotten)
+
+        {Warnings.in_order(Warnings.of_project(warnings, files, request.outside)), [], {p, bodies, start, atoms}}
+    end
+  end
+
+  # Annotations, library checks and consts, each only if the one before found no error.
+  fn computed(p: Program, noted: [Noted], entries: Entries, request: Request) :: {[Problem], ConstantValues} do
+    let alone = Comptime.run(p, noted, known: request.checked)
+    let checked = if (alone == []), do: ProgramCheck.run(p, entries.checks, request.judged), else: alone
+    let constants = if (checked == []), do: ConstantValues.of(p), else: ConstantValues.none()
+
+    {checked ++ constants.problems, constants}
+  end
+
+  fn first_path(sources: [Source]) :: String do
+    case sources do
+      [] -> "<program>"
+      [{path, _} | _] -> path
+    end
+  end
+
+  fn derived(
+    files: Collect.Files,
+    texts: %{String => String},
+    scope: Forgotten,
+    outside: [String]
+  ) :: {Collect.Files, Program, [Problem], Entries} do
+    if (Derived.any?(files) or Entries.any?(files) or packages?(files)) do
+      let listed = PackageLists.opened(Collect.types(files, texts), files, outside)
+      let types = listed.program
+      let {derived, wrong, homes} = Derived.expand(types, listed.files)
+      let entries = if (Entries.any?(files)) do
+        Entries.expand(types, derived, scope, homes: homes)
+      else
+        %Entries{files: derived}
+      end
+      let {p, found} = Collect.run_homed(entries.files, texts, homes)
+      let problems = listed.problems ++ found ++ wrong ++ entries.problems
+      let all = if (problems == []), do: UnheldField.unheld(p, entries.files), else: problems
+
+      {entries.files, p, all, entries}
+    else
+      let {p, collected} = Collect.run(files, texts)
+
+      {files, p, collected, %Entries{files: files}}
+    end
+  end
+
+  fn packages?(files: Collect.Files) :: Bool do
+    List.any?(files, fn file ->
+      let {_, _, items} = file
+
+      WrittenPackage.any?(items)
+    end)
+  end
+
+  # Modules of libraries and std do not belong to the project.
+  fn scope(request: Request) :: Forgotten do
+    let outside = ["std" | request.outside]
+    let elsewhere = case request.elsewhere do
+      nil -> fn -> [] end
+      read -> read
+    end
+
+    %Forgotten{own: fn m -> not List.member?(outside, Package.head(m.package)) end, elsewhere: elsewhere}
+  end
+
+  # Type errors may only be a consequence of a const without a type, so they are dropped.
+  fn known(untyped: [Problem], found: [Problem]) :: [Problem] do
+    if (untyped == []) do
+      found
+    else
+      List.filter(found, fn problem ->
+        let {_, fault} = problem
+
+        Msg.kind_of(fault) != :type
+      end)
+    end
+  end
+
+  fn certain(earlier: [Problem], later: [Problem]) :: [Problem] do
+    if (earlier == []) do
+      later
+    else
+      List.filter(later, fn problem ->
+        let {_, fault} = problem
+
+        Msg.kind_of(fault) != :name
+      end)
+    end
+  end
+
+  fn reachable(p: Program, asked: InstanceBodies.Found, noted: [Noted], request: Request, file: String) :: Reachable do
+    with {:ok, {bodies, instances}} <- asked,
+         {:ok, _} <- accepted(Comptime.instanced(p, noted, instances)),
+         {:ok, start} <- EntryFunction.of(p, request, file),
+         {:ok, _} <- accepted(UnsupportedCall.found(p, bodies, start)) do
+      {:ok, {bodies, start, ShapeCode.read(p, instances)}}
+    end
+  end
+
+  fn accepted(found: [Problem]) :: {:ok, :ok} | {:error, [Problem]} do
+    if (found == []), do: {:ok, :ok}, else: {:error, found}
+  end
+
+  fn generated(
+    sources: [Source],
+    sink p: Program,
+    reached: {[Body], Fun},
+    atoms: [String],
+    request: Request
+  ) :: {:ok, String} | {:error, [Problem]} do
+    let {newest_first, start} = reached
+    let bodies = List.reverse(newest_first)
+    let settings = %Settings{
+      counting: request.output == :counted,
+      lines: request.lines,
+      address_limit: request.address_limit,
+      frame_limit: request.frame_limit,
+      registers: request.registers,
+      sanitizer: request.sanitizer
+    }
+
+    if (request.output == :ownership) do
+      {:ok, Codegen.ownership(p, bodies, settings)}
+    else
+      let table = ForeignFunction.linked_libraries(p)
+      let found = Reach.table(bodies)
+      let used = Reach.libraries(table, found, start)
+      let unused = Map.filter(table, fn _, library -> not List.member?(used, library) end)
+      let weak = Map.map_values(unused, fn _ -> true end)
+      let chosen = if (request.whole), do: bodies, else: Reach.kept(p, bodies, found, start)
+      let unit = %Unit{bodies: chosen, entry: start, weak: weak, atoms: atoms, settings: settings}
+
+      with {:ok, text} <- Codegen.program(sources, p, unit) do
+        {:ok, linked(table, used) <> text}
+      end
+    end
+  end
+
+  fn linked(table: %{String => String}, used: [String]) :: String do
+    let libraries = List.map(used, fn library -> "; zysu.library #{library}\n" end)
+    let weak = List.filter(Map.keys(table), fn symbol -> Reach.sanitizer?(Map.get_or(table, symbol, "")) end)
+
+    String.concat(libraries ++ List.map(weak, fn symbol -> "; zysu.weak #{symbol}\n" end))
+  end
+end

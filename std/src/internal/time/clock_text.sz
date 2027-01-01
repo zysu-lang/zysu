@@ -1,0 +1,63 @@
+from std.internal.numbers import { Digits }
+
+# Time of day as text, in microseconds since midnight.
+mod ClockText do
+  # 10:30, 10:30:00 or 10:30:00.123456. More digits are rounded, so it can be a full day, as 24:00:00.
+  pub fn read(text: String) :: Int? do
+    let size = String.byte_size(text)
+    let short = size == 5
+    let hour = Digits.number(text, 0, 2)
+    let minute = Digits.number(text, 3, 2)
+    let second = if (short), do: 0, else: Digits.number(text, 6, 2)
+    let pointed = size > 9 and Digits.mark?(text, 8, 46) and Digits.only?(text, 9)
+    let micros = if (pointed), do: fraction(String.slice(text, 9, size - 9)), else: 0
+    let marked = Digits.mark?(text, 2, 58) and (short or Digits.mark?(text, 5, 58)) and (size <= 8 or pointed)
+
+    if (marked), do: whole(hour, minute, second, micros), else: nil
+  end
+
+  pub fn whole(hour: Int, minute: Int, second: Int, micros: Int) :: Int? do
+    let good = hour >= 0 and Int.between?(minute, 0, 59) and Int.between?(second, 0, 60) and hour <= 24
+    let all = ((hour * 60 + minute) * 60 + second) * 1000000 + micros
+
+    if (good and all <= 86400000000), do: all, else: nil
+  end
+
+  pub fn fraction(digits: String) :: Int do
+    let count = String.byte_size(digits)
+
+    if (count <= 6), do: Digits.number(digits, 0, count) * Int.pow(10, 6 - count), else: rounded(digits)
+  end
+
+  # Rounds through a Float, as PostgreSQL does, so that both agree.
+  fn rounded(digits: String) :: Int do
+    let parsed = Float.parse("0." <> digits)
+    let exact = if (parsed == nil), do: 0.0, else: parsed * 1000000.0
+    let floor = Float.floor(exact)
+    let below = Float.to_int(floor)
+    let whole = if (below == nil), do: 0, else: below
+    let left = exact - floor
+
+    if (left > 0.5 or (left == 0.5 and Int.odd?(whole))), do: whole + 1, else: whole
+  end
+
+  pub fn show(all: Int) :: String do
+    let seconds = all / 1000000
+    let micros = Int.rem(all, 1000000)
+    let hour = Digits.padded(seconds / 3600, 2)
+    let clock = "#{hour}:#{Digits.padded(Int.rem(seconds / 60, 60), 2)}:#{Digits.padded(Int.rem(seconds, 60), 2)}"
+
+    clock <> shown_fraction(micros)
+  end
+
+  pub fn shown_fraction(micros: Int) :: String do
+    if (micros == 0), do: "", else: "." <> without_zeros(Digits.padded(micros, 6))
+  end
+
+  fn without_zeros(digits: String) :: String do
+    case String.strip_suffix(digits, "0") do
+      nil -> digits
+      shorter -> without_zeros(shorter)
+    end
+  end
+end

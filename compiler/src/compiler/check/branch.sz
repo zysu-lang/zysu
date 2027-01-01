@@ -1,0 +1,40 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Types }
+
+mod Branch do
+  pub fn branch(context: Context, scope: Scope, e: Ast.Expr) :: Scope.Value do
+    with {:ok, value, inner} <- Expression.check(context, scope, e) do
+      let left = Scope.leave(inner, scope)
+      let inside = Locals.all(inner.vars)
+      let vars = Locals.mapped(left.vars, fn local -> widened(context, local, inside) end)
+
+      {:ok, value, %Scope{left | vars: vars, present: inner.present}}
+    end
+  end
+
+  pub fn returns?(context: Context, value: Typed.E) :: Bool do
+    Types.head(context.program, Typed.type_of(value)) != :never
+  end
+
+  fn widened(context: Context, local: Scope.Local, inside: [Scope.Local]) :: Scope.Local do
+    let {name, id, t} = local
+
+    case List.find(inside, fn other -> same?(other, id) end) do
+      nil -> local
+
+      {_, _, changed} ->
+        let both = if (changed == t), do: t, else: Types.join(context.program, t, changed)
+
+        case both do
+          nil -> local
+          joined -> {name, id, joined}
+        end
+    end
+  end
+
+  fn same?(local: Scope.Local, id: Int) :: Bool do
+    let {_, found, _} = local
+
+    found == id
+  end
+end

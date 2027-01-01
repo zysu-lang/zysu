@@ -1,0 +1,3 @@
+mod ScryptCrypto do
+  pub fn key(_numbers: {Int, Int, Int}, _password: Binary, _salt: Binary, _size: Int) :: Binary?, do: nil
+end

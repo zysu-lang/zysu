@@ -1,0 +1,27 @@
+from std.internal.crypto import { AeadCrypto }
+from std.internal.runtime import { Descriptors }
+
+# Encryption for protocols that define the nonce of each message. For your own data use `Cipher`, and to exchange
+# AES-256-GCM data use `AesGcm`: both pick the nonce.
+#
+# **Never seal two messages with the same key and nonce.** It reveals data of both, and with AES-GCM it also allows
+# forgeries from then on. Use a counter, and a new key when the counter is lost or runs out.
+mod Aead do
+  # Returns the data followed by the tag. Raises on a nonce of the wrong size, or on more than 2^36 - 32 bytes.
+  pub fn seal(key: AeadKey, nonce: Binary, data: Binary, context: Binary? = nil) :: Binary do
+    AeadCrypto.sealed(Descriptors.value(key.held), nonce, data, context)
+  end
+
+  # `sealed` ends with the tag. Every failure gives the same error. Replayed messages are not detected.
+  pub fn open(
+    key: AeadKey,
+    nonce: Binary,
+    sealed: Binary,
+    context: Binary? = nil
+  ) :: {:ok, Binary} | {:error, :refused} do
+    case AeadCrypto.opened(Descriptors.value(key.held), nonce, sealed, context) do
+      nil -> {:error, :refused}
+      data -> {:ok, data}
+    end
+  end
+end

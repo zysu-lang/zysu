@@ -1,0 +1,218 @@
+from std.net.quic import { Quic }
+from std.net import { IoDeadline }
+from std.os import { Mailbox, Processes }
+from std.os.Clock import { monotonic_ms }
+from std.os.Processes import { ExitReason }
+from std.net.http2 import { Http2, Http2Port }
+from std.net.http3 import { Http3, Http3Port }
+from std.internal.runtime import { Naps, StackRoom }
+from std.net.http import { HttpExchange, HttpIo, HttpReading, HttpTransport, HttpWire }
+
+# The byte stream under a WebSocket. No function blocks: results come as signals to the link process.
+mod WebSocketWire do
+  pub struct
+    # Followed by `{:raw, bytes}` or `:gone`.
+    more: () -> :ok,
+    # Takes sealed bytes. Followed by `{:written, ok}`; write nothing else before that.
+    write: (Binary) -> :ok,
+    # Stops reading and wakes the reader.
+    shut: () -> :ok,
+    # Neither `:open` nor `:seal` waits. If `secure`, TLS may have data of its own to send: seal no bytes to get it.
+    layer: (HttpTransport.Layer, Binary) -> HttpIo.Read,
+    secure: Bool
+
+  # `link` is the link process. `watch` is called once. `pump` runs in the request process until `link` ends, and
+  # returns the reason. `first` is data that came with the handshake.
+  pub struct Line do
+    first: Binary
+    wire: (Pid(WebSocketLink.Signal)) -> WebSocketWire
+    watch: (Pid(WebSocketLink.Signal)) -> :ok
+    pump: (Pid(WebSocketLink.Signal)) -> ExitReason
+    finish: (() -> :ok)? = nil
+  end
+
+  # For transports with blocking functions. `read` gets back the state that it returned.
+  struct Waiting(s) do
+    read: (s) -> {HttpIo.Read, s}
+    write: (Binary) -> Bool
+    shut: () -> :ok
+    layer: (HttpTransport.Layer, Binary) -> HttpIo.Read
+    secure: Bool
+  end
+
+  type Feed = :more | {:done, ExitReason}
+
+  # HTTP/1.1: the raw connection after the 101. What lives as long as the socket holds the wire, one pointer.
+  pub fn over_tcp(wire: [HttpWire], first: Binary, write_ms: Int) :: Line do
+    let transport = HttpWire.transport(wire)
+    let fd = transport.fd
+    let layer = transport.layer
+    let turn = transport.turn
+    let given: Waiting(HttpReading) = %Waiting{
+      read: fn state -> HttpReading.read(state, HttpWire.transport(wire), fn _ -> :ok end) end,
+      write: fn data ->
+        let {wrote, _} = IoDeadline.write_guarded(fd, write_ms, fn -> layer(:send, data) end)
+
+        case wrote do
+          {:ok, _} -> true
+          {:error, _} -> false
+        end
+      end,
+      shut: fn -> turn(:shut_read) end,
+      layer: layer,
+      secure: transport.secure
+    }
+
+    let made = line(given, HttpReading.begun(transport), first)
+    let pump = made.pump
+
+    %Line{
+      made | pump: fn link ->
+        let why = pump(link)
+
+        HttpReading.ended(HttpWire.transport(wire))
+        why
+      end
+    }
+  end
+
+  # HTTP/2: one stream. Flow control slows the client down, and `:wrote` comes when there is room.
+  pub fn over_http2(port: Http2Port) :: Line do
+    %Line{
+      first: Binary.new(0),
+      wire: fn _ ->
+        %WebSocketWire{
+          more: fn -> Processes.post(port.conn, {:pull, port.id}) end,
+          write: fn data -> Processes.post(port.conn, {:data, port.id, data, false}) end,
+          shut: fn -> :ok end,
+          layer: fn _, data -> {:ok, data} end,
+          secure: false
+        }
+      end,
+      # Either end gives `:reset`; `translating` finds out which.
+      watch: fn link ->
+        Processes.monitor(link, port.me, fn _, _ -> :reset end)
+        Processes.monitor(port.conn, port.me, fn _, _ -> :reset end)
+      end,
+      pump: fn link ->
+        let why = shallow(fn -> translating(port, link) end)
+
+        Processes.demonitor(port.conn)
+        why
+      end,
+      finish: fn -> Http2.ended(port) end
+    }
+  end
+
+  fn shallow(wait: () -> t) :: t, do: StackRoom.asleep(wait)
+
+  fn translating(port: Http2Port, link: Pid(WebSocketLink.Signal)) :: ExitReason do
+    case Processes.await(port.me) do
+      {:chunk, data} -> Processes.post(link, {:raw, data})
+      :wrote -> Processes.post(link, {:written, true})
+      {:end, _} -> Processes.post(link, :gone)
+      :reset -> Processes.post(link, :gone)
+    end
+    case Processes.exit_reason(link) do
+      nil -> translating(port, link)
+      why -> why
+    end
+  end
+
+  # HTTP/3: one QUIC stream with DATA frames (RFC 9220).
+  pub fn over_http3(ex: HttpExchange, port: Http3Port) :: Line do
+    let given: Waiting({HttpExchange, Bool}) = %Waiting{
+      read: fn state ->
+        let {here, asleep} = state
+
+        read_in_stream(here, port, asleep)
+      end,
+      write: fn data ->
+        let left = not Http3.write(ex, port, data).failed
+
+        if (not left), do: Http3.cut(port)
+        left
+      end,
+      shut: fn -> Http3.unread(port) end,
+      layer: fn _, data -> {:ok, data} end,
+      secure: false
+    }
+
+    let made = line(given, {Http3.tunnel(ex, port), true}, Binary.new(0))
+
+    %Line{made | finish: fn -> Http3.ended(port) end}
+  end
+
+  # With `asleep` it waits before reading, where the stack is shallow: at first, and after each long wait.
+  fn read_in_stream(ex: HttpExchange, port: Http3Port, asleep: Bool) :: {HttpIo.Read, {HttpExchange, Bool}} do
+    let begun = monotonic_ms()
+
+    if (asleep and Binary.size(ex.body.buffer) == 0 and not Quic.rest(port.stream)) do
+      {{:error, :closed}, {ex, true}}
+    else
+      let chunk = Http3.read_chunk(ex, port)
+      let long = monotonic_ms() - begun > Naps.quiet_ms()
+
+      case chunk do
+        {:ok, data, next} when data != nil -> {{:ok, data}, {next, long}}
+        {:ok, _, next} -> {{:error, :closed}, {next, long}}
+        {:error, _, next} -> {{:error, :closed}, {next, long}}
+      end
+    end
+  end
+
+  # One process reads, and each write gets a short-lived one: a slow client never blocks reading.
+  fn line(given: Waiting(s), state: s, first: Binary) :: Line do
+    let asked: Mailbox(Feed) = Mailbox.open()
+    let reader = Mailbox.pid(asked)
+
+    %Line{
+      first: first,
+      wire: fn link -> waited(given, reader, link) end,
+      watch: fn link -> Processes.monitor(link, reader, fn _, why -> ended(given.shut, why) end) end,
+      pump: fn link -> feeding(given, state, asked, link) end
+    }
+  end
+
+  # If the link crashed the reader is still blocked, so shut the connection, from a process that is not ending.
+  fn ended(shut: () -> :ok, why: ExitReason) :: Feed do
+    if (why != :normal) do
+      let _ = spawn fn -> shut() end
+    end
+    {:done, why}
+  end
+
+  fn waited(given: Waiting(s), reader: Pid(Feed), link: Pid(WebSocketLink.Signal)) :: WebSocketWire do
+    let write = given.write
+
+    %WebSocketWire{
+      more: fn -> Processes.post(reader, :more) end,
+      write: fn data ->
+        let _ = spawn fn -> Processes.post(link, {:written, write(data)}) end
+
+        :ok
+      end,
+      shut: given.shut,
+      layer: given.layer,
+      secure: given.secure
+    }
+  end
+
+  fn feeding(given: Waiting(s), state: s, asked: Mailbox(Feed), link: Pid(WebSocketLink.Signal)) :: ExitReason do
+    case Mailbox.take(asked, -1) do
+      {:value, :more} ->
+        let read = given.read
+        let {got, next} = read(state)
+
+        case got do
+          {:ok, data} -> Processes.post(link, {:raw, data})
+          {:error, _} -> Processes.post(link, :gone)
+        end
+        feeding(given, next, asked, link)
+
+      {:value, {:done, why}} -> why
+
+      :empty -> feeding(given, state, asked, link)
+    end
+  end
+end

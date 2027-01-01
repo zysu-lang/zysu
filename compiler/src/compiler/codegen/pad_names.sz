@@ -1,0 +1,137 @@
+from compiler.llvm import { Pad }
+from compiler.types import { Type }
+from compiler.ownership import { Ids }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+mod PadNames do
+  pub type Bound = {Int, Type.T}
+
+  pub struct
+    owned: Ids.T,
+    barred: Ids.T,
+    bound: [Bound]
+
+  pub fn pad(context: Context, body: Typed.E, barred: [Int], params: [Bound]) :: Pad do
+    let ids = if (raw_memory?(body)), do: Ids.none(), else: named(context, body, barred, params)
+
+    %Pad{Pad.none() | label: if (raw_memory?(body)), do: "", else: "zypad", ids: ids}
+  end
+
+  pub fn given(context: Context, body: Typed.E, barred: [Int], params: [Bound]) :: [Bound] do
+    let found = scanned(body, %PadNames{owned: Ids.none(), barred: Ids.from_list(barred), bound: params})
+
+    if (raw_memory?(body)), do: [], else: List.filter(params, fn pair -> droppable?(context, found, pair) end)
+  end
+
+  fn named(context: Context, code: Typed.E, barred: [Int], params: [Bound]) :: Ids.T do
+    let empty = %PadNames{owned: Ids.none(), barred: Ids.from_list(barred), bound: params}
+    let found = scanned(code, empty)
+    let {ids, _} = List.unzip(List.filter(found.bound, fn pair -> droppable?(context, found, pair) end))
+    let {within, _} = List.unzip(params)
+
+    if (ids == []) do
+      Ids.none()
+    else
+      Ids.minus(Ids.from_list(ids), Ids.from_list(Exposure.unexposed(code, within)))
+    end
+  end
+
+  fn droppable?(context: Context, found: PadNames, pair: Bound) :: Bool do
+    let {id, t} = pair
+
+    Ids.has?(found.owned, id) and not Ids.has?(found.barred, id) and not Trivial.type?(context.program, t) and
+      Context.kind(context, t) != "{}"
+  end
+
+  fn scanned(e: Typed.E, sink acc: PadNames) :: PadNames do
+    let {_, _, x} = e
+
+    case x do
+      {:drop, id, _} -> owning(acc, id)
+      {:take_var, id} -> owning(acc, id)
+      {:take_field, id, _, _} -> owning(acc, id)
+      {:release_rest, id, _, _} -> owning(acc, id)
+      {:lambda, _, captured, _} -> %PadNames{acc | owned: Ids.union(Ids.from_list(captured), acc.owned)}
+      {:lambda_lent, _, _, _} -> acc
+      {:for, id, _, _, _} -> children(x, barring(acc, id))
+      {:let, id, value} -> scanned(value, binding(acc, id, Typed.type_of(value)))
+      {:match, pat, _} -> children(x, pattern_bound(acc, pat))
+      {:block, items} -> children(x, part_barred(acc, Handover.part_taken(items)))
+      {:case, _, arms} -> children(x, List.reduce(arms, acc, fn arm, found -> arm_bound(found, arm) end))
+      _ -> children(x, acc)
+    end
+  end
+
+  fn children(x: Typed.X, sink acc: PadNames) :: PadNames do
+    Tree.fold_children(x, acc, fn child, found -> scanned(child, found) end)
+  end
+
+  fn owning(sink acc: PadNames, id: Int) :: PadNames, do: %PadNames{acc | owned: Ids.added(acc.owned, id)}
+
+  fn barring(sink acc: PadNames, id: Int) :: PadNames, do: %PadNames{acc | barred: Ids.added(acc.barred, id)}
+
+  fn binding(sink acc: PadNames, id: Int, t: Type.T) :: PadNames, do: %PadNames{acc | bound: [{id, t} | acc.bound]}
+
+  fn part_barred(sink acc: PadNames, part: Int?) :: PadNames do
+    case part do
+      nil -> acc
+      id -> barring(acc, id)
+    end
+  end
+
+  fn arm_bound(sink acc: PadNames, arm: Typed.Arm) :: PadNames do
+    let {pat, _, _} = arm
+
+    pattern_bound(acc, pat)
+  end
+
+  fn pattern_bound(sink acc: PadNames, pat: Typed.Pat) :: PadNames do
+    case pat do
+      {:bind, id, t} -> binding(acc, id, t)
+
+      {:text_starts, _, rest} -> pattern_bound(acc, rest)
+
+      {:tuple, _, _, given} -> placed_bound(acc, given)
+
+      {:record, _, _, given} -> placed_bound(acc, given)
+
+      {:list, items, rest} ->
+        let inner = List.reduce(items, acc, fn item, found -> pattern_bound(found, item) end)
+
+        case rest do
+          nil -> inner
+          more -> pattern_bound(inner, more)
+        end
+
+      _ -> acc
+    end
+  end
+
+  fn placed_bound(sink acc: PadNames, given: [Typed.PatPlaced]) :: PadNames do
+    case given do
+      [] -> acc
+      [{_, pat} | rest] -> placed_bound(pattern_bound(acc, pat), rest)
+    end
+  end
+
+  fn raw_memory?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:load, _, _} -> true
+      {:store, _, _, _} -> true
+      {:offset, _, _} -> true
+      {:native, operation, args} -> not NativeOperation.quiet?(operation) or any_raw?(args)
+      {:reinterpret, _} -> true
+      {:address, _} -> true
+      {:global_address, _} -> true
+      {:global_set, _, _} -> true
+      {:call, symbol, args} -> String.contains?(symbol, "std_internal_runtime_Memory.") or any_raw?(args)
+      {:lambda, _, _, _} -> false
+      _ -> Tree.fold_children(x, false, fn child, found -> found or raw_memory?(child) end)
+    end
+  end
+
+  fn any_raw?(items: [Typed.E]) :: Bool, do: List.any?(items, fn item -> raw_memory?(item) end)
+end

@@ -1,0 +1,88 @@
+from compiler.syntax import { Ast }
+
+# `exception :reason, detail -> ...` in a `case`: the subject runs isolated, and its failure is one more case. A failure
+# that no clause matches propagates.
+mod ExceptionClause do
+  pub fn head(at: Int, reason: Ast.Expr, detail: Ast.Expr) :: Ast.Expr do
+    {:call, at, {:name, at, "exception line"}, [reason, detail]}
+  end
+
+  pub fn case_of(at: Int, subject: Ast.Expr, limit: Ast.Expr?, clauses: [Ast.Clause]) :: Ast.Expr do
+    if (limit != nil or List.any?(clauses, &broke?/1)) do
+      let work: Ast.Expr = {:lambda, at, [], subject}
+      let last = if (List.any?(clauses, &takes_all?/1)), do: [], else: [goes_on(at)]
+
+      {
+        :case,
+        at,
+        {
+          :remote,
+          at,
+          isolated(),
+          "caught",
+          if (limit == nil), do: [work], else: [work, {:typed, at, limit, {:t_named, at, "Int", []}}]
+        },
+        List.map(clauses, &ended/1) ++ last
+      }
+    else
+      {:case, at, subject, clauses}
+    end
+  end
+
+  pub fn misplaced(clauses: [Ast.Clause]) :: Int? do
+    case List.find(clauses, &broke?/1) do
+      {:clause, at, _, _, _} -> at
+      nil -> nil
+    end
+  end
+
+  pub fn runs?(module: String, name: String) :: Bool, do: name == "caught" and module == isolated()
+
+  fn isolated() :: String, do: "@std.os.Isolated"
+
+  fn broke?(clause: Ast.Clause) :: Bool do
+    case clause do
+      {:clause, _, {:p_tuple, _, [{:p_atom, _, "exception line"}, _, _]}, _, _} -> true
+      _ -> false
+    end
+  end
+
+  fn takes_all?(clause: Ast.Clause) :: Bool do
+    case clause do
+      {:clause, _, {:p_tuple, _, [{:p_atom, _, "exception line"}, {:p_name, _, _}, {:p_name, _, _}]}, nil, _} -> true
+      _ -> false
+    end
+  end
+
+  fn ended(clause: Ast.Clause) :: Ast.Clause do
+    let {:clause, at, pattern, guard, body} = clause
+
+    case pattern do
+      {:p_tuple, _, [{:p_atom, _, "exception line"}, reason, detail]} ->
+        {:clause, at, {:p_tuple, at, [{:p_atom, at, "zy_broke"}, reason, detail, {:p_name, at, "_"}]}, guard, body}
+
+      _ -> {:clause, at, {:p_tuple, at, [{:p_atom, at, "zy_done"}, pattern]}, guard, body}
+    end
+  end
+
+  fn goes_on(at: Int) :: Ast.Clause do
+    let pattern: Ast.Pat = {
+      :p_tuple,
+      at,
+      [
+        {:p_atom, at, "zy_broke"},
+        {:p_name, at, "_"},
+        {:p_name, at, "detail@exception"},
+        {:p_name, at, "again@exception"}
+      ]
+    }
+
+    {
+      :clause,
+      at,
+      pattern,
+      nil,
+      [{:remote, at, isolated(), "goes_on", [{:name, at, "again@exception"}, {:name, at, "detail@exception"}]}]
+    }
+  end
+end

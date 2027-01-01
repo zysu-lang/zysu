@@ -1,0 +1,213 @@
+mod H2Frame do
+  pub struct
+    kind: Int,
+    flags: Int,
+    id: Int,
+    payload: Binary
+
+  pub fn data() :: Int, do: 0
+  pub fn headers() :: Int, do: 1
+  pub fn priority() :: Int, do: 2
+  pub fn rst_stream() :: Int, do: 3
+  pub fn settings() :: Int, do: 4
+  pub fn push_promise() :: Int, do: 5
+  pub fn ping() :: Int, do: 6
+  pub fn goaway() :: Int, do: 7
+  pub fn window_update() :: Int, do: 8
+  pub fn continuation() :: Int, do: 9
+  pub fn priority_update() :: Int, do: 16
+
+  pub fn end_stream() :: Int, do: 1
+  pub fn ack() :: Int, do: 1
+  pub fn end_headers() :: Int, do: 4
+  pub fn padded() :: Int, do: 8
+  pub fn has_priority() :: Int, do: 32
+
+  pub fn no_error() :: Int, do: 0
+  pub fn protocol_error() :: Int, do: 1
+  pub fn internal_error() :: Int, do: 2
+  pub fn flow_control_error() :: Int, do: 3
+  pub fn settings_timeout() :: Int, do: 4
+  pub fn stream_closed() :: Int, do: 5
+  pub fn frame_size_error() :: Int, do: 6
+  pub fn refused_stream() :: Int, do: 7
+  pub fn cancel() :: Int, do: 8
+  pub fn compression_error() :: Int, do: 9
+  pub fn connect_error() :: Int, do: 10
+  pub fn enhance_your_calm() :: Int, do: 11
+  pub fn inadequate_security() :: Int, do: 12
+  pub fn http_1_1_required() :: Int, do: 13
+
+  pub fn header_table_size() :: Int, do: 1
+  pub fn enable_push() :: Int, do: 2
+  pub fn max_concurrent_streams() :: Int, do: 3
+  pub fn initial_window_size() :: Int, do: 4
+  pub fn max_frame_size() :: Int, do: 5
+  pub fn max_header_list_size() :: Int, do: 6
+  pub fn enable_connect_protocol() :: Int, do: 8
+  pub fn no_rfc7540_priorities() :: Int, do: 9
+
+  pub fn preface() :: String, do: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+  pub type Next = {:frame, H2Frame, Int} | :need | {:too_big, Int}
+
+  pub fn next(buffer: Binary, at: Int, max: Int) :: Next do
+    let size = Binary.size(buffer)
+
+    if (size - at < 9) do
+      :need
+    else
+      let length = (byte(buffer, at) <<< 16) ||| (byte(buffer, at + 1) <<< 8) ||| byte(buffer, at + 2)
+
+      cond do
+        length > max -> {:too_big, length}
+
+        size - at < 9 + length -> :need
+
+        true ->
+          let kind = byte(buffer, at + 3)
+          let flags = byte(buffer, at + 4)
+          let id = u31(buffer, at + 5)
+          let payload = if (length == 0), do: Binary.new(0), else: Binary.slice(buffer, at + 9, length)
+
+          {:frame, %H2Frame{kind: kind, flags: flags, id: id, payload: payload}, at + 9 + length}
+      end
+    end
+  end
+
+  pub fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  pub fn u31(data: Binary, i: Int) :: Int, do: u32(data, i) &&& 2147483647
+
+  pub fn u32(data: Binary, i: Int) :: Int do
+    (byte(data, i) <<< 24) ||| (byte(data, i + 1) <<< 16) ||| (byte(data, i + 2) <<< 8) ||| byte(data, i + 3)
+  end
+
+  pub fn u16(data: Binary, i: Int) :: Int, do: (byte(data, i) <<< 8) ||| byte(data, i + 1)
+
+  pub fn unpadded(f: H2Frame, skip: Int) :: Binary? do
+    let size = Binary.size(f.payload)
+
+    if ((f.flags &&& padded()) != 0) do
+      if (size < 1 + skip) do
+        nil
+      else
+        let pad = byte(f.payload, 0)
+
+        if (pad + 1 + skip > size), do: nil, else: Binary.slice(f.payload, 1 + skip, size - 1 - skip - pad)
+      end
+    else
+      if (size < skip), do: nil, else: (if (skip == 0), do: f.payload, else: Binary.slice(f.payload, skip, size - skip))
+    end
+  end
+
+  pub fn settings_of(payload: Binary) :: [{Int, Int}]? do
+    if (Binary.size(payload) - (Binary.size(payload) / 6) * 6 != 0), do: nil, else: pairs_from(payload, 0, [])
+  end
+
+  fn pairs_from(p: Binary, i: Int, sink acc: [{Int, Int}]) :: [{Int, Int}] do
+    if (i + 6 > Binary.size(p)), do: List.reverse(acc), else: pairs_from(p, i + 6, [{u16(p, i), u32(p, i + 2)} | acc])
+  end
+
+  pub fn header(length: Int, kind: Int, flags: Int, id: Int) :: String do
+    String.concat(
+      [
+        String.from_byte((length >>> 16) &&& 255),
+        String.from_byte((length >>> 8) &&& 255),
+        String.from_byte(length &&& 255),
+        String.from_byte(kind),
+        String.from_byte(flags),
+        u32_text(id)
+      ]
+    )
+  end
+
+  pub fn u32_text(n: Int) :: String do
+    String.concat(
+      [
+        String.from_byte((n >>> 24) &&& 255),
+        String.from_byte((n >>> 16) &&& 255),
+        String.from_byte((n >>> 8) &&& 255),
+        String.from_byte(n &&& 255)
+      ]
+    )
+  end
+
+  pub fn frame(kind: Int, flags: Int, id: Int, payload: String) :: String do
+    header(String.byte_size(payload), kind, flags, id) <> payload
+  end
+
+  pub fn settings_frame(pairs: [{Int, Int}]) :: String do
+    frame(settings(), 0, 0, String.concat(List.map(pairs, fn p -> setting_text(p) end)))
+  end
+
+  fn setting_text(p: {Int, Int}) :: String do
+    let {k, v} = p
+
+    String.from_byte((k >>> 8) &&& 255) <> String.from_byte(k &&& 255) <> u32_text(v)
+  end
+
+  pub fn settings_ack() :: String, do: header(0, settings(), ack(), 0)
+
+  pub fn ping_frame(flags: Int, opaque: Binary) :: String do
+    let text: String = opaque
+
+    frame(ping(), flags, 0, text)
+  end
+
+  pub fn goaway_frame(last: Int, code: Int, debug: String) :: String do
+    frame(goaway(), 0, 0, u32_text(last) <> u32_text(code) <> debug)
+  end
+
+  pub fn rst_frame(id: Int, code: Int) :: String, do: frame(rst_stream(), 0, id, u32_text(code))
+
+  pub fn window_frame(id: Int, increment: Int) :: String, do: frame(window_update(), 0, id, u32_text(increment))
+
+  pub fn header_frames(id: Int, block: String, last: Bool, max: Int) :: String do
+    let size = String.byte_size(block)
+    let stream_flag = if (last), do: end_stream(), else: 0
+
+    if (size <= max) do
+      frame(headers(), stream_flag ||| end_headers(), id, block)
+    else
+      String.concat(
+        [frame(headers(), stream_flag, id, String.slice(block, 0, max)) | continuations(id, block, max, max, [])]
+      )
+    end
+  end
+
+  fn continuations(id: Int, block: String, at: Int, max: Int, sink acc: [String]) :: [String] do
+    let left = String.byte_size(block) - at
+
+    if (left <= max) do
+      List.reverse([frame(continuation(), end_headers(), id, String.slice(block, at, left)) | acc])
+    else
+      continuations(id, block, at + max, max, [frame(continuation(), 0, id, String.slice(block, at, max)) | acc])
+    end
+  end
+
+  pub fn data_frames(id: Int, data: Binary, last: Bool, max: Int) :: String do
+    let text: String = data
+    let size = String.byte_size(text)
+
+    if (size <= max) do
+      frame(0, if (last), do: end_stream(), else: 0, id, text)
+    else
+      String.concat(data_pieces(id, text, 0, last, max, []))
+    end
+  end
+
+  fn data_pieces(id: Int, text: String, at: Int, last: Bool, max: Int, sink acc: [String]) :: [String] do
+    let left = String.byte_size(text) - at
+
+    if (left <= max) do
+      List.reverse([frame(0, if (last), do: end_stream(), else: 0, id, String.slice(text, at, left)) | acc])
+    else
+      data_pieces(id, text, at + max, last, max, [frame(0, 0, id, String.slice(text, at, max)) | acc])
+    end
+  end
+end

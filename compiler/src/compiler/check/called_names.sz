@@ -1,0 +1,78 @@
+mod CalledNames do
+  pub fn of(e: Typed.E, sink acc: [String]) :: [String] do
+    let {_, _, x} = e
+    let here = List.reduce(patterns(x), symbols(x) ++ acc, fn pattern, found -> of_pattern(pattern, found) end)
+
+    case x do
+      {:lambda, _, _, body} -> of(body, here)
+
+      {:lambda_lent, _, _, body} -> of(body, here)
+
+      {:update_lent, base, _, slots} ->
+        List.reduce([base | Tree.values(slots)], here, fn part, found -> of(part, found) end)
+
+      _ -> Tree.fold_children(x, here, fn child, found -> of(child, found) end)
+    end
+  end
+
+  fn symbols(x: Typed.X) :: [String] do
+    case x do
+      {:call, symbol, _} -> [symbol]
+      {:call_io, symbol, _, _} -> [symbol]
+      {:call_c, symbol, _, _, _} -> [symbol]
+      {:fun_ref, symbol, _} -> [symbol]
+      _ -> []
+    end
+  end
+
+  fn patterns(x: Typed.X) :: [Typed.Pat] do
+    case x do
+      {:match, pattern, _} -> [pattern]
+
+      {:release_rest, _, _, pattern} -> [pattern]
+
+      {:case, _, arms} ->
+        List.map(arms, fn arm ->
+          let {pattern, _, _} = arm
+
+          pattern
+        end)
+
+      {:with, _, steps, _, _} ->
+        List.map(steps, fn step ->
+          case step do
+            {:try, pattern, _, _} -> pattern
+            {:set, pattern, _} -> pattern
+          end
+        end)
+
+      _ -> []
+    end
+  end
+
+  fn of_pattern(pattern: Typed.Pat, sink acc: [String]) :: [String] do
+    case pattern do
+      {:word, e} -> of(e, acc)
+      {:text_is, e} -> of(e, acc)
+      {:tuple, _, _, slots} -> of_slots(slots, acc)
+      {:record, _, _, slots} -> of_slots(slots, acc)
+      {:list, items, rest} -> List.reduce(items, of_rest(rest, acc), fn item, found -> of_pattern(item, found) end)
+      _ -> acc
+    end
+  end
+
+  fn of_slots(slots: [Typed.PatPlaced], sink acc: [String]) :: [String] do
+    List.reduce(slots, acc, fn slot, found ->
+      let {_, pattern} = slot
+
+      of_pattern(pattern, found)
+    end)
+  end
+
+  fn of_rest(rest: Typed.Pat?, sink acc: [String]) :: [String] do
+    case rest do
+      nil -> acc
+      pattern -> of_pattern(pattern, acc)
+    end
+  end
+end

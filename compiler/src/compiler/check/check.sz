@@ -1,0 +1,170 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, ConstDecl, Decl }
+from compiler.program import { Assignable, Fun, Mod, Named, Program, Try }
+
+mod Check do
+  pub fn unsupported(f: Fun) :: Body do
+    let trap = Typed.new(:never, {:native, :trap, []})
+
+    %Body{fun: f, params: List.range(0, List.length(f.params)), code: trap}
+  end
+
+  pub fn function(program: Program, module: Mod, f: Fun, decl: Decl, env: Unify.Env) :: Try.T({Body, [Need.T]}) do
+    made(context(program, module, f, env), decl)
+  end
+
+  pub fn running(program: Program, module: Mod, f: Fun, decl: Decl, env: Unify.Env) :: Try.T({Body, [Need.T]}) do
+    made(%Context{context(program, module, f, env) | running: true}, decl)
+  end
+
+  fn context(program: Program, module: Mod, f: Fun, env: Unify.Env) :: Context do
+    %Context{program: program, module: module, function: f, env: env, open: f.generic or env != []}
+  end
+
+  fn made(context: Context, decl: Decl) :: Try.T({Body, [Need.T]}) do
+    with {:ok, {body, done}} <- checked(context, decl, %Scope{}) do
+      {:ok, {body, done.needs}}
+    end
+  end
+
+  pub fn const_value(program: Program, module: Mod, c: ConstDecl, running: Bool) :: Try.T({Typed.E, Scope}) do
+    let context = %Context{apart(program, module, :never) | constant: true, running: running}
+    let value: Ast.Expr = case c.written do
+      nil -> c.value
+      t -> {:typed, c.at, c.value, t}
+    end
+
+    with {:ok, found, done} <- Expression.value(context, %Scope{}, value) do
+      {:ok, {found, done}}
+    end
+  end
+
+  fn apart(program: Program, module: Mod, want: Type.T) :: Context do
+    let f = %Fun{
+      module: module.name,
+      name: "",
+      params: [],
+      ret: want,
+      symbol: "",
+      private: true,
+      generic: false,
+      decl: nil
+    }
+
+    %Context{program: program, module: module, function: f}
+  end
+
+  pub fn hints(program: Program, module: Mod, f: Fun, decl: Decl) :: [Scope.Hint] do
+    let context = %Context{program: program, module: module, function: f, open: f.generic}
+
+    case checked(context, decl, %Scope{hints: []}) do
+      {:error, _, _} -> []
+
+      {:ok, {_, done}} ->
+        case done.hints do
+          nil -> []
+          found -> found
+        end
+    end
+  end
+
+  pub fn constant(program: Program, module: Mod, e: Ast.Expr, want: Type.T) :: Try.T(Typed.E) do
+    with {:ok, {value, _}} <- constant_with_needs(program, module, e, want) do
+      {:ok, value}
+    end
+  end
+
+  # Also the generic instances it needs: an empty map calls `Map.new`.
+  pub fn constant_with_needs(program: Program, module: Mod, e: Ast.Expr, want: Type.T) :: Try.T({Typed.E, [Need.T]}) do
+    let context = apart(program, module, want)
+
+    with {:ok, value, done} <- Expression.fitting(context, %Scope{}, e, want, :where_field) do
+      {:ok, {Conversion.coerce(context, value, want), done.needs}}
+    end
+  end
+
+  fn checked(context: Context, decl: Decl, scope: Scope) :: Try.T({Body, Scope}) do
+    let f = context.function
+
+    with {:ok, ids, inside} <- NewName.added(context, scope, decl.params, f.params),
+         :ok <- defaults_fit(context, List.zip(decl.params, f.params), decl.defaults),
+         {:ok, answer, done} <- body(context, changed(inside, List.zip(ids, decl.params)), decl.body),
+         :ok <- inouts_kept(done, List.zip(ids, decl.params)) do
+      let code = case Conversion.widened(context, answer, f.ret) do
+        nil -> answer
+        wider -> wider
+      end
+      let returned = Typed.type_of(code)
+
+      if (returned != :unit and Assignable.assignable?(context.program, returned, f.ret)) do
+        let body = %Body{
+          fun: f,
+          params: ids,
+          code: Conversion.coerce(context, code, f.ret),
+          notes: done.notes,
+          calls: List.reverse(done.calls),
+          reads: done.reads,
+          places: done.places
+        }
+
+        case if (Context.in_std?(context)), do: nil, else: Inbox.forged(context, body.code, decl.at) do
+          nil -> {:ok, {body, done}}
+          {at, t} -> {:error, at, Msg.of(:forged_address, [Type.show(t)])}
+        end
+      else
+        case Inbox.refused(context, code, f.ret) do
+          nil -> {:error, decl.at, Msg.of(:return_mismatch, [f.name, Type.show(returned), Type.show(f.ret)])}
+          why -> {:error, decl.at, why}
+        end
+      end
+    end
+  end
+
+  fn changed(scope: Scope, params: [{Int, Ast.Param}]) :: Scope do
+    List.fold(params, scope, fn param, acc ->
+      case param do
+        {id, {:param, _, _, :inout, _}} -> Scope.variable(acc, id)
+        _ -> acc
+      end
+    end)
+  end
+
+  fn body(context: Context, scope: Scope, code: Ast.Expr?) :: Scope.Value do
+    case code do
+      nil -> {:error, 0, Msg.of(:function_without_body, [])}
+      found -> Expression.check(%Context{context | want: context.function.ret, tail: true}, scope, found)
+    end
+  end
+
+  fn defaults_fit(context: Context, params: [{Ast.Param, Type.T}], defaults: [Ast.Field]) :: Scope.Passed do
+    case params do
+      [] -> :ok
+
+      [{{:param, _, name, _, _}, t} | rest] ->
+        case Named.find(defaults, name) do
+          nil -> defaults_fit(context, rest, defaults)
+
+          value ->
+            with {:ok, _, _} <- Expression.fitting(context, %Scope{}, value, t, :where_parameter) do
+              defaults_fit(context, rest, defaults)
+            end
+        end
+    end
+  end
+
+  fn inouts_kept(scope: Scope, params: [{Int, Ast.Param}]) :: Scope.Passed do
+    case params do
+      [] -> :ok
+
+      [{id, {:param, at, name, :inout, _}} | rest] ->
+        if (Scope.consumer(scope, id) == nil) do
+          inouts_kept(scope, rest)
+        else
+          {:error, at, Msg.of(:inout_left_consumed, [name])}
+        end
+
+      [_ | rest] -> inouts_kept(scope, rest)
+    end
+  end
+end

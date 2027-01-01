@@ -1,0 +1,135 @@
+from std.os import { Process }
+from compiler.text import { Text }
+from compiler.messages import { Msg }
+
+mod Target do
+  pub struct
+    arch: Arch,
+    system: System,
+    cpu: Cpu = :baseline
+
+  pub type Arch = :x86_64 | :aarch64
+  pub type System = :macos | :linux | :linux_gnu
+  pub type Cpu = :baseline | :native | {:model, String}
+  pub type Found = {:ok, Target} | {:error, String}
+
+  pub fn host() :: Target do
+    let {system, machine} = Process.host()
+    let arm = List.member?(["arm64", "aarch64"], String.trim(machine))
+    let mac = String.trim(system) == "Darwin"
+
+    %Target{arch: if (arm), do: :aarch64, else: :x86_64, system: if (mac), do: :macos, else: :linux_gnu}
+  end
+
+  # How many integer and float registers LLVM uses to return a value. Larger values go through memory.
+  pub fn answer_registers(t: Target) :: {Int, Int}, do: if (t.arch == :aarch64), do: {8, 8}, else: {3, 2}
+
+  pub fn chosen(target: String, cpu: String) :: Found do
+    with {:ok, found} <- (if (target == ""), do: {:ok, host()}, else: read(target)) do
+      let known = processor?(cpu)
+
+      if (known), do: {:ok, %Target{found | cpu: cpu_of(found, cpu)}}, else: {:error, Msg.text(:cpu_unknown, [cpu])}
+    end
+  end
+
+  # This text goes to a shell command and to the linker, so only safe characters are allowed.
+  fn processor?(name: String) :: Bool do
+    Text.words?(List.fold(["+", ".", "_"], name, fn mark, left -> String.replace(left, mark, "") end))
+  end
+
+  fn cpu_of(t: Target, cpu: String) :: Cpu do
+    case cpu do
+      "" -> if (t.arch == host().arch), do: :native, else: :baseline
+      "baseline" -> :baseline
+      "native" -> :native
+      model -> {:model, model}
+    end
+  end
+
+  fn read(text: String) :: Found do
+    case String.split(text, "-") do
+      ["x86_64" | system] -> read_system(:x86_64, system, text)
+      ["aarch64" | system] -> read_system(:aarch64, system, text)
+      _ -> {:error, Msg.text(:target_unknown, [text])}
+    end
+  end
+
+  fn read_system(arch: Arch, system: [String], text: String) :: Found do
+    case system do
+      ["macos"] -> {:ok, %Target{arch: arch, system: :macos}}
+      ["macos", ""] -> {:ok, %Target{arch: arch, system: :macos}}
+      ["linux"] -> {:ok, %Target{arch: arch, system: :linux}}
+      ["linux", "none"] -> {:ok, %Target{arch: arch, system: :linux}}
+      ["linux", "gnu"] -> {:ok, %Target{arch: arch, system: :linux_gnu}}
+      _ -> {:error, Msg.text(:target_unknown, [text])}
+    end
+  end
+
+  pub fn replacing(system: String) :: String do
+    case system do
+      "linux-native" -> "x86_64-linux"
+      "darwin" -> name(%Target{host() | system: :macos})
+      "linux" -> name(%Target{host() | system: :linux_gnu})
+      _ -> "ARCH-OS[-ABI]"
+    end
+  end
+
+  pub fn buildable(t: Target) :: Shell.Done do
+    let here = host()
+
+    case t.system do
+      :linux when t.arch != :x86_64 -> {:error, Msg.text(:target_runtime_missing, [name(t)])}
+      :linux_gnu when not here?(t) and sysroot() == nil -> {:error, libc_missing(t, here)}
+      :macos when here.system != :macos -> {:error, Msg.text(:target_needs_sdk, [name(t), name(here)])}
+      _ -> :ok
+    end
+  end
+
+  fn libc_missing(t: Target, here: Target) :: String do
+    let missing = Msg.text(:target_needs_libc, [name(t), name(here)])
+
+    if (t.arch == :x86_64), do: missing <> Msg.text(:target_without_libc, []), else: missing
+  end
+
+  pub fn sysroot() :: String?, do: Environment.value("ZYSU_SYSROOT")
+
+  pub fn arch_name(t: Target) :: String do
+    case t.arch do
+      :x86_64 -> "x86_64"
+      :aarch64 -> "aarch64"
+    end
+  end
+
+  pub fn name(t: Target) :: String do
+    case t.system do
+      :macos -> arch_name(t) <> "-macos"
+      :linux -> arch_name(t) <> "-linux-none"
+      :linux_gnu -> arch_name(t) <> "-linux-gnu"
+    end
+  end
+
+  pub fn tags(t: Target) :: [String] do
+    case t.system do
+      :macos -> [arch_name(t), "darwin", "libc", "posix"]
+      :linux -> [arch_name(t), "linux", "native"]
+      :linux_gnu -> [arch_name(t), "linux", "libc", "posix"]
+    end
+  end
+
+  pub fn triple(t: Target) :: String do
+    case {t.system, t.arch} do
+      {:macos, :aarch64} -> "arm64-apple-macos"
+      {:macos, :x86_64} -> "x86_64-apple-macos"
+      {:linux, _} -> arch_name(t) <> "-unknown-linux"
+      {:linux_gnu, _} -> arch_name(t) <> "-unknown-linux-gnu"
+    end
+  end
+
+  pub fn native?(t: Target) :: Bool, do: t.system == :linux
+
+  pub fn here?(t: Target) :: Bool do
+    let here = host()
+
+    t.arch == here.arch and (t.system == :macos) == (here.system == :macos)
+  end
+end

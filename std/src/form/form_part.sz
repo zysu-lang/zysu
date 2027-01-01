@@ -1,0 +1,72 @@
+# The headers of a field (RFC 7578, section 4). The sender wrote `filename`: show it, but never use it as a path.
+mod FormPart do
+  pub struct
+    name: String,
+    filename: String? = nil,
+    content_type: String = "text/plain",
+    # The names are in lower case.
+    headers: [{String, String}] = []
+
+  pub fn read(text: String) :: Result(FormPart, FormError) do
+    with {:ok, headers} <- fields(String.split(unfolded(text), "\r\n"), []) do
+      let encoding = String.lower(header(headers, "content-transfer-encoding", "binary"))
+
+      # RFC 7578, section 4.7, deprecates it. An encoding that changes the bytes would be misread, so it is refused.
+      if (not List.member?(["7bit", "8bit", "binary"], encoding)) do
+        {:error, {:damaged, "a field with the encoding " <> encoding}}
+      else
+        named(headers, header(headers, "content-disposition", ""))
+      end
+    end
+  end
+
+  # A line that starts with a space continues the one before (RFC 5322, section 2.2.3).
+  fn unfolded(text: String) :: String do
+    String.replace(String.replace(text, "\r\n ", " "), "\r\n\t", " ")
+  end
+
+  fn header(headers: [{String, String}], name: String, usual: String) :: String do
+    case HeaderValue.option(headers, name) do
+      nil -> usual
+      value -> value
+    end
+  end
+
+  fn fields(lines: [String], sink found: [{String, String}]) :: Result([{String, String}], FormError) do
+    case lines do
+      [] ->
+        {:ok, List.reverse(found)}
+
+      [line | rest] ->
+        case String.split_once(line, ":") do
+          {name, value} when name != "" and String.trim(name) == name ->
+            fields(rest, [{String.lower(name), String.trim(value)} | found])
+
+          _ -> {:error, {:damaged, "a header of a field"}}
+        end
+    end
+  end
+
+  fn named(headers: [{String, String}], disposition: String) :: Result(FormPart, FormError) do
+    case HeaderValue.read(disposition) do
+      {:ok, {"form-data", options}} ->
+        case HeaderValue.option(options, "name") do
+          nil ->
+            {:error, {:damaged, "a field without a name"}}
+
+          name ->
+            {
+              :ok,
+              %FormPart{
+                name: name,
+                filename: HeaderValue.option(options, "filename"),
+                content_type: header(headers, "content-type", "text/plain"),
+                headers: headers
+              }
+            }
+        end
+
+      _ -> {:error, {:damaged, "a field that does not say what it is"}}
+    end
+  end
+end

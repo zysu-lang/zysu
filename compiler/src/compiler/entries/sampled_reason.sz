@@ -1,0 +1,117 @@
+from compiler.types import { Type }
+from compiler.check import { ShapeName }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+# A reason with a record that has samples: `{:over_limit, Usage}`. The library gets, for each sample, the reason, its
+# name and a function that returns the program's answer. The library decides if and when to call it.
+mod SampledReason do
+  pub struct
+    tag: String,
+    samples: RecordSamples
+
+  # Whether `stops` takes them, as third parameter (`type e` does not count).
+  pub fn heard?(library: Mod) :: Bool do
+    List.any?(Ast.functions(library.items), fn d -> d.name == "stops" and List.length(d.params) == 3 end)
+  end
+
+  pub fn all(p: Program, annotations: [Mod], library: String, reason: Type.T) :: [SampledReason] do
+    List.flat_map(ShapeName.unfolded(p, [reason]), fn alternative ->
+      case ShapeName.parts(alternative) do
+        {tag, [held]} ->
+          let samples = RecordSamples.of(p, annotations, library, held)
+
+          if (samples == nil), do: [], else: [%SampledReason{tag: tag, samples: samples}]
+
+        _ -> []
+      end
+    end)
+  end
+
+  pub fn told(p: Program, graph: ProviderGraph, library: Mod, at: Int, reason: Type.T) :: Ast.Expr do
+    let answer = List.find(graph.answers, fn one -> one.library == library.name end)
+    let calls = if (answer == nil) do
+      []
+    else
+      List.map(all(p, graph.annotations, library.name, reason), fn one ->
+        let made: Ast.Expr = {:remote, at, Program.reference(answer.module.name), name(answer, one), []}
+
+        made
+      end)
+    end
+    let none: Ast.Expr = {:list, at, [], nil}
+    let joined = List.reduce(calls, none, fn call, done -> {:binary, at, :concat, done, call} end)
+
+    # The list may be empty, so its type is written.
+    {:typed, at, joined, KnownType.written(at, type_of(p, answer))}
+  end
+
+  # `[{String, String, () -> Answer}]`. Without a function that answers, `Answer` is `:none` and not `Never`, since the
+  # library may require a protocol of it.
+  fn type_of(p: Program, answer: ReasonAnswer?) :: Type.T do
+    let given: [Type.T] = if (answer == nil) do
+      []
+    else
+      ProviderLibrary.known(p, answer.module, answer.decl.ret)
+    end
+    let answered = case given do
+      [t] -> t
+      _ -> {:atom, "none"}
+    end
+
+    {:list, {:tuple, [:string, :string, {:fn, [], answered}]}}
+  end
+
+  fn name(answer: ReasonAnswer, one: SampledReason) :: String do
+    let record = RecordSamples.own_name(one.samples.record.name)
+
+    "#{answer.decl.name}@#{RecordSamples.own_name(answer.library)}@#{one.tag}@#{record}"
+  end
+
+  # The samples of each record, and one function beside each answering function for each reason.
+  pub fn written(p: Program, annotations: [Mod], answers: [ReasonAnswer]) :: [{RecordSamples?, String, Decl}] do
+    let found = List.flat_map(answers, fn answer ->
+      let library = Program.get(p, answer.library)
+
+      if (library != nil and heard?(library)) do
+        List.flat_map(all(p, annotations, answer.library, answer.takes), fn one ->
+          let samples = one.samples
+
+          [
+            {samples, RecordSamples.home(samples.record), RecordSamples.decl(samples)},
+            {nil, answer.module.name, asking(p, answer, one)}
+          ]
+        end)
+      else
+        []
+      end
+    end)
+
+    Map.values(Map.from_pairs(List.map(found, fn one ->
+      let {_, home, d} = one
+
+      {home <> "." <> d.name, one}
+    end)))
+  end
+
+  # `List.map(samples(), fn one -> ... end)`: `{name, value}` becomes `{"over_limit", name, fn -> refused({:over_limit,
+  # value}) end}`.
+  fn asking(p: Program, answer: ReasonAnswer, one: SampledReason) :: Decl do
+    let at = answer.at
+    let value: Ast.Expr = {:tuple, at, [{:atom, at, one.tag}, {:name, at, "value"}]}
+    let asked: Ast.Expr = {:remote, at, Program.reference(answer.module.name), answer.decl.name, [value]}
+    let told: Ast.Expr = {:tuple, at, [WrittenCode.text(at, one.tag), {:name, at, "name"}, {:lambda, at, [], asked}]}
+    let pattern: Ast.Pat = {:p_tuple, at, [{:p_name, at, "name"}, {:p_name, at, "value"}]}
+    let opened: Ast.Expr = {:case, at, {:name, at, "one"}, [WrittenCode.clause(at, pattern, told)]}
+    let each: Ast.Expr = {:lambda, at, [{:param, at, "one", :borrow, nil}], opened}
+    let samples = RecordSamples.called(one.samples, at)
+
+    %Decl{
+      at: at,
+      name: name(answer, one),
+      params: [],
+      ret: KnownType.written(at, type_of(p, answer)),
+      body: WrittenCode.block(at, {:remote, at, StandardLibrary.std_full(p, "List"), "map", [samples, each]})
+    }
+  end
+end

@@ -1,0 +1,118 @@
+from std.os import { Clock, Process, Processes }
+
+# Runs the tests one at a time, each in its own process. `zysu test` generates the list.
+mod Runner do
+  pub struct Case do
+    name: String
+    file: String
+    line: Int
+    limit_ms: Int = 10000
+    tags: [String] = []
+    skip: String? = nil
+    work: () -> :ok
+  end
+
+  pub fn run(cases: [Case], args: [String]) :: :ok do
+    let start = Clock.monotonic_ns()
+    let wish = Wish.of(args)
+    let paper = wish.paper
+    let chosen = List.filter(cases, fn one -> Wish.wants?(wish, one.name, one.file, one.line, one.tags) end)
+    let count = List.length(chosen)
+
+    print("")
+    let {skipped, wanted} = List.partition(chosen, fn one -> one.skip != nil end)
+    let failures = files(wanted, wish, [])
+
+    for (one in skipped) do
+      print(
+        " #{Paper.skipped(paper)} #{one.name}   #{Paper.colored(paper, :gray, "#{one.skip}  #{one.file}:#{one.line}")}"
+      )
+    end
+    for (one in failures) do
+      print("")
+      Failure.shown(paper, one)
+    end
+    if (count == 0) do
+      print(" " <> Paper.colored(paper, :red, Paper.said(paper, "no test was picked", "nenhum teste foi escolhido")))
+    end
+    print(
+      "\n #{ended(paper, List.length(wanted), List.length(failures), List.length(skipped))}   #{time(paper, start)}\n"
+    )
+    if (failures != [] or count == 0), do: Process.exit(1), else: :ok
+  end
+
+  fn time(paper: Paper, start: Int) :: String do
+    Paper.colored(paper, :gray, Paper.time(paper, (Clock.monotonic_ns() - start) / 10000000))
+  end
+
+  fn ended(paper: Paper, count: Int, failed: Int, skipped: Int) :: String do
+    let passed = count - failed
+    let good = "#{passed} #{Paper.said(paper, "passed", if (passed == 1), do: "passou", else: "passaram")}"
+    let bad = "#{failed} #{Paper.said(paper, "failed", if (failed == 1), do: "falhou", else: "falharam")}"
+
+    let left = "#{skipped} #{Paper.said(paper, "skipped", if (skipped == 1), do: "pulado", else: "pulados")}"
+
+    Paper.colored(paper, :green, good) <>
+      (if (failed == 0), do: "", else: "   " <> Paper.colored(paper, :red, bad)) <>
+      (if (skipped == 0), do: "", else: "   " <> Paper.colored(paper, :yellow, left))
+  end
+
+  fn files(cases: [Case], wish: Wish, sink failures: [Failure]) :: [Failure] do
+    case cases do
+      [] ->
+        failures
+
+      [first | _] ->
+        let mine = List.take_while(cases, fn one -> one.file == first.file end)
+
+        if (wish.names), do: print(" " <> Paper.colored(wish.paper, :bold, first.file)), else: :ok
+        let found = List.flat_map(mine, fn one -> watched(one, wish, failures) end)
+
+        if (not wish.names), do: in_one_line(wish.paper, first.file, List.length(mine), List.length(found)), else: :ok
+        files(List.drop(cases, List.length(mine)), wish, failures ++ found)
+    end
+  end
+
+  # The limit cannot end a test that never waits, so a second process watches and reports it.
+  fn watched(one: Case, wish: Wish, before: [Failure]) :: [Failure] do
+    let watcher: Pid(:ended) = spawn fn -> watching(one, wish, before) end
+    let found = tried(one, wish)
+
+    Processes.post(watcher, :ended)
+    found
+  end
+
+  fn watching(one: Case, wish: Wish, before: [Failure]) :: :ok receives :ended do
+    receive do
+      :ended -> :ok
+    after
+      one.limit_ms + 2000 -> given_up(one, wish, before)
+    end
+  end
+
+  fn given_up(one: Case, wish: Wish, before: [Failure]) :: :ok do
+    let stuck = %Failure{name: one.name, file: one.file, first: one.line, line: one.line, why: {:stuck, one.limit_ms}}
+
+    for (failure in before ++ [stuck]) do
+      print("")
+      Failure.shown(wish.paper, failure)
+    end
+    print("")
+    Process.exit(1)
+  end
+
+  fn tried(one: Case, wish: Wish) :: [Failure] do
+    let failure = Failure.of(one.name, one.file, one.line, one.limit_ms, one.work)
+
+    if (wish.names) do
+      print("   #{Paper.mark(wish.paper, failure == nil)} #{one.name}")
+    end
+    if (failure == nil), do: [], else: [failure]
+  end
+
+  fn in_one_line(paper: Paper, file: String, count: Int, failed: Int) :: :ok do
+    let how_many = if (failed == 0), do: "#{count}", else: "#{count - failed} #{Paper.said(paper, "of", "de")} #{count}"
+
+    print(" #{Paper.mark(paper, failed == 0)} #{file}   #{Paper.colored(paper, :gray, how_many)}")
+  end
+end

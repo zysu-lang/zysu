@@ -1,0 +1,5415 @@
+from std.net.tls import { TlsConfig }
+from std.internal.time import { Civil }
+from std.os.Processes import { ExitReason }
+from std.net.dns import { Dns, DnsResolver }
+from std.net.http3 import { H3Client, Http3 }
+from std.os.Clock import { now, monotonic_ms }
+from std.os import { Mailbox, Processes, Task }
+from std.codec import { Decode, DecodeError, Encode }
+from std.text import { Json, JsonReadOptions, JsonReader }
+from std.internal.runtime import { Deadlines, Naps, StackRoom }
+from std.net.http2 import { H2Asked, H2Client, H2Request, Http2 }
+from std.net.quic import { Quic, QuicConfig, QuicEndpoint, QuicPeer }
+from std.net import { HappyEyeballs, Idna, IoDeadline, Ip, Tcp, TcpListener, TcpListeners, TcpSocket, Udp }
+
+mod HttpIo do
+  pub type Error = :closed | :timeout | :reset | :truncated | :failed
+
+  pub type Read = {:ok, Binary} | {:error, Error}
+
+  pub type Wrote = :ok | {:error, Error}
+
+  pub type NetError =
+    | :closed
+    | :timeout
+    | :connection_reset
+    | :broken_pipe
+    | :refused
+    | :address_in_use
+    | :unreachable
+    | :no_memory
+    | :unsupported
+    | :bad_address
+    | {:errno, Int}
+end
+
+# What lasts as long as the connection. Requests, answers and bodies are copied often, so they hold it by one pointer: a
+# list of one. One per connection, so that cores do not contend for one reference count.
+mod HttpWire do
+  pub struct
+    transport: HttpTransport,
+    config: HttpServerConfig
+
+  pub fn of(transport: HttpTransport, config: HttpServerConfig) :: [HttpWire] do
+    [%HttpWire{transport: transport, config: config}]
+  end
+
+  pub fn transport(wire: [HttpWire]) :: HttpTransport do
+    case wire do
+      [w | _] -> w.transport
+      [] -> exit(:no_wire)
+    end
+  end
+
+  pub fn config(wire: [HttpWire]) :: HttpServerConfig do
+    case wire do
+      [w | _] -> w.config
+      [] -> exit(:no_wire)
+    end
+  end
+
+  pub fn fd(wire: [HttpWire]) :: Int do
+    case wire do
+      [w | _] -> w.transport.fd
+      [] -> -1
+    end
+  end
+
+  pub fn secure?(wire: [HttpWire]) :: Bool do
+    case wire do
+      [w | _] -> w.transport.secure
+      [] -> false
+    end
+  end
+
+  pub fn reader(wire: [HttpWire]) :: (Int) -> HttpIo.Read do
+    case wire do
+      [w | _] -> w.transport.read
+      [] -> exit(:no_wire)
+    end
+  end
+
+  pub fn writer(wire: [HttpWire]) :: (Binary) -> HttpIo.Wrote do
+    case wire do
+      [w | _] -> w.transport.write
+      [] -> exit(:no_wire)
+    end
+  end
+
+  pub fn stop(wire: [HttpWire]) :: HttpStop? do
+    case wire do
+      [w | _] -> w.config.stop
+      [] -> nil
+    end
+  end
+
+  pub fn write_ms(wire: [HttpWire]) :: Int do
+    case wire do
+      [w | _] -> w.config.write_ms
+      [] -> 0
+    end
+  end
+
+  pub fn drain_bytes(wire: [HttpWire]) :: Int do
+    case wire do
+      [w | _] -> w.config.drain_bytes
+      [] -> 0
+    end
+  end
+
+  pub fn alt_svc(wire: [HttpWire]) :: String do
+    case wire do
+      [w | _] -> w.config.alt_svc
+      [] -> ""
+    end
+  end
+end
+
+mod HttpBody do
+  pub struct
+    wire: [HttpWire],
+    buffer: Binary,
+    at: Int,
+    mode: Int,
+    left: Int,
+    chunk: Int,
+    trailers: [{String, String}],
+    limit: Int,
+    taken: Int,
+    wait_ms: Int,
+    header_bytes: Int,
+    fields: Int
+end
+
+mod HttpReader do
+  pub struct
+    body: HttpBody,
+    origin: String,
+    keep: Bool,
+    status: Int,
+    reason: String,
+    version: Int,
+    fields: [{String, String}],
+    reused: Bool,
+    sending: {HttpSender, HttpTransport}? = nil
+end
+
+mod HttpHead do
+  pub struct
+    first: String,
+    fields: [{String, String}],
+    size: Int
+end
+
+mod Http do
+  pub type Error =
+    | {:io, HttpIo.Error}
+    | {:status, Int}
+    | :bad_url
+    | :unsupported_scheme
+    | :resolve_failed
+    | :connect_failed
+    | :tls_failed
+    | :bad_response
+    | :too_large
+    | :too_many_redirects
+    | :bad_field
+    | :body_not_replayable
+    | :insecure_redirect
+
+  pub type Handler = (HttpExchange) -> HttpExchange
+
+  pub type JsonBody(t) = {:ok, t, HttpExchange} | {:invalid, DecodeError, HttpExchange} | {:error, Int, HttpExchange}
+
+  pub type JsonItems(a) =
+    | {:ok, a, HttpExchange}
+    | {:invalid, DecodeError, a, HttpExchange}
+    | {:error, Int, HttpExchange}
+
+  pub type GroupMsg = {:down, ExitReason} | {:accepted, TcpSocket}
+
+  fn settled(given: HttpServerConfig?) :: HttpServerConfig do
+    let config = case given do
+      nil -> %HttpServerConfig{}
+      chosen -> chosen
+    end
+
+    if (config.qpack_table < 0), do: %HttpServerConfig{config | qpack_table: 0}, else: config
+  end
+
+  fn bare_layer(socket: TcpSocket, step: HttpTransport.Layer, data: Binary) :: HttpIo.Read do
+    case step do
+      :send ->
+        case TcpSocket.write_bytes(socket, data) do
+          {:ok, _} -> {:ok, Binary.new(0)}
+          {:error, why} -> {:error, io_error(why)}
+        end
+
+      :offer ->
+        case TcpSocket.write_now(socket, data) do
+          {:ok, count} -> {:ok, HttpSender.after(data, count)}
+          {:error, why} -> {:error, io_error(why)}
+        end
+
+      _ -> {:ok, data}
+    end
+  end
+
+  fn plain_transport(socket: TcpSocket) :: HttpTransport do
+    %HttpTransport{
+      read: fn max ->
+        case TcpSocket.read(socket, max) do
+          {:ok, data} -> {:ok, data}
+          {:error, why} -> {:error, io_error(why)}
+        end
+      end,
+      write: fn data ->
+        case TcpSocket.write_bytes(socket, data) do
+          {:ok, _} -> :ok
+          {:error, why} -> {:error, io_error(why)}
+        end
+      end,
+      close: fn -> TcpSocket.close(socket) end,
+      fd: TcpSocket.fd(socket),
+      secure: false,
+      session: fn -> nil end,
+      recv: fn max ->
+        case TcpSocket.read(socket, max) do
+          {:ok, data} -> {:ok, data}
+          {:error, why} -> {:error, io_error(why)}
+        end
+      end,
+      layer: fn step, data -> bare_layer(socket, step, data) end,
+      turn: fn turn ->
+        case turn do
+          :shut_read -> TcpSocket.shutdown_read(socket)
+
+          :shut_write -> TcpSocket.shutdown_write(socket)
+
+          :rested -> :ok
+
+          _ ->
+            let _ = TcpSocket.rested(socket)
+
+            :ok
+        end
+      end,
+      alpn: ""
+    }
+  end
+
+  pub fn io_error(why: HttpIo.NetError) :: HttpIo.Error do
+    case why do
+      :closed -> :closed
+      :timeout -> :timeout
+      :connection_reset -> :reset
+      :broken_pipe -> :reset
+      _ -> :failed
+    end
+  end
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn tchar?(c: Int) :: Bool do
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 33 or c == 35 or c == 36 or
+      c == 37 or c == 38 or c == 39 or c == 42 or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or
+      c == 124 or c == 126
+  end
+
+  fn token?(text: String) :: Bool, do: String.byte_size(text) > 0 and token_from?(text, 0)
+
+  fn token_from?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+      tchar?(String.byte_at(text, i)) -> token_from?(text, i + 1)
+      true -> false
+    end
+  end
+
+  fn value_byte?(c: Int) :: Bool, do: c == 9 or c == 32 or (c >= 33 and c <= 126) or c >= 128
+
+  fn field_value?(text: String) :: Bool, do: value_from?(text, 0)
+
+  fn value_from?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+      value_byte?(String.byte_at(text, i)) -> value_from?(text, i + 1)
+      true -> false
+    end
+  end
+
+  fn ows?(c: Int) :: Bool, do: c == 32 or c == 9
+
+  fn trimmed(text: String) :: String do
+    let size = String.byte_size(text)
+    let first = skip_ows(text, 0, size)
+    let last = back_ows(text, size, first)
+
+    String.slice(text, first, last - first)
+  end
+
+  fn skip_ows(text: String, i: Int, size: Int) :: Int do
+    if (i < size and ows?(String.byte_at(text, i))), do: skip_ows(text, i + 1, size), else: i
+  end
+
+  fn back_ows(text: String, i: Int, floor: Int) :: Int do
+    if (i > floor and ows?(String.byte_at(text, i - 1))), do: back_ows(text, i - 1, floor), else: i
+  end
+
+  fn text_of(data: Binary, start: Int, count: Int) :: String do
+    let part: String = Binary.slice(data, start, count)
+
+    part
+  end
+
+  fn bytes_of(text: String) :: Binary do
+    let data: Binary = text
+
+    data
+  end
+
+  pub fn reason(status: Int) :: String do
+    case status do
+      100 -> "Continue"
+      101 -> "Switching Protocols"
+      102 -> "Processing"
+      103 -> "Early Hints"
+      200 -> "OK"
+      201 -> "Created"
+      202 -> "Accepted"
+      203 -> "Non-Authoritative Information"
+      204 -> "No Content"
+      205 -> "Reset Content"
+      206 -> "Partial Content"
+      207 -> "Multi-Status"
+      208 -> "Already Reported"
+      226 -> "IM Used"
+      300 -> "Multiple Choices"
+      301 -> "Moved Permanently"
+      302 -> "Found"
+      303 -> "See Other"
+      304 -> "Not Modified"
+      305 -> "Use Proxy"
+      307 -> "Temporary Redirect"
+      308 -> "Permanent Redirect"
+      400 -> "Bad Request"
+      401 -> "Unauthorized"
+      402 -> "Payment Required"
+      403 -> "Forbidden"
+      404 -> "Not Found"
+      405 -> "Method Not Allowed"
+      406 -> "Not Acceptable"
+      407 -> "Proxy Authentication Required"
+      408 -> "Request Timeout"
+      409 -> "Conflict"
+      410 -> "Gone"
+      411 -> "Length Required"
+      412 -> "Precondition Failed"
+      413 -> "Content Too Large"
+      414 -> "URI Too Long"
+      415 -> "Unsupported Media Type"
+      416 -> "Range Not Satisfiable"
+      417 -> "Expectation Failed"
+      421 -> "Misdirected Request"
+      422 -> "Unprocessable Content"
+      423 -> "Locked"
+      424 -> "Failed Dependency"
+      425 -> "Too Early"
+      426 -> "Upgrade Required"
+      428 -> "Precondition Required"
+      429 -> "Too Many Requests"
+      431 -> "Request Header Fields Too Large"
+      451 -> "Unavailable For Legal Reasons"
+      500 -> "Internal Server Error"
+      501 -> "Not Implemented"
+      502 -> "Bad Gateway"
+      503 -> "Service Unavailable"
+      504 -> "Gateway Timeout"
+      505 -> "HTTP Version Not Supported"
+      506 -> "Variant Also Negotiates"
+      507 -> "Insufficient Storage"
+      508 -> "Loop Detected"
+      511 -> "Network Authentication Required"
+      _ -> ""
+    end
+  end
+
+  pub fn imf_date(seconds: Int) :: String do
+    let days = seconds / 86400
+    let rest = seconds - days * 86400
+    let {year, month, day} = Civil.date(days)
+    let weekday = day_name(days - (days / 7) * 7)
+
+    "#{weekday}, #{two(day)} #{month_name(month)} #{year} #{two(rest / 3600)}:#{two((rest / 60) - (rest / 3600) * 60)}:#{two(rest - (rest / 60) * 60)} GMT"
+  end
+
+  fn day_name(i: Int) :: String do
+    case i do
+      0 -> "Thu"
+      1 -> "Fri"
+      2 -> "Sat"
+      3 -> "Sun"
+      4 -> "Mon"
+      5 -> "Tue"
+      _ -> "Wed"
+    end
+  end
+
+  fn month_name(m: Int) :: String do
+    case m do
+      1 -> "Jan"
+      2 -> "Feb"
+      3 -> "Mar"
+      4 -> "Apr"
+      5 -> "May"
+      6 -> "Jun"
+      7 -> "Jul"
+      8 -> "Aug"
+      9 -> "Sep"
+      10 -> "Oct"
+      11 -> "Nov"
+      _ -> "Dec"
+    end
+  end
+
+  fn two(n: Int) :: String, do: if (n < 10), do: "0#{n}", else: "#{n}"
+
+  pub fn parse_date(text: String) :: Int? do
+    let parts = String.words(String.replace(text, ",", " "))
+
+    case parts do
+      [_, day, month, year, clock, "GMT"] -> dated(day, month, year, clock)
+
+      [_, dmy, clock, "GMT"] ->
+        case String.split(dmy, "-") do
+          [day, month, short] ->
+            let y = digits_as_int(short, 2)
+
+            if (y < 0), do: nil, else: dated(day, month, "#{if (y < 70), do: 2000 + y, else: 1900 + y}", clock)
+
+          _ -> nil
+        end
+
+      [_, month, day, clock, year] -> dated(day, month, year, clock)
+
+      _ -> nil
+    end
+  end
+
+  fn dated(day: String, month: String, year: String, clock: String) :: Int? do
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m = index_of(months, month, 1)
+    let d = digits_as_int(day, if (String.byte_size(day) == 1), do: 1, else: 2)
+    let y = digits_as_int(year, 4)
+
+    case String.split(clock, ":") do
+      [hh, mm, ss] ->
+        let h = digits_as_int(hh, 2)
+        let mi = digits_as_int(mm, 2)
+        let sec = digits_as_int(ss, 2)
+
+        if (m < 1 or d < 1 or d > 31 or y < 0 or h < 0 or h > 23 or mi < 0 or mi > 59 or sec < 0 or sec > 60) do
+          nil
+        else
+          let days = Civil.days(y, m, d)
+
+          if (Civil.date(days) == {y, m, d}), do: days * 86400 + h * 3600 + mi * 60 + sec, else: nil
+        end
+
+      _ -> nil
+    end
+  end
+
+  fn digits_as_int(text: String, count: Int) :: Int do
+    if (String.byte_size(text) == count and digits?(text, 0)), do: number_of(text), else: -1
+  end
+
+  fn index_of(items: [String], wanted: String, i: Int) :: Int do
+    case items do
+      [] -> 0
+      [x | rest] -> if (x == wanted), do: i, else: index_of(rest, wanted, i + 1)
+    end
+  end
+
+  pub fn field_of(fields: [{String, String}], name: String) :: String? do
+    let wanted = String.lower(name)
+    let found = values_named(fields, wanted, [])
+
+    case found do
+      [] -> nil
+      [one] -> one
+      many -> if (wanted == "set-cookie"), do: list_head(many), else: String.join(many, ", ")
+    end
+  end
+
+  fn list_head(items: [String]) :: String do
+    case items do
+      [x | _] -> x
+      [] -> ""
+    end
+  end
+
+  pub fn values_named(fields: [{String, String}], name: String, sink acc: [String]) :: [String] do
+    case fields do
+      [] -> List.reverse(acc)
+      [{n, v} | rest] -> values_named(rest, name, if (n == name), do: [v | acc], else: acc)
+    end
+  end
+
+  fn tokens_of(fields: [{String, String}], name: String) :: [String] do
+    List.reverse(tokens_from(fields, name, []))
+  end
+
+  fn tokens_from(fields: [{String, String}], name: String, sink acc: [String]) :: [String] do
+    case fields do
+      [] -> acc
+
+      [{n, v} | rest] ->
+        tokens_from(rest, name, if (n == name), do: value_tokens(v, 0, String.byte_size(v), acc), else: acc)
+    end
+  end
+
+  fn value_tokens(v: String, start: Int, size: Int, sink acc: [String]) :: [String] do
+    if (start > size) do
+      acc
+    else
+      let stop = comma_from(v, start, size)
+      let first = skip_ows(v, start, stop)
+      let last = back_ows(v, stop, first)
+      let next = if (last > first), do: [lowered_part(v, first, last - first) | acc], else: acc
+
+      value_tokens(v, stop + 1, size, next)
+    end
+  end
+
+  fn comma_from(v: String, i: Int, size: Int) :: Int do
+    if (i < size and String.byte_at(v, i) != 44), do: comma_from(v, i + 1, size), else: i
+  end
+
+  fn lowered_part(v: String, start: Int, count: Int) :: String do
+    let part = if (start == 0 and count == String.byte_size(v)), do: v, else: String.slice(v, start, count)
+
+    if (upper_in?(part, 0, count)), do: String.lower(part), else: part
+  end
+
+  fn upper_in?(text: String, i: Int, size: Int) :: Bool do
+    cond do
+      i >= size -> false
+      String.byte_at(text, i) >= 65 and String.byte_at(text, i) <= 90 -> true
+      true -> upper_in?(text, i + 1, size)
+    end
+  end
+
+  pub fn has_token?(fields: [{String, String}], name: String, token: String) :: Bool do
+    case fields do
+      [] -> false
+      [{n, v} | rest] -> (n == name and value_has?(v, 0, String.byte_size(v), token)) or has_token?(rest, name, token)
+    end
+  end
+
+  fn value_has?(v: String, start: Int, size: Int, token: String) :: Bool do
+    if (start > size) do
+      false
+    else
+      let stop = comma_from(v, start, size)
+      let first = skip_ows(v, start, stop)
+      let last = back_ows(v, stop, first)
+
+      same_folded?(v, first, last - first, token) or value_has?(v, stop + 1, size, token)
+    end
+  end
+
+  fn folded(c: Int) :: Int, do: if (c >= 65 and c <= 90), do: c + 32, else: c
+
+  fn same_folded?(text: String, start: Int, count: Int, lower: String) :: Bool do
+    count == String.byte_size(lower) and folded_from?(text, start, lower, 0, count)
+  end
+
+  fn folded_from?(text: String, start: Int, lower: String, i: Int, count: Int) :: Bool do
+    cond do
+      i >= count -> true
+      folded(String.byte_at(text, start + i)) != String.byte_at(lower, i) -> false
+      true -> folded_from?(text, start, lower, i + 1, count)
+    end
+  end
+
+  fn found_crlf(data: Binary, start: Int) :: Int do
+    let size = Binary.size(data)
+
+    if (start + 1 >= size) do
+      -1
+    else
+      if (byte(data, start) == 13 and byte(data, start + 1) == 10), do: start, else: found_crlf(data, start + 1)
+    end
+  end
+
+  fn head_end(data: Binary, start: Int) :: Int do
+    let size = Binary.size(data)
+
+    cond do
+      start + 3 >= size -> -1
+      byte(data, start + 3) != 10 -> head_end(data, start + 1)
+      byte(data, start) == 13 and byte(data, start + 1) == 10 and byte(data, start + 2) == 13 -> start + 4
+      true -> head_end(data, start + 1)
+    end
+  end
+
+  fn ready_reader(wire: [HttpWire], buffer: Binary, at: Int, header_bytes: Int, fields: Int) :: HttpBody do
+    %HttpBody{
+      wire: wire,
+      buffer: buffer,
+      at: at,
+      mode: 0,
+      left: 0,
+      chunk: -1,
+      trailers: [],
+      limit: 0,
+      taken: 0,
+      wait_ms: 0,
+      header_bytes: header_bytes,
+      fields: fields
+    }
+  end
+
+  fn timed_read(b: HttpBody, max: Int) :: HttpIo.Read do
+    let reader = HttpWire.reader(b.wire)
+    let {got, fired} = IoDeadline.read_guarded(HttpWire.fd(b.wire), b.wait_ms, fn -> reader(max) end)
+
+    if (fired), do: {:error, :timeout}, else: got
+  end
+
+  fn more(b: HttpBody, max: Int) :: {:ok, HttpBody} | {:error, HttpIo.Error, HttpBody} do
+    case timed_read(b, max) do
+      {:error, why} ->
+        {:error, why, b}
+
+      {:ok, data} ->
+        let size = Binary.size(b.buffer)
+
+        if (b.at >= size) do
+          {:ok, %HttpBody{b | buffer: data, at: 0}}
+        else
+          let rest = Binary.slice(b.buffer, b.at, size - b.at)
+
+          {:ok, %HttpBody{b | buffer: Binary.concat(rest, data), at: 0}}
+        end
+    end
+  end
+
+  pub fn quiet_ms() :: Int, do: Naps.quiet_ms()
+
+  # Waits for the first bytes, `ms` at most; 0 is no limit. After `quiet_ms` the connection sleeps: it frees its read
+  # buffer, the TLS buffers and the stack pages below this point until something comes.
+  fn first_bytes(wire: [HttpWire], ms: Int, large: Bool) :: HttpIo.Read do
+    let brief = if (ms <= 0 or ms > quiet_ms()), do: quiet_ms(), else: ms
+
+    case bytes_within(wire, brief, first_room(large)) do
+      {:error, :timeout} when brief != ms ->
+        let left = if (ms <= 0), do: 0, else: ms - brief
+        let turn = HttpWire.transport(wire).turn
+        let {_, late} = StackRoom.asleep(fn ->
+          IoDeadline.read_guarded(HttpWire.fd(wire), left, fn -> turn(:readable) end)
+        end)
+
+        if (late), do: {:error, :timeout}, else: bytes_within(wire, left, first_room(large))
+
+      got -> got
+    end
+  end
+
+  # The first read uses a 4 KiB block with its heap header, or 16 KiB after a large request. Larger ones would be held
+  # by every waiting connection, and the heap could not return them all.
+  fn first_room(large: Bool) :: Int, do: if (large), do: 16368, else: 4080
+
+  fn bytes_within(wire: [HttpWire], ms: Int, room: Int) :: HttpIo.Read do
+    let reader = HttpWire.reader(wire)
+    let {got, fired} = IoDeadline.read_guarded(HttpWire.fd(wire), ms, fn -> reader(room) end)
+
+    if (fired), do: {:error, :timeout}, else: got
+  end
+
+  fn skipped_blank(b: HttpBody, count: Int) :: HttpBody do
+    let size = Binary.size(b.buffer)
+
+    if (count < 4 and b.at + 1 < size and byte(b.buffer, b.at) == 13 and byte(b.buffer, b.at + 1) == 10) do
+      skipped_blank(%HttpBody{b | at: b.at + 2}, count + 1)
+    else
+      b
+    end
+  end
+
+  pub type HeadRead = {:ok, HttpHead, HttpBody} | {:error, Int, HttpBody} | {:io, HttpIo.Error, HttpBody}
+
+  fn head_read(
+    b: HttpBody,
+    line_limit: Int,
+    request: Bool,
+    first_ms: Int,
+    rest_ms: Int,
+    scan: Int,
+    until: Int
+  ) :: HeadRead do
+    let clean = if (request), do: skipped_blank(b, 0), else: b
+    let size = Binary.size(clean.buffer)
+    let start = if (scan > clean.at), do: scan, else: clean.at
+    let found = head_end(clean.buffer, start)
+    let checked_to = if (found > 0), do: found, else: size
+
+    cond do
+      bare_lf?(clean.buffer, start, checked_to, clean.at) ->
+        {:error, 400, clean}
+
+      found > 0 ->
+        let length = found - clean.at
+
+        if (length > clean.header_bytes) do
+          {:error, 431, clean}
+        else
+          let lines = if (request) do
+            clean.buffer
+          else
+            unfolded(clean.buffer, found_crlf(clean.buffer, clean.at) + 2, found, 0, [])
+          end
+
+          case parsed_head(lines, clean.at, found, line_limit, clean.fields) do
+            {:ok, head} -> {:ok, head, %HttpBody{clean | at: found}}
+            {:error, status} -> {:error, status, clean}
+          end
+        end
+
+      size - clean.at > clean.header_bytes ->
+        {
+          :error,
+          if (first_line_end(clean.buffer, clean.at) < 0 and size - clean.at > line_limit), do: 414, else: 431,
+          clean
+        }
+
+      request and first_line_end(clean.buffer, clean.at) < 0 and size - clean.at > line_limit ->
+        {:error, 414, clean}
+
+      true ->
+        let begun = size > clean.at
+        let due = cond do
+          until != 0 -> until
+          begun and rest_ms > 0 -> monotonic_ms() + rest_ms
+          true -> 0
+        end
+        let waiting = cond do
+          not begun -> first_ms
+          due > 0 -> due - monotonic_ms()
+          true -> rest_ms
+        end
+
+        if (begun and due > 0 and waiting <= 0) do
+          {:io, :timeout, clean}
+        else
+          let working = begun or not request
+
+          case if (working), do: more(%HttpBody{clean | wait_ms: waiting}, 65536), else: opened_with(clean, waiting) do
+            {:ok, fuller} ->
+              let next_scan = if (size - 3 > clean.at), do: size - 3 - clean.at + 0, else: 0
+
+              head_read(fuller, line_limit, request, first_ms, rest_ms, next_scan, due)
+
+            {:error, why, same} ->
+              {:io, why, same}
+          end
+        end
+    end
+  end
+
+  fn opened_with(b: HttpBody, ms: Int) :: {:ok, HttpBody} | {:error, HttpIo.Error, HttpBody} do
+    case first_bytes(b.wire, ms, false) do
+      {:ok, data} -> {:ok, %HttpBody{b | buffer: data, at: 0, wait_ms: ms}}
+      {:error, why} -> {:error, why, b}
+    end
+  end
+
+  fn first_line_end(data: Binary, start: Int) :: Int, do: found_crlf(data, start)
+
+  fn bare_lf?(data: Binary, i: Int, limit: Int, floor: Int) :: Bool do
+    cond do
+      i >= limit -> false
+      byte(data, i) == 10 and (i == floor or byte(data, i - 1) != 13) -> true
+      true -> bare_lf?(data, i + 1, limit, floor)
+    end
+  end
+
+  fn parsed_head(
+    data: Binary,
+    start: Int,
+    finish: Int,
+    line_limit: Int,
+    max_fields: Int
+  ) :: {:ok, HttpHead} | {:error, Int} do
+    let line_end = found_crlf(data, start)
+
+    if (line_end - start > line_limit) do
+      {:error, 414}
+    else
+      if (not clean_line?(data, start, line_end)) do
+        {:error, 400}
+      else
+        let first = text_of(data, start, line_end - start)
+
+        case fields_parsed(data, line_end + 2, finish - 2, [], 0, max_fields) do
+          {:ok, fields} -> {:ok, %HttpHead{first: first, fields: fields, size: finish - start}}
+          {:error, status} -> {:error, status}
+        end
+      end
+    end
+  end
+
+  fn clean_line?(data: Binary, start: Int, finish: Int) :: Bool do
+    cond do
+      start >= finish -> true
+      byte(data, start) == 13 or byte(data, start) == 10 or byte(data, start) == 0 -> false
+      true -> clean_line?(data, start + 1, finish)
+    end
+  end
+
+  # Joins folded header lines of old servers. The break becomes two spaces, so offsets stay. Refused in requests.
+  fn unfolded(data: Binary, line: Int, finish: Int, taken: Int, sink acc: [String]) :: Binary do
+    let line_end = found_crlf(data, line)
+    let next = line_end + 2
+
+    cond do
+      line_end < 0 or next >= finish ->
+        if (taken == 0) do
+          data
+        else
+          bytes_of(String.concat(List.reverse([text_of(data, taken, Binary.size(data) - taken) | acc])))
+        end
+
+      ows?(byte(data, next)) -> unfolded(data, next, finish, next, ["  ", text_of(data, taken, line_end - taken) | acc])
+
+      true -> unfolded(data, next, finish, taken, acc)
+    end
+  end
+
+  fn fields_parsed(
+    data: Binary,
+    at: Int,
+    finish: Int,
+    sink acc: [{String, String}],
+    count: Int,
+    max_fields: Int
+  ) :: {:ok, [{String, String}]} | {:error, Int} do
+    if (at >= finish) do
+      {:ok, List.reverse(acc)}
+    else
+      let line_end = found_crlf(data, at)
+
+      cond do
+        count >= max_fields -> {:error, 431}
+
+        line_end < 0 or line_end > finish -> {:error, 400}
+
+        not clean_line?(data, at, line_end) -> {:error, 400}
+
+        ows?(byte(data, at)) -> {:error, 400}
+
+        true ->
+          case field_line(data, at, line_end) do
+            nil -> {:error, 400}
+            pair -> fields_parsed(data, line_end + 2, finish, [pair | acc], count + 1, max_fields)
+          end
+      end
+    end
+  end
+
+  fn field_line(data: Binary, start: Int, finish: Int) :: {String, String}? do
+    let colon = colon_from(data, start, finish)
+
+    if (colon <= start or colon >= finish) do
+      nil
+    else
+      if (not name_bytes?(data, start, colon)) do
+        nil
+      else
+        let first = skip_ows_bytes(data, colon + 1, finish)
+        let last = back_ows_bytes(data, finish, first)
+
+        if (not value_bytes?(data, first, last)) do
+          nil
+        else
+          let value = if (last > first), do: text_of(data, first, last - first), else: ""
+
+          {name_of(data, start, colon - start), value}
+        end
+      end
+    end
+  end
+
+  fn colon_from(data: Binary, i: Int, finish: Int) :: Int do
+    if (i < finish and byte(data, i) != 58), do: colon_from(data, i + 1, finish), else: i
+  end
+
+  fn name_bytes?(data: Binary, i: Int, finish: Int) :: Bool do
+    cond do
+      i >= finish -> true
+      tchar?(byte(data, i)) -> name_bytes?(data, i + 1, finish)
+      true -> false
+    end
+  end
+
+  fn value_bytes?(data: Binary, i: Int, finish: Int) :: Bool do
+    cond do
+      i >= finish -> true
+      value_byte?(byte(data, i)) -> value_bytes?(data, i + 1, finish)
+      true -> false
+    end
+  end
+
+  fn skip_ows_bytes(data: Binary, i: Int, size: Int) :: Int do
+    if (i < size and ows?(byte(data, i))), do: skip_ows_bytes(data, i + 1, size), else: i
+  end
+
+  fn back_ows_bytes(data: Binary, i: Int, floor: Int) :: Int do
+    if (i > floor and ows?(byte(data, i - 1))), do: back_ows_bytes(data, i - 1, floor), else: i
+  end
+
+  fn name_of(data: Binary, start: Int, count: Int) :: String do
+    let known = known_name(data, start, count)
+
+    if (known != "") do
+      known
+    else
+      let raw = text_of(data, start, count)
+
+      if (upper_in?(raw, 0, count)), do: String.lower(raw), else: raw
+    end
+  end
+
+  fn known_name(data: Binary, start: Int, count: Int) :: String do
+    cond do
+      count == 4 and folded_bytes?(data, start, "host", 0, 4) -> "host"
+      count == 4 and folded_bytes?(data, start, "date", 0, 4) -> "date"
+      count == 14 and folded_bytes?(data, start, "content-length", 0, 14) -> "content-length"
+      count == 12 and folded_bytes?(data, start, "content-type", 0, 12) -> "content-type"
+      count == 17 and folded_bytes?(data, start, "transfer-encoding", 0, 17) -> "transfer-encoding"
+      count == 10 and folded_bytes?(data, start, "connection", 0, 10) -> "connection"
+      count == 10 and folded_bytes?(data, start, "user-agent", 0, 10) -> "user-agent"
+      count == 6 and folded_bytes?(data, start, "accept", 0, 6) -> "accept"
+      count == 6 and folded_bytes?(data, start, "server", 0, 6) -> "server"
+      count == 15 and folded_bytes?(data, start, "accept-encoding", 0, 15) -> "accept-encoding"
+      count == 15 and folded_bytes?(data, start, "accept-language", 0, 15) -> "accept-language"
+      count == 13 and folded_bytes?(data, start, "cache-control", 0, 13) -> "cache-control"
+      count == 6 and folded_bytes?(data, start, "expect", 0, 6) -> "expect"
+      count == 7 and folded_bytes?(data, start, "upgrade", 0, 7) -> "upgrade"
+      count == 8 and folded_bytes?(data, start, "location", 0, 8) -> "location"
+      count == 4 and folded_bytes?(data, start, "etag", 0, 4) -> "etag"
+      count == 13 and folded_bytes?(data, start, "last-modified", 0, 13) -> "last-modified"
+      count == 13 and folded_bytes?(data, start, "if-none-match", 0, 13) -> "if-none-match"
+      count == 17 and folded_bytes?(data, start, "if-modified-since", 0, 17) -> "if-modified-since"
+      count == 5 and folded_bytes?(data, start, "range", 0, 5) -> "range"
+      count == 13 and folded_bytes?(data, start, "content-range", 0, 13) -> "content-range"
+      count == 13 and folded_bytes?(data, start, "accept-ranges", 0, 13) -> "accept-ranges"
+      count == 6 and folded_bytes?(data, start, "cookie", 0, 6) -> "cookie"
+      count == 10 and folded_bytes?(data, start, "set-cookie", 0, 10) -> "set-cookie"
+      count == 13 and folded_bytes?(data, start, "authorization", 0, 13) -> "authorization"
+      count == 7 and folded_bytes?(data, start, "referer", 0, 7) -> "referer"
+      count == 6 and folded_bytes?(data, start, "origin", 0, 6) -> "origin"
+      count == 10 and folded_bytes?(data, start, "keep-alive", 0, 10) -> "keep-alive"
+      count == 2 and folded_bytes?(data, start, "te", 0, 2) -> "te"
+      count == 7 and folded_bytes?(data, start, "trailer", 0, 7) -> "trailer"
+      count == 4 and folded_bytes?(data, start, "vary", 0, 4) -> "vary"
+      count == 16 and folded_bytes?(data, start, "content-encoding", 0, 16) -> "content-encoding"
+      true -> ""
+    end
+  end
+
+  fn folded_bytes?(data: Binary, start: Int, lower: String, i: Int, count: Int) :: Bool do
+    cond do
+      i >= count -> true
+      folded(byte(data, start + i)) != String.byte_at(lower, i) -> false
+      true -> folded_bytes?(data, start, lower, i + 1, count)
+    end
+  end
+
+  fn digits?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+      String.byte_at(text, i) >= 48 and String.byte_at(text, i) <= 57 -> digits?(text, i + 1)
+      true -> false
+    end
+  end
+
+  pub type Framing = {:ok, Int, Int} | {:error, Int}
+
+  fn request_framing(fields: [{String, String}], version: Int) :: Framing do
+    let codings = tokens_of(fields, "transfer-encoding")
+    let lengths = values_named(fields, "content-length", [])
+
+    cond do
+      codings != [] and version == 10 -> {:error, 400}
+
+      codings != [] and lengths != [] -> {:error, 400}
+
+      codings != [] -> coded(codings)
+
+      # An empty Transfer-Encoding. It still overrides Content-Length.
+      values_named(fields, "transfer-encoding", []) != [] -> {:error, 400}
+
+      lengths != [] -> sized(lengths)
+
+      true -> {:ok, 0, 0}
+    end
+  end
+
+  fn coded(codings: [String]) :: Framing do
+    let chunked = List.filter(codings, fn c -> c == "chunked" end)
+    let others = List.filter(codings, fn c -> c != "chunked" end)
+
+    cond do
+      List.length(chunked) > 1 -> {:error, 400}
+      last_of(codings) != "chunked" -> {:error, 400}
+      others != [] -> {:error, 501}
+      true -> {:ok, 2, 0}
+    end
+  end
+
+  fn last_of(items: [String]) :: String do
+    case items do
+      [] -> ""
+      [x] -> x
+      [_ | rest] -> last_of(rest)
+    end
+  end
+
+  fn sized(lengths: [String]) :: Framing do
+    let values = List.map(String.split(String.join(lengths, ","), ","), fn v -> trimmed(v) end)
+
+    case values do
+      [] -> {:error, 400}
+
+      [first | rest] ->
+        if (
+          String.byte_size(first) == 0 or
+          String.byte_size(first) > 18 or
+          not digits?(first, 0) or
+          List.filter(rest, fn v -> v != first end) != []
+        ) do
+          {:error, 400}
+        else
+          case String.to_int(first) do
+            nil -> {:error, 400}
+            n -> if (n == 0), do: {:ok, 0, 0}, else: {:ok, 1, n}
+          end
+        end
+    end
+  end
+
+  pub type Piece = {:ok, Binary?, HttpBody} | {:error, Int, HttpBody} | {:io, HttpIo.Error, HttpBody}
+
+  fn piece(b: HttpBody) :: Piece do
+    case b.mode do
+      1 -> sized_piece(b)
+      2 -> chunked_piece(b)
+      3 -> until_close_piece(b)
+      _ -> {:ok, nil, b}
+    end
+  end
+
+  fn counted(b: HttpBody, data: Binary) :: Piece do
+    let taken = b.taken + Binary.size(data)
+
+    if (b.limit > 0 and taken > b.limit), do: {:error, 413, b}, else: {:ok, data, %HttpBody{b | taken: taken}}
+  end
+
+  fn sized_piece(b: HttpBody) :: Piece do
+    if (b.left <= 0) do
+      {:ok, nil, %HttpBody{b | mode: 4}}
+    else
+      let size = Binary.size(b.buffer)
+      let avail = size - b.at
+
+      if (avail > 0) do
+        let take = if (avail < b.left), do: avail, else: b.left
+        let data = if (b.at == 0 and take == size), do: b.buffer, else: Binary.slice(b.buffer, b.at, take)
+        let next = %HttpBody{b | at: b.at + take, left: b.left - take}
+
+        counted(next, data)
+      else
+        case timed_read(b, if (b.left < 65536), do: b.left, else: 65536) do
+          {:ok, data} ->
+            let got = Binary.size(data)
+
+            if (got <= b.left) do
+              counted(%HttpBody{b | left: b.left - got}, data)
+            else
+              counted(%HttpBody{b | buffer: data, at: b.left, left: 0}, Binary.slice(data, 0, b.left))
+            end
+
+          {:error, why} ->
+            {:io, if (why == :closed), do: :truncated, else: why, b}
+        end
+      end
+    end
+  end
+
+  fn until_close_piece(b: HttpBody) :: Piece do
+    let size = Binary.size(b.buffer)
+
+    if (size > b.at) do
+      let data = if (b.at == 0), do: b.buffer, else: Binary.slice(b.buffer, b.at, size - b.at)
+
+      counted(%HttpBody{b | buffer: Binary.new(0), at: 0}, data)
+    else
+      case timed_read(b, 65536) do
+        {:ok, data} -> counted(b, data)
+        {:error, :closed} -> {:ok, nil, %HttpBody{b | mode: 4}}
+        {:error, why} -> {:io, why, b}
+      end
+    end
+  end
+
+  fn chunked_piece(b: HttpBody) :: Piece do
+    let size = Binary.size(b.buffer)
+
+    cond do
+      b.chunk > 0 and size > b.at ->
+        let avail = size - b.at
+        let take = if (avail < b.chunk), do: avail, else: b.chunk
+        let data = Binary.slice(b.buffer, b.at, take)
+        let left = b.chunk - take
+
+        counted(%HttpBody{b | at: b.at + take, chunk: if (left == 0), do: -2, else: left}, data)
+
+      b.chunk > 0 ->
+        case timed_read(b, if (b.chunk < 65536), do: b.chunk, else: 65536) do
+          {:ok, data} ->
+            let got = Binary.size(data)
+
+            if (got <= b.chunk) do
+              let left = b.chunk - got
+
+              counted(%HttpBody{b | chunk: if (left == 0), do: -2, else: left}, data)
+            else
+              counted(%HttpBody{b | buffer: data, at: b.chunk, chunk: -2}, Binary.slice(data, 0, b.chunk))
+            end
+
+          {:error, why} ->
+            {:io, if (why == :closed), do: :truncated, else: why, b}
+        end
+
+      b.chunk == -2 ->
+        if (size - b.at >= 2) do
+          if (byte(b.buffer, b.at) == 13 and byte(b.buffer, b.at + 1) == 10) do
+            chunked_piece(%HttpBody{b | at: b.at + 2, chunk: -1})
+          else
+            {:error, 400, b}
+          end
+        else
+          refilled(b)
+        end
+
+      b.chunk == -1 ->
+        let line_end = found_crlf(b.buffer, b.at)
+
+        if (line_end < 0) do
+          if (size - b.at > 4096), do: {:error, 400, b}, else: refilled(b)
+        else
+          if (line_end - b.at > 4096 or not clean_line?(b.buffer, b.at, line_end)) do
+            {:error, 400, b}
+          else
+            case chunk_size(text_of(b.buffer, b.at, line_end - b.at)) do
+              nil -> {:error, 400, b}
+              0 -> trailers_read(%HttpBody{b | at: line_end + 2, chunk: -3})
+              n -> chunked_piece(%HttpBody{b | at: line_end + 2, chunk: n})
+            end
+          end
+        end
+
+      true ->
+        {:ok, nil, b}
+    end
+  end
+
+  fn refilled(b: HttpBody) :: Piece do
+    case more(b, 65536) do
+      {:ok, fuller} -> chunked_piece(fuller)
+      {:error, why, same} -> {:io, if (why == :closed), do: :truncated, else: why, same}
+    end
+  end
+
+  fn chunk_size(line: String) :: Int? do
+    let size = String.byte_size(line)
+    let digits = hex_run(line, 0, size)
+
+    if (digits == 0 or digits > 15) do
+      nil
+    else
+      let rest = String.slice(line, digits, size - digits)
+
+      if (extensions?(rest)), do: String.parse_int(String.slice(line, 0, digits), 16), else: nil
+    end
+  end
+
+  fn hex_run(text: String, i: Int, size: Int) :: Int do
+    if (i < size and hex_digit(String.byte_at(text, i)) >= 0), do: hex_run(text, i + 1, size), else: i
+  end
+
+  fn hex_digit(c: Int) :: Int do
+    cond do
+      c >= 48 and c <= 57 -> c - 48
+      c >= 97 and c <= 102 -> c - 87
+      c >= 65 and c <= 70 -> c - 55
+      true -> -1
+    end
+  end
+
+  fn extensions?(text: String) :: Bool do
+    let size = String.byte_size(text)
+    let at = skip_ows(text, 0, size)
+
+    cond do
+      at >= size -> true
+      String.byte_at(text, at) != 59 -> false
+      true -> extension_at?(text, skip_ows(text, at + 1, size), size)
+    end
+  end
+
+  fn extension_at?(text: String, at: Int, size: Int) :: Bool do
+    let name_end = token_end(text, at, size)
+
+    if (name_end == at) do
+      false
+    else
+      let next_at = skip_ows(text, name_end, size)
+
+      cond do
+        next_at >= size -> true
+
+        String.byte_at(text, next_at) == 59 -> extension_at?(text, skip_ows(text, next_at + 1, size), size)
+
+        String.byte_at(text, next_at) == 61 ->
+          let value_at = skip_ows(text, next_at + 1, size)
+          let value_end = if (value_at < size and String.byte_at(text, value_at) == 34) do
+            quoted_end(text, value_at + 1, size)
+          else
+            token_end(text, value_at, size)
+          end
+
+          if (value_end <= value_at) do
+            false
+          else
+            let next = skip_ows(text, value_end, size)
+
+            cond do
+              next >= size -> true
+              String.byte_at(text, next) == 59 -> extension_at?(text, skip_ows(text, next + 1, size), size)
+              true -> false
+            end
+          end
+
+        true -> false
+      end
+    end
+  end
+
+  fn token_end(text: String, i: Int, size: Int) :: Int do
+    if (i < size and tchar?(String.byte_at(text, i))), do: token_end(text, i + 1, size), else: i
+  end
+
+  fn quoted_end(text: String, i: Int, size: Int) :: Int do
+    cond do
+      i >= size -> -1
+      String.byte_at(text, i) == 34 -> i + 1
+      String.byte_at(text, i) == 92 -> if (i + 1 < size), do: quoted_end(text, i + 2, size), else: -1
+      value_byte?(String.byte_at(text, i)) -> quoted_end(text, i + 1, size)
+      true -> -1
+    end
+  end
+
+  fn trailers_read(b: HttpBody) :: Piece do
+    let size = Binary.size(b.buffer)
+
+    if (size - b.at >= 2 and byte(b.buffer, b.at) == 13 and byte(b.buffer, b.at + 1) == 10) do
+      {:ok, nil, %HttpBody{b | at: b.at + 2, mode: 4, chunk: -3}}
+    else
+      let found = head_end(b.buffer, if (b.at >= 2), do: b.at - 2, else: b.at)
+
+      if (found < 0) do
+        if (size - b.at > b.header_bytes) do
+          {:error, 431, b}
+        else
+          case more(b, 65536) do
+            {:ok, fuller} -> trailers_read(fuller)
+            {:error, why, same} -> {:io, if (why == :closed), do: :truncated, else: why, same}
+          end
+        end
+      else
+        case fields_parsed(b.buffer, b.at, found - 2, [], 0, b.fields) do
+          {:ok, fields} -> {:ok, nil, %HttpBody{b | at: found, mode: 4, trailers: fields}}
+          {:error, status} -> {:error, status, b}
+        end
+      end
+    end
+  end
+
+  pub type Target = {:ok, String, String, String, String} | {:error, Int}
+
+  fn request_target(method: String, target: String) :: Target do
+    cond do
+      target == "*" -> if (method == "OPTIONS"), do: {:ok, "*", "*", "", ""}, else: {:error, 400}
+
+      method == "CONNECT" ->
+        if (tunnel_target?(target)) do
+          {:ok, target, target, "", target}
+        else
+          {:error, 400}
+        end
+
+      String.starts_with?(target, "/") -> origin_target(target, "")
+
+      true -> absolute_target(target)
+    end
+  end
+
+  fn origin_target(target: String, authority: String) :: Target do
+    let {raw_path, query} = case String.index_of(target, "?") do
+      nil -> {target, ""}
+      at -> {String.slice(target, 0, at), String.slice(target, at + 1, String.byte_size(target) - at - 1)}
+    end
+
+    if (path_chars?(raw_path, 0) and query_chars?(query, 0)) do
+      case normalized_path(raw_path) do
+        nil -> {:error, 400}
+        path -> {:ok, path, raw_path, query, authority}
+      end
+    else
+      {:error, 400}
+    end
+  end
+
+  fn absolute_target(target: String) :: Target do
+    let lowered = String.lower(target)
+    let scheme_size = if (String.starts_with?(lowered, "http://")) do
+      7
+    else
+      if (String.starts_with?(lowered, "https://")), do: 8, else: 0
+    end
+
+    if (scheme_size == 0) do
+      {:error, 400}
+    else
+      let rest = String.slice(target, scheme_size, String.byte_size(target) - scheme_size)
+      let slash = case String.index_of(rest, "/") do
+        nil -> case String.index_of(rest, "?") do
+          nil -> String.byte_size(rest)
+          q -> q
+        end
+
+        s -> s
+      end
+      let authority = String.slice(rest, 0, slash)
+      let tail = String.slice(rest, slash, String.byte_size(rest) - slash)
+      let path_part = if (String.starts_with?(tail, "/")), do: tail, else: "/" <> tail
+
+      if (host_valid?(authority)), do: origin_target(path_part, authority), else: {:error, 400}
+    end
+  end
+
+  fn unreserved?(c: Int) :: Bool do
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 95 or
+      c == 126
+  end
+
+  fn sub_delim?(c: Int) :: Bool do
+    c == 33 or c == 36 or c == 38 or c == 39 or c == 40 or c == 41 or c == 42 or c == 43 or c == 44 or c == 59 or
+      c == 61
+  end
+
+  fn pchar_at?(text: String, i: Int) :: Int do
+    let c = String.byte_at(text, i)
+
+    cond do
+      unreserved?(c) or sub_delim?(c) or c == 58 or c == 64 -> 1
+
+      c == 37 and i + 2 < String.byte_size(text) + 0 and hex_digit(String.byte_at(text, i + 1)) >= 0 and
+        hex_digit(String.byte_at(text, i + 2)) >= 0 ->
+        3
+
+      true -> 0
+    end
+  end
+
+  fn path_chars?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+
+      String.byte_at(text, i) == 47 -> path_chars?(text, i + 1)
+
+      true ->
+        let step = pchar_at?(text, i)
+
+        if (step == 0), do: false, else: path_chars?(text, i + step)
+    end
+  end
+
+  fn query_chars?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+
+      String.byte_at(text, i) == 47 or String.byte_at(text, i) == 63 -> query_chars?(text, i + 1)
+
+      true ->
+        let step = pchar_at?(text, i)
+
+        if (step == 0), do: false, else: query_chars?(text, i + step)
+    end
+  end
+
+  fn authority?(text: String) :: Bool, do: authority_from?(text, 0)
+
+  fn authority_from?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+
+      unreserved?(String.byte_at(text, i)) or sub_delim?(String.byte_at(text, i)) or String.byte_at(text, i) == 58 or
+        String.byte_at(text, i) == 91 or String.byte_at(text, i) == 93 ->
+        authority_from?(text, i + 1)
+
+      String.byte_at(text, i) == 37 and i + 2 < String.byte_size(text) and
+        hex_digit(String.byte_at(text, i + 1)) >= 0 and hex_digit(String.byte_at(text, i + 2)) >= 0 ->
+        authority_from?(text, i + 3)
+
+      true -> false
+    end
+  end
+
+  pub fn normalized_path(raw: String) :: String? do
+    let encoded = if (String.contains?(raw, "%")), do: encoding_normalized(raw, 0, 0, []), else: raw
+
+    case encoded do
+      nil -> nil
+      text -> if (String.contains?(text, "/.")), do: dot_segments_removed(text), else: text
+    end
+  end
+
+  fn encoding_normalized(text: String, run: Int, i: Int, sink acc: [String]) :: String? do
+    let size = String.byte_size(text)
+
+    cond do
+      i >= size ->
+        String.concat(List.reverse(if (i > run), do: [String.slice(text, run, i - run) | acc], else: acc))
+
+      String.byte_at(text, i) == 37 ->
+        if (i + 2 >= size + 0 and i + 2 > size - 1) do
+          nil
+        else
+          let high = hex_digit(String.byte_at(text, i + 1))
+          let low = hex_digit(String.byte_at(text, i + 2))
+
+          if (high < 0 or low < 0) do
+            nil
+          else
+            let value = high * 16 + low
+            let piece = if (unreserved?(value)) do
+              String.from_byte(value)
+            else
+              String.upper(String.slice(text, i, 3))
+            end
+            let before = if (i > run), do: [String.slice(text, run, i - run) | acc], else: acc
+
+            encoding_normalized(text, i + 3, i + 3, [piece | before])
+          end
+        end
+
+      true ->
+        encoding_normalized(text, run, i + 1, acc)
+    end
+  end
+
+  pub fn dot_segments_removed(path: String) :: String do
+    let segments = String.split(path, "/")
+    let kept = segments_kept(segments, [])
+    let joined = String.join(kept, "/")
+    let absolute = if (String.starts_with?(path, "/") and not String.starts_with?(joined, "/")) do
+      "/" <> joined
+    else
+      joined
+    end
+    let ends_dir = String.ends_with?(path, "/.") or String.ends_with?(path, "/..")
+
+    if (ends_dir and not String.ends_with?(absolute, "/")), do: absolute <> "/", else: absolute
+  end
+
+  fn segments_kept(segments: [String], sink acc: [String]) :: [String] do
+    case segments do
+      [] -> List.reverse(acc)
+
+      ["." | rest] -> segments_kept(rest, acc)
+
+      [".." | rest] ->
+        case acc do
+          [] -> segments_kept(rest, acc)
+          [""] -> segments_kept(rest, acc)
+          [_ | older] -> segments_kept(rest, if (older == []), do: [""], else: older)
+        end
+
+      [s | rest] -> segments_kept(rest, [s | acc])
+    end
+  end
+
+  fn host_valid?(host: String) :: Bool do
+    let size = String.byte_size(host)
+
+    let colon = last_colon(host, size - 1)
+    let name = if (colon >= 0), do: String.slice(host, 0, colon), else: host
+
+    digits?(port_text(host), 0) and if (String.starts_with?(name, "[")) do
+      String.ends_with?(name, "]") and ip_literal?(name)
+    else
+      name != "" and authority?(name) and not String.contains?(name, ":") and not String.contains?(name, "[") and
+        not String.contains?(name, "]")
+    end
+  end
+
+  fn port_text(host: String) :: String do
+    let size = String.byte_size(host)
+    let colon = last_colon(host, size - 1)
+
+    if (colon < 0), do: "", else: String.slice(host, colon + 1, size - colon - 1)
+  end
+
+  fn tunnel_target?(target: String) :: Bool do
+    let port = port_text(target)
+
+    host_valid?(target) and String.byte_size(port) > 0 and String.byte_size(port) < 19 and number_of(port) > 0 and
+      number_of(port) < 65536
+  end
+
+  fn last_colon(text: String, i: Int) :: Int do
+    cond do
+      i < 0 -> -1
+      String.byte_at(text, i) == 58 -> i
+      String.byte_at(text, i) == 93 -> -1
+      true -> last_colon(text, i - 1)
+    end
+  end
+
+  # The host of an absolute target replaces the Host field (RFC 9112 3.2.2), also for whoever forwards the fields.
+  fn hosted(fields: [{String, String}], authority: String) :: [{String, String}] do
+    [{"host", authority} | List.filter(fields, fn f -> not names?([f], "host") end)]
+  end
+
+  pub fn serve(listener: TcpListener, handler: Handler, config: HttpServerConfig? = nil) :: :ok do
+    listening(listener, settled(config), handler, fn socket -> plain_transport(socket) end)
+  end
+
+  pub fn serve(listeners: TcpListeners, handler: Handler, config: HttpServerConfig? = nil) :: :ok do
+    listening_all(listeners, settled(config), handler, fn socket -> plain_transport(socket) end)
+  end
+
+  pub type ServeError = :bad_tls_config | :udp_listen
+
+  pub fn serve_tls(
+    listener: TcpListener,
+    tls: TlsConfig,
+    handler: Handler,
+    config: HttpServerConfig? = nil
+  ) :: :ok | {:error, ServeError} do
+    case Https.server_config(tls) do
+      nil -> {:error, :bad_tls_config}
+      secured -> listening(listener, settled(config), handler, fn socket -> Https.accept(socket, secured) end)
+    end
+  end
+
+  pub fn serve_tls(
+    listeners: TcpListeners,
+    tls: TlsConfig,
+    handler: Handler,
+    config: HttpServerConfig? = nil
+  ) :: :ok | {:error, ServeError} do
+    case Https.server_config(tls) do
+      nil -> {:error, :bad_tls_config}
+      secured -> listening_all(listeners, settled(config), handler, fn socket -> Https.accept(socket, secured) end)
+    end
+  end
+
+  pub fn serve_quic(endpoint: QuicEndpoint, handler: Handler, config: HttpServerConfig? = nil) :: :ok do
+    let settings = settled(config)
+
+    case settings.stop do
+      nil ->
+        quic_always(endpoint, settings, handler)
+
+      stop ->
+        let accepter: Pid(Bool) = Processes.launch_task(fn -> quic_accepting(endpoint, settings, handler, 0) end)
+
+        HttpStop.last_closed(stop, true)
+        Processes.exit_signal(accepter, :cancelled)
+    end
+  end
+
+  fn quic_always(endpoint: QuicEndpoint, config: HttpServerConfig, handler: Handler) :: :ok do
+    if (Processes.worker_index() >= 0 and not Processes.main_process?()) do
+      quic_accepting(endpoint, config, handler, 0)
+    else
+      let _ = Processes.launch_task(fn -> quic_accepting(endpoint, config, handler, 0) end)
+
+      Processes.drain()
+    end
+  end
+
+  pub fn serve_all(
+    listener: TcpListener,
+    udp_port: Int,
+    tls: TlsConfig,
+    handler: Handler,
+    config: HttpServerConfig? = nil
+  ) :: :ok | {:error, ServeError} do
+    serve_all(%TcpListeners{members: [listener], port: listener.port}, udp_port, tls, handler, config: config)
+  end
+
+  pub fn serve_all(
+    listeners: TcpListeners,
+    udp_port: Int,
+    tls: TlsConfig,
+    handler: Handler,
+    config: HttpServerConfig? = nil
+  ) :: :ok | {:error, ServeError} do
+    let settings = settled(config)
+
+    case Https.server_config(tls) do
+      nil -> {:error, :bad_tls_config}
+
+      secured ->
+        case Https.quic_config(tls) do
+          nil -> {:error, :bad_tls_config}
+
+          for_quic ->
+            let quic = Quic.with_idle_timeout(Quic.config(), settings.idle_ms)
+
+            case quic_opened(listeners.members, udp_port, for_quic, quic) do
+              [] ->
+                {:error, :udp_listen}
+
+              [first | rest] ->
+                let endpoints = [first | rest]
+                let told = %HttpServerConfig{settings | alt_svc: "h3=\":#{first.port}\"; ma=86400"}
+
+                List.each(endpoints, fn endpoint -> quic_started(endpoint, settings, handler) end)
+                listening_all(listeners, told, handler, fn socket -> Https.accept(socket, secured) end)
+                List.each(endpoints, fn endpoint -> Quic.close_endpoint(endpoint) end)
+            end
+        end
+    end
+  end
+
+  fn quic_started(endpoint: QuicEndpoint, config: HttpServerConfig, handler: Handler) :: :ok do
+    let _ = Processes.launch_task(fn -> quic_accepting(endpoint, config, handler, 0) end)
+
+    :ok
+  end
+
+  # QUIC listens only on the addresses of the TCP listeners, so that a local server is not exposed to the network.
+  fn quic_opened(members: [TcpListener], port: Int, tls: TlsConfig, config: QuicConfig) :: [QuicEndpoint] do
+    let addresses = List.flat_map(members, fn one ->
+      case one.address do
+        nil -> []
+        address -> [address]
+      end
+    end)
+
+    if (List.length(addresses) < List.length(members)) do
+      quic_endpoints(port, tls, config, 8)
+    else
+      quic_only(List.uniq(addresses), port, tls, config)
+    end
+  end
+
+  fn quic_only(addresses: [Ip.Address], port: Int, tls: TlsConfig, config: QuicConfig) :: [QuicEndpoint] do
+    case addresses do
+      [] -> []
+
+      [address | rest] ->
+        case Quic.listen(address, port, tls, config) do
+          nil -> []
+
+          one ->
+            let others = quic_only(rest, one.port, tls, config)
+
+            if (List.length(others) == List.length(rest)) do
+              [one | others]
+            else
+              Quic.close_endpoint(one)
+              []
+            end
+        end
+    end
+  end
+
+  # One socket per family: a dual-stack one cannot forbid fragments (RFC 9000 14) or read ECN for IPv4. Empty when the
+  # port is taken. With port 0, tries again if the port chosen for IPv4 is taken in IPv6.
+  fn quic_endpoints(port: Int, tls: TlsConfig, config: QuicConfig, tries: Int) :: [QuicEndpoint] do
+    case Quic.listen(Ip.any4(), port, tls, config) do
+      nil -> []
+
+      four ->
+        case Quic.listen(Ip.any6(), four.port, tls, config) do
+          nil -> without_ipv6(four, port, tls, config, tries)
+          six -> [four, six]
+        end
+    end
+  end
+
+  fn without_ipv6(four: QuicEndpoint, port: Int, tls: TlsConfig, config: QuicConfig, tries: Int) :: [QuicEndpoint] do
+    if (not udp6?()) do
+      [four]
+    else
+      Quic.close_endpoint(four)
+      if (port == 0 and tries > 1), do: quic_endpoints(port, tls, config, tries - 1), else: []
+    end
+  end
+
+  fn udp6?() :: Bool do
+    case Udp.bind(Ip.any6(), 0) do
+      {:error, _} -> false
+
+      {:ok, socket} ->
+        Udp.close(socket)
+        true
+    end
+  end
+
+  pub fn listen_and_serve(
+    port: Int,
+    handler: Handler,
+    config: HttpServerConfig? = nil,
+    backlog: Int = 4096
+  ) :: Result(:ok, HttpIo.NetError) do
+    case Tcp.listen(port, backlog: backlog) do
+      {:ok, group} -> {:ok, serve(group, handler, config: config)}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  pub fn listen_and_serve(
+    address: String,
+    handler: Handler,
+    config: HttpServerConfig? = nil,
+    backlog: Int = 4096
+  ) :: Result(:ok, HttpIo.NetError) do
+    case Tcp.listen(address, backlog: backlog) do
+      {:ok, listener} -> {:ok, serve(listener, handler, config: config)}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  pub fn listen_and_serve(
+    addresses: [String],
+    handler: Handler,
+    config: HttpServerConfig? = nil,
+    backlog: Int = 4096
+  ) :: Result(:ok, HttpIo.NetError) do
+    case Tcp.listen(addresses, backlog: backlog) do
+      {:ok, group} -> {:ok, serve(group, handler, config: config)}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  pub fn listen_and_serve(
+    address: Ip.Address,
+    port: Int,
+    handler: Handler,
+    config: HttpServerConfig? = nil,
+    backlog: Int = 4096
+  ) :: Result(:ok, HttpIo.NetError) do
+    case Tcp.listen(address, port, backlog: backlog) do
+      {:ok, listener} -> {:ok, serve(listener, handler, config: config)}
+      {:error, why} -> {:error, why}
+    end
+  end
+
+  fn quic_accepting(endpoint: QuicEndpoint, config: HttpServerConfig, handler: Handler, count: Int) :: :ok do
+    if (config.connections > 0 and count >= config.connections) do
+      :ok
+    else
+      case Quic.accept(endpoint) do
+        nil -> :ok
+
+        peer ->
+          let _ = Processes.launch_task(fn -> quic_connected(peer, config, handler) end)
+
+          quic_accepting(endpoint, config, handler, count + 1)
+      end
+    end
+  end
+
+  # No process watches the connection: it registers its own cleanup, and another one with the HttpStop.
+  fn quic_connected(peer: QuicPeer, config: HttpServerConfig, handler: Handler) :: :ok receives Http3.Msg do
+    if (peer.alpn != "h3" or not entered?(config)) do
+      Quic.close(peer, Http3.no_error(), "")
+    else
+      let me = self()
+
+      Processes.at_end(fn why ->
+        if (why != :normal) do
+          let code = if (HttpStop.cut?(config.stop)), do: Http3.request_cancelled(), else: Http3.internal_error()
+
+          Quic.close(peer, code, "")
+        end
+        left(config, 0)
+      end)
+      case config.stop do
+        nil -> :ok
+
+        stop ->
+          HttpStop.told(stop, fn -> Processes.post(me, :shutdown) end)
+          HttpStop.cutting(stop, fn ->
+            cut_off(stop, me, fn -> asked_running(try_call(me, fn r -> {:running, r} end, timeout: 200)) end)
+          end)
+      end
+      Http3.served(peer, config, handler)
+    end
+  end
+
+  fn cut_off(stop: HttpStop, worker: Pid(x), shared running: () -> Int) :: :ok do
+    let _ = spawn fn ->
+      HttpStop.lost(stop, running())
+      Processes.exit_signal(worker, :cancelled)
+    end
+
+    :ok
+  end
+
+  # No answer means that the connection is stuck writing. Count one.
+  fn asked_running(told: Result(Int, ExitReason)) :: Int do
+    case told do
+      {:ok, count} -> count
+      {:error, _} -> 1
+    end
+  end
+
+  fn entered?(config: HttpServerConfig) :: Bool do
+    case config.stop do
+      nil -> true
+      stop -> HttpStop.entered?(stop)
+    end
+  end
+
+  fn left(config: HttpServerConfig, cut: Int) :: :ok do
+    case config.stop do
+      nil -> :ok
+      stop -> HttpStop.left(stop, cut)
+    end
+  end
+
+  fn listening(
+    listener: TcpListener,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?
+  ) :: :ok do
+    case config.stop do
+      nil -> listening_always(listener, config, handler, wrap)
+      stop -> ended_by(stop, [listener], fn -> accepting(listener, config, handler, wrap, 0) end)
+    end
+  end
+
+  # With a HttpStop, `serve` returns only after the last connection closes.
+  fn ended_by(stop: HttpStop, members: [TcpListener], shared accept: () -> :ok) :: :ok do
+    HttpStop.closing(stop, fn -> List.each(members, fn listener -> TcpListener.close(listener) end) end)
+    Task.await(Task.async(accept), -1)
+    HttpStop.last_closed(stop, false)
+  end
+
+  fn listening_always(
+    listener: TcpListener,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?
+  ) :: :ok do
+    if (Processes.worker_index() >= 0 and not Processes.main_process?()) do
+      accepting(listener, config, handler, wrap, 0)
+    else
+      let _ = Processes.launch_task(fn -> accepting(listener, config, handler, wrap, 0) end)
+
+      Processes.drain()
+    end
+  end
+
+  fn listening_all(
+    group: TcpListeners,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?
+  ) :: :ok do
+    case config.stop do
+      nil -> listening_all_always(group, config, handler, wrap)
+      stop -> ended_by(stop, group.members, fn -> watching(group.members, config, handler, wrap) end)
+    end
+  end
+
+  fn listening_all_always(
+    group: TcpListeners,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?
+  ) :: :ok do
+    case group.members do
+      [one] -> listening(one, config, handler, wrap)
+
+      members ->
+        if (Processes.worker_index() >= 0 and not Processes.main_process?()) do
+          watching(members, config, handler, wrap)
+        else
+          let _ = Processes.launch_task(fn -> watching(members, config, handler, wrap) end)
+
+          Processes.drain()
+        end
+    end
+  end
+
+  fn watching(
+    members: [TcpListener],
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?
+  ) :: :ok do
+    # The caller may have messages of its own.
+    let held: Mailbox(GroupMsg) = Mailbox.open()
+    let box = Mailbox.pid(held)
+    let loops = List.map(members, fn listener -> loop_started(listener, config, handler, wrap, box) end)
+
+    watched(members, loops, List.length(loops), config, handler, wrap, box, 0)
+    Mailbox.close(held)
+  end
+
+  fn loop_started(
+    listener: TcpListener,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?,
+    box: Pid(GroupMsg)
+  ) :: AnyPid do
+    let limited = config.connections > 0
+    let loop = Processes.launch_monitored(
+      fn -> if (limited), do: handing(listener, box), else: accepting(listener, config, handler, wrap, 0) end,
+      box,
+      fn _, why -> {:down, why} end
+    )
+
+    Processes.tie(loop, self())
+    loop
+  end
+
+  # nil when the listener is closed. Other failures pass, as a lack of descriptors: retries from 5 ms up to 100.
+  fn next_socket(listener: TcpListener, wait_ms: Int = 5) :: TcpSocket? do
+    case TcpListener.accept(listener) do
+      {:ok, socket} -> socket
+
+      {:error, :closed} -> nil
+
+      # EINVAL: the socket no longer listens.
+      {:error, {:errno, 22}} -> nil
+
+      {:error, _} ->
+        let quiet: Mailbox(Bool) = Mailbox.open()
+        let _ = Mailbox.take(quiet, wait_ms)
+
+        Mailbox.close(quiet)
+        next_socket(listener, wait_ms: Int.min(wait_ms * 2, 100))
+    end
+  end
+
+  fn handing(listener: TcpListener, me: Pid(GroupMsg)) :: :ok do
+    case next_socket(listener) do
+      nil -> :ok
+
+      socket ->
+        Processes.post(me, {:accepted, socket})
+        handing(listener, me)
+    end
+  end
+
+  fn watched(
+    members: [TcpListener],
+    loops: [AnyPid],
+    running: Int,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?,
+    me: Pid(GroupMsg),
+    count: Int
+  ) :: :ok do
+    cond do
+      running == 0 -> :ok
+
+      config.connections > 0 and count >= config.connections ->
+        let _ = List.map(members, fn listener -> Tcp.shutdown_fd(TcpListener.fd(listener)) end)
+        let _ = List.map(loops, fn loop -> Processes.exit_signal(loop, :cancelled) end)
+
+        :ok
+
+      true ->
+        case Processes.take(me, -1) do
+          {:value, {:accepted, socket}} ->
+            let _ = Processes.launch_task(fn -> connected(socket, config, handler, wrap) end)
+
+            watched(members, loops, running, config, handler, wrap, me, count + 1)
+
+          {:value, {:down, _}} -> watched(members, loops, running - 1, config, handler, wrap, me, count)
+
+          :empty -> watched(members, loops, running, config, handler, wrap, me, count)
+        end
+    end
+  end
+
+  fn accepting(
+    listener: TcpListener,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?,
+    count: Int
+  ) :: :ok do
+    if (config.connections > 0 and count >= config.connections) do
+      :ok
+    else
+      case next_socket(listener) do
+        nil ->
+          :ok
+
+        socket ->
+          let _ = Processes.launch_task(fn -> connected(socket, config, handler, wrap) end)
+
+          accepting(listener, config, handler, wrap, count + 1)
+      end
+    end
+  end
+
+  # No process watches it: it registers its own cleanup, so a quiet connection costs one process.
+  fn connected(
+    socket: TcpSocket,
+    config: HttpServerConfig,
+    handler: Handler,
+    wrap: (TcpSocket) -> HttpTransport?
+  ) :: :ok receives Http2.Msg do
+    case begun_connection(wrap(socket), config, self()) do
+      nil -> :ok
+      wire -> session(wire, handler)
+    end
+  end
+
+  # nil when it is not to be served. Kept off the stack of the connection. The cleanup holds only the wire, one pointer.
+  fn begun_connection(made: HttpTransport?, config: HttpServerConfig, me: Pid(Http2.Msg)) :: [HttpWire]? do
+    cold()
+
+    case made do
+      nil -> nil
+
+      transport when not entered?(config) ->
+        closed(transport)
+        nil
+
+      transport ->
+        let wire = HttpWire.of(transport, config)
+
+        Deadlines.set_phase(transport.fd, 0)
+        Processes.at_end(fn why -> connection_ended(wire, why) end)
+        case config.stop do
+          nil -> :ok
+
+          stop ->
+            HttpStop.told(stop, fn -> said_goodbye(HttpWire.transport(wire), me) end)
+            HttpStop.cutting(stop, fn -> cut_connection(HttpWire.transport(wire), stop, me) end)
+        end
+        wire
+    end
+  end
+
+  # Runs in the process that is ending. After a fault the cleanup may take long, so another process does it.
+  fn connection_ended(wire: [HttpWire], why: ExitReason) :: :ok do
+    let config = HttpWire.config(wire)
+
+    if (why == :normal) do
+      left(config, 0)
+    else
+      let _ = spawn fn -> left(config, after_fault(HttpWire.transport(wire), config)) end
+
+      :ok
+    end
+  end
+
+  # Only HTTP/2 reads messages. HTTP/1.1 checks the HttpStop when it answers, and its wait for a request is ended here.
+  fn said_goodbye(transport: HttpTransport, worker: Pid(Http2.Msg)) :: :ok do
+    let turn = transport.turn
+
+    case Deadlines.phase(transport.fd) do
+      0 -> turn(:shut_read)
+      4 -> Processes.post(worker, :goodbye)
+      _ -> :ok
+    end
+  end
+
+  fn cut_connection(transport: HttpTransport, stop: HttpStop, worker: Pid(Http2.Msg)) :: :ok do
+    if (Deadlines.phase(transport.fd) == 4) do
+      cut_off(stop, worker, fn -> asked_running(try_call(worker, fn r -> {:running, r} end, timeout: 200)) end)
+    else
+      Processes.exit_signal(worker, :cancelled)
+    end
+  end
+
+  fn after_fault(transport: HttpTransport, config: HttpServerConfig) :: Int do
+    let cut = HttpStop.cut?(config.stop)
+    let fd = transport.fd
+    let _ = IoDeadline.cleared(fd)
+    let phase = Deadlines.phase(fd)
+    let unanswered = phase == 1 and not cut
+
+    HttpLeaving.ended(fd)
+    if (unanswered) do
+      let writer = transport.write
+      let _ = writer(last_answer(500, config))
+    end
+    Deadlines.set_phase(fd, 0)
+    if (unanswered), do: parted(transport, 1000), else: closed(transport)
+    if (cut and phase != 0 and phase != 4), do: 1, else: 0
+  end
+
+  fn session(wire: [HttpWire], handler: Handler) :: :ok receives Http2.Msg do
+    let transport = HttpWire.transport(wire)
+    let config = HttpWire.config(wire)
+
+    cond do
+      transport.alpn == "h2" -> Http2.served(wire, handler, Binary.new(0))
+
+      transport.secure -> served(wire, handler, %Kept{buffer: Binary.new(0)})
+
+      true ->
+        case first_octets(wire, config, Binary.new(0), 0) do
+          nil -> closed(transport)
+
+          {opening, due} ->
+            if (Binary.size(opening) >= 24 and Http2.preface?(opening)) do
+              Http2.served(wire, handler, opening)
+            else
+              let large = Binary.size(opening) >= first_room(false)
+
+              served(wire, handler, %Kept{buffer: opening, until: due, large: large})
+            end
+        end
+    end
+  end
+
+  fn first_octets(wire: [HttpWire], config: HttpServerConfig, got: Binary, until: Int) :: {Binary, Int}? do
+    let begun = Binary.size(got) > 0
+    let wait = cond do
+      not begun -> config.idle_ms
+      until > 0 -> until - monotonic_ms()
+      true -> config.header_ms
+    end
+
+    if (begun and until > 0 and wait <= 0) do
+      nil
+    else
+      case if (begun), do: bytes_within(wire, wait, 65536), else: first_bytes(wire, wait, false) do
+        {:error, _} -> nil
+
+        {:ok, data} ->
+          let all = if (begun), do: Binary.concat(got, data), else: data
+          let due = if (until == 0 and config.header_ms > 0), do: monotonic_ms() + config.header_ms, else: until
+
+          if (Binary.size(all) < 24 and Http2.preface?(all)) do
+            first_octets(wire, config, all, due)
+          else
+            {all, due}
+          end
+      end
+    end
+  end
+
+  # State between two requests: unread bytes, requests answered, the cached date, and the deadline for a head that
+  # already started. `large`: the last request filled the first read, so the next one probably will too.
+  struct Kept do
+    buffer: Binary
+    at: Int = 0
+    count: Int = 0
+    date_at: Int = 0
+    date_text: String = ""
+    known_peer: [{Ip.Address, Int}] = []
+    until: Int = 0
+    large: Bool = false
+    # Set when the last request left something to run (`HttpExchange.later`); then the connection ends.
+    later: [() -> :ok] = []
+  end
+
+  # Waits here, where the stack is shallow. `answered` runs on a borrowed stack, so a quiet connection keeps no pages.
+  fn served(wire: [HttpWire], handler: Handler, sink k: Kept) :: :ok do
+    case begun_with(wire, k) do
+      nil -> closed(HttpWire.transport(wire))
+
+      ready ->
+        case StackRoom.lent({wire, handler, ready}, fn one -> answered_there(one) end) do
+          nil -> :ok
+          next when left?(next.later) -> conversed(HttpWire.transport(wire), next.later)
+          next -> served(wire, handler, next)
+        end
+    end
+  end
+
+  fn left?(later: [() -> :ok]) :: Bool do
+    case later do
+      [] -> false
+      _ -> true
+    end
+  end
+
+  fn conversed(transport: HttpTransport, later: [() -> :ok]) :: :ok do
+    cold()
+    List.each(later, fn run -> run() end)
+    HttpLeaving.ended(transport.fd)
+    Deadlines.set_phase(transport.fd, 0)
+    closed(transport)
+  end
+
+  fn begun_with(wire: [HttpWire], sink k: Kept) :: Kept? do
+    if (Binary.size(k.buffer) > k.at) do
+      k
+    else
+      case first_bytes(wire, HttpWire.config(wire).idle_ms, k.large) do
+        {:ok, data} -> %Kept{k | buffer: data, at: 0, large: Binary.size(data) >= first_room(false)}
+        {:error, _} -> nil
+      end
+    end
+  end
+
+  fn answered_there(one: {[HttpWire], Handler, Kept}) :: Kept? do
+    let {wire, handler, k} = one
+
+    answered(wire, handler, k)
+  end
+
+  fn answered(wire: [HttpWire], handler: Handler, sink k: Kept) :: Kept? do
+    let config = HttpWire.config(wire)
+    let reader = ready_reader(wire, k.buffer, k.at, config.header_bytes, config.fields)
+
+    case head_read(reader, config.request_line, true, config.idle_ms, config.header_ms, 0, k.until) do
+      {:io, why, b} ->
+        if (why == :timeout and Binary.size(b.buffer) > b.at) do
+          failed_request(b, 408)
+        end
+        closed(HttpWire.transport(wire))
+        nil
+
+      {:error, status, b} ->
+        failed_request(b, status)
+        parted(HttpWire.transport(wire), parting_ms(HttpWire.stop(wire)))
+        nil
+
+      {:ok, head, b} ->
+        case exchange_of(head, b, k.date_at, k.date_text) do
+          {:error, status} ->
+            failed_request(b, status)
+            parted(HttpWire.transport(wire), parting_ms(HttpWire.stop(wire)))
+            nil
+
+          {:ok, ex} ->
+            let known = if (k.known_peer == []), do: ex, else: %HttpExchange{ex | known_peer: k.known_peer}
+
+            Deadlines.set_phase(HttpWire.fd(wire), 1)
+            after_handler(wire, handled(known, handler), k)
+        end
+    end
+  end
+
+  fn after_handler(wire: [HttpWire], answered: HttpExchange, sink k: Kept) :: Kept? do
+    case answered.later do
+      [] ->
+        let fd = HttpWire.fd(wire)
+        let most = HttpWire.config(wire).requests
+
+        HttpLeaving.ended(fd)
+        let done = finished_exchange(answered)
+
+        Deadlines.set_phase(fd, 0)
+        let next = k.count + 1
+
+        if (
+          done.keep and
+          not done.failed and
+          not done.upgraded and
+          not HttpStop.asked?(HttpWire.stop(wire)) and
+          (most == 0 or next < most)
+        ) do
+          after_answer(done, next, k.large)
+        else
+          if (unread?(done)) do
+            parted(HttpWire.transport(wire), parting_ms(HttpWire.stop(wire)))
+          else
+            closed(HttpWire.transport(wire))
+          end
+          nil
+        end
+
+      later -> %Kept{buffer: Binary.new(0), later: later}
+    end
+  end
+
+  fn after_answer(ex: HttpExchange, count: Int, large: Bool) :: Kept do
+    let b = ex.body
+    let kept = %Kept{
+      buffer: b.buffer,
+      at: b.at,
+      count: count,
+      date_at: ex.date_at,
+      date_text: ex.date_text,
+      known_peer: ex.known_peer,
+      large: large
+    }
+
+    if (Binary.size(b.buffer) > b.at), do: kept, else: %Kept{kept | buffer: Binary.new(0), at: 0}
+  end
+
+  fn unread?(ex: HttpExchange) :: Bool do
+    let b = ex.body
+    let whole = b.mode == 0 or b.mode == 4
+
+    not ex.failed and not ex.upgraded and (not whole or Binary.size(b.buffer) > b.at)
+  end
+
+  fn parting_ms(stop: HttpStop?) :: Int, do: if (HttpStop.asked?(stop)), do: 1000, else: 30000
+
+  # Closes in two steps (RFC 9112 9.6), because closing with unread data resets the connection and can destroy the
+  # answer. Discards input until the client closes, for `ms` at most and 5 s of silence.
+  fn parted(transport: HttpTransport, ms: Int) :: :ok do
+    let turn = transport.turn
+
+    turn(:shut_write)
+    thrown_away(transport, monotonic_ms() + ms)
+    closed(transport)
+  end
+
+  fn thrown_away(transport: HttpTransport, until: Int) :: :ok do
+    let left = Int.min(until - monotonic_ms(), 5000)
+
+    if (left <= 0) do
+      :ok
+    else
+      let recv = transport.recv
+      let {got, _} = IoDeadline.read_guarded(transport.fd, left, fn -> recv(65536) end)
+
+      case got do
+        {:ok, _} -> thrown_away(transport, until)
+        {:error, _} -> :ok
+      end
+    end
+  end
+
+  fn closed(transport: HttpTransport) :: :ok do
+    let shut = transport.close
+
+    shut()
+  end
+
+  # Invalid fields are dropped, so that the request still gets its answer.
+  pub fn own_fields(config: HttpServerConfig) :: [{String, String}] do
+    List.filter(config.own_fields, fn field ->
+      let {name, _} = field
+
+      checked_fields([field]) and not managed?(name)
+    end)
+  end
+
+  fn last_answer(status: Int, config: HttpServerConfig) :: Binary do
+    let own = String.concat(List.reverse(fields_text(own_fields(config), [])))
+    let end_of_all = "Content-Length: 0\r\nConnection: close\r\n\r\n"
+
+    bytes_of("HTTP/1.1 #{status} #{reason(status)}\r\nDate: #{imf_date(now())}\r\n#{own}#{end_of_all}")
+  end
+
+  pub fn respond_broken(ex: HttpExchange) :: HttpExchange do
+    respond(ex, 500, own_fields(HttpWire.config(ex.body.wire)), Binary.new(0))
+  end
+
+  fn failed_request(b: HttpBody, status: Int) :: :ok do
+    let writer = HttpWire.writer(b.wire)
+    let _ = writer(last_answer(status, HttpWire.config(b.wire)))
+
+    :ok
+  end
+
+  fn exchange_of(head: HttpHead, b: HttpBody, date_at: Int, date_text: String) :: {:ok, HttpExchange} | {:error, Int} do
+    let parts = String.split(head.first, " ")
+
+    case parts do
+      [method, target, version_text] ->
+        let version = version_of(version_text)
+
+        cond do
+          not token?(method) -> {:error, 400}
+          version == 0 -> {:error, 400}
+          version == 20 -> {:error, 505}
+          String.byte_size(target) == 0 -> {:error, 400}
+          true -> exchange_checked(method, target, version, head.fields, b, date_at, date_text)
+        end
+
+      _ ->
+        {:error, 400}
+    end
+  end
+
+  fn version_of(text: String) :: Int do
+    cond do
+      text == "HTTP/1.1" -> 11
+
+      text == "HTTP/1.0" -> 10
+
+      String.byte_size(text) == 8 and String.starts_with?(text, "HTTP/1.") and digits?(String.slice(text, 7, 1), 0) ->
+        11
+
+      String.byte_size(text) == 8 and String.starts_with?(text, "HTTP/") and digits?(String.slice(text, 5, 1), 0) and
+        String.byte_at(text, 6) == 46 and digits?(String.slice(text, 7, 1), 0) and String.byte_at(text, 5) >= 50 ->
+        20
+
+      true -> 0
+    end
+  end
+
+  pub fn stream_wire(secure: Bool, config: HttpServerConfig) :: [HttpWire] do
+    HttpWire.of(stream_transport(secure), config)
+  end
+
+  pub fn h2_exchange(asked: H2Asked, wire: [HttpWire], ended: Bool) :: {:ok, HttpExchange} | {:error, Int} do
+    let %H2Asked{method: method, extended: extended, path: path, authority: authority, fields: fields} = asked
+    let target = if (method == "CONNECT" and extended == ""), do: authority, else: path
+    let hosts = values_named(fields, "host", [])
+
+    case request_target(if (extended == ""), do: method, else: "GET", target) do
+      {:error, status} -> {:error, status}
+
+      {:ok, clean, raw_path, query, _} ->
+        let host = cond do
+          authority != "" -> authority
+
+          true -> case hosts do
+            [one] -> one
+            _ -> ""
+          end
+        end
+
+        cond do
+          not token?(method) -> {:error, 400}
+
+          List.length(hosts) > 1 -> {:error, 400}
+
+          # Host and `:authority` must agree: programs may read either.
+          List.any?(hosts, fn named -> String.lower(named) != String.lower(host) end) -> {:error, 400}
+
+          host != "" and not host_valid?(host) -> {:error, 400}
+
+          # Unknown protocol (RFC 9220 3).
+          extended != "" and extended != "websocket" -> {:error, 501}
+
+          true ->
+            let config = HttpWire.config(wire)
+            let expect = tokens_of(fields, "expect") == ["100-continue"]
+            let body = %HttpBody{
+              wire: wire,
+              buffer: Binary.new(0),
+              at: 0,
+              mode: if (ended), do: 4, else: 3,
+              left: 0,
+              chunk: -1,
+              trailers: [],
+              limit: config.body_bytes,
+              taken: 0,
+              wait_ms: config.body_ms,
+              header_bytes: config.header_bytes,
+              fields: config.fields
+            }
+
+            {
+              :ok,
+              %HttpExchange{
+                body: body,
+                method: method,
+                target: target,
+                path: clean,
+                raw_path: raw_path,
+                query: query,
+                host: host,
+                version: 20,
+                fields: fields,
+                expect: expect and not ended,
+                continued: false,
+                keep: true,
+                head_only: method == "HEAD",
+                response: 0,
+                response_left: 0,
+                status: 0,
+                upgraded: false,
+                failed: false,
+                date_at: 0,
+                date_text: "",
+                h2: nil,
+                h3: nil,
+                extended: extended
+              }
+            }
+        end
+    end
+  end
+
+  fn stream_transport(secure: Bool) :: HttpTransport do
+    %HttpTransport{
+      read: fn _ -> {:error, :closed} end,
+      write: fn _ -> {:error, :closed} end,
+      close: fn -> :ok end,
+      fd: -1,
+      secure: secure,
+      session: fn -> nil end,
+      recv: fn _ -> {:error, :closed} end,
+      layer: fn _, data -> {:ok, data} end,
+      turn: fn _ -> :ok end,
+      alpn: "h2"
+    }
+  end
+
+  fn exchange_checked(
+    method: String,
+    target: String,
+    version: Int,
+    fields: [{String, String}],
+    b: HttpBody,
+    date_at: Int,
+    date_text: String
+  ) :: {:ok, HttpExchange} | {:error, Int} do
+    let hosts = values_named(fields, "host", [])
+
+    case request_target(method, target) do
+      {:error, status} ->
+        {:error, status}
+
+      {:ok, path, raw_path, query, authority} ->
+        let host = case hosts do
+          [one] -> one
+          _ -> ""
+        end
+        let expectations = tokens_of(fields, "expect")
+        let routed = authority != "" and method != "CONNECT"
+
+        cond do
+          List.length(hosts) > 1 or (version == 11 and hosts == []) -> {:error, 400}
+
+          hosts != [] and not host_valid?(host) -> {:error, 400}
+
+          # An https target that came without TLS.
+          authority != "" and not HttpWire.secure?(b.wire) and String.starts_with?(String.lower(target), "https:") ->
+            {:error, 421}
+
+          version == 11 and expectations != [] and expectations != ["100-continue"] -> {:error, 417}
+
+          true ->
+            case request_framing(fields, version) do
+              {:error, status} ->
+                {:error, status}
+
+              {:ok, mode, length} ->
+                let config = HttpWire.config(b.wire)
+
+                if (mode == 1 and config.body_bytes > 0 and length > config.body_bytes) do
+                  {:error, 413}
+                else
+                  let keep = if (version == 11) do
+                    not has_token?(fields, "connection", "close")
+                  else
+                    has_token?(fields, "connection", "keep-alive")
+                  end
+                  let body = %HttpBody{
+                    b | mode: mode,
+                    left: length,
+                    chunk: -1,
+                    trailers: [],
+                    limit: config.body_bytes,
+                    taken: 0,
+                    wait_ms: config.body_ms
+                  }
+
+                  {
+                    :ok,
+                    %HttpExchange{
+                      body: body,
+                      method: method,
+                      target: target,
+                      path: path,
+                      raw_path: raw_path,
+                      query: query,
+                      host: if (routed), do: authority, else: host,
+                      version: version,
+                      fields: if (routed), do: hosted(fields, authority), else: fields,
+                      expect: version == 11 and expectations == ["100-continue"],
+                      continued: false,
+                      keep: keep,
+                      head_only: method == "HEAD",
+                      response: 0,
+                      response_left: 0,
+                      status: 0,
+                      upgraded: false,
+                      failed: false,
+                      date_at: date_at,
+                      date_text: date_text,
+                      h2: nil,
+                      h3: nil
+                    }
+                  }
+                end
+            end
+        end
+    end
+  end
+
+  fn handled(ex: HttpExchange, handler: Handler) :: HttpExchange, do: handler(ex)
+
+  fn finished_exchange(ex: HttpExchange) :: HttpExchange do
+    let answered = cond do
+      ex.response == 0 -> respond_broken(ex)
+      ex.response < 4 -> finish(ex)
+      true -> ex
+    end
+
+    drained(answered)
+  end
+
+  fn drained(ex: HttpExchange) :: HttpExchange do
+    cond do
+      ex.upgraded or ex.failed or not ex.keep -> ex
+      ex.body.mode == 0 or ex.body.mode == 4 -> ex
+      ex.expect and not ex.continued -> %HttpExchange{ex | keep: false}
+      true -> drained_from(ex, ex.body)
+    end
+  end
+
+  fn drained_from(ex: HttpExchange, b: HttpBody) :: HttpExchange do
+    case piece(%HttpBody{b | limit: 0}) do
+      {:ok, found, next} ->
+        case found do
+          nil -> %HttpExchange{ex | body: next}
+          _ -> drained_from(ex, next)
+        end
+
+      {:error, _, _} -> %HttpExchange{ex | keep: false}
+
+      {:io, _, _} -> %HttpExchange{ex | keep: false}
+    end
+  end
+
+  # Whether the connection stays open after this answer. If not, the answer must say so (RFC 9112 9.6).
+  fn stays?(ex: HttpExchange, fields: [{String, String}]) :: Bool do
+    ex.keep and not wants_close?(fields) and not HttpStop.asked?(HttpWire.stop(ex.body.wire)) and passable?(ex)
+  end
+
+  # Whether the rest of the body is cheap to skip: `drain_bytes` at most. A chunked body must have arrived already.
+  fn passable?(ex: HttpExchange) :: Bool do
+    let b = ex.body
+
+    cond do
+      b.mode == 0 or b.mode == 4 -> true
+      ex.expect and not ex.continued -> false
+      b.mode == 1 -> b.left <= HttpWire.drain_bytes(ex.body.wire)
+      true -> here?(%HttpBody{b | wire: stream_wire(false, %HttpServerConfig{}), wait_ms: 0, limit: 0})
+    end
+  end
+
+  fn here?(b: HttpBody) :: Bool do
+    case piece(b) do
+      {:ok, nil, _} -> true
+      {:ok, _, next} -> here?(next)
+      _ -> false
+    end
+  end
+
+  pub fn method(ex: HttpExchange) :: String, do: ex.method
+
+  pub fn path(ex: HttpExchange) :: String, do: ex.path
+
+  pub fn raw_path(ex: HttpExchange) :: String, do: ex.raw_path
+
+  pub fn query(ex: HttpExchange) :: String, do: ex.query
+
+  pub fn target(ex: HttpExchange) :: String, do: ex.target
+
+  pub fn host(ex: HttpExchange) :: String, do: ex.host
+
+  pub fn version(ex: HttpExchange) :: String do
+    cond do
+      ex.version == 10 -> "HTTP/1.0"
+      ex.version == 20 -> "HTTP/2"
+      ex.version == 30 -> "HTTP/3"
+      true -> "HTTP/1.1"
+    end
+  end
+
+  pub fn field(ex: HttpExchange, name: String) :: String?, do: field_of(ex.fields, name)
+
+  pub fn fields(ex: HttpExchange) :: [{String, String}], do: ex.fields
+
+  pub fn trailers(ex: HttpExchange) :: [{String, String}], do: ex.body.trailers
+
+  pub fn secure?(ex: HttpExchange) :: Bool, do: HttpWire.secure?(ex.body.wire)
+
+  # The address at the other end, never one from a header: behind a proxy it is the proxy. nil when it is gone.
+  pub fn peer(ex: HttpExchange) :: {Ip.Address, Int}? do
+    case {ex.known_peer, ex.h3, ex.h2} do
+      {[known | _], _, _} -> known
+      {_, port, _} when port != nil -> Http3.peer(port)
+      {_, _, port} when port != nil -> Http2.peer(port)
+      _ -> Tcp.peer(HttpWire.fd(ex.body.wire))
+    end
+  end
+
+  # As `peer`, cached if you answer with the returned exchange. Not in HTTP/3, where the client may move.
+  pub fn with_peer(ex: HttpExchange) :: {HttpExchange, {Ip.Address, Int}?} do
+    let found = peer(ex)
+
+    case found do
+      nil -> {ex, nil}
+      _ when ex.h3 != nil or ex.known_peer != [] -> {ex, found}
+      known -> {%HttpExchange{ex | known_peer: [known]}, found}
+    end
+  end
+
+  fn continued(ex: HttpExchange) :: HttpExchange do
+    if (ex.expect and not ex.continued and ex.response == 0) do
+      case ex.h3 do
+        nil -> continued_before(ex)
+
+        port ->
+          Http3.informational(ex, port, 100)
+          %HttpExchange{ex | continued: true}
+      end
+    else
+      ex
+    end
+  end
+
+  fn continued_before(ex: HttpExchange) :: HttpExchange do
+    case ex.h2 do
+      nil ->
+        let writer = HttpWire.writer(ex.body.wire)
+        let _ = writer(bytes_of("HTTP/1.1 100 Continue\r\n\r\n"))
+
+        %HttpExchange{ex | continued: true}
+
+      port ->
+        Http2.informational(ex, port, 100)
+        %HttpExchange{ex | continued: true}
+    end
+  end
+
+  pub type Chunk = {Binary?, HttpExchange}
+
+  pub fn read_chunk(given: HttpExchange) :: {:ok, Binary?, HttpExchange} | {:error, Int, HttpExchange} do
+    let ex = continued(given)
+
+    case ex.h3 do
+      nil ->
+        case ex.h2 do
+          nil -> read_piece(ex)
+          port -> Http2.read_chunk(ex, port)
+        end
+
+      port -> Http3.read_chunk(ex, port)
+    end
+  end
+
+  fn read_piece(ex: HttpExchange) :: {:ok, Binary?, HttpExchange} | {:error, Int, HttpExchange} do
+    case piece(ex.body) do
+      {:ok, data, b} -> {:ok, data, %HttpExchange{ex | body: b}}
+      {:error, status, b} -> {:error, status, %HttpExchange{ex | body: b, keep: false, failed: ex.response != 0}}
+      {:io, why, b} -> {:error, if (why == :timeout), do: 408, else: 400, %HttpExchange{ex | body: b, keep: false}}
+    end
+  end
+
+  pub fn read_body(given: HttpExchange, max: Int) :: {:ok, Binary, HttpExchange} | {:error, Int, HttpExchange} do
+    let ex = continued(given)
+    let limited = %HttpExchange{
+      ex | body: %HttpBody{
+        ex.body | limit: if (max > 0 and (ex.body.limit == 0 or max < ex.body.limit)), do: max, else: ex.body.limit
+      }
+    }
+
+    collected(limited, [])
+  end
+
+  fn collected(ex: HttpExchange, sink parts: [Binary]) :: {:ok, Binary, HttpExchange} | {:error, Int, HttpExchange} do
+    case read_chunk(ex) do
+      {:ok, found, next} ->
+        case found do
+          nil -> {:ok, joined(List.reverse(parts)), next}
+          data -> collected(next, [data | parts])
+        end
+
+      {:error, status, failed} -> {:error, status, failed}
+    end
+  end
+
+  fn joined(parts: [Binary]) :: Binary do
+    case parts do
+      [] -> Binary.new(0)
+
+      [one] -> one
+
+      many ->
+        let text: String = String.concat(List.map(many, fn p -> text_from(p) end))
+
+        bytes_of(text)
+    end
+  end
+
+  fn text_from(data: Binary) :: String do
+    let text: String = data
+
+    text
+  end
+
+  fn checked_fields(fields: [{String, String}]) :: Bool do
+    case fields do
+      [] -> true
+      [{n, v} | rest] -> token?(n) and field_value?(v) and checked_fields(rest)
+    end
+  end
+
+  fn managed?(name: String) :: Bool do
+    let n = String.lower(name)
+
+    n == "content-length" or n == "transfer-encoding" or n == "date" or n == "connection"
+  end
+
+  fn fields_text(fields: [{String, String}], sink acc: [String]) :: [String] do
+    case fields do
+      [] -> acc
+      [{n, v} | rest] -> fields_text(rest, if (managed?(n)), do: acc, else: ["\r\n", v, ": ", n | acc])
+    end
+  end
+
+  fn no_body_status?(status: Int) :: Bool, do: (status >= 100 and status < 200) or status == 204 or status == 304
+
+  # A 205 has no content, but needs Content-Length: 0.
+  fn whole_at_start?(status: Int) :: Bool, do: status == 205 or no_body_status?(status)
+
+  fn head_text(ex: HttpExchange, status: Int, fields: [{String, String}], framing: String, keep: Bool) :: String do
+    let {_, date} = date_for(ex)
+
+    head_with(ex, status, fields, framing, keep, date, "")
+  end
+
+  fn head_with(
+    ex: HttpExchange,
+    status: Int,
+    fields: [{String, String}],
+    framing: String,
+    keep: Bool,
+    date: String,
+    tail: String
+  ) :: String do
+    let connection = cond do
+      names?(fields, "upgrade") -> if (keep), do: "Connection: upgrade\r\n", else: "Connection: close, upgrade\r\n"
+      not keep -> "Connection: close\r\n"
+      ex.version == 10 -> "Connection: keep-alive\r\n"
+      true -> ""
+    end
+
+    String.concat(
+      [
+        "HTTP/1.1 ",
+        status_text(status),
+        " ",
+        reason(status),
+        "\r\nDate: ",
+        date,
+        "\r\n" | field_pieces(fields, [framing, connection, "\r\n", tail])
+      ]
+    )
+  end
+
+  fn status_text(status: Int) :: String do
+    case status do
+      200 -> "200"
+      204 -> "204"
+      206 -> "206"
+      304 -> "304"
+      404 -> "404"
+      _ -> "#{status}"
+    end
+  end
+
+  fn field_pieces(fields: [{String, String}], tail: [String]) :: [String] do
+    case fields do
+      [] -> tail
+
+      [{n, v} | rest] ->
+        if (managed?(n)), do: field_pieces(rest, tail), else: [n, ": ", v, "\r\n" | field_pieces(rest, tail)]
+    end
+  end
+
+  fn date_for(ex: HttpExchange) :: {Int, String} do
+    let t = now()
+
+    if (t == ex.date_at), do: {t, ex.date_text}, else: {t, imf_date(t)}
+  end
+
+  fn names?(fields: [{String, String}], lower: String) :: Bool do
+    case fields do
+      [] -> false
+      [{n, _} | rest] -> same_folded?(n, 0, String.byte_size(n), lower) or names?(rest, lower)
+    end
+  end
+
+  fn wants_close?(fields: [{String, String}]) :: Bool do
+    case fields do
+      [] -> false
+
+      [{n, v} | rest] ->
+        (same_folded?(n, 0, String.byte_size(n), "connection") and value_has?(v, 0, String.byte_size(v), "close")) or
+          wants_close?(rest)
+    end
+  end
+
+  fn written(ex: HttpExchange, data: Binary) :: HttpExchange do
+    if (Binary.size(data) == 0) do
+      ex
+    else
+      Deadlines.set_phase(HttpWire.fd(ex.body.wire), if (ex.response == 5), do: 3, else: 2)
+      let writer = HttpWire.writer(ex.body.wire)
+      let {wrote, _} = IoDeadline.write_guarded(HttpWire.fd(ex.body.wire), HttpWire.write_ms(ex.body.wire), fn ->
+        writer(data)
+      end)
+
+      case wrote do
+        :ok -> ex
+        {:error, _} -> %HttpExchange{ex | failed: true, keep: false}
+      end
+    end
+  end
+
+  pub fn respond(ex: HttpExchange, status: Int, fields: [{String, String}], body: Binary) :: HttpExchange do
+    cond do
+      ex.response != 0 -> %HttpExchange{ex | failed: true}
+
+      not checked_fields(fields) or status < 200 or status > 999 -> respond_broken(ex)
+
+      status == 205 and Binary.size(body) > 0 -> respond(ex, 205, fields, Binary.new(0))
+
+      ex.version == 30 ->
+        case ex.h3 do
+          nil -> %HttpExchange{ex | failed: true}
+          port -> Http3.respond(ex, port, status, fields, body)
+        end
+
+      HttpWire.alt_svc(ex.body.wire) != "" and field_of(fields, "alt-svc") == nil ->
+        respond(ex, status, [{"alt-svc", HttpWire.alt_svc(ex.body.wire)} | fields], body)
+
+      ex.version == 20 ->
+        case ex.h2 do
+          nil -> %HttpExchange{ex | failed: true}
+          port -> Http2.respond(ex, port, status, fields, body)
+        end
+
+      true ->
+        let keep = stays?(ex, fields)
+        let size = Binary.size(body)
+        let framing = if (status == 204 or (status >= 100 and status < 200)) do
+          ""
+        else
+          "Content-Length: #{if (status == 304), do: 0, else: size}\r\n"
+        end
+        let sent_body = not ex.head_only and not no_body_status?(status)
+        let {stamp, date} = date_for(ex)
+        let next = %HttpExchange{ex | response: 4, status: status, keep: keep, date_at: stamp, date_text: date}
+        let framed = if (status == 304), do: "", else: framing
+
+        if (sent_body and size > 0 and size <= 16384) do
+          written(next, bytes_of(head_with(ex, status, fields, framed, keep, date, text_from(body))))
+        else
+          let first = written(next, bytes_of(head_with(ex, status, fields, framed, keep, date, "")))
+
+          if (sent_body), do: written(first, body), else: first
+        end
+    end
+  end
+
+  # Answers in the place of a handler that does not end (`Isolated.run`). In HTTP/1.1 the connection then closes.
+  pub fn respond_last(ex: HttpExchange, status: Int, fields: [{String, String}], body: Binary) :: :ok do
+    let answered = respond(%HttpExchange{ex | keep: false}, status, fields, body)
+
+    cond do
+      ex.version == 30 ->
+        case ex.h3 do
+          nil -> :ok
+          port -> Http3.left(port, answered)
+        end
+
+      ex.version == 20 ->
+        :ok
+
+      true ->
+        let transport = HttpWire.transport(answered.body.wire)
+
+        HttpLeaving.ended(transport.fd)
+        Deadlines.set_phase(transport.fd, 0)
+        if (unread?(answered)), do: parted(transport, parting_ms(HttpWire.stop(ex.body.wire))), else: closed(transport)
+    end
+  end
+
+  pub fn respond_text(ex: HttpExchange, status: Int, fields: [{String, String}], text: String) :: HttpExchange do
+    respond(ex, status, fields, bytes_of(text))
+  end
+
+  pub fn respond_json(ex: HttpExchange, status: Int, value: t) :: HttpExchange when t: Encode do
+    case Json.encode_binary(value) do
+      {:ok, bytes} -> respond(ex, status, [{"content-type", "application/json"}], bytes)
+      {:error, _} -> respond_broken(ex)
+    end
+  end
+
+  pub fn read_json(given: HttpExchange, max: Int, type t) :: JsonBody(t) when t: Decode do
+    if (declared_over?(given, max)) do
+      {:error, 413, %HttpExchange{given | keep: false}}
+    else
+      json_read(continued(given), max, t)
+    end
+  end
+
+  fn json_read(ex: HttpExchange, max: Int, type t) :: JsonBody(t) when t: Decode do
+    if (small_body?(ex)) do
+      case read_body(ex, max) do
+        {:error, status, failed} -> {:error, status, failed}
+
+        {:ok, body, next} ->
+          case Json.decode(t, body) do
+            {:ok, value} -> {:ok, value, next}
+            {:error, e} -> if (e.kind == :syntax), do: {:error, 400, next}, else: {:invalid, e, next}
+          end
+      end
+    else
+      var r = JsonReader.new(HttpBodySource.new(limited_body(ex, max)), json_options(max))
+
+      JsonReader.blank(&r)
+      let got: Result(t, DecodeError) = Decode.decode(&r)
+
+      case got do
+        {:ok, value} ->
+          let {ended, r} = JsonReader.finished(r)
+
+          case ended do
+            {:ok, _} ->
+              let {source, _} = JsonReader.source(r)
+
+              {:ok, value, source.exchange}
+
+            {:error, f} -> json_failed(t, r, f)
+          end
+
+        {:error, e} -> json_failed(t, r, JsonReader.failure_of(r, e))
+      end
+    end
+  end
+
+  fn declared_over?(ex: HttpExchange, max: Int) :: Bool do
+    case field(ex, "content-length") do
+      nil -> false
+
+      text ->
+        max > 0 and digits?(text, 0) and String.byte_size(text) > 0 and
+          (String.byte_size(text) >= 19 or number_of(text) > max)
+    end
+  end
+
+  fn small_body?(ex: HttpExchange) :: Bool do
+    case field(ex, "content-length") do
+      nil -> ex.h2 == nil and ex.h3 == nil and ex.body.mode != 2 and ex.body.mode != 3
+
+      text ->
+        digits?(text, 0) and String.byte_size(text) > 0 and String.byte_size(text) < 19 and number_of(text) <= 65536
+    end
+  end
+
+  fn limited_body(ex: HttpExchange, max: Int) :: HttpExchange do
+    %HttpExchange{
+      ex | body: %HttpBody{
+        ex.body | limit: if (max > 0 and (ex.body.limit == 0 or max < ex.body.limit)), do: max, else: ex.body.limit
+      }
+    }
+  end
+
+  fn json_options(max: Int) :: JsonReadOptions, do: %JsonReadOptions{window: if (max > 1048576), do: max, else: 1048576}
+
+  fn json_failed(type t, sink r: JsonReader(HttpBodySource), f: Json.ReadFailure) :: JsonBody(t) do
+    let {source, _} = JsonReader.source(r)
+
+    case f do
+      {:read, _} ->
+        {:error, if (source.status != 0), do: source.status, else: 400, %HttpExchange{source.exchange | keep: false}}
+
+      {:decode, e} ->
+        let ex = drained(source.exchange, 0)
+
+        if (e.kind == :syntax), do: {:error, 400, ex}, else: {:invalid, e, ex}
+    end
+  end
+
+  fn drained(ex: HttpExchange, total: Int) :: HttpExchange do
+    if (total > 262144) do
+      %HttpExchange{ex | keep: false}
+    else
+      case read_chunk(ex) do
+        {:ok, found, next} ->
+          case found do
+            nil -> next
+            data -> drained(next, total + Binary.size(data))
+          end
+
+        {:error, _, next} -> %HttpExchange{next | keep: false}
+      end
+    end
+  end
+
+  pub fn read_json_items(
+    given: HttpExchange,
+    max: Int,
+    form: :array | :lines,
+    type t,
+    sink start: a,
+    step: (t, a) -> a
+  ) :: JsonItems(a) when t: Decode do
+    if (declared_over?(given, max)) do
+      {:error, 413, %HttpExchange{given | keep: false}}
+    else
+      json_items(continued(given), max, form, t, start, step)
+    end
+  end
+
+  fn json_items(
+    ex: HttpExchange,
+    max: Int,
+    form: :array | :lines,
+    type t,
+    sink start: a,
+    step: (t, a) -> a
+  ) :: JsonItems(a) when t: Decode do
+    let r = JsonReader.new(HttpBodySource.new(limited_body(ex, max)), json_options(max))
+
+    case form do
+      :lines ->
+        let {got, acc, r} = folded_lines(r, t, start, step)
+
+        case got do
+          {:error, f} -> items_failed(r, f, acc)
+          {:ok, _} -> items_done(r, acc)
+        end
+
+      :array ->
+        let {opened, r} = JsonReader.read_items(r)
+
+        case opened do
+          {:error, f} -> items_failed(r, f, start)
+
+          {:ok, _} ->
+            let {got, acc, r} = folded_items(r, t, start, step)
+
+            case got do
+              {:error, f} -> items_failed(r, f, acc)
+
+              {:ok, _} ->
+                let {ended, r} = JsonReader.finished(r)
+
+                case ended do
+                  {:error, f} -> items_failed(r, f, acc)
+                  {:ok, _} -> items_done(r, acc)
+                end
+            end
+        end
+    end
+  end
+
+  fn folded_items(
+    sink r: JsonReader(HttpBodySource),
+    type t,
+    sink acc: a,
+    step: (t, a) -> a
+  ) :: {Result(:ok, Json.ReadFailure), a, JsonReader(HttpBodySource)} when t: Decode do
+    let {got, r} = JsonReader.next_item(r, t)
+
+    case got do
+      {:error, f} -> {{:error, f}, acc, r}
+
+      {:ok, found} ->
+        case found do
+          nil -> {{:ok, :ok}, acc, r}
+          v -> folded_items(r, t, step(v, acc), step)
+        end
+    end
+  end
+
+  fn folded_lines(
+    sink r: JsonReader(HttpBodySource),
+    type t,
+    sink acc: a,
+    step: (t, a) -> a
+  ) :: {Result(:ok, Json.ReadFailure), a, JsonReader(HttpBodySource)} when t: Decode do
+    let {got, r} = JsonReader.read(r, t)
+
+    case got do
+      {:error, f} -> {{:error, f}, acc, r}
+
+      {:ok, found} ->
+        case found do
+          nil -> {{:ok, :ok}, acc, r}
+          v -> folded_lines(r, t, step(v, acc), step)
+        end
+    end
+  end
+
+  fn items_done(sink r: JsonReader(HttpBodySource), sink acc: a) :: JsonItems(a) do
+    let {source, _} = JsonReader.source(r)
+
+    {:ok, acc, source.exchange}
+  end
+
+  fn items_failed(sink r: JsonReader(HttpBodySource), f: Json.ReadFailure, sink acc: a) :: JsonItems(a) do
+    let {source, _} = JsonReader.source(r)
+
+    case f do
+      {:read, _} ->
+        {:error, if (source.status != 0), do: source.status, else: 400, %HttpExchange{source.exchange | keep: false}}
+
+      {:decode, e} ->
+        let ex = drained(source.exchange, 0)
+
+        if (e.kind == :syntax), do: {:error, 400, ex}, else: {:invalid, e, acc, ex}
+    end
+  end
+
+  pub fn start(ex: HttpExchange, status: Int, fields: [{String, String}]) :: HttpExchange do
+    if (ex.response != 0 or not checked_fields(fields) or status < 200) do
+      %HttpExchange{ex | failed: true}
+    else
+      # -1: the body ends with the stream. HTTP/2 and HTTP/3 send Content-Length as an ordinary field.
+      let sized = %HttpExchange{ex | response_left: if (ex.head_only), do: -1, else: declared_length(fields)}
+
+      case ex.h3 do
+        nil ->
+          let all = if (HttpWire.alt_svc(ex.body.wire) != "" and field_of(fields, "alt-svc") == nil) do
+            [{"alt-svc", HttpWire.alt_svc(ex.body.wire)} | fields]
+          else
+            fields
+          end
+
+          case ex.h2 do
+            nil -> started(ex, status, all)
+
+            port ->
+              if (whole_at_start?(status)) do
+                respond(ex, status, fields, Binary.new(0))
+              else
+                Http2.start(sized, port, status, all)
+              end
+          end
+
+        port ->
+          if (whole_at_start?(status)) do
+            respond(ex, status, fields, Binary.new(0))
+          else
+            Http3.start(sized, port, status, fields)
+          end
+      end
+    end
+  end
+
+  fn declared_length(fields: [{String, String}]) :: Int do
+    let own = List.find(fields, fn f ->
+      let {name, _} = f
+
+      same_folded?(name, 0, String.byte_size(name), "content-length")
+    end)
+
+    case own do
+      nil -> -1
+
+      {_, text} ->
+        if (digits?(text, 0) and String.byte_size(text) > 0 and String.byte_size(text) < 19) do
+          number_of(text)
+        else
+          -1
+        end
+    end
+  end
+
+  fn started(ex: HttpExchange, status: Int, fields: [{String, String}]) :: HttpExchange do
+    let declared = declared_length(fields)
+
+    cond do
+      whole_at_start?(status) ->
+        respond(ex, status, fields, Binary.new(0))
+
+      declared >= 0 ->
+        let keep = stays?(ex, fields)
+        let head = head_text(ex, status, fields, "Content-Length: #{declared}\r\n", keep)
+
+        written(
+          %HttpExchange{
+            ex | response: 1,
+            response_left: if (ex.head_only), do: 0, else: declared,
+            status: status,
+            keep: keep
+          },
+          bytes_of(head)
+        )
+
+      ex.version == 11 ->
+        let keep = stays?(ex, fields)
+        let head = head_text(ex, status, fields, "Transfer-Encoding: chunked\r\n", keep)
+
+        written(%HttpExchange{ex | response: 2, status: status, keep: keep}, bytes_of(head))
+
+      true ->
+        let head = head_text(ex, status, fields, "", false)
+
+        written(%HttpExchange{ex | response: 3, status: status, keep: false}, bytes_of(head))
+    end
+  end
+
+  fn number_of(text: String) :: Int do
+    case String.to_int(text) do
+      nil -> -1
+      n -> n
+    end
+  end
+
+  pub fn write(ex: HttpExchange, data: Binary) :: HttpExchange do
+    let size = Binary.size(data)
+
+    cond do
+      ex.failed or size == 0 -> ex
+
+      ex.head_only -> ex
+
+      ex.version >= 20 -> written_in_stream(ex, data, size)
+
+      ex.response == 1 ->
+        if (size > ex.response_left) do
+          %HttpExchange{ex | failed: true, keep: false}
+        else
+          written(%HttpExchange{ex | response_left: ex.response_left - size}, data)
+        end
+
+      ex.response == 2 ->
+        let framed = String.concat([String.lower(hex_of(size)), "\r\n", text_from(data), "\r\n"])
+
+        written(ex, bytes_of(framed))
+
+      ex.response == 3 -> written(ex, data)
+
+      true -> %HttpExchange{ex | failed: true}
+    end
+  end
+
+  fn written_in_stream(ex: HttpExchange, data: Binary, size: Int) :: HttpExchange do
+    let left = ex.response_left
+    let next = if (left < 0), do: ex, else: %HttpExchange{ex | response_left: left - size}
+
+    cond do
+      ex.response != 2 or (left >= 0 and size > left) -> %HttpExchange{ex | failed: true, keep: false}
+
+      ex.version == 30 ->
+        case ex.h3 do
+          nil -> %HttpExchange{ex | failed: true}
+          port -> Http3.write(next, port, data)
+        end
+
+      true ->
+        case ex.h2 do
+          nil -> %HttpExchange{ex | failed: true}
+          port -> Http2.write(next, port, data)
+        end
+    end
+  end
+
+  pub fn write_text(ex: HttpExchange, text: String) :: HttpExchange, do: write(ex, bytes_of(text))
+
+  fn hex_of(n: Int) :: String do
+    let digits = "0123456789abcdef"
+
+    if (n < 16), do: String.slice(digits, n, 1), else: hex_of(n / 16) <> String.slice(digits, n - (n / 16) * 16, 1)
+  end
+
+  pub fn finish(ex: HttpExchange) :: HttpExchange, do: finish_with(ex, [])
+
+  pub fn finish_with(ex: HttpExchange, trailers: [{String, String}]) :: HttpExchange do
+    cond do
+      cut_short?(ex) -> give_up(ex)
+
+      ex.version == 30 ->
+        case ex.h3 do
+          nil -> %HttpExchange{ex | response: 4}
+          port -> Http3.finish_with(ex, port, if (checked_fields(trailers)), do: trailers, else: [])
+        end
+
+      ex.version == 20 ->
+        case ex.h2 do
+          nil -> %HttpExchange{ex | response: 4}
+          port -> Http2.finish_with(ex, port, if (checked_fields(trailers)), do: trailers, else: [])
+        end
+
+      ex.response == 2 and not ex.head_only ->
+        let tail = String.concat(
+          ["0\r\n"] ++ List.reverse(fields_text(if (checked_fields(trailers)), do: trailers, else: [], [])) ++ ["\r\n"]
+        )
+        let done = written(ex, bytes_of(tail))
+
+        %HttpExchange{done | response: 4}
+
+      ex.response == 3 ->
+        %HttpExchange{ex | response: 4, keep: false}
+
+      true ->
+        %HttpExchange{ex | response: 4}
+    end
+  end
+
+  fn cut_short?(ex: HttpExchange) :: Bool do
+    let began = ex.response > 0 and ex.response < 4
+    let sized = ex.response == 1 or ex.version >= 20
+
+    began and (ex.failed or (sized and ex.response_left > 0))
+  end
+
+  # Breaks an answer that cannot be completed, so that the client notices: it closes the connection without the last
+  # chunk, or resets the stream. If nothing was sent yet, the answer is a 500.
+  pub fn give_up(ex: HttpExchange) :: HttpExchange do
+    let lost = %HttpExchange{ex | failed: true, keep: false}
+
+    if (ex.response == 0 or ex.response >= 4) do
+      lost
+    else
+      case ex.h3 do
+        nil ->
+          case ex.h2 do
+            nil -> :ok
+            port -> Http2.give_up(port)
+          end
+
+        port -> Http3.give_up(port)
+      end
+      %HttpExchange{lost | response: 4}
+    end
+  end
+
+  # Whether the server is shutting down (`HttpStop`). An endless answer should then finish.
+  pub fn ending?(ex: HttpExchange) :: Bool, do: HttpStop.asked?(HttpWire.stop(ex.body.wire))
+
+  # Sends `notice` to `to` when the server starts to shut down.
+  pub fn on_ending(ex: HttpExchange, to: Pid(m), notice: m) :: :ok do
+    on_ending(ex, fn -> Processes.post(to, notice) end)
+  end
+
+  # Runs `tell` when shutdown starts, in another process: only notify from it, as with `Mailbox.wake(pid)`.
+  pub fn on_ending(ex: HttpExchange, tell: () -> :ok) :: :ok do
+    case HttpWire.stop(ex.body.wire) do
+      nil -> :ok
+      stop -> HttpStop.told(stop, tell)
+    end
+  end
+
+  # Sends `notice` once if the client leaves before this answer ends; otherwise only a write would reveal it. In
+  # HTTP/1.1 a client that closed only its sending side looks the same, so the program decides what to do.
+  pub fn on_leaving(ex: HttpExchange, to: Pid(m), notice: m) :: :ok do
+    on_leaving(ex, fn -> Processes.post(to, notice) end)
+  end
+
+  pub fn on_leaving(ex: HttpExchange, tell: () -> :ok) :: :ok do
+    if (ex.response >= 4) do
+      :ok
+    else
+      case ex.h3 do
+        nil ->
+          case ex.h2 do
+            nil -> HttpLeaving.told(HttpWire.fd(ex.body.wire), tell)
+            port -> Http2.on_leaving(port, tell)
+          end
+
+        port -> Http3.on_leaving(port, tell)
+      end
+    end
+  end
+
+  pub fn take_over(
+    ex: HttpExchange,
+    status: Int,
+    fields: [{String, String}],
+    run: (HttpTransport, Binary) -> :ok
+  ) :: HttpExchange do
+    let {begun, rest} = handed_over(ex, status, fields)
+
+    if (begun.failed) do
+      begun
+    else
+      run(HttpWire.transport(begun.body.wire), rest)
+      handed_back(begun)
+    end
+  end
+
+  # `take_over` in two halves, for protocols that last hours: the work of each half is then off the stack of the wait.
+  # Returns what the client sent after its request. The exchange is `failed` if the connection cannot be taken.
+  pub fn handed_over(ex: HttpExchange, status: Int, fields: [{String, String}]) :: {HttpExchange, Binary} do
+    let connect_ok = ex.method == "CONNECT" and status >= 200 and status < 300
+
+    cold()
+    let chosen = tokens_of(List.map(fields, fn f -> small_named(f) end), "upgrade")
+    let offered = tokens_of(ex.fields, "upgrade")
+
+    # HTTP/1.0 has no upgrade, and unread body bytes are not the new protocol.
+    let upgrade_ok = status == 101 and ex.version == 11 and has_token?(ex.fields, "connection", "upgrade") and
+      chosen != [] and List.all?(chosen, fn name -> List.member?(offered, name) end) and
+      (ex.body.mode == 0 or ex.body.mode == 4)
+
+    if (ex.response != 0 or not (upgrade_ok or connect_ok) or not checked_fields(fields)) do
+      {%HttpExchange{ex | failed: true}, Binary.new(0)}
+    else
+      let head = String.concat(
+        ["HTTP/1.1 ", "#{status}", " ", reason(status), "\r\n"] ++ List.reverse(fields_text(fields, [])) ++
+          (if (upgrade_ok), do: ["Connection: upgrade\r\n"], else: []) ++ ["\r\n"]
+      )
+
+      # An expected 100 goes before the 101.
+      let sent = written(if (upgrade_ok), do: continued(ex), else: ex, bytes_of(head))
+
+      if (sent.failed) do
+        {%HttpExchange{sent | response: 4, keep: false}, Binary.new(0)}
+      else
+        let b = sent.body
+        let size = Binary.size(b.buffer)
+        let rest = if (size > b.at), do: Binary.slice(b.buffer, b.at, size - b.at), else: Binary.new(0)
+
+        Deadlines.set_phase(HttpWire.fd(b.wire), 3)
+        {%HttpExchange{sent | body: %HttpBody{b | buffer: Binary.new(0), at: 0}}, rest}
+      end
+    end
+  end
+
+  pub fn handed_back(ex: HttpExchange) :: HttpExchange do
+    cold()
+    %HttpExchange{ex | response: 5, upgraded: true, keep: false}
+  end
+
+  fn small_named(field: {String, String}) :: {String, String} do
+    let {name, value} = field
+
+    {String.lower(name), value}
+  end
+
+  pub type Validators = {String, Int}
+
+  pub fn respond_representation(
+    ex: HttpExchange,
+    body: Binary,
+    etag: String,
+    modified: Int,
+    fields: [{String, String}]
+  ) :: HttpExchange do
+    let method = ex.method
+    let safe = method == "GET" or method == "HEAD"
+    let total = Binary.size(body)
+    let validators = if (etag != ""), do: [{"ETag", etag}], else: []
+
+    # A file from a clock that is ahead must not be newer than the answer.
+    let dated = if (modified > 0) do
+      validators ++ [{"Last-Modified", imf_date(Int.min(modified, now()))}]
+    else
+      validators
+    end
+    let base = fields ++ dated ++ [{"Accept-Ranges", "bytes"}]
+
+    case precondition(ex, etag, modified) do
+      412 ->
+        respond(ex, 412, [], Binary.new(0))
+
+      304 ->
+        if (safe) do
+          respond(ex, 304, List.filter(fields, fn f -> for_caches?(f) end) ++ dated, Binary.new(0))
+        else
+          respond(ex, 412, [], Binary.new(0))
+        end
+
+      _ ->
+        case ranged(ex, etag, modified, total) do
+          :whole -> respond(ex, 200, base, body)
+
+          :unsatisfiable -> respond(ex, 416, [{"Content-Range", "bytes */#{total}"}], Binary.new(0))
+
+          {:range, first, last} ->
+            respond(
+              ex,
+              206,
+              base ++ [{"Content-Range", "bytes #{first}-#{last}/#{total}"}],
+              Binary.slice(body, first, last - first + 1)
+            )
+        end
+    end
+  end
+
+  # The fields that a 304 must repeat, because caches update from them.
+  fn for_caches?(field: {String, String}) :: Bool do
+    let {name, _} = field
+    let n = String.lower(name)
+
+    n == "cache-control" or n == "content-location" or n == "expires" or n == "vary"
+  end
+
+  fn precondition(ex: HttpExchange, etag: String, modified: Int) :: Int do
+    let if_match = field_of(ex.fields, "if-match")
+    let if_unmodified = field_of(ex.fields, "if-unmodified-since")
+    let if_none = field_of(ex.fields, "if-none-match")
+    let if_modified = field_of(ex.fields, "if-modified-since")
+    let safe = ex.method == "GET" or ex.method == "HEAD"
+    let first = case if_match do
+      nil ->
+        case if_unmodified do
+          nil -> 0
+
+          text ->
+            case parse_date(text) do
+              nil -> 0
+              date -> if (modified > 0 and modified > date), do: 412, else: 0
+            end
+        end
+
+      list_text -> if (tag_matches?(list_text, etag, true)), do: 0, else: 412
+    end
+
+    if (first != 0) do
+      first
+    else
+      case if_none do
+        nil ->
+          case if_modified do
+            nil -> 0
+
+            text ->
+              if (not safe) do
+                0
+              else
+                case parse_date(text) do
+                  nil -> 0
+                  date -> if (modified > 0 and modified <= date), do: 304, else: 0
+                end
+              end
+          end
+
+        list_text -> if (tag_matches?(list_text, etag, false)), do: 304, else: 0
+      end
+    end
+  end
+
+  fn tag_matches?(text: String, etag: String, strong: Bool) :: Bool do
+    # `*` matches any representation, even without a tag.
+    trimmed(text) == "*" or tag_listed?(text, 0, etag, strong)
+  end
+
+  fn tag_listed?(text: String, start: Int, etag: String, strong: Bool) :: Bool do
+    let size = String.byte_size(text)
+    let at = skip_ows(text, start, size)
+
+    cond do
+      at >= size -> false
+
+      String.byte_at(text, at) == 44 -> tag_listed?(text, at + 1, etag, strong)
+
+      true ->
+        let quote = if (String.starts_with?(String.slice(text, at, size - at), "W/")), do: at + 2, else: at
+        let quoted = quote < size and String.byte_at(text, quote) == 34
+        let stop = comma_from(text, if (quoted), do: tag_end(text, quote + 1, size), else: at, size)
+        let tag = String.slice(text, at, back_ows(text, stop, at) - at)
+
+        tag_equal?(tag, etag, strong) or tag_listed?(text, stop, etag, strong)
+    end
+  end
+
+  fn tag_end(text: String, i: Int, size: Int) :: Int do
+    if (i < size and String.byte_at(text, i) != 34), do: tag_end(text, i + 1, size), else: i
+  end
+
+  fn tag_equal?(a: String, b: String, strong: Bool) :: Bool do
+    if (b == "") do
+      false
+    else
+      let weak_a = String.starts_with?(a, "W/")
+      let weak_b = String.starts_with?(b, "W/")
+
+      if (strong) do
+        not weak_a and not weak_b and a == b
+      else
+        opaque(a) == opaque(b)
+      end
+    end
+  end
+
+  fn opaque(tag: String) :: String do
+    if (String.starts_with?(tag, "W/")), do: String.slice(tag, 2, String.byte_size(tag) - 2), else: tag
+  end
+
+  pub type Ranged = {:range, Int, Int} | :unsatisfiable | :whole
+
+  fn ranged(ex: HttpExchange, etag: String, modified: Int, total: Int) :: Ranged do
+    case field_of(ex.fields, "range") do
+      nil -> :whole
+
+      text ->
+        let if_range_ok = case field_of(ex.fields, "if-range") do
+          nil -> true
+
+          cond_text ->
+            if (String.starts_with?(trimmed(cond_text), "\"")) do
+              tag_equal?(trimmed(cond_text), etag, true)
+            else
+              case parse_date(cond_text) do
+                nil -> false
+                date -> modified > 0 and date == modified
+              end
+            end
+        end
+
+        if (ex.method != "GET" or not if_range_ok) do
+          :whole
+        else
+          range_of(trimmed(text), total)
+        end
+    end
+  end
+
+  fn range_of(text: String, total: Int) :: Ranged do
+    if (not String.starts_with?(String.lower(text), "bytes=")) do
+      :whole
+    else
+      let specs = List.map(String.split(String.slice(text, 6, String.byte_size(text) - 6), ","), fn s -> trimmed(s) end)
+
+      case specs do
+        [one] -> single_range(one, total)
+        _ -> :whole
+      end
+    end
+  end
+
+  # A position too large for an Int is past the end anyway.
+  fn position_of(digits: String) :: Int do
+    case String.to_int(digits) do
+      nil -> 9223372036854775807
+      n -> n
+    end
+  end
+
+  fn single_range(spec: String, total: Int) :: Ranged do
+    case String.split(spec, "-") do
+      ["", suffix] ->
+        if (not digits?(suffix, 0) or suffix == "") do
+          :whole
+        else
+          let n = position_of(suffix)
+
+          cond do
+            n <= 0 or total == 0 -> :unsatisfiable
+            n >= total -> {:range, 0, total - 1}
+            true -> {:range, total - n, total - 1}
+          end
+        end
+
+      [first_text, last_text] ->
+        if (first_text == "" or not digits?(first_text, 0) or not digits?(last_text, 0)) do
+          :whole
+        else
+          let first = position_of(first_text)
+          let last = if (last_text == ""), do: total - 1, else: position_of(last_text)
+
+          cond do
+            last_text != "" and last < first -> :whole
+            first >= total -> :unsatisfiable
+            true -> {:range, first, if (last >= total), do: total - 1, else: last}
+          end
+        end
+
+      _ ->
+        :whole
+    end
+  end
+
+  pub fn client() :: HttpClient do
+    %HttpClient{
+      idle: [],
+      sessions: [],
+      follow: 0,
+      connect_ms: 10000,
+      request_ms: 30000,
+      idle_ms: 30000,
+      max_idle: 4,
+      tls: nil,
+      owns_tls: false,
+      resolver: fn _ -> [] end,
+      dns: nil,
+      agent: "zysu",
+      expect_continue: false,
+      body_bytes: 67108864,
+      last_url: "",
+      last_parsed: nil,
+      h2: [],
+      http2: true,
+      h2c: false,
+      h2_streams: 0,
+      http3: false,
+      h3: [],
+      alt: [],
+      quic_tls: nil,
+      owns_quic_tls: false,
+      h3_wait_ms: 250,
+      dialing: []
+    }
+  end
+
+  pub fn follow(c: HttpClient, max: Int) :: HttpClient, do: %HttpClient{c | follow: max}
+
+  pub fn with_http2(c: HttpClient, on: Bool) :: HttpClient, do: %HttpClient{c | http2: on}
+
+  pub fn with_h2c(c: HttpClient, on: Bool) :: HttpClient, do: %HttpClient{c | h2c: on}
+
+  pub fn with_stream_limit(c: HttpClient, streams: Int) :: HttpClient, do: %HttpClient{c | h2_streams: streams}
+
+  pub fn with_client_timeouts(c: HttpClient, connect_ms: Int, request_ms: Int, idle_ms: Int) :: HttpClient do
+    %HttpClient{c | connect_ms: connect_ms, request_ms: request_ms, idle_ms: idle_ms}
+  end
+
+  pub fn with_tls(c: HttpClient, config: TlsConfig) :: HttpClient, do: %HttpClient{c | tls: config, owns_tls: false}
+
+  pub fn with_http3(c: HttpClient, on: Bool) :: HttpClient, do: %HttpClient{c | http3: on}
+
+  pub fn with_http3_wait(c: HttpClient, ms: Int) :: HttpClient do
+    %HttpClient{c | h3_wait_ms: if (ms < 10), do: 10, else: (if (ms > 2000), do: 2000, else: ms)}
+  end
+
+  pub fn with_quic_tls(c: HttpClient, config: TlsConfig) :: HttpClient do
+    %HttpClient{c | quic_tls: config, owns_quic_tls: false}
+  end
+
+  pub fn with_alt_svc(c: HttpClient, origin: String, port: Int, seconds: Int) :: HttpClient do
+    %HttpClient{
+      c | alt: [
+        {origin, port, monotonic_ms() + seconds * 1000} | List.filter(c.alt, fn a -> alt_origin(a) != origin end)
+      ]
+    }
+  end
+
+  fn alt_origin(a: {String, Int, Int}) :: String do
+    let {origin, _, _} = a
+
+    origin
+  end
+
+  pub fn with_resolver(c: HttpClient, resolver: (String) -> [Int]) :: HttpClient do
+    %HttpClient{c | resolver: resolver, dns: nil}
+  end
+
+  pub fn with_dns(c: HttpClient, resolver: DnsResolver) :: HttpClient, do: %HttpClient{c | dns: resolver}
+
+  pub fn with_max_idle(c: HttpClient, max: Int) :: HttpClient, do: %HttpClient{c | max_idle: max}
+
+  pub fn with_expect_continue(c: HttpClient, on: Bool) :: HttpClient, do: %HttpClient{c | expect_continue: on}
+
+  pub fn with_response_limit(c: HttpClient, bytes: Int) :: HttpClient, do: %HttpClient{c | body_bytes: bytes}
+
+  pub fn parse_url(text: String) :: Result(HttpUrl, Error) do
+    let without_fragment = case String.index_of(text, "#") do
+      nil -> text
+      at -> String.slice(text, 0, at)
+    end
+    let lowered = String.lower(without_fragment)
+    let scheme = if (String.starts_with?(lowered, "http://")) do
+      "http"
+    else
+      if (String.starts_with?(lowered, "https://")), do: "https", else: ""
+    end
+
+    if (scheme == "") do
+      {:error, if (String.contains?(lowered, "://")), do: :unsupported_scheme, else: :bad_url}
+    else
+      let start = String.byte_size(scheme) + 3
+      let rest = String.slice(without_fragment, start, String.byte_size(without_fragment) - start)
+      let cut = authority_cut(rest, 0)
+      let authority = ascii_authority(String.slice(rest, 0, cut))
+      let tail = String.slice(rest, cut, String.byte_size(rest) - cut)
+      let path_text = if (String.starts_with?(tail, "/")), do: tail, else: "/" <> tail
+
+      cond do
+        authority == "" or String.contains?(authority, "@") -> {:error, :bad_url}
+
+        not host_valid?(authority) -> {:error, :bad_url}
+
+        true ->
+          let colon = last_colon(authority, String.byte_size(authority) - 1)
+          let host = String.lower(if (colon > 0), do: String.slice(authority, 0, colon), else: authority)
+          let port_text = if (colon > 0) do
+            String.slice(authority, colon + 1, String.byte_size(authority) - colon - 1)
+          else
+            ""
+          end
+          let default_port = if (scheme == "https"), do: 443, else: 80
+          let port = if (port_text == ""), do: default_port, else: number_of(port_text)
+          let literal_ok = not String.starts_with?(host, "[") or (String.ends_with?(host, "]") and ip_literal?(host))
+
+          if (host == "" or not literal_ok or port < 1 or port > 65535 or not digits?(port_text, 0)) do
+            {:error, :bad_url}
+          else
+            case origin_target(path_text, "") do
+              {:error, _} -> {:error, :bad_url}
+
+              {:ok, path, _, query, _} ->
+                let shown = if (port == default_port), do: host, else: "#{host}:#{port}"
+                let target = if (query == "" and not String.contains?(path_text, "?")) do
+                  path
+                else
+                  path <> "?" <> query
+                end
+
+                {
+                  :ok,
+                  %HttpUrl{
+                    scheme: scheme,
+                    host: host,
+                    port: port,
+                    target: target,
+                    origin: "#{scheme}://#{host}:#{port}",
+                    authority: shown
+                  }
+                }
+            end
+          end
+      end
+    end
+  end
+
+  fn ascii_authority(authority: String) :: String do
+    if (not Idna.needed?(authority) or String.starts_with?(authority, "[")) do
+      authority
+    else
+      let colon = last_colon(authority, String.byte_size(authority) - 1)
+      let host = if (colon > 0), do: String.slice(authority, 0, colon), else: authority
+      let port = if (colon > 0), do: String.slice(authority, colon, String.byte_size(authority) - colon), else: ""
+
+      case Idna.to_ascii(host) do
+        nil -> ""
+        ascii -> ascii <> port
+      end
+    end
+  end
+
+  fn ip_literal?(host: String) :: Bool do
+    case Ip.parse(String.slice(host, 1, String.byte_size(host) - 2)) do
+      {:v6, _, zone} -> zone == 0
+      _ -> false
+    end
+  end
+
+  fn authority_cut(text: String, i: Int) :: Int do
+    cond do
+      i >= String.byte_size(text) -> i
+      String.byte_at(text, i) == 47 or String.byte_at(text, i) == 63 -> i
+      true -> authority_cut(text, i + 1)
+    end
+  end
+
+  pub fn resolve_reference(base: HttpUrl, written: String) :: Result(HttpUrl, Error) do
+    let reference = case String.index_of(written, "#") do
+      nil -> written
+      at -> String.slice(written, 0, at)
+    end
+    let lowered = String.lower(reference)
+
+    cond do
+      String.starts_with?(lowered, "http:") or String.starts_with?(lowered, "https:") -> parse_url(reference)
+
+      schemed?(reference, 0) -> {:error, :unsupported_scheme}
+
+      String.starts_with?(reference, "//") -> parse_url(base.scheme <> ":" <> reference)
+
+      String.starts_with?(reference, "/") -> parse_url("#{base.scheme}://#{base.authority}#{reference}")
+
+      String.starts_with?(reference, "?") ->
+        parse_url("#{base.scheme}://#{base.authority}#{path_only(base.target)}#{reference}")
+
+      reference == "" -> {:ok, base}
+
+      true ->
+        let dir = directory_of(path_only(base.target))
+
+        parse_url("#{base.scheme}://#{base.authority}#{dir <> reference}")
+    end
+  end
+
+  fn schemed?(reference: String, i: Int) :: Bool do
+    if (i >= String.byte_size(reference)) do
+      false
+    else
+      let c = String.byte_at(reference, i)
+
+      c == 58 or (c != 47 and c != 63 and schemed?(reference, i + 1))
+    end
+  end
+
+  fn path_only(target: String) :: String do
+    case String.index_of(target, "?") do
+      nil -> target
+      at -> String.slice(target, 0, at)
+    end
+  end
+
+  fn directory_of(path: String) :: String do
+    case String.last_index_of(path, "/") do
+      nil -> "/"
+      at -> String.slice(path, 0, at + 1)
+    end
+  end
+
+  fn bare_host(host: String) :: String do
+    if (String.starts_with?(host, "[") and String.ends_with?(host, "]")) do
+      String.slice(host, 1, String.byte_size(host) - 2)
+    else
+      host
+    end
+  end
+
+  fn resolved(inout c: HttpClient, host: String) :: [Ip.Address] do
+    let bare = bare_host(host)
+
+    case Ip.parse(bare) do
+      nil ->
+        let given = c.resolver
+
+        case given(bare) do
+          [a, b, d, e] -> [{:v4, a, b, d, e}]
+
+          _ ->
+            var resolver = case c.dns do
+              nil -> Dns.resolver()
+              r -> r
+            end
+            let found = case Dns.lookup_host(&resolver, bare) do
+              {:ok, addresses} -> addresses
+              {:error, _} -> []
+            end
+
+            c = %HttpClient{c | dns: resolver}
+            found
+        end
+
+      address -> [address]
+    end
+  end
+
+  fn session_for(sessions: [{String, Binary}], origin: String) :: Binary? do
+    case sessions do
+      [] -> nil
+      [{o, data} | rest] -> if (o == origin), do: data, else: session_for(rest, origin)
+    end
+  end
+
+  fn sessions_with(sessions: [{String, Binary}], origin: String, data: Binary?) :: [{String, Binary}] do
+    let others = List.filter(sessions, fn pair -> pair_key(pair) != origin end)
+
+    case data do
+      nil -> others
+      found -> [{origin, found} | others]
+    end
+  end
+
+  fn pair_key(pair: {String, Binary}) :: String do
+    let {key, _} = pair
+
+    key
+  end
+
+  fn tls_ready(inout c: HttpClient) :: TlsConfig? do
+    case c.tls do
+      nil ->
+        let made = Https.client_config_for(if (c.http2), do: ["h2", "http/1.1"], else: ["http/1.1"])
+
+        case made do
+          nil -> nil
+
+          config ->
+            c = %HttpClient{c | tls: config, owns_tls: true}
+            config
+        end
+
+      config -> config
+    end
+  end
+
+  fn dialed(inout c: HttpClient, url: HttpUrl) :: Result(HttpTransport, Error) do
+    case resolved(&c, url.host) do
+      [] ->
+        {:error, :resolve_failed}
+
+      addresses ->
+        case HappyEyeballs.connect(addresses, url.port, c.connect_ms) do
+          {:error, _} -> {:error, :connect_failed}
+
+          {:ok, raw_socket} ->
+            let socket = if (c.request_ms > 0 and Processes.workers() == 0) do
+              case TcpSocket.timeouts(raw_socket, c.request_ms, c.request_ms) do
+                {:ok, timed} -> timed
+                {:error, _} -> raw_socket
+              end
+            else
+              raw_socket
+            end
+
+            if (url.scheme == "https") do
+              case tls_ready(&c) do
+                nil ->
+                  TcpSocket.close(socket)
+                  {:error, :unsupported_scheme}
+
+                config ->
+                  case Https.connect(socket, bare_host(url.host), config, session_for(c.sessions, url.origin)) do
+                    nil -> {:error, :tls_failed}
+                    transport -> {:ok, transport}
+                  end
+              end
+            else
+              {:ok, plain_transport(socket)}
+            end
+        end
+    end
+  end
+
+  fn pooled(inout c: HttpClient, origin: String) :: HttpTransport? do
+    let moment = monotonic_ms()
+    let fresh = case c.idle do
+      [] -> []
+      [p] -> if (moment - p.used < c.idle_ms), do: c.idle, else: dropped_stale(c.idle, moment, c.idle_ms)
+      _ -> dropped_stale(c.idle, moment, c.idle_ms)
+    end
+
+    case take_pooled(fresh, origin, []) do
+      {nil, rest} ->
+        c = %HttpClient{c | idle: rest}
+        nil
+
+      {found, rest} ->
+        c = %HttpClient{c | idle: rest}
+        found
+    end
+  end
+
+  fn dropped_stale(items: [HttpPooled], moment: Int, idle_ms: Int) :: [HttpPooled] do
+    closed_all(List.filter(items, fn p -> moment - p.used >= idle_ms end))
+    List.filter(items, fn p -> moment - p.used < idle_ms end)
+  end
+
+  fn take_pooled(items: [HttpPooled], origin: String, sink seen: [HttpPooled]) :: {HttpTransport?, [HttpPooled]} do
+    case items do
+      [] -> {nil, List.reverse(seen)}
+
+      [p] -> if (p.origin == origin), do: {p.transport, List.reverse(seen)}, else: {nil, List.reverse([p | seen])}
+
+      [p | rest] ->
+        if (p.origin == origin) do
+          {p.transport, List.reverse(seen) ++ rest}
+        else
+          take_pooled(rest, origin, [p | seen])
+        end
+    end
+  end
+
+  fn closed_all(items: [HttpPooled]) :: :ok do
+    case items do
+      [] -> :ok
+
+      [p | rest] ->
+        closed(p.transport)
+        closed_all(rest)
+    end
+  end
+
+  fn parked(inout c: HttpClient, origin: String, transport: HttpTransport) :: :ok do
+    let session = transport.session
+    let saved = if (transport.secure), do: session(), else: nil
+
+    if (transport.secure) do
+      c = %HttpClient{c | sessions: sessions_with(c.sessions, origin, saved)}
+    end
+    if (idle_for(c.idle, origin, 0) >= c.max_idle) do
+      closed(transport)
+    else
+      c = %HttpClient{c | idle: [%HttpPooled{origin: origin, transport: transport, used: monotonic_ms()} | c.idle]}
+      :ok
+    end
+  end
+
+  fn idle_for(items: [HttpPooled], origin: String, count: Int) :: Int do
+    case items do
+      [] -> count
+      [p | rest] -> idle_for(rest, origin, if (p.origin == origin), do: count + 1, else: count)
+    end
+  end
+
+  pub fn close_client(inout c: HttpClient) :: :ok do
+    closed_all(c.idle)
+    List.each(c.h2, fn k -> Http2.client_closed(k) end)
+    List.each(c.h3, fn k -> Http3.client_closed(k) end)
+    List.each(c.dialing, fn d -> undialed(d) end)
+    let owned_quic = c.owns_quic_tls
+
+    case c.quic_tls do
+      nil -> :ok
+      config -> if (owned_quic), do: Https.release(config), else: :ok
+    end
+    let owned = c.owns_tls
+
+    case c.tls do
+      nil -> :ok
+      config -> if (owned), do: Https.release(config), else: :ok
+    end
+    let resolver = c.dns
+
+    case resolver do
+      nil -> :ok
+
+      found ->
+        var open = found
+
+        Dns.close(&open)
+    end
+    c = %HttpClient{
+      c | idle: [],
+      h2: [],
+      tls: nil,
+      owns_tls: false,
+      dns: nil,
+      h3: [],
+      quic_tls: nil,
+      owns_quic_tls: false,
+      dialing: []
+    }
+    :ok
+  end
+
+  fn request_head(
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    agent: String,
+    body_size: Int,
+    expect: Bool
+  ) :: String do
+    if (fields == [] and body_size == 0 and method != "POST" and method != "PUT" and method != "PATCH") do
+      "#{method} #{url.target} HTTP/1.1\r\nHost: #{url.authority}\r\nUser-Agent: #{agent}\r\n\r\n"
+    else
+      full_request_head(method, url, fields, agent, body_size, expect)
+    end
+  end
+
+  fn full_request_head(
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    agent: String,
+    body_size: Int,
+    expect: Bool
+  ) :: String do
+    let user = List.reverse(fields_text(List.filter(fields, fn f -> client_managed_ok?(f) end), []))
+    let length = if (body_size > 0 or method == "POST" or method == "PUT" or method == "PATCH") do
+      ["Content-Length: #{body_size}\r\n"]
+    else
+      []
+    end
+    let agent_line = if (field_of(fields, "user-agent") == nil), do: ["User-Agent: ", agent, "\r\n"], else: []
+    let expect_line = if (expect and body_size > 0), do: ["Expect: 100-continue\r\n"], else: []
+
+    # Hop-by-hop fields must be listed in Connection.
+    let hop = List.filter(["upgrade", "te"], fn name -> names?(fields, name) end)
+    let connection = if (hop == []), do: [], else: ["Connection: ", String.join(hop, ", "), "\r\n"]
+
+    String.concat(
+      [method, " ", url.target, " HTTP/1.1\r\nHost: ", url.authority, "\r\n"] ++ agent_line ++ user ++ length ++
+        expect_line ++ connection ++ ["\r\n"]
+    )
+  end
+
+  fn client_managed_ok?(field: {String, String}) :: Bool do
+    let {name, _} = field
+    let n = String.lower(name)
+
+    n != "host" and n != "content-length" and n != "transfer-encoding" and n != "connection" and n != "expect" and
+      n != "date"
+  end
+
+  pub fn get(inout c: HttpClient, url: String) :: Result(HttpResponse, Error) do
+    request(&c, "GET", url, [], Binary.new(0))
+  end
+
+  pub fn request(
+    inout c: HttpClient,
+    method: String,
+    url: String,
+    fields: [{String, String}],
+    body: Binary
+  ) :: Result(HttpResponse, Error) do
+    case url_of(&c, url) do
+      {:error, why} -> {:error, why}
+      {:ok, parsed} -> followed(&c, method, parsed, fields, body, 0)
+    end
+  end
+
+  fn url_of(inout c: HttpClient, url: String) :: Result(HttpUrl, Error) do
+    let cached = if (url == c.last_url), do: c.last_parsed, else: nil
+
+    case cached do
+      nil ->
+        let parsed = parse_url(url)
+
+        case parsed do
+          {:ok, made} ->
+            c = %HttpClient{c | last_url: url, last_parsed: made}
+            :ok
+
+          {:error, _} -> :ok
+        end
+        parsed
+
+      made -> {:ok, made}
+    end
+  end
+
+  fn followed(
+    inout c: HttpClient,
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    body: Binary,
+    hops: Int
+  ) :: Result(HttpResponse, Error) do
+    case exchanged(&c, method, url, fields, body, true) do
+      {:error, why} ->
+        {:error, why}
+
+      {:ok, resp} ->
+        let status = resp.status
+        let location = field_of(resp.fields, "location")
+        let redirect = c.follow > 0 and
+          (status == 301 or status == 302 or status == 303 or status == 307 or status == 308) and location != nil
+
+        if (not redirect) do
+          {:ok, resp}
+        else
+          if (hops >= c.follow) do
+            {:error, :too_many_redirects}
+          else
+            case resolve_reference(url, case location do
+              nil -> ""
+              l -> l
+            end) do
+              {:error, why} -> {:error, why}
+              {:ok, next} ->
+                if (url.scheme == "https" and next.scheme == "http") do
+                  {:error, :insecure_redirect}
+                else
+                  let rewrite = status == 303 or ((status == 301 or status == 302) and method == "POST")
+                  let next_method = if (rewrite and method != "HEAD"), do: "GET", else: method
+                  let next_body = if (rewrite), do: Binary.new(0), else: body
+                  let kept = if (next.origin == url.origin) do
+                    fields
+                  else
+                    List.filter(fields, fn f -> credential_free?(f) end)
+                  end
+                  let without_body = if (rewrite), do: List.filter(kept, fn f -> not content_field?(f) end), else: kept
+
+                  followed(&c, next_method, next, without_body, next_body, hops + 1)
+                end
+            end
+          end
+        end
+    end
+  end
+
+  fn credential_free?(field: {String, String}) :: Bool do
+    let {name, _} = field
+    let n = String.lower(name)
+
+    n != "authorization" and n != "cookie" and n != "proxy-authorization"
+  end
+
+  fn content_field?(field: {String, String}) :: Bool do
+    let {name, _} = field
+
+    String.starts_with?(String.lower(name), "content-")
+  end
+
+  fn idempotent?(method: String) :: Bool do
+    method == "GET" or method == "HEAD" or method == "PUT" or method == "DELETE" or method == "OPTIONS" or
+      method == "TRACE"
+  end
+
+  # Whether to retry when a reused connection closes before any answer: idempotent method, or an Idempotency-Key.
+  fn repeatable?(method: String, fields: [{String, String}]) :: Bool do
+    idempotent?(method) or List.any?(fields, fn field -> same_request?(field) end)
+  end
+
+  fn same_request?(field: {String, String}) :: Bool do
+    let {name, value} = field
+
+    value != "" and List.member?(["idempotency-key", "x-idempotency-key"], String.lower(name))
+  end
+
+  fn exchanged(
+    inout c: HttpClient,
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    body: Binary,
+    may_retry: Bool
+  ) :: Result(HttpResponse, Error) do
+    case opened(&c, method, url, fields, body, may_retry) do
+      {:error, why} -> {:error, why}
+
+      {:ok, reader} ->
+        case body_collected(reader, []) do
+          {:error, why, done} ->
+            closed(HttpWire.transport(done.body.wire))
+            {:error, why}
+
+          {:ok, data, done} ->
+            let finished = %HttpResponse{
+              status: done.status,
+              reason: done.reason,
+              version: done.version,
+              fields: done.fields,
+              body: data,
+              trailers: done.body.trailers
+            }
+
+            response_closed(&c, done)
+            {:ok, finished}
+        end
+    end
+  end
+
+  fn body_collected(r: HttpReader, sink parts: [Binary]) :: {:ok, Binary, HttpReader} | {:error, Error, HttpReader} do
+    case piece(r.body) do
+      {:ok, found, b} ->
+        case found do
+          nil -> {:ok, joined(List.reverse(parts)), %HttpReader{r | body: b}}
+          data -> body_collected(%HttpReader{r | body: b}, [data | parts])
+        end
+
+      {:error, status, b} ->
+        {:error, if (status == 413), do: :too_large, else: :bad_response, %HttpReader{r | body: b, keep: false}}
+
+      {:io, why, b} -> {:error, {:io, why}, %HttpReader{r | body: b, keep: false}}
+    end
+  end
+
+  fn response_closed(inout c: HttpClient, r: HttpReader) :: :ok do
+    let transport = case r.sending do
+      nil -> HttpWire.transport(r.body.wire)
+      {_, own} -> own
+    end
+
+    if (r.keep and r.body.mode == 4 and Binary.size(r.body.buffer) <= r.body.at and body_left?(r)) do
+      parked(&c, r.origin, transport)
+    else
+      closed(transport)
+    end
+  end
+
+  # The server answered before reading the whole body. Wait a little, as the sender may still report its last piece.
+  fn body_left?(r: HttpReader) :: Bool do
+    case r.sending do
+      nil -> true
+      {sender, _} -> HttpSender.done?(sender, 100)
+    end
+  end
+
+  pub fn open(
+    inout c: HttpClient,
+    method: String,
+    url: String,
+    fields: [{String, String}],
+    body: Binary
+  ) :: Result(HttpReader, Error) do
+    case parse_url(url) do
+      {:error, why} -> {:error, why}
+      {:ok, parsed} -> opened(&c, method, parsed, fields, body, true)
+    end
+  end
+
+  pub fn read_response_chunk(inout r: HttpReader) :: Result(Binary?, Error) do
+    case piece(r.body) do
+      {:ok, found, b} ->
+        r = %HttpReader{r | body: b}
+        {:ok, found}
+
+      {:error, status, b} ->
+        r = %HttpReader{r | body: b, keep: false}
+        {:error, if (status == 413), do: :too_large, else: :bad_response}
+
+      {:io, why, b} ->
+        r = %HttpReader{r | body: b, keep: false}
+        {:error, {:io, why}}
+    end
+  end
+
+  pub fn close_response(inout c: HttpClient, r: HttpReader) :: :ok, do: response_closed(&c, r)
+
+  pub fn read_response_json(inout r: HttpReader, max: Int, type t) :: Result(t, Json.ReadFailure) when t: Decode do
+    let reader = r
+    let options = %JsonReadOptions{json_options(max) | limit: if (max > 0), do: max, else: 0}
+    var j = JsonReader.new(HttpResponseSource.new(reader), options)
+
+    JsonReader.blank(&j)
+    let got: Result(t, DecodeError) = Decode.decode(&j)
+
+    case got do
+      {:ok, value} ->
+        let {ended, j} = JsonReader.finished(j)
+
+        r = response_reader(j)
+        case ended do
+          {:ok, _} -> {:ok, value}
+          {:error, f} -> {:error, f}
+        end
+
+      {:error, e} ->
+        let failure = JsonReader.failure_of(j, e)
+
+        r = response_reader(j)
+        {:error, failure}
+    end
+  end
+
+  fn response_reader(sink j: JsonReader(HttpResponseSource)) :: HttpReader do
+    let {source, _} = JsonReader.source(j)
+
+    source.reader
+  end
+
+  pub fn reader_status(r: HttpReader) :: Int, do: r.status
+
+  pub fn reader_field(r: HttpReader, name: String) :: String?, do: field_of(r.fields, name)
+
+  pub fn response_field(resp: HttpResponse, name: String) :: String?, do: field_of(resp.fields, name)
+
+  pub fn request_all(
+    inout c: HttpClient,
+    requests: [{String, String, [{String, String}], Binary}]
+  ) :: [Result(HttpResponse, Error)] do
+    requested_all(&c, requests, [])
+  end
+
+  fn requested_all(
+    inout c: HttpClient,
+    requests: [{String, String, [{String, String}], Binary}],
+    sink acc: [Result(HttpResponse, Error)]
+  ) :: [Result(HttpResponse, Error)] do
+    case requests do
+      [] -> List.reverse(acc)
+
+      [{method, url_text, fields, body} | rest] ->
+        case parse_url(url_text) do
+          {:error, why} -> requested_all(&c, rest, [{:error, why} | acc])
+
+          {:ok, url} ->
+            let same = List.take_while(rest, fn q -> same_origin?(q, url.origin) end)
+            let later = List.drop(rest, List.length(same))
+            let group = [{method, url_text, fields, body} | same]
+            let results = group_requested(&c, url, group)
+
+            requested_all(&c, later, List.reverse(results) ++ acc)
+        end
+    end
+  end
+
+  fn same_origin?(q: {String, String, [{String, String}], Binary}, origin: String) :: Bool do
+    let {_, url_text, _, _} = q
+
+    case parse_url(url_text) do
+      {:ok, u} -> u.origin == origin
+      {:error, _} -> false
+    end
+  end
+
+  fn group_requested(
+    inout c: HttpClient,
+    url: HttpUrl,
+    group: [{String, String, [{String, String}], Binary}]
+  ) :: [Result(HttpResponse, Error)] do
+    let ready = case h2_taken(&c, url.origin) do
+      nil ->
+        case dialed(&c, url) do
+          {:error, why} -> {:error, why}
+
+          {:ok, transport} ->
+            if (transport.alpn == "h2" or (url.scheme == "http" and c.h2c)) do
+              {:ok, Http2.client_connection(url.origin, transport)}
+            else
+              parked(&c, url.origin, transport)
+              {:error, :bad_response}
+            end
+        end
+
+      k -> {:ok, k}
+    end
+
+    case ready do
+      {:error, _} -> each_requested(&c, group, [])
+
+      {:ok, k} ->
+        let calls = List.map(group, fn q -> h2_request_of(q) end)
+        let {outcomes, k2} = Http2.calls(k, calls, c.body_bytes, c.request_ms, c.h2_streams)
+
+        h2_parked(&c, k2)
+        each_outcome(&c, List.zip(group, outcomes), [])
+    end
+  end
+
+  fn each_requested(
+    inout c: HttpClient,
+    group: [{String, String, [{String, String}], Binary}],
+    sink acc: [Result(HttpResponse, Error)]
+  ) :: [Result(HttpResponse, Error)] do
+    case group do
+      [] -> List.reverse(acc)
+
+      [q | rest] ->
+        let one = one_requested(&c, q)
+
+        each_requested(&c, rest, [one | acc])
+    end
+  end
+
+  fn each_outcome(
+    inout c: HttpClient,
+    pairs: [{{String, String, [{String, String}], Binary}, Http2.Outcome}],
+    sink acc: [Result(HttpResponse, Error)]
+  ) :: [Result(HttpResponse, Error)] do
+    case pairs do
+      [] -> List.reverse(acc)
+
+      [pair | rest] ->
+        let one = outcome_result(&c, pair)
+
+        each_outcome(&c, rest, [one | acc])
+    end
+  end
+
+  fn one_requested(
+    inout c: HttpClient,
+    q: {String, String, [{String, String}], Binary}
+  ) :: Result(HttpResponse, Error) do
+    let {method, url_text, fields, body} = q
+
+    case parse_url(url_text) do
+      {:error, why} -> {:error, why}
+      {:ok, url} -> exchanged(&c, method, url, fields, body, true)
+    end
+  end
+
+  fn outcome_result(
+    inout c: HttpClient,
+    pair: {{String, String, [{String, String}], Binary}, Http2.Outcome}
+  ) :: Result(HttpResponse, Error) do
+    let {q, outcome} = pair
+
+    case outcome do
+      {:response, status, fields, data, trailers} ->
+        {
+          :ok,
+          %HttpResponse{
+            status: status,
+            reason: reason(status),
+            version: 20,
+            fields: fields,
+            body: data,
+            trailers: trailers
+          }
+        }
+
+      {:failed, 6} -> one_requested(&c, q)
+
+      {:failed, code} -> {:error, failure_of(code)}
+    end
+  end
+
+  fn h2_request_of(q: {String, String, [{String, String}], Binary}) :: H2Request do
+    let {method, url_text, fields, body} = q
+
+    case parse_url(url_text) do
+      {:ok, url} ->
+        %H2Request{
+          method: method,
+          scheme: url.scheme,
+          authority: url.authority,
+          path: url.target,
+          fields: fields,
+          body: body
+        }
+
+      {:error, _} -> %H2Request{method: method, scheme: "https", authority: "", path: "/", fields: fields, body: body}
+    end
+  end
+
+  fn failure_of(code: Int) :: Error do
+    case code do
+      2 -> {:io, :timeout}
+      3 -> {:io, :reset}
+      9 -> {:io, :reset}
+      4 -> :bad_response
+      5 -> :too_large
+      _ -> {:io, :closed}
+    end
+  end
+
+  fn h2_taken(inout c: HttpClient, origin: String) :: H2Client? do
+    let moment = monotonic_ms()
+    let found = List.find(c.h2, fn k -> k.origin == origin end)
+
+    case found do
+      nil -> nil
+
+      k ->
+        c = %HttpClient{c | h2: List.filter(c.h2, fn x -> x.origin != origin end)}
+        if (Http2.usable?(k) and moment - k.used < c.idle_ms) do
+          k
+        else
+          Http2.client_closed(k)
+          nil
+        end
+    end
+  end
+
+  fn h2_parked(inout c: HttpClient, k: H2Client) :: :ok do
+    if (Http2.usable?(k)) do
+      c = %HttpClient{c | h2: [k | c.h2]}
+      :ok
+    else
+      Http2.client_closed(k)
+    end
+  end
+
+  fn h2_opened(
+    inout c: HttpClient,
+    k: H2Client,
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    body: Binary,
+    may_retry: Bool,
+    reused: Bool
+  ) :: Result(HttpReader, Error) do
+    let request = %H2Request{
+      method: method,
+      scheme: url.scheme,
+      authority: url.authority,
+      path: url.target,
+      fields: fields,
+      body: body
+    }
+    let {outcomes, k2} = Http2.calls(k, [request], c.body_bytes, c.request_ms, 0)
+
+    h2_parked(&c, k2)
+    case outcomes do
+      [{:response, status, got, data, trailers}] ->
+        let size = Binary.size(data)
+        let b = %HttpBody{
+          ready_reader(
+            stream_wire(url.scheme == "https", %HttpServerConfig{}),
+            data,
+            0,
+            65536,
+            200
+          ) | mode: if (size > 0) do
+            1
+          else
+            4
+          end,
+          left: size,
+          trailers: trailers,
+          limit: 0
+        }
+
+        {
+          :ok,
+          %HttpReader{
+            body: b,
+            origin: url.origin,
+            keep: false,
+            status: status,
+            reason: reason(status),
+            version: 20,
+            fields: got,
+            reused: reused
+          }
+        }
+
+      [{:failed, code}] ->
+        let retry = may_retry and (code == 6 or reused and (code == 1 or code == 9) and repeatable?(method, fields))
+
+        if (retry), do: opened(&c, method, url, fields, body, false), else: {:error, failure_of(code)}
+
+      _ -> {:error, :bad_response}
+    end
+  end
+
+  fn opened(
+    inout c: HttpClient,
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    body: Binary,
+    may_retry: Bool
+  ) :: Result(HttpReader, Error) do
+    # TRACE has no content, and this client has no tunnels for CONNECT.
+    let sendable = token?(method) and method != "CONNECT" and (method != "TRACE" or Binary.size(body) == 0)
+
+    if (not sendable or not checked_fields(fields)) do
+      {:error, :bad_field}
+    else
+      case h3_for(&c, url) do
+        nil ->
+          let result = case h2_taken(&c, url.origin) do
+            nil -> h1_opened(&c, method, url, fields, body, may_retry)
+            k -> h2_opened(&c, k, method, url, fields, body, may_retry, true)
+          end
+
+          case result do
+            {:ok, reader} ->
+              if (c.http3 and url.scheme == "https"), do: alt_noted(&c, url, field_of(reader.fields, "alt-svc"))
+              {:ok, reader}
+
+            other -> other
+          end
+
+        k -> h3_opened(&c, k, method, url, fields, body, may_retry)
+      end
+    end
+  end
+
+  fn max_alt() :: Int, do: 64
+
+  fn alt_noted(inout c: HttpClient, url: HttpUrl, value: String?) :: :ok do
+    case value do
+      nil -> :ok
+
+      text ->
+        let origin = url.origin
+        let others = List.filter(c.alt, fn a -> alt_origin(a) != origin end)
+        let entries = List.map(String.split(text, ","), fn e -> String.trim(e) end)
+
+        case List.find(entries, fn e -> String.starts_with?(e, "h3=\":") end) do
+          nil ->
+            if (List.member?(entries, "clear")) do
+              c = %HttpClient{c | alt: others}
+            end
+
+          entry ->
+            let parts = List.map(String.split(entry, ";"), fn p -> String.trim(p) end)
+            let port_text = case parts do
+              [first | _] -> String.slice(first, 5, String.byte_size(first) - 6)
+              [] -> ""
+            end
+            let age = case List.find(parts, fn p -> String.starts_with?(p, "ma=") end) do
+              nil -> 86400
+
+              found -> case String.to_int(String.slice(found, 3, String.byte_size(found) - 3)) do
+                nil -> 86400
+                n -> n
+              end
+            end
+
+            case String.to_int(port_text) do
+              nil -> :ok
+
+              port ->
+                if (port > 0 and port < 65536 and age > 0) do
+                  c = %HttpClient{c | alt: List.take([{origin, port, monotonic_ms() + age * 1000} | others], max_alt())}
+                end
+            end
+        end
+        :ok
+    end
+  end
+
+  fn quic_tls_ready(inout c: HttpClient) :: TlsConfig? do
+    case c.quic_tls do
+      nil ->
+        case Https.client_config_for(["h3"]) do
+          nil -> nil
+
+          config ->
+            c = %HttpClient{c | quic_tls: config, owns_quic_tls: true}
+            config
+        end
+
+      config -> config
+    end
+  end
+
+  fn h3_for(inout c: HttpClient, url: HttpUrl) :: H3Client? do
+    if (not c.http3 or url.scheme != "https") do
+      nil
+    else
+      let origin = url.origin
+
+      case List.find(c.h3, fn k -> k.origin == origin end) do
+        nil ->
+          let moment = monotonic_ms()
+
+          case List.find(c.dialing, fn d -> dial_origin(d) == origin end) do
+            {_, results, _} -> h3_awaited(&c, origin, results, 0)
+
+            nil ->
+              case List.find(c.alt, fn a -> alt_origin(a) == origin end) do
+                nil -> nil
+                {_, port, until} -> if (moment >= until), do: h3_forgotten(&c, origin), else: h3_dialed(&c, url, port)
+              end
+          end
+
+        k ->
+          if (Http3.usable?(k)) do
+            k
+          else
+            Http3.client_closed(k)
+            c = %HttpClient{c | h3: List.filter(c.h3, fn x -> x.origin != origin end)}
+            h3_for(&c, url)
+          end
+      end
+    end
+  end
+
+  fn h3_forgotten(inout c: HttpClient, origin: String) :: H3Client? do
+    c = %HttpClient{c | alt: List.filter(c.alt, fn a -> alt_origin(a) != origin end)}
+    nil
+  end
+
+  fn h3_dialed(inout c: HttpClient, url: HttpUrl, port: Int) :: H3Client? do
+    let name = bare_host(url.host)
+
+    case resolved(&c, url.host) do
+      [] -> h3_forgotten(&c, url.origin)
+
+      addresses ->
+        case quic_tls_ready(&c) do
+          nil -> h3_forgotten(&c, url.origin)
+
+          config ->
+            let budget = if (c.connect_ms > 0 and c.connect_ms < 3000), do: c.connect_ms, else: 3000
+            let share = budget / List.length(addresses)
+            let settings = Quic.with_handshake_timeout(
+              Quic.with_idle_timeout(Quic.config(), c.idle_ms),
+              if (share < 300), do: 300, else: share
+            )
+            let results: Mailbox(Http3.Dialed) = Mailbox.open()
+            let told = Mailbox.pid(results)
+            let task = spawn fn -> h3_dialing(addresses, port, name, config, settings, told) end
+            let origin = url.origin
+
+            c = %HttpClient{c | dialing: [{origin, results, task} | c.dialing]}
+            h3_awaited(&c, origin, results, c.h3_wait_ms)
+        end
+    end
+  end
+
+  fn dial_origin(d: {String, Mailbox(Http3.Dialed), Pid(Bool)}) :: String do
+    let {origin, _, _} = d
+
+    origin
+  end
+
+  fn h3_awaited(inout c: HttpClient, origin: String, results: Mailbox(Http3.Dialed), ms: Int) :: H3Client? do
+    case Mailbox.take(results, ms) do
+      :empty -> nil
+
+      {:value, got} ->
+        c = %HttpClient{c | dialing: List.filter(c.dialing, fn d -> dial_origin(d) != origin end)}
+        case got do
+          :none -> h3_forgotten(&c, origin)
+
+          {:peer, peer} ->
+            let k = Http3.client_connection(origin, peer)
+
+            c = %HttpClient{c | h3: [k | c.h3]}
+            k
+        end
+    end
+  end
+
+  fn h3_dialing(
+    addresses: [Ip.Address],
+    port: Int,
+    name: String,
+    config: TlsConfig,
+    settings: QuicConfig,
+    results: Pid(Http3.Dialed)
+  ) :: :ok receives Bool do
+    let me = self()
+
+    case h3_reached(addresses, port, name, config, settings) do
+      nil -> Processes.post(results, :none)
+
+      peer ->
+        if (Processes.take(me, 0) != :empty) do
+          Quic.close(peer, Http3.no_error(), "")
+          Processes.post(results, :none)
+        else
+          Processes.post(results, {:peer, peer})
+          if (Processes.take(me, 0) != :empty), do: Quic.close(peer, Http3.no_error(), ""), else: :ok
+        end
+    end
+  end
+
+  fn undialed(d: {String, Mailbox(Http3.Dialed), Pid(Bool)}) :: :ok do
+    let {_, results, task} = d
+
+    Processes.post(task, true)
+    case Mailbox.take(results, 5000) do
+      {:value, {:peer, peer}} -> Quic.close(peer, Http3.no_error(), "")
+      _ -> :ok
+    end
+  end
+
+  fn h3_reached(
+    addresses: [Ip.Address],
+    port: Int,
+    name: String,
+    config: TlsConfig,
+    settings: QuicConfig
+  ) :: QuicPeer? do
+    case addresses do
+      [] -> nil
+
+      [address | rest] ->
+        case Quic.connect(address, port, name, config, settings) do
+          {:ok, peer} -> peer
+          {:error, _} -> h3_reached(rest, port, name, config, settings)
+        end
+    end
+  end
+
+  fn h3_opened(
+    inout c: HttpClient,
+    k: H3Client,
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    body: Binary,
+    may_retry: Bool
+  ) :: Result(HttpReader, Error) do
+    let request = %H2Request{
+      method: method,
+      scheme: url.scheme,
+      authority: url.authority,
+      path: url.target,
+      fields: fields,
+      body: body
+    }
+
+    case Http3.fetched(k, request, c.body_bytes, c.request_ms) do
+      {:response, status, got, data, trailers} ->
+        let size = Binary.size(data)
+        let b = %HttpBody{
+          ready_reader(stream_wire(true, %HttpServerConfig{}), data, 0, 65536, 200) | mode: if (size > 0) do
+            1
+          else
+            4
+          end,
+          left: size,
+          trailers: trailers,
+          limit: 0
+        }
+
+        {
+          :ok,
+          %HttpReader{
+            body: b,
+            origin: url.origin,
+            keep: false,
+            status: status,
+            reason: reason(status),
+            version: 30,
+            fields: got,
+            reused: true
+          }
+        }
+
+      {:failed, 7} ->
+        let origin = url.origin
+
+        c = %HttpClient{c | h3: List.filter(c.h3, fn x -> x.origin != origin end)}
+        if (may_retry), do: opened(&c, method, url, fields, body, false), else: {:error, {:io, :closed}}
+
+      {:failed, code} ->
+        if (may_retry and (code == 6 or code == 1 and idempotent?(method))) do
+          let origin = url.origin
+
+          Http3.client_closed(k)
+          c = %HttpClient{
+            c | h3: List.filter(c.h3, fn x -> x.origin != origin end),
+            alt: List.filter(c.alt, fn a -> alt_origin(a) != origin end)
+          }
+          opened(&c, method, url, fields, body, false)
+        else
+          {:error, failure_of(code)}
+        end
+    end
+  end
+
+  fn h1_opened(
+    inout c: HttpClient,
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    body: Binary,
+    may_retry: Bool
+  ) :: Result(HttpReader, Error) do
+    let reused = pooled(&c, url.origin)
+    let connection = case reused do
+      nil -> dialed(&c, url)
+      found -> {:ok, found}
+    end
+
+    case connection do
+      {:error, why} -> {:error, why}
+
+      {:ok, transport} ->
+        let was_reused = reused != nil
+
+        if (not was_reused and (transport.alpn == "h2" or (url.scheme == "http" and c.h2c))) do
+          h2_opened(&c, Http2.client_connection(url.origin, transport), method, url, fields, body, may_retry, false)
+        else
+          case attempted(c, method, url, fields, body, transport) do
+            # The server has the request and used up its time: a retry would wait as long again.
+            {:retry, :timeout} ->
+              closed(transport)
+              {:error, {:io, :timeout}}
+
+            {:retry, _} ->
+              closed(transport)
+              if (was_reused and may_retry and repeatable?(method, fields)) do
+                opened(&c, method, url, fields, body, false)
+              else
+                {:error, {:io, :closed}}
+              end
+
+            {:error, why} ->
+              closed(transport)
+              {:error, why}
+
+            {:ok, reader} ->
+              {:ok, %HttpReader{reader | reused: was_reused}}
+          end
+        end
+    end
+  end
+
+  pub type Attempt = {:ok, HttpReader} | {:error, Error} | {:retry, HttpIo.Error}
+
+  fn attempted(
+    c: HttpClient,
+    method: String,
+    url: HttpUrl,
+    fields: [{String, String}],
+    body: Binary,
+    transport: HttpTransport
+  ) :: Attempt do
+    let size = Binary.size(body)
+    let expect = c.expect_continue and size > 0
+    let head = request_head(method, url, fields, c.agent, size, expect)
+    let writer = transport.write
+    let first = if (size > 0 and size <= 16384 and not expect) do
+      writer(bytes_of(head <> text_from(body)))
+    else
+      writer(bytes_of(head))
+    end
+
+    case first do
+      {:error, why} -> {:retry, why}
+
+      :ok ->
+        let reader = %HttpBody{
+          ready_reader(
+            HttpWire.of(transport, %HttpServerConfig{}),
+            Binary.new(0),
+            0,
+            65536,
+            200
+          ) | wait_ms: c.request_ms
+        }
+
+        if (expect) do
+          continue_then_body(c, method, url, body, transport, reader)
+        else
+          if (size > 16384) do
+            body_then_response(c, method, url, body, transport, reader)
+          else
+            response_read(c, method, url, reader, false)
+          end
+        end
+    end
+  end
+
+  # Reads the answer while the body goes out, or both could deadlock: a server may answer before reading it all.
+  fn body_then_response(
+    c: HttpClient,
+    method: String,
+    url: HttpUrl,
+    body: Binary,
+    transport: HttpTransport,
+    reader: HttpBody
+  ) :: Attempt do
+    case HttpSender.offered(transport, body) do
+      :left -> response_read(c, method, url, reader, false)
+
+      {:error, :timeout} -> {:error, {:io, :timeout}}
+
+      {:error, _} ->
+        case response_read(c, method, url, reader, false) do
+          {:ok, r} -> {:ok, %HttpReader{r | keep: false}}
+          other -> other
+        end
+
+      {:rest, rest} ->
+        let sender = HttpSender.started(transport)
+
+        HttpSender.give(sender, rest)
+        HttpSender.last(sender)
+        let both = %HttpTransport{transport | read: fn max -> HttpSender.read(sender, transport, c.request_ms, max) end}
+
+        case response_read(
+          c,
+          method,
+          url,
+          %HttpBody{reader | wire: HttpWire.of(both, HttpWire.config(reader.wire))},
+          false
+        ) do
+          {:ok, r} -> {:ok, %HttpReader{r | sending: {sender, transport}}}
+          other -> other
+        end
+    end
+  end
+
+  fn continue_then_body(
+    c: HttpClient,
+    method: String,
+    url: HttpUrl,
+    body: Binary,
+    transport: HttpTransport,
+    reader: HttpBody
+  ) :: Attempt do
+    let waiting = %HttpBody{reader | wait_ms: 1000}
+
+    case head_read(waiting, 65536, false, 1000, c.request_ms, 0, -1) do
+      {:io, :timeout, b} ->
+        body_then_response(c, method, url, body, transport, %HttpBody{b | wait_ms: c.request_ms})
+
+      {:io, why, b} -> if (Binary.size(b.buffer) == 0), do: {:retry, why}, else: {:error, {:io, why}}
+
+      {:error, _, _} -> {:error, :bad_response}
+
+      {:ok, head, b} ->
+        case status_line(head.first) do
+          nil -> {:error, :bad_response}
+
+          {_, 100, _} ->
+            heard(body_then_response(c, method, url, body, transport, %HttpBody{b | wait_ms: c.request_ms}))
+
+          {_, status, _} ->
+            if (status > 100 and status < 200 and status != 101) do
+              heard(continue_then_body(c, method, url, body, transport, b))
+            else
+              case response_framed(c, method, url, head, %HttpBody{b | wait_ms: c.request_ms}) do
+                {:ok, r} -> {:ok, %HttpReader{r | keep: false}}
+                other -> other
+              end
+            end
+        end
+    end
+  end
+
+  fn heard(attempt: Attempt) :: Attempt do
+    case attempt do
+      {:retry, why} -> {:error, {:io, why}}
+      other -> other
+    end
+  end
+
+  fn response_read(c: HttpClient, method: String, url: HttpUrl, reader: HttpBody, any: Bool) :: Attempt do
+    case head_read(reader, 65536, false, c.request_ms, c.request_ms, 0, -1) do
+      {:io, why, b} -> if (Binary.size(b.buffer) == 0 and not any), do: {:retry, why}, else: {:error, {:io, why}}
+
+      {:error, status, _} -> {:error, if (status == 431), do: :too_large, else: :bad_response}
+
+      {:ok, head, b} ->
+        case status_line(head.first) do
+          nil -> {:error, :bad_response}
+
+          {_, status, _} ->
+            if (status >= 100 and status < 200 and status != 101) do
+              response_read(c, method, url, b, true)
+            else
+              response_framed(c, method, url, head, b)
+            end
+        end
+    end
+  end
+
+  fn status_line(line: String) :: {Int, Int, String}? do
+    let size = String.byte_size(line)
+
+    if (
+      size < 12 or
+      not String.starts_with?(line, "HTTP/1.") or
+      String.byte_at(line, 8) != 32 or
+      (size > 12 and String.byte_at(line, 12) != 32)
+    ) do
+      nil
+    else
+      let minor = String.byte_at(line, 7) - 48
+      let d1 = String.byte_at(line, 9) - 48
+      let d2 = String.byte_at(line, 10) - 48
+      let d3 = String.byte_at(line, 11) - 48
+
+      if (minor < 0 or minor > 9 or d1 < 0 or d1 > 9 or d2 < 0 or d2 > 9 or d3 < 0 or d3 > 9) do
+        nil
+      else
+        let reason_text = cond do
+          size <= 13 -> ""
+          size == 15 and String.byte_at(line, 13) == 79 and String.byte_at(line, 14) == 75 -> "OK"
+          true -> String.slice(line, 13, size - 13)
+        end
+
+        {if (minor == 0), do: 10, else: 11, d1 * 100 + d2 * 10 + d3, reason_text}
+      end
+    end
+  end
+
+  fn response_framed(c: HttpClient, method: String, url: HttpUrl, head: HttpHead, b: HttpBody) :: Attempt do
+    case status_line(head.first) do
+      nil -> {:error, :bad_response}
+
+      {version, status, reason_text} ->
+        let fields = head.fields
+        let codings = tokens_of(fields, "transfer-encoding")
+        let coded = values_named(fields, "transfer-encoding", []) != []
+        let lengths = values_named(fields, "content-length", [])
+        let framing = cond do
+          method == "HEAD" or (status >= 100 and status < 200) or status == 204 or status == 304 -> {:ok, 0, 0}
+
+          method == "CONNECT" and status >= 200 and status < 300 -> {:ok, 0, 0}
+
+          coded ->
+            if (last_of(codings) == "chunked" and List.length(List.filter(codings, fn x -> x == "chunked" end)) == 1) do
+              {:ok, 2, 0}
+            else
+              {:ok, 3, 0}
+            end
+
+          lengths != [] -> sized(lengths)
+
+          true -> {:ok, 3, 0}
+        end
+
+        case framing do
+          {:error, _} -> {:error, :bad_response}
+
+          {:ok, mode, length} ->
+            let tunnel = status == 101 or method == "CONNECT" and status >= 200 and status < 300
+
+            # Two lengths, or chunks in HTTP/1.0: the end is uncertain, and the next answer would start there.
+            let doubtful = coded and (lengths != [] or version == 10)
+            let keep = mode != 3 and not tunnel and not doubtful and (
+              if (version == 11) do
+                not has_token?(fields, "connection", "close")
+              else
+                has_token?(fields, "connection", "keep-alive")
+              end
+            )
+            let body = %HttpBody{
+              b | mode: if (mode == 0 and not tunnel), do: 4, else: mode,
+              left: length,
+              chunk: -1,
+              limit: c.body_bytes,
+              taken: 0
+            }
+
+            {
+              :ok,
+              %HttpReader{
+                body: body,
+                origin: url.origin,
+                keep: keep,
+                status: status,
+                reason: reason_text,
+                version: version,
+                fields: fields,
+                reused: false
+              }
+            }
+        end
+    end
+  end
+end

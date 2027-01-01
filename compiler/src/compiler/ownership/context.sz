@@ -1,0 +1,12 @@
+from compiler.program import { Fun, Program }
+
+mod Context do
+  pub type Modes = %{String => [ParameterMode.T]}
+  pub type Lends = %{String => Int}
+
+  pub struct
+    program: Program,
+    functions: %{String => Fun},
+    modes: Modes,
+    lends: Lends
+end

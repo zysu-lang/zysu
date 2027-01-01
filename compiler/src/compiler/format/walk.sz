@@ -1,0 +1,138 @@
+from compiler.syntax import { Token }
+
+mod Walk do
+  pub fn line(line: Line, indent: Int, open: [Open]) :: [Open] do
+    let around = Open.top(open)
+    let rows = around.kind == :brackets and around.fresh and not Line.closes?(line)
+
+    along(line.pieces, if (rows), do: Open.now(open, :rows), else: open, indent, indent)
+  end
+
+  fn along(pieces: [Piece], open: [Open], base: Int, column: Int) :: [Open] do
+    case pieces do
+      [] -> open
+
+      [piece | rest] ->
+        let next = column + piece.width + if (spaced_first?(rest)), do: 1, else: 0
+
+        case piece.token do
+          {:kw, _, :with} ->
+            let first = if (rest == []), do: base + 2, else: next
+
+            along(rest, [%Open{kind: :steps, closer: base, inside: first} | Open.used(open)], first, next)
+
+          {:kw, _, :do} when Open.on_top?(open, :steps) ->
+            let closer = Open.top(open).closer
+
+            along(rest, [Open.at(:checked, closer) | List.drop(open, 1)], closer, next)
+
+          {:name, _, "annotations"} when named_first?(rest) ->
+            along(rest, [%Open{kind: :fields, closer: base, inside: next} | Open.used(open)], base, next)
+
+          {:kw, _, word} -> along(rest, with_word(word, rest, open, base), base, next)
+
+          _ -> along(rest, with_piece(piece, open, base), base, next)
+        end
+    end
+  end
+
+  fn spaced_first?(pieces: [Piece]) :: Bool do
+    case pieces do
+      [first | _] -> first.spaced
+      [] -> false
+    end
+  end
+
+  fn named_first?(pieces: [Piece]) :: Bool do
+    case pieces do
+      [first | _] -> Piece.named?(first)
+      [] -> false
+    end
+  end
+
+  fn with_word(word: Token.Keyword, rest: [Piece], open: [Open], base: Int) :: [Open] do
+    let inside = Open.used(open)
+
+    case word do
+      :do ->
+        let {head, closer} = Open.head(open, base)
+        let kind: Open.Kind = if (head == :arms), do: :arms, else: :block
+
+        [Open.at(kind, closer) | Open.without_head(inside)]
+
+      :else ->
+        let block = Open.block(open)
+
+        Open.turned(block, if (Open.on_top?(block, :checked)), do: :arms, else: :block)
+
+      :after -> Open.turned(Open.block(open), :arms)
+
+      :end -> Open.used(List.drop(Open.block(open), 1))
+
+      :struct -> if (named?(rest)), do: inside, else: [Open.at(:fields, base) | inside]
+
+      :type -> if (named?(rest)), do: [Open.at(:type, base) | inside], else: inside
+
+      :fn -> if (declared?(rest)), do: inside, else: Open.with_head(inside, {:function, base})
+
+      _ -> with_heads(word, inside, base)
+    end
+  end
+
+  fn with_heads(word: Token.Keyword, open: [Open], base: Int) :: [Open] do
+    case word do
+      :case -> Open.with_head(open, {:arms, base})
+      :cond -> Open.with_head(open, {:arms, base})
+      :receive -> Open.with_head(open, {:arms, base})
+      :if -> Open.with_head(open, {:block, base})
+      :while -> Open.with_head(open, {:block, base})
+      :for -> Open.with_head(open, {:block, base})
+      _ -> open
+    end
+  end
+
+  # `struct Name do` and `type Name =`, not `struct field: T` nor the parameter `type t`.
+  fn named?(rest: [Piece]) :: Bool do
+    case rest do
+      [%Piece{token: {:module, _, _}} | _] -> true
+      _ -> false
+    end
+  end
+
+  fn declared?(rest: [Piece]) :: Bool do
+    case rest do
+      [%Piece{token: {:name, _, _}}, open | _] -> Piece.is?(open, :lparen)
+      _ -> false
+    end
+  end
+
+  fn with_piece(piece: Piece, open: [Open], base: Int) :: [Open] do
+    let inside = Open.used(open)
+
+    cond do
+      Piece.opens?(piece) -> [Open.at(:brackets, base) | inside]
+      Piece.closes?(piece) -> Open.used(List.drop(open, 1))
+      Piece.short?(piece, "do") -> Open.without_head(inside)
+      Piece.is?(piece, :arrow) -> after_arrow(inside, base)
+      Piece.named?(piece) and Open.on_top?(open, :fields) -> Open.now(open, :field)
+      Piece.is?(piece, :comma) -> after_comma(inside)
+      Piece.is?(piece, :assign) -> Open.naming(inside, true)
+      true -> inside
+    end
+  end
+
+  fn after_comma(open: [Open]) :: [Open] do
+    case Open.top(open).kind do
+      :field -> Open.now(open, :fields)
+      :rows -> Open.now(open, :listed)
+      _ -> open
+    end
+  end
+
+  fn after_arrow(open: [Open], base: Int) :: [Open] do
+    case Open.head(open, base) do
+      {:function, closer} -> [Open.at(:block, closer) | Open.without_head(open)]
+      {_, closer} -> if (Open.on_top?(open, :arms)), do: [Open.at(:arm, closer) | open], else: open
+    end
+  end
+end

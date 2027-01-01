@@ -1,0 +1,70 @@
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+from compiler.llvm import { Code, HeldValue, Value }
+
+mod Operands do
+  struct
+    held: [HeldValue] = [],
+    # Index of the last operand that may fail, or -1. Nil until needed.
+    loud: Int? = nil,
+    first: Destination? = nil
+
+  pub fn values(context: Context, inout code: Code, items: [Typed.E]) :: [Value] do
+    values(context, &code, items, nil)
+  end
+
+  pub fn values(context: Context, inout code: Code, items: [Typed.E], first: Destination?) :: [Value] do
+    var done = %Operands{first: first}
+    let made = each(context, &code, items, 0, &done)
+
+    for (value in done.held) do
+      Code.release(&code, value)
+    end
+    made
+  end
+
+  pub fn placed(context: Context, inout code: Code, slots: [Typed.Placed]) :: [Operand.Part] do
+    Operand.parts(slots, values(context, &code, Tree.values(slots)))
+  end
+
+  # Operands already computed are kept in slots while later ones may fail, so that the landing pad can release them.
+  fn each(context: Context, inout code: Code, items: [Typed.E], place: Int, inout done: Operands) :: [Value] do
+    case items do
+      [] ->
+        []
+
+      [e | rest] ->
+        # The ARM instruction selector is quadratic in the constants of a block, so long lists are split into blocks.
+        if (place > 0 and Int.rem(place, 32) == 0) do
+          Code.divided(&code)
+        end
+        let value = Expression.value(context, &code, e, if (place == 0), do: done.first, else: nil)
+
+        if (rest != [] and exposed?(context, code, value, e) and last_loud(rest, place, &done) > place) do
+          done.held = [Code.hold(&code, value, Typed.type_of(e)) | done.held]
+        end
+        [value | each(context, &code, rest, place + 1, &done)]
+    end
+  end
+
+  fn exposed?(context: Context, code: Code, value: Value, e: Typed.E) :: Bool do
+    code.frame.pad.label != "" and not Value.unit?(value) and not Trivial.type?(context.program, Typed.type_of(e)) and
+      Handover.unnamed?(context, e)
+  end
+
+  fn last_loud(rest: [Typed.E], place: Int, inout done: Operands) :: Int do
+    case done.loud do
+      nil ->
+        let found = List.reduce(List.with_index(rest), -1, fn one, last ->
+          let {item, index} = one
+
+          if (Exposure.quiet?(item)), do: last, else: place + 1 + index
+        end)
+
+        done.loud = found
+        found
+
+      known -> known
+    end
+  end
+end

@@ -1,0 +1,28 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Try }
+from compiler.messages import { Msg }
+from compiler.program.collect import { TypeReference }
+
+mod GlobalVariable do
+  pub fn exists?(context: Context, name: String) :: Bool, do: written(context, name) != nil
+
+  pub fn type_of(context: Context, at: Int, name: String) :: Try.T(Type.T) do
+    case written(context, name) do
+      nil -> {:error, at, Msg.of(:name_missing, [name])}
+      t -> TypeReference.type_of(context.program, context.module, [], t)
+    end
+  end
+
+  fn written(context: Context, name: String) :: Ast.Type? do
+    if (Context.in_std?(context)), do: declared(context.module.items, name), else: nil
+  end
+
+  fn declared(items: [Ast.Item], name: String) :: Ast.Type? do
+    case items do
+      [] -> nil
+      [{:global, _, found, t, _, _} | rest] -> if (found == name), do: t, else: declared(rest, name)
+      [_ | rest] -> declared(rest, name)
+    end
+  end
+end

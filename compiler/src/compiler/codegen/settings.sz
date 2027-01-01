@@ -1,0 +1,11 @@
+mod Settings do
+  pub struct
+    counting: Bool = false,
+    lines: Bool = false,
+    address_limit: Int = 64,
+    # Larger frames test the stack before they are allocated, since the frame alone could pass the margin.
+    frame_limit: Int = 16384,
+    # Registers for returning integers, and floats.
+    registers: {Int, Int} = {3, 2},
+    sanitizer: String = ""
+end

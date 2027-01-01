@@ -1,0 +1,385 @@
+mod HpackTables do
+  pub fn static_entry(index: Int) :: {String, String}? do
+    case index do
+      1 -> {":authority", ""}
+      2 -> {":method", "GET"}
+      3 -> {":method", "POST"}
+      4 -> {":path", "/"}
+      5 -> {":path", "/index.html"}
+      6 -> {":scheme", "http"}
+      7 -> {":scheme", "https"}
+      8 -> {":status", "200"}
+      9 -> {":status", "204"}
+      10 -> {":status", "206"}
+      11 -> {":status", "304"}
+      12 -> {":status", "400"}
+      13 -> {":status", "404"}
+      14 -> {":status", "500"}
+      15 -> {"accept-charset", ""}
+      16 -> {"accept-encoding", "gzip, deflate"}
+      17 -> {"accept-language", ""}
+      18 -> {"accept-ranges", ""}
+      19 -> {"accept", ""}
+      20 -> {"access-control-allow-origin", ""}
+      21 -> {"age", ""}
+      22 -> {"allow", ""}
+      23 -> {"authorization", ""}
+      24 -> {"cache-control", ""}
+      25 -> {"content-disposition", ""}
+      26 -> {"content-encoding", ""}
+      27 -> {"content-language", ""}
+      28 -> {"content-length", ""}
+      29 -> {"content-location", ""}
+      30 -> {"content-range", ""}
+      31 -> {"content-type", ""}
+      32 -> {"cookie", ""}
+      33 -> {"date", ""}
+      34 -> {"etag", ""}
+      35 -> {"expect", ""}
+      36 -> {"expires", ""}
+      37 -> {"from", ""}
+      38 -> {"host", ""}
+      39 -> {"if-match", ""}
+      40 -> {"if-modified-since", ""}
+      41 -> {"if-none-match", ""}
+      42 -> {"if-range", ""}
+      43 -> {"if-unmodified-since", ""}
+      44 -> {"last-modified", ""}
+      45 -> {"link", ""}
+      46 -> {"location", ""}
+      47 -> {"max-forwards", ""}
+      48 -> {"proxy-authenticate", ""}
+      49 -> {"proxy-authorization", ""}
+      50 -> {"range", ""}
+      51 -> {"referer", ""}
+      52 -> {"refresh", ""}
+      53 -> {"retry-after", ""}
+      54 -> {"server", ""}
+      55 -> {"set-cookie", ""}
+      56 -> {"strict-transport-security", ""}
+      57 -> {"transfer-encoding", ""}
+      58 -> {"user-agent", ""}
+      59 -> {"vary", ""}
+      60 -> {"via", ""}
+      61 -> {"www-authenticate", ""}
+      _ -> nil
+    end
+  end
+
+  pub fn static_name(name: String) :: Int do
+    case String.byte_size(name) do
+      3 ->
+        cond do
+          name == "age" -> 21
+          name == "via" -> 60
+          true -> 0
+        end
+
+      4 ->
+        cond do
+          name == "date" -> 33
+          name == "etag" -> 34
+          name == "from" -> 37
+          name == "host" -> 38
+          name == "link" -> 45
+          name == "vary" -> 59
+          true -> 0
+        end
+
+      5 ->
+        cond do
+          name == ":path" -> 4
+          name == "allow" -> 22
+          name == "range" -> 50
+          true -> 0
+        end
+
+      6 ->
+        cond do
+          name == "accept" -> 19
+          name == "cookie" -> 32
+          name == "expect" -> 35
+          name == "server" -> 54
+          true -> 0
+        end
+
+      7 ->
+        cond do
+          name == ":method" -> 2
+          name == ":scheme" -> 6
+          name == ":status" -> 8
+          name == "expires" -> 36
+          name == "referer" -> 51
+          name == "refresh" -> 52
+          true -> 0
+        end
+
+      8 ->
+        cond do
+          name == "if-match" -> 39
+          name == "if-range" -> 42
+          name == "location" -> 46
+          true -> 0
+        end
+
+      10 ->
+        cond do
+          name == ":authority" -> 1
+          name == "set-cookie" -> 55
+          name == "user-agent" -> 58
+          true -> 0
+        end
+
+      11 ->
+        cond do
+          name == "retry-after" -> 53
+          true -> 0
+        end
+
+      12 ->
+        cond do
+          name == "content-type" -> 31
+          name == "max-forwards" -> 47
+          true -> 0
+        end
+
+      13 ->
+        cond do
+          name == "accept-ranges" -> 18
+          name == "authorization" -> 23
+          name == "cache-control" -> 24
+          name == "content-range" -> 30
+          name == "if-none-match" -> 41
+          name == "last-modified" -> 44
+          true -> 0
+        end
+
+      14 ->
+        cond do
+          name == "accept-charset" -> 15
+          name == "content-length" -> 28
+          true -> 0
+        end
+
+      15 ->
+        cond do
+          name == "accept-encoding" -> 16
+          name == "accept-language" -> 17
+          true -> 0
+        end
+
+      16 ->
+        cond do
+          name == "content-encoding" -> 26
+          name == "content-language" -> 27
+          name == "content-location" -> 29
+          name == "www-authenticate" -> 61
+          true -> 0
+        end
+
+      17 ->
+        cond do
+          name == "if-modified-since" -> 40
+          name == "transfer-encoding" -> 57
+          true -> 0
+        end
+
+      18 ->
+        cond do
+          name == "proxy-authenticate" -> 48
+          true -> 0
+        end
+
+      19 ->
+        cond do
+          name == "content-disposition" -> 25
+          name == "if-unmodified-since" -> 43
+          name == "proxy-authorization" -> 49
+          true -> 0
+        end
+
+      25 ->
+        cond do
+          name == "strict-transport-security" -> 56
+          true -> 0
+        end
+
+      27 ->
+        cond do
+          name == "access-control-allow-origin" -> 20
+          true -> 0
+        end
+
+      _ -> 0
+    end
+  end
+
+  pub fn static_full(name: String, value: String) :: Int do
+    case String.byte_size(name) do
+      3 ->
+        cond do
+          name == "age" and value == "" -> 21
+          name == "via" and value == "" -> 60
+          true -> 0
+        end
+
+      4 ->
+        cond do
+          name == "date" and value == "" -> 33
+          name == "etag" and value == "" -> 34
+          name == "from" and value == "" -> 37
+          name == "host" and value == "" -> 38
+          name == "link" and value == "" -> 45
+          name == "vary" and value == "" -> 59
+          true -> 0
+        end
+
+      5 ->
+        cond do
+          name == ":path" and value == "/" -> 4
+          name == ":path" and value == "/index.html" -> 5
+          name == "allow" and value == "" -> 22
+          name == "range" and value == "" -> 50
+          true -> 0
+        end
+
+      6 ->
+        cond do
+          name == "accept" and value == "" -> 19
+          name == "cookie" and value == "" -> 32
+          name == "expect" and value == "" -> 35
+          name == "server" and value == "" -> 54
+          true -> 0
+        end
+
+      7 ->
+        cond do
+          name == ":method" and value == "GET" -> 2
+          name == ":method" and value == "POST" -> 3
+          name == ":scheme" and value == "http" -> 6
+          name == ":scheme" and value == "https" -> 7
+          name == ":status" and value == "200" -> 8
+          name == ":status" and value == "204" -> 9
+          name == ":status" and value == "206" -> 10
+          name == ":status" and value == "304" -> 11
+          name == ":status" and value == "400" -> 12
+          name == ":status" and value == "404" -> 13
+          name == ":status" and value == "500" -> 14
+          name == "expires" and value == "" -> 36
+          name == "referer" and value == "" -> 51
+          name == "refresh" and value == "" -> 52
+          true -> 0
+        end
+
+      8 ->
+        cond do
+          name == "if-match" and value == "" -> 39
+          name == "if-range" and value == "" -> 42
+          name == "location" and value == "" -> 46
+          true -> 0
+        end
+
+      10 ->
+        cond do
+          name == ":authority" and value == "" -> 1
+          name == "set-cookie" and value == "" -> 55
+          name == "user-agent" and value == "" -> 58
+          true -> 0
+        end
+
+      11 ->
+        cond do
+          name == "retry-after" and value == "" -> 53
+          true -> 0
+        end
+
+      12 ->
+        cond do
+          name == "content-type" and value == "" -> 31
+          name == "max-forwards" and value == "" -> 47
+          true -> 0
+        end
+
+      13 ->
+        cond do
+          name == "accept-ranges" and value == "" -> 18
+          name == "authorization" and value == "" -> 23
+          name == "cache-control" and value == "" -> 24
+          name == "content-range" and value == "" -> 30
+          name == "if-none-match" and value == "" -> 41
+          name == "last-modified" and value == "" -> 44
+          true -> 0
+        end
+
+      14 ->
+        cond do
+          name == "accept-charset" and value == "" -> 15
+          name == "content-length" and value == "" -> 28
+          true -> 0
+        end
+
+      15 ->
+        cond do
+          name == "accept-encoding" and value == "gzip, deflate" -> 16
+          name == "accept-language" and value == "" -> 17
+          true -> 0
+        end
+
+      16 ->
+        cond do
+          name == "content-encoding" and value == "" -> 26
+          name == "content-language" and value == "" -> 27
+          name == "content-location" and value == "" -> 29
+          name == "www-authenticate" and value == "" -> 61
+          true -> 0
+        end
+
+      17 ->
+        cond do
+          name == "if-modified-since" and value == "" -> 40
+          name == "transfer-encoding" and value == "" -> 57
+          true -> 0
+        end
+
+      18 ->
+        cond do
+          name == "proxy-authenticate" and value == "" -> 48
+          true -> 0
+        end
+
+      19 ->
+        cond do
+          name == "content-disposition" and value == "" -> 25
+          name == "if-unmodified-since" and value == "" -> 43
+          name == "proxy-authorization" and value == "" -> 49
+          true -> 0
+        end
+
+      25 ->
+        cond do
+          name == "strict-transport-security" and value == "" -> 56
+          true -> 0
+        end
+
+      27 ->
+        cond do
+          name == "access-control-allow-origin" and value == "" -> 20
+          true -> 0
+        end
+
+      _ -> 0
+    end
+  end
+
+  pub fn codes() :: String do
+    "00001ff80d007fffd8170fffffe21c0fffffe31c0fffffe41c0fffffe51c0fffffe61c0fffffe71c0fffffe81c00ffffea183ffffffc1e0fffffe91c0fffffea1c3ffffffd1e0fffffeb1c0fffffec1c0fffffed1c0fffffee1c0fffffef1c0ffffff01c0ffffff11c0ffffff21c3ffffffe1e0ffffff31c0ffffff41c0ffffff51c0ffffff61c0ffffff71c0ffffff81c0ffffff91c0ffffffa1c0ffffffb1c0000001406000003f80a000003f90a00000ffa0c00001ff90d0000001506000000f808000007fa0b000003fa0a000003fb0a000000f908000007fb0b000000fa0800000016060000001706000000180600000000050000000105000000020500000019060000001a060000001b060000001c060000001d060000001e060000001f060000005c07000000fb0800007ffc0f000000200600000ffb0c000003fc0a00001ffa0d00000021060000005d070000005e070000005f0700000060070000006107000000620700000063070000006407000000650700000066070000006707000000680700000069070000006a070000006b070000006c070000006d070000006e070000006f07000000700700000071070000007207000000fc080000007307000000fd0800001ffb0d0007fff01300001ffc0d00003ffc0e000000220600007ffd0f00000003050000002306000000040500000024060000000505000000250600000026060000002706000000060500000074070000007507000000280600000029060000002a0600000007050000002b0600000076070000002c06000000080500000009050000002d060000007707000000780700000079070000007a070000007b0700007ffe0f000007fc0b00003ffd0e00001ffd0d0ffffffc1c000fffe614003fffd216000fffe714000fffe814003fffd316003fffd416003fffd516007fffd917003fffd616007fffda17007fffdb17007fffdc17007fffdd17007fffde1700ffffeb18007fffdf1700ffffec1800ffffed18003fffd716007fffe01700ffffee18007fffe117007fffe217007fffe317007fffe417001fffdc15003fffd816007fffe517003fffd916007fffe617007fffe71700ffffef18003fffda16001fffdd15000fffe914003fffdb16003fffdc16007fffe817007fffe917001fffde15007fffea17003fffdd16003fffde1600fffff018001fffdf15003fffdf16007fffeb17007fffec17001fffe015001fffe115003fffe016001fffe215007fffed17003fffe116007fffee17007fffef17000fffea14003fffe216003fffe316003fffe416007ffff017003fffe516003fffe616007ffff11703ffffe01a03ffffe11a000fffeb140007fff113003fffe716007ffff217003fffe81601ffffec1903ffffe21a03ffffe31a03ffffe41a07ffffde1b07ffffdf1b03ffffe51a00fffff11801ffffed190007fff213001fffe31503ffffe61a07ffffe01b07ffffe11b03ffffe71a07ffffe21b00fffff218001fffe415001fffe51503ffffe81a03ffffe91a0ffffffd1c07ffffe31b07ffffe41b07ffffe51b000fffec1400fffff318000fffed14001fffe615003fffe916001fffe715001fffe815007ffff317003fffea16003fffeb1601ffffee1901ffffef1900fffff41800fffff51803ffffea1a007ffff41703ffffeb1a07ffffe61b03ffffec1a03ffffed1a07ffffe71b07ffffe81b07ffffe91b07ffffea1b07ffffeb1b0ffffffe1c07ffffec1b07ffffed1b07ffffee1b07ffffef1b07fffff01b03ffffee1a3fffffff1e"
+  end
+
+  pub fn lengths_table() :: String do
+    "000000000000000000000000000000000000000000000000000000000000000000a0000000001401a00a0000005c020024000000f80060440000000000004a000003f800504a000007fa00304f00000ffa00205200001ff800605400003ffc00205a00007ffc00305c0000000000005f0000000000005f0000000000005f0007fff000305f000fffe6008062001fffdc00d06a003fffd201a077007fffd801d09100ffffea00c0ae01ffffec0040ba03ffffe000f0be07ffffde0130cd0fffffe201d0e0000000000000fd3ffffffc0040fd"
+  end
+
+  pub fn symbols() :: String do
+    "03003103206106306506906f07307402002502d02e02f03303403503603703803903d04105f06206406606706806c06d06e07007207503a04204304404504604704804904a04b04c04d04e04f05005105205305405505605705906a06b07107607707807907a02602a02c03b05805a02102202802903f02702b07c02303e00002404005b05d07e05e07d03c06007b05c0c30d00800820830a20b80c20e00e20990a10a70ac0b00b10b30d10d80d90e30e50e608108408508608809209a09c0a00a30a40a90aa0ad0b20b50b90ba0bb0bd0be0c40c60e40e80e900108708908a08b08c08d08f09309509609709809b09d09e0a50a60a80ae0af0b40b60b70bc0bf0c50e70ef00908e09009109409f0ab0ce0d70e10ec0ed0c70cf0ea0eb0c00c10c80c90ca0cd0d20d50da0db0ee0f00f20f30ff0cb0cc0d30d40d60dd0de0df0f10f40f50f60f70f80fa0fb0fc0fd0fe00200300400500600700800b00c00e00f01001101201301401501701801901a01b01c01d01e01f07f0dc0f900a00d016100"
+  end
+end

@@ -1,0 +1,25 @@
+from compiler.syntax import { Bound }
+from compiler.pipeline import { UnusedNames }
+
+mod Diagnostics do
+  # Tag 1 makes the editor fade an unused name. A `_name` that is read after all is not faded.
+  pub fn unused(src: String, at: Int, name: String) :: Diagnostic do
+    let found = diagnostic(src, at, 2, UnusedNames.text(name))
+    let start = found.range.start
+    let stop = %Position{start | character: start.character + String.byte_size(name)}
+
+    %Diagnostic{
+      found | range: %Protocol.Range{start: start, stop: stop},
+      tags: if (Bound.marked?(name)), do: [], else: [1]
+    }
+  end
+
+  pub fn diagnostic(src: String, at: Int, severity: Int, text: String) :: Diagnostic do
+    let safe = if (at < 0 or at > String.byte_size(src)), do: 0, else: at
+    let {_, line, col} = Place.move(src, Place.start(), safe)
+    let start = %Position{line: line, character: col}
+    let stop = %Position{line: line, character: col + 1}
+
+    %Diagnostic{range: %Protocol.Range{start: start, stop: stop}, severity: severity, source: "zysu", message: text}
+  end
+end

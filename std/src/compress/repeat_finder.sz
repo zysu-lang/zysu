@@ -1,0 +1,172 @@
+from std.internal.runtime import { Intrinsics }
+
+# Finds repeats (RFC 1951, section 4) and writes tokens: a byte, or a length and a distance.
+#
+# Positions are chained by the hash of their next 4 bytes: `heads` has the last position of each hash, and `before` the
+# one before each position. They are stream offsets plus one, so 0 means none. `base` is the offset of the first input
+# byte.
+mod RepeatFinder do
+  pub struct
+    input: Pointer(UInt8),
+    size: Int,
+    base: Int,
+    heads: Pointer(UInt32),
+    shift: Int,
+    before: Pointer(UInt32),
+    mask: Int,
+    tokens: Pointer(UInt32),
+    counts: BlockCounts
+
+  pub fn most() :: Int, do: 16384
+
+  pub fn slack() :: Int, do: 300
+
+  # Chain length to search, match length that is good enough, and match length that skips the next position. Tuned for
+  # text.
+  fn tries() :: Int, do: 16
+
+  fn enough() :: Int, do: 96
+
+  fn sure() :: Int, do: 24
+
+  # Returns where it stopped and the token count. The last match may pass `stop`, but not the end of the input.
+  pub fn found(f: RepeatFinder, start: Int, stop: Int) :: {Int, Int} do
+    let input = f.input
+    let tokens = f.tokens
+    var at = start
+    var count = 0
+    var missed = 0
+
+    while (at < stop and count < most()) do
+      var match = kept_and_found(f, at, 3)
+
+      if (match == 0) do
+        # Incompressible data: skip more positions the longer nothing matches.
+        let many = Int.min(1 + (missed >>> 5), stop - at)
+        let last = at + Int.min(many, 32)
+
+        while (at < last) do
+          count = plain(f, tokens, count, UInt8.to_int(input[at]))
+          at = at + 1
+        end
+        missed = missed + 1
+      else
+        # Lazy matching: if the next position has a longer match, send this byte alone.
+        var kept = at + 1
+
+        missed = 0
+        while (kept == at + 1 and (match >>> 16) < sure() and kept < stop) do
+          let next = kept_and_found(f, kept, match >>> 16)
+
+          kept = kept + 1
+          if (next != 0) do
+            count = plain(f, tokens, count, UInt8.to_int(input[at]))
+            at = at + 1
+            match = next
+          end
+        end
+        kept_from(f, kept, at + (match >>> 16))
+        count = repeated(f, tokens, count, match >>> 16, match &&& 65535)
+        at = at + (match >>> 16)
+      end
+    end
+    {at, count}
+  end
+
+  fn plain(f: RepeatFinder, tokens: Pointer(UInt32), count: Int, byte: Int) :: Int do
+    tokens[count] = UInt32.wrap(byte)
+    BlockCounts.one(f.counts.bytes, byte)
+    count + 1
+  end
+
+  # 1 << 23 | (length - 3) << 15 | (distance - 1)
+  fn repeated(f: RepeatFinder, tokens: Pointer(UInt32), count: Int, length: Int, distance: Int) :: Int do
+    tokens[count] = UInt32.wrap(8388608 ||| ((length - 3) <<< 15) ||| (distance - 1))
+    BlockCounts.one(f.counts.bytes, BlockCounts.length_symbol(length))
+    BlockCounts.one(f.counts.distances, BlockCounts.distance_symbol(distance))
+    count + 1
+  end
+
+  fn hash(f: RepeatFinder, at: Int) :: Int do
+    ((Bytes.word32(f.input + at) * 506832829) &&& 4294967295) >>> f.shift
+  end
+
+  fn kept_from(f: RepeatFinder, start: Int, stop: Int) :: :ok do
+    let last = Int.min(stop, f.size - 3)
+    var at = start
+
+    while (at < last) do
+      let hash = hash(f, at)
+      let place = f.base + at
+
+      f.before[place &&& f.mask] = f.heads[hash]
+      f.heads[hash] = UInt32.wrap(place + 1)
+      at = at + 1
+    end
+    :ok
+  end
+
+  # Adds the position to its chain and returns the longest match above `least`, as length << 16 | distance, or 0.
+  fn kept_and_found(f: RepeatFinder, at: Int, least: Int) :: Int do
+    let left = f.size - at
+
+    if (left < 4 or left <= least) do
+      0
+    else
+      let hash = hash(f, at)
+      let place = f.base + at
+      let earlier = f.heads[hash]
+
+      f.before[place &&& f.mask] = earlier
+      f.heads[hash] = UInt32.wrap(place + 1)
+      longest(f, at, least, UInt32.to_int(earlier) - 1)
+    end
+  end
+
+  fn longest(f: RepeatFinder, at: Int, least: Int, first: Int) :: Int do
+    let input = f.input
+    let here = input + at
+    let most = Int.min(258, f.size - at)
+    let nearest = Int.max(f.base, f.base + at - 32767)
+    var length = least
+    var distance = 0
+    var place = first
+    var left = tries()
+
+    while (place >= nearest and left > 0) do
+      let there = input + (place - f.base)
+
+      # Only a candidate that matches at the current end can be longer.
+      if (Bytes.word32(there + length - 3) == Bytes.word32(here + length - 3)) do
+        let same = same_bytes(there, here, most)
+
+        if (same > length) do
+          length = same
+          distance = f.base + at - place
+          if (length >= enough() or length >= most) do
+            left = 0
+          end
+        end
+      end
+      left = left - 1
+      place = UInt32.to_int(f.before[place &&& f.mask]) - 1
+    end
+    if (distance == 0), do: 0, else: (length <<< 16) ||| distance
+  end
+
+  fn same_bytes(there: Pointer(UInt8), here: Pointer(UInt8), most: Int) :: Int do
+    var at = 0
+    var differ = 0
+
+    while (differ == 0 and at + 8 <= most) do
+      differ = Bytes.word64(there + at) ^^^ Bytes.word64(here + at)
+      at = at + if (differ == 0), do: 8, else: Intrinsics.trailing_zeros_nonzero(differ) >>> 3
+    end
+    if (differ == 0) do
+      while (at < most and there[at] == here[at]) do
+        at = at + 1
+      end
+    end
+    at
+  end
+end

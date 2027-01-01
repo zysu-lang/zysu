@@ -1,0 +1,28 @@
+from std.net import { TcpSocket }
+from std.net.tls import { TlsConfig }
+
+mod Https do
+  pub fn available?() :: Bool, do: false
+
+  pub unsupported fn server_config(
+    base: TlsConfig
+  ) :: TlsConfig?, because: "HTTPS needs TLS, which exists only for hosted targets so far"
+
+  pub fn client_config() :: TlsConfig?, do: nil
+
+  pub fn client_config_for(_protocols: [String]) :: TlsConfig?, do: nil
+
+  pub fn quic_config(_base: TlsConfig) :: TlsConfig?, do: nil
+
+  pub fn release(_config: TlsConfig) :: :ok, do: :ok
+
+  pub unsupported fn accept(
+    sink socket: TcpSocket,
+    config: TlsConfig
+  ) :: HttpTransport?, because: "HTTPS needs TLS, which exists only for hosted targets so far"
+
+  pub fn connect(sink socket: TcpSocket, _host: String, _config: TlsConfig, _session: Binary?) :: HttpTransport? do
+    TcpSocket.close(socket)
+    nil
+  end
+end

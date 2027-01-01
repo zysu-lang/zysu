@@ -1,0 +1,38 @@
+mod Text do
+  pub fn last_dot(s: String) :: Int?, do: dot_before(s, String.byte_size(s) - 1)
+
+  fn dot_before(s: String, i: Int) :: Int? do
+    cond do
+      i < 0 -> nil
+      String.byte_at(s, i) == 46 -> i
+      true -> dot_before(s, i - 1)
+    end
+  end
+
+  pub fn only?(text: String, i: Int, allowed: (Int) -> Bool) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+      not allowed(String.byte_at(text, i)) -> false
+      true -> only?(text, i + 1, allowed)
+    end
+  end
+
+  pub fn or_empty(text: String?) :: String do
+    case text do
+      nil -> ""
+      found -> found
+    end
+  end
+
+  pub fn shortened(text: String, most: Int) :: String do
+    if (String.length(text) > most), do: String.slice(text, 0, most) <> "...", else: text
+  end
+
+  pub fn digits?(text: String) :: Bool, do: only?(text, 0, fn byte -> digit?(byte) end)
+
+  pub fn words?(text: String) :: Bool, do: only?(text, 0, fn byte -> digit?(byte) or letter?(byte) or byte == 45 end)
+
+  pub fn digit?(byte: Int) :: Bool, do: byte >= 48 and byte <= 57
+
+  pub fn letter?(byte: Int) :: Bool, do: (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122)
+end

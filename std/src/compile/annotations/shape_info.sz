@@ -1,0 +1,11 @@
+# `full` is the name used in a `TypeName`. `doc` has the `#` lines right above the type, or above its own module.
+mod ShapeInfo do
+  pub struct
+    name: String,
+    module: String,
+    at: SourceAt,
+    full: String = "",
+    doc: String = "",
+    # The protocols that the type derives, as `Encode`. Hand-written ones are not here.
+    derives: [String] = []
+end

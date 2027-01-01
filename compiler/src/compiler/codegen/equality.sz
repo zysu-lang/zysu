@@ -1,0 +1,65 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.llvm import { Code, Value }
+from compiler.layout import { Alternatives, LayoutChange }
+
+mod Equality do
+  pub fn equal(context: Context, inout code: Code, a: Operand, b: Operand) :: String do
+    cond do
+      Types.resolve(context.program, b.holds) == :nothing -> missing(&code, a.value)
+
+      Types.resolve(context.program, a.holds) == :nothing -> missing(&code, b.value)
+
+      enum?(context, a) and not enum?(context, b) -> alternative?(context, &code, a, b.holds)
+
+      enum?(context, b) and not enum?(context, a) -> alternative?(context, &code, b, a.holds)
+
+      true ->
+        let x = Boxing.opened(context, &code, a.value, a.holds)
+        let y = Boxing.opened(context, &code, b.value, b.holds)
+
+        if (x.kind == y.kind), do: same_bits(&code, x, y), else: "false"
+    end
+  end
+
+  pub fn alternative?(context: Context, inout code: Code, union: Operand, alt: Type.T) :: String do
+    let index = LayoutChange.alternative(context.program, union.holds, alt)
+    let inside = Boxing.opened(context, &code, union.value, union.holds)
+
+    Code.set(&code, "icmp eq i32 #{Code.extract(&code, inside, 0)}, #{index}")
+  end
+
+  fn enum?(context: Context, operand: Operand) :: Bool, do: Alternatives.enum?(context.program, operand.holds)
+
+  fn same_bits(inout code: Code, a: Value, b: Value) :: String do
+    let same = Code.temp(&code)
+
+    cond do
+      Value.unit?(a) ->
+        "true"
+
+      String.starts_with?(a.kind, "{ i32, [") ->
+        let tag = Code.extract(&code, a, 0)
+        let other = Code.extract(&code, b, 0)
+
+        Code.set(&code, same, "icmp eq i32 #{tag}, #{other}")
+        same
+
+      true ->
+        Code.set(&code, same, "icmp eq #{Value.show(a)}, #{b.ref}")
+        same
+    end
+  end
+
+  fn missing(inout code: Code, value: Value) :: String do
+    if (Value.pointer?(value)) do
+      Code.set(&code, "icmp eq ptr #{value.ref}, null")
+    else
+      let absent = Code.temp(&code)
+      let present = Code.extract(&code, value, 0)
+
+      Code.set(&code, absent, "xor i1 #{present}, true")
+      absent
+    end
+  end
+end

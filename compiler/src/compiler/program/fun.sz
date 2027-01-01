@@ -1,0 +1,30 @@
+from compiler.types import { Type }
+from compiler.syntax import { Decl }
+
+mod Fun do
+  pub struct
+    module: String,
+    name: String,
+    params: [Type.T],
+    ret: Type.T,
+    symbol: String,
+    private: Bool,
+    generic: Bool,
+    decl: Decl?,
+    foreign: Bool = false,
+    unsupported: String? = nil,
+    inbox: Type.T? = nil,
+    variadic: Bool = false,
+    named: Int = 0
+
+  pub fn type_places(f: Fun) :: [{Int, String}] do
+    case f.decl do
+      nil -> []
+      d -> d.types
+    end
+  end
+
+  pub fn arity(f: Fun) :: Int, do: List.length(f.params) + List.length(type_places(f))
+
+  pub fn positional(f: Fun) :: [Type.T], do: List.take(f.params, List.length(f.params) - f.named)
+end

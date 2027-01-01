@@ -1,0 +1,79 @@
+from compiler.messages import { Msg }
+
+mod Accept do
+  pub type Accept =
+    | :none
+    | :name
+    | :module
+    | :atom
+    | :sym
+    | {:int, Int}
+    | :float
+    | :skip
+    | :newline
+    | :semicolon
+    | :quote
+    | :colon
+    | {:bad, Msg.T}
+    | {:bad_last, Msg.T}
+
+  pub fn of(state: Transition.State) :: Accept do
+    case state do
+      :name -> :name
+      :name_mark -> :name
+      :module -> :module
+      :bad_module -> {:bad_last, Msg.of(:module_name_underscore, [])}
+      :atom -> :atom
+      :atom_mark -> :atom
+      :atom_module -> :atom
+      :zero -> {:int, 10}
+      :int -> {:int, 10}
+      :hex -> {:int, 16}
+      :octal -> {:int, 8}
+      :binary -> {:int, 2}
+      :frac -> :float
+      :exp -> :float
+      :space -> :skip
+      :comment -> :skip
+      :newline -> :newline
+      :semicolon -> :semicolon
+      :quote -> :quote
+      _ -> symbol(state)
+    end
+  end
+
+  fn symbol(state: Transition.State) :: Accept do
+    case state do
+      :sym -> :sym
+      :dcolon -> :sym
+      :minus -> :sym
+      :lt -> :sym
+      :gt -> :sym
+      :equals -> :sym
+      :plus -> :sym
+      :star -> :sym
+      :slash -> :sym
+      :dot -> :sym
+      :dot2 -> :sym
+      :pipe -> :sym
+      :amp -> :sym
+      :percent -> :sym
+      :colon -> :colon
+      :bang -> {:bad, Msg.of(:no_bang, [])}
+      :bad_or -> {:bad, Msg.of(:no_double_pipe, [])}
+      :bad_and -> {:bad, Msg.of(:no_double_amp, [])}
+      :lt2 -> {:bad, Msg.of(:no_shift_left, [])}
+      :gt2 -> {:bad, Msg.of(:no_shift_right, [])}
+      :caret -> {:bad, Msg.of(:no_caret, [])}
+      :caret2 -> {:bad, Msg.of(:no_double_caret, [])}
+      :tilde -> {:bad, Msg.of(:no_tilde, [])}
+      :tilde2 -> {:bad, Msg.of(:no_double_tilde, [])}
+      :bad_quote -> {:bad, Msg.of(:no_single_quote, [])}
+      :bad_assign -> {:bad, Msg.of(:no_colon_assign, [])}
+      :bad_update -> {:bad, Msg.of(:no_update_assign, [])}
+      :bad_comment -> {:bad, Msg.of(:no_slash_comment, [])}
+      :bad_char -> {:bad, Msg.of(:unexpected_character, [])}
+      _ -> :none
+    end
+  end
+end

@@ -1,0 +1,15 @@
+mod Path do
+  pub fn base_name(dir: String) :: String do
+    case String.last_index_of(dir, "/") do
+      nil -> dir
+      at -> String.slice(dir, at + 1, String.byte_size(dir) - at - 1)
+    end
+  end
+
+  pub fn parent(path: String) :: String do
+    case String.last_index_of(path, "/") do
+      nil -> ""
+      at -> String.slice(path, 0, at)
+    end
+  end
+end

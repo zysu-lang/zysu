@@ -1,0 +1,9 @@
+mod Given do
+  # :file is a folder and a path in it, which can never lead outside.
+  pub type Body = :none | {:octets, Binary} | {:file, String, String}
+
+  # Headers that depend on the value. A content-type here overrides the one of `Kind`.
+  pub struct
+    body: Body,
+    headers: [{String, String}] = []
+end

@@ -1,0 +1,112 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Lines }
+from compiler.syntax.lexer import { WordName }
+
+mod Parser do
+  pub type Result = {[Ast.Item], [Msg.Fault]}
+
+  pub fn run(lines: Lines, tokens: Tokens) :: Result do
+    let {items, faults} = file(lines, tokens, [], [])
+
+    case WordName.unclear(tokens) do
+      [] -> {items, faults}
+      unclear -> {items, unclear ++ List.filter(faults, fn fault -> not beside?(lines, fault, unclear) end)}
+    end
+  end
+
+  # Hides an error on the line of an unclear call, which is only its consequence.
+  fn beside?(lines: Lines, fault: Msg.Fault, unclear: [Msg.Fault]) :: Bool do
+    let {at, _, _} = fault
+
+    List.any?(unclear, fn one ->
+      let {place, _, _} = one
+
+      Lines.line_at(lines, place) == Lines.line_at(lines, at)
+    end)
+  end
+
+  fn file(lines: Lines, tokens: Tokens, items: [Ast.Item], sink faults: [Msg.Fault]) :: Result do
+    let next = Tokens.skip_lines(tokens)
+
+    case next do
+      [{:eof, _} | _] ->
+        {List.reverse(items), List.reverse(faults)}
+
+      _ ->
+        let {found, more, rest} = item(lines, next)
+
+        case found do
+          nil -> file(lines, rest, items, List.reverse_onto(more, faults))
+          one -> file(lines, rest, [one | items], List.reverse_onto(more, faults))
+        end
+    end
+  end
+
+  fn item(lines: Lines, tokens: Tokens) :: Parsed.Many(Ast.Item?) do
+    case tokens do
+      [{:kw, at, :mod} | rest] -> Module.parse(lines, at, rest, [])
+      [{:sym, _, :at} | _] -> noted(lines, tokens)
+      _ -> recovered(outside_module(lines, tokens), tokens)
+    end
+  end
+
+  fn recovered(found: Parsed(Ast.Item), start: Tokens) :: Parsed.Many(Ast.Item?) do
+    case found do
+      {:ok, one, rest} -> {one, [], rest}
+      {:error, at, message} -> {nil, Msg.faults(at, message), Recovery.top(Tokens.drop(start))}
+    end
+  end
+
+  fn noted(lines: Lines, tokens: Tokens) :: Parsed.Many(Ast.Item?) do
+    case Annotation.list(tokens) do
+      {:error, at, message} ->
+        recovered({:error, at, message}, tokens)
+
+      {:ok, notes, rest} ->
+        let next = Tokens.skip_lines(rest)
+
+        case next do
+          [{:kw, at, :mod} | more] -> Module.parse(lines, at, more, notes)
+
+          [{:kw, at, :struct}, {:module, _, name} | more] ->
+            recovered(StructDeclaration.named(at, name, more, true, notes), more)
+
+          [{:kw, _, :pub}, {:kw, at, :struct}, {:module, _, name} | more] ->
+            recovered(StructDeclaration.named(at, name, more, false, notes), more)
+
+          [{:kw, _, :fn} | more] -> recovered(Function.item(more, true, notes), more)
+
+          [{:kw, _, :pub}, {:kw, _, :fn} | more] -> recovered(Function.item(more, false, notes), more)
+
+          _ -> recovered(Annotation.misplaced(next), next)
+        end
+    end
+  end
+
+  fn outside_module(lines: Lines, tokens: Tokens) :: Parsed(Ast.Item) do
+    case tokens do
+      [{:kw, at, :import} | rest] -> Import.whole(at, rest)
+
+      [{:kw, at, :from} | rest] -> Import.picked(at, rest)
+
+      [{:kw, _, :pub}, {:kw, _, :fn} | rest] -> Function.item(rest, false, [])
+
+      [{:kw, _, :fn} | rest] -> Function.item(rest, true, [])
+
+      [{:kw, at, :protocol} | rest] -> Protocol.parse(lines, at, rest)
+
+      [{:kw, at, :impl} | rest] -> Implementation.parse(lines, at, rest)
+
+      [{:kw, at, :type} | _] -> {:error, at, Msg.of(:type_outside_module, [])}
+
+      [{:kw, at, :struct}, {:module, _, name} | rest] -> StructDeclaration.named(at, name, rest, true, [])
+
+      [{:kw, _, :pub}, {:kw, at, :struct}, {:module, _, name} | rest] ->
+        StructDeclaration.named(at, name, rest, false, [])
+
+      [{:kw, at, :struct} | _] -> {:error, at, Msg.of(:struct_outside_module, [])}
+
+      _ -> Parsed.unexpected(tokens, :expected_top_item)
+    end
+  end
+end

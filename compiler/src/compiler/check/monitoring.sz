@@ -1,0 +1,59 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Program, Types }
+
+mod Monitoring do
+  pub fn watcher(context: Context, scope: Scope, at: Int, tag: String) :: Scope.Out({Typed.E, Typed.E}) do
+    if (context.gathers or accepts?(context.program, ProcessLibrary.inbox(context.function), tag)) do
+      let {me, s1} = ProcessLibrary.own_pid(context, scope)
+
+      with {:ok, notice, next} <- notice(context, s1, at, tag) do
+        {:ok, {me, notice}, next}
+      end
+    else
+      {:error, at, Msg.of(:notice_missing, ["{:#{tag}, AnyPid, ExitReason}"])}
+    end
+  end
+
+  fn accepts?(program: Program, t: Type.T, tag: String) :: Bool do
+    case Types.resolve(program, t) do
+      {:tuple, [{:atom, name} | _]} -> name == tag
+      {:union, alternatives} -> List.any?(alternatives, fn alternative -> accepts?(program, alternative, tag) end)
+      {:opt, inner} -> accepts?(program, inner, tag)
+      _ -> false
+    end
+  end
+
+  fn notice(context: Context, scope: Scope, at: Int, tag: String) :: Scope.Value do
+    let who = "pid@notice"
+    let why = "reason@notice"
+    let body = {:tuple, at, [{:atom, at, tag}, {:name, at, who}, {:name, at, why}]}
+    let lambda = {:lambda, at, [{:param, at, who, :borrow, nil}, {:param, at, why, :borrow, nil}], body}
+    let reason = ProcessLibrary.type_named(context, "ExitReason", [])
+    let message = if (context.gathers) do
+      {:tuple, [{:atom, tag}, {:pid, :nothing}, reason]}
+    else
+      ProcessLibrary.inbox(context.function)
+    end
+
+    Expression.node(context, scope, lambda, {:fn, [{:pid, :nothing}, reason], message})
+  end
+
+  pub fn monitored_call(context: Context, scope: Scope, at: Int, target: Ast.Expr) :: Scope.Value do
+    with {:ok, {me, notice}, s1} <- watcher(context, scope, at, "DOWN"),
+         {:ok, pid, s2} <- Expression.node(context, s1, target, nil) do
+      let {made, next} = ProcessLibrary.called(context, s2, "monitor", {:atom, "ok"}, [pid, me, notice])
+
+      {:ok, Conversion.settled(context, made, context.want), next}
+    end
+  end
+
+  pub fn trapping_call(context: Context, scope: Scope, at: Int) :: Scope.Value do
+    with {:ok, {me, notice}, s1} <- watcher(context, scope, at, "EXIT") do
+      let {made, next} = ProcessLibrary.called(context, s1, "trap_exits", {:atom, "ok"}, [me, notice])
+
+      {:ok, Conversion.settled(context, made, context.want), next}
+    end
+  end
+end

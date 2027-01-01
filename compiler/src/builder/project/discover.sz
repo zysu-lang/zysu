@@ -1,0 +1,286 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from std.io import { File, IoError }
+from compiler.messages import { Msg }
+from builder.system import { Folder, Path }
+from compiler.program import { WrittenPackage }
+from compiler.pipeline import { Compile, Diagnostics, Package, ParsedSources }
+
+mod Discover do
+  pub type OpenFiles = %{String => String}
+  pub type Found = {:ok, [Compile.Source]} | {:error, String}
+  pub type Discovered = {:ok, Compile.Loaded} | {:error, String}
+
+  pub struct
+    roots: [String],
+    libraries: Dependencies,
+    open_files: OpenFiles,
+    seen: [String] = [],
+    sources: [Compile.Source] = [],
+    parsed: [Compile.Parsed] = [],
+    # Errors in packages that annotations name. The editor goes on without those packages.
+    problems: [Compile.Problem] = []
+
+  pub fn run(roots: [String], libraries: Dependencies, entry: String) :: Discovered do
+    whole(%Discover{roots: roots, libraries: libraries, open_files: Map.new()}, [package_of(entry)])
+  end
+
+  pub fn from_packages(
+    roots: [String],
+    first: [String],
+    open_files: OpenFiles
+  ) :: Compile.Result({Compile.Loaded, [Compile.Problem]}) do
+    let start = %Discover{roots: roots, libraries: Dependencies.none(), open_files: open_files}
+
+    with {:ok, d} <- packages(start, first) do
+      {:ok, {loaded(d), d.problems}}
+    end
+  end
+
+  pub fn everything(roots: [String], own: [String], libraries: Dependencies) :: Discovered do
+    with {:ok, found} <- Attempt.flat_map(own, fn root -> packages_in(root) end) do
+      whole(%Discover{roots: roots, libraries: libraries, open_files: Map.new()}, List.uniq(["" | found]))
+    end
+  end
+
+  fn whole(sink d: Discover, first: [String]) :: Discovered do
+    with {:ok, done} <- packages(d, first) do
+      if (done.problems == []) do
+        {:ok, loaded(done)}
+      else
+        {:error, Diagnostics.rendered(done.sources, done.problems)}
+      end
+    end
+  end
+
+  fn loaded(d: Discover) :: Compile.Loaded, do: {List.reverse(d.sources), d.parsed}
+
+  # All the files of these folders, imported or not, and the links that decide which packages exist.
+  pub fn every_file(roots: [String]) :: Compile.Result({[Compile.Source], [String]}) do
+    let d = %Discover{roots: roots, libraries: Dependencies.none(), open_files: Map.new()}
+
+    with {:ok, folders} <- Attempt.map(roots, fn root -> in_root(root) end) do
+      let packages = List.flat_map(folders, fn found -> found.packages end)
+
+      with {:ok, files} <- Attempt.flat_map(List.uniq(["" | packages]), fn package -> sources(d, package) end) do
+        {:ok, {files, List.flat_map(folders, fn found -> found.unnamed ++ found.links end)}}
+      end
+    end
+  end
+
+  pub fn unread(own: [String], read: [String]) :: [Ast.Item] do
+    let d = %Discover{roots: own, libraries: Dependencies.none(), open_files: Map.new()}
+    let packages = case Attempt.flat_map(own, fn root -> packages_in(root) end) do
+      {:ok, found} -> found
+      {:error, _} -> []
+    end
+
+    List.flat_map(List.uniq(["" | packages]), fn package ->
+      case sources(d, package) do
+        {:error, _} -> []
+
+        {:ok, found} ->
+          let others = List.filter(found, fn source -> not List.member?(read, path_of(source)) end)
+
+          List.flat_map(ParsedSources.all(others), fn file ->
+            case file do
+              {_, {:ok, items, _}} -> items
+              _ -> []
+            end
+          end)
+      end
+    end)
+  end
+
+  pub fn package_of(entry: String) :: String do
+    case Text.last_dot(entry) do
+      nil -> ""
+      at -> String.slice(entry, 0, at)
+    end
+  end
+
+  fn packages_in(root: String) :: Compile.Result([String]) do
+    with {:ok, found} <- in_root(root) do
+      {:ok, found.packages}
+    end
+  end
+
+  fn in_root(root: String) :: Compile.Result(PackageFolders) do
+    with {:error, {folder, why}} <- PackageFolders.of(root, "") do
+      {:error, Msg.text(:path_and_reason, [folder, IoError.show(why)])}
+    end
+  end
+
+  pub fn starts?(loaded: Compile.Loaded, outside: [String]) :: Bool do
+    let {sources, parsed} = loaded
+    let own = List.filter(parsed, fn file ->
+      let {path, _} = file
+
+      not List.any?(outside, fn root -> String.starts_with?(path, root <> "/") end)
+    end)
+
+    sources != [] and List.any?(own, &may_start?/1)
+  end
+
+  fn may_start?(file: Compile.Parsed) :: Bool do
+    case file do
+      {_, {:error, _, _}} -> true
+      {_, {:ok, items, faults}} -> faults != [] or List.any?(items, &main?/1)
+    end
+  end
+
+  fn main?(item: Ast.Item) :: Bool do
+    case item do
+      {:function, d} -> d.name == "main"
+      {:unsupported, d, _} -> d.name == "main"
+      {:module, _, _, items, _} -> List.any?(items, &main?/1)
+      _ -> false
+    end
+  end
+
+  fn packages(sink d: Discover, waiting: [String]) :: Compile.Result(Discover) do
+    case List.drop_while(waiting, fn package -> List.member?(d.seen, package) end) do
+      [] ->
+        {:ok, d}
+
+      [package | rest] ->
+        with {:ok, sources} <- sources(d, package) do
+          let parsed = ParsedSources.all(sources)
+
+          case LibraryImports.undeclared(d.libraries, package, parsed) do
+            [] ->
+              let {more, problems} = annotated(d, parsed)
+              let next = with_package(d, package, sources, parsed)
+
+              packages(%Discover{next | problems: next.problems ++ problems}, rest ++ imported(parsed) ++ more)
+
+            problems -> {:error, Diagnostics.rendered(sources, problems)}
+          end
+        end
+    end
+  end
+
+  fn sources(d: Discover, package: String) :: Found do
+    Attempt.flat_map(folders(d, package), fn folder -> in_folder(folder, d.open_files) end)
+  end
+
+  fn with_package(sink d: Discover, package: String, sources: [Compile.Source], parsed: [Compile.Parsed]) :: Discover do
+    %Discover{d | seen: [package | d.seen], sources: List.reverse(sources) ++ d.sources, parsed: parsed ++ d.parsed}
+  end
+
+  fn folders(d: Discover, package: String) :: [String] do
+    let of_libraries = Dependencies.roots(d.libraries)
+    let roots = case Dependencies.owner(d.libraries, package) do
+      nil -> List.filter(d.roots, fn root -> not List.member?(of_libraries, root) end)
+      library -> [library.root]
+    end
+    let inside = if (package == ""), do: "", else: "/" <> String.replace(package, ".", "/")
+
+    List.map(roots, fn root -> root <> inside end)
+  end
+
+  fn in_folder(folder: String, open_files: OpenFiles) :: Found do
+    with {:ok, sources} <- files(folder) do
+      let open = List.filter(Map.pairs(open_files), fn source -> Path.parent(path_of(source)) == folder end)
+
+      {:ok, open ++ List.filter(sources, fn source -> not Map.has?(open_files, path_of(source)) end)}
+    end
+  end
+
+  fn path_of(source: Compile.Source) :: String do
+    let {path, _} = source
+
+    path
+  end
+
+  fn imported(parsed: [Compile.Parsed]) :: [String] do
+    List.reverse(List.flat_map(parsed, fn file ->
+      case file do
+        {_, {:ok, items, _}} -> List.flat_map(items, &package_in/1)
+        {_, {:error, _, _}} -> []
+      end
+    end))
+  end
+
+  # A package named by an annotation includes the packages below it.
+  fn annotated(d: Discover, parsed: [Compile.Parsed]) :: {[String], [Compile.Problem]} do
+    let {found, problems} = List.unzip(List.flat_map(parsed, fn file ->
+      case file do
+        {path, {:ok, items, _}} -> List.map(WrittenPackage.all(items), fn one -> named(d, path, one) end)
+        {_, {:error, _, _}} -> []
+      end
+    end))
+
+    {List.uniq(List.flatten(found)), List.flatten(problems)}
+  end
+
+  fn named(d: Discover, file: String, one: WrittenPackage.Placed) :: {[String], [Compile.Problem]} do
+    let {at, package} = one
+    let {found, faults} = List.unzip(List.map(folders(d, package), fn folder ->
+      case PackageFolders.of(folder, package) do
+        {:error, {inner, why}} ->
+          {[], [{file, {at, :folder_unread, [inner, package, IoError.show(why)]}}]}
+
+        {:ok, below} ->
+          let told: [Compile.Problem] = List.map(below.unnamed, fn inner ->
+            {file, {at, :folder_not_package, [inner, package]}}
+          end)
+
+          {below.packages, told}
+      end
+    end))
+
+    {List.flatten(found), List.flatten(faults)}
+  end
+
+  fn package_in(item: Ast.Item) :: [String] do
+    case item do
+      {:load, _, package, _, _} -> [package]
+      {:pick, _, package, _, _} -> [package]
+      _ -> []
+    end
+  end
+
+  pub fn source?(name: String) :: Bool, do: PackageFolders.source?(name)
+
+  pub fn library_for(folder: String, tags: [String]) :: Found, do: library_for(folder, tags, [])
+
+  fn library_for(folder: String, tags: [String], around: [String]) :: Found do
+    case Folder.entered(around, folder) do
+      nil -> {:ok, []}
+
+      inside ->
+        with {:ok, names} <- names_in(folder) do
+          Attempt.flat_map(names, fn name -> branch("#{folder}/#{name}", name, tags, inside) end)
+        end
+    end
+  end
+
+  fn branch(path: String, name: String, tags: [String], around: [String]) :: Found do
+    cond do
+      source?(name) -> file(path)
+      Package.tag?(name) and not List.member?(tags, name) -> {:ok, []}
+      Folder.kind(path) == :other -> {:ok, []}
+      true -> library_for(path, tags, around)
+    end
+  end
+
+  fn files(folder: String) :: Found do
+    with {:ok, names} <- names_in(folder) do
+      Attempt.flat_map(List.filter(names, &source?/1), fn name -> file("#{folder}/#{name}") end)
+    end
+  end
+
+  fn names_in(folder: String) :: Compile.Result([String]) do
+    with {:error, why} <- Folder.names(folder) do
+      {:error, Msg.text(:path_and_reason, [folder, IoError.show(why)])}
+    end
+  end
+
+  fn file(path: String) :: Found do
+    case File.read(path) do
+      {:ok, text} -> {:ok, [{path, text}]}
+      {:error, why} -> {:error, Msg.text(:path_and_reason, [path, IoError.show(why)])}
+    end
+  end
+end

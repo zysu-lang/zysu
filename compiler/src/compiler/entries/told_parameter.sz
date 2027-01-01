@@ -1,0 +1,147 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.syntax.show import { TypeText }
+from compiler.program.collect import { TypeReference }
+from compiler.program import { Assignable, Mod, Program, Try }
+from compiler.check import { AnnotationUse, AnnotationWord, Declaration, Unify }
+
+# A parameter whose annotation has an option of type `Alternative`, as `@line(as: :socket) line: Line(Said)`. Its value
+# comes from whoever starts the process, with a function that sends events to it as `{:socket, event}`.
+mod ToldParameter do
+  pub struct
+    source: ParameterSource,
+    tag: String,
+    event: Type.T,
+    message: Ast.Type
+
+  pub struct Owner do
+    program: Program
+    module: Mod
+    decl: Decl
+    use: AnnotationUse
+  end
+
+  pub fn of(owner: Owner, sources: [ParameterSource]) :: Try.T(ToldParameter?) do
+    case List.filter(sources, fn source -> source.told != nil end) do
+      [] -> {:ok, nil}
+      [source] -> started(owner, source)
+      [first, second | _] -> {:error, second.noted, Msg.of(:told_twice, [name(owner), first.name, second.name])}
+    end
+  end
+
+  fn started(owner: Owner, source: ParameterSource) :: Try.T(ToldParameter?) do
+    case AnnotationWord.starts(owner.use.annotation) do
+      nil -> {:error, source.noted, Msg.of(:told_without_start, [name(owner), source.name])}
+
+      function ->
+        case List.first(given(owner, function)) do
+          nil -> {:error, source.noted, Msg.of(:annotation_library, wanted(owner, function))}
+          found -> checked(owner, source, found)
+        end
+    end
+  end
+
+  fn name(owner: Owner) :: String, do: owner.module.short <> "." <> owner.decl.name
+
+  fn wanted(owner: Owner, function: String) :: [String] do
+    let annotation = owner.use.annotation
+    let shown = "#{function}(request: Request, note: #{Mod.short_of(annotation.short)}, " <>
+      "start: (Value, (t) -> :ok) -> Pid(m), tell: (Event) -> m) :: Result(t, Response)"
+
+    ["starts", annotation.short, annotation.scope, shown]
+  end
+
+  fn given(owner: Owner, function: String) :: [{Type.T, Type.T}] do
+    let annotation = owner.use.annotation
+
+    case Program.get(owner.program, annotation.scope) do
+      nil -> []
+
+      library ->
+        List.flat_map(Ast.functions(library.items), fn d ->
+          case d.params do
+            [_, {:param, _, _, _, note}, {:param, _, _, _, start}, {:param, _, _, _, tell}] when d.name == function ->
+              if (ProviderLibrary.takes?(owner.program, library, annotation, note)) do
+                parts(
+                  ProviderLibrary.known(owner.program, library, start),
+                  ProviderLibrary.known(owner.program, library, tell)
+                )
+              else
+                []
+              end
+
+            _ -> []
+          end
+        end)
+    end
+  end
+
+  fn parts(start: [Type.T], tell: [Type.T]) :: [{Type.T, Type.T}] do
+    case {start, tell} do
+      {[{:fn, [value, {:fn, [_], _}], {:pid, {:var, one}}}], [{:fn, [event], {:var, other}}]} when one == other ->
+        [{value, event}]
+
+      _ -> []
+    end
+  end
+
+  fn checked(owner: Owner, source: ParameterSource, given: {Type.T, Type.T}) :: Try.T(ToldParameter?) do
+    let {value, event} = given
+
+    case Unify.run(owner.program, value, source.type_of, []) do
+      nil ->
+        let shown = [name(owner), source.name, TypeText.short(source.written), source.key, Type.show(value)]
+
+        {:error, source.at, Msg.of(:told_type, shown)}
+
+      env -> heard(owner, source, Unify.subst(event, env))
+    end
+  end
+
+  fn heard(owner: Owner, source: ParameterSource, event: Type.T) :: Try.T(ToldParameter?) do
+    let {option, tag} = asked(source)
+    let message = "{:#{tag}, #{shown(owner, event)}}"
+
+    case owner.decl.inbox do
+      nil -> {:error, source.noted, Msg.of(:told_unheard, [name(owner), message, option, tag])}
+
+      written ->
+        with {:ok, all} <- TypeReference.open(owner.program, owner.module, written) do
+          if (Assignable.assignable?(owner.program, {:tuple, [{:atom, tag}, event]}, all)) do
+            {:ok, %ToldParameter{source: source, tag: tag, event: event, message: written}}
+          else
+            {:error, source.noted, Msg.of(:told_missing, [TypeText.short(written), message, option, tag])}
+          end
+        end
+    end
+  end
+
+  fn asked(source: ParameterSource) :: {String, String} do
+    case source.told do
+      nil -> {"", ""}
+      found -> found
+    end
+  end
+
+  fn shown(owner: Owner, t: Type.T) :: String do
+    case t do
+      {:named, module, _, _} when module != owner.module.name ->
+        Declaration.short_name(owner.program, module) <> "." <> Type.show(t)
+
+      _ -> Type.show(t)
+    end
+  end
+
+  # `fn event -> {:socket, event} end`, with explicit types.
+  pub fn teller(told: ToldParameter) :: Ast.Expr do
+    let at = told.source.noted
+    let made = {:tuple, at, [{:atom, at, told.tag}, {:name, at, "event"}]}
+
+    {:lambda, at, [{:param, at, "event", :borrow, KnownType.written(at, told.event)}], {:typed, at, made, told.message}}
+  end
+
+  pub fn param(told: ToldParameter) :: Ast.Param do
+    {:param, told.source.at, ParameterSource.value_name(told.source), :borrow, told.source.written}
+  end
+end

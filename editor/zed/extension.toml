@@ -1,0 +1,15 @@
+id = "zysu"
+name = "Zysu"
+version = "0.1.0"
+schema_version = 1
+authors = ["zysu"]
+description = "Zysu language support: highlighting, indentation, outline and language server"
+
+[language_servers.zysu-lsp]
+name = "zysu-lsp"
+languages = ["Zysu"]
+
+[grammars.zysu]
+repository = "https://github.com/zysu-lang/zysu"
+rev = "a770d8f7159bf86b4f44effbcfb218f0c640e93b"
+path = "editor/tree-sitter"

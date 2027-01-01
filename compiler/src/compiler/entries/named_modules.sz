@@ -1,0 +1,31 @@
+from compiler.syntax import { Ast }
+from compiler.check import { AnnotationUse }
+from compiler.program import { Named, Program, StandardLibrary }
+
+mod NamedModules do
+  pub type Found = {String, Int}
+
+  pub fn of(p: Program, use: AnnotationUse) :: [Found] do
+    let declared = case use.annotation.fields do
+      nil -> []
+      fields -> Named.names(fields)
+    end
+
+    List.flat_map(declared, fn name ->
+      case Named.find(use.fields, name) do
+        nil -> []
+        {:list, _, items, _} -> List.flat_map(items, fn item -> module(p, item) end)
+        value -> module(p, value)
+      end
+    end)
+  end
+
+  fn module(p: Program, value: Ast.Expr) :: [Found] do
+    case value do
+      {:record, at, record, _, [{_, {:string, _, [{:text, _, name}]}}]} ->
+        if (record == StandardLibrary.std_full(p, "Module")), do: [{name, at}], else: []
+
+      _ -> []
+    end
+  end
+end

@@ -1,0 +1,146 @@
+from std.text import { Hex }
+from std.internal.runtime import { Runtime }
+from std.internal.crypto import { QuicCrypto }
+
+mod QuicKeys do
+  pub struct
+    suite: Int,
+    aead: Int,
+    iv: Binary,
+    hp: Binary,
+    secret: Binary
+
+  pub fn version_1() :: Int, do: 1
+
+  pub fn version_2() :: Int, do: 1798521807
+
+  pub fn known_version?(version: Int) :: Bool, do: version == version_1() or version == version_2()
+
+  fn from_hex(text: String) :: Binary do
+    case Hex.decode(text) do
+      {:ok, octets} -> octets
+      {:error, _} -> Runtime.no_match()
+    end
+  end
+
+  fn initial_salt(version: Int) :: Binary do
+    if (version == version_2()) do
+      from_hex("0dede3def700a6db819381be6e269dcbf9bd2ed9")
+    else
+      from_hex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+    end
+  end
+
+  fn label(version: Int, name: String) :: String do
+    if (version == version_2()), do: "quicv2 #{name}", else: "quic #{name}"
+  end
+
+  pub fn expand_label(suite: Int, secret: Binary, name: String, size: Int) :: Binary do
+    let full = "tls13 " <> name
+    let info = String.concat(
+      [
+        String.from_byte((size >>> 8) &&& 255),
+        String.from_byte(size &&& 255),
+        String.from_byte(String.byte_size(full)),
+        full,
+        String.from_byte(0)
+      ]
+    )
+
+    QuicCrypto.expand(suite, secret, bin(info), size)
+  end
+
+  pub fn from_secret(version: Int, suite: Int, secret: Binary) :: QuicKeys do
+    let key = expand_label(suite, secret, label(version, "key"), QuicCrypto.key_size(suite))
+
+    %QuicKeys{
+      suite: suite,
+      aead: QuicCrypto.aead(suite, key),
+      iv: expand_label(suite, secret, label(version, "iv"), 12),
+      hp: expand_label(suite, secret, label(version, "hp"), QuicCrypto.key_size(suite)),
+      secret: secret
+    }
+  end
+
+  pub fn updated(version: Int, keys: QuicKeys) :: QuicKeys do
+    let secret = expand_label(keys.suite, keys.secret, label(version, "ku"), QuicCrypto.hash_size(keys.suite))
+    let key = expand_label(keys.suite, secret, label(version, "key"), QuicCrypto.key_size(keys.suite))
+
+    %QuicKeys{
+      suite: keys.suite,
+      aead: QuicCrypto.aead(keys.suite, key),
+      iv: expand_label(keys.suite, secret, label(version, "iv"), 12),
+      hp: keys.hp,
+      secret: secret
+    }
+  end
+
+  pub fn released(keys: QuicKeys) :: :ok, do: QuicCrypto.aead_released(keys.aead)
+
+  pub fn confidentiality_limit(suite: Int) :: Int, do: if (suite == 3), do: 4611686018427387904, else: 8388608
+
+  pub fn integrity_limit(suite: Int) :: Int, do: if (suite == 3), do: 68719476736, else: 4503599627370496
+
+  pub fn initial(version: Int, dcid: Binary) :: {QuicKeys, QuicKeys} do
+    let secret = QuicCrypto.extract(1, initial_salt(version), dcid)
+
+    {
+      from_secret(version, 1, expand_label(1, secret, "client in", 32)),
+      from_secret(version, 1, expand_label(1, secret, "server in", 32))
+    }
+  end
+
+  pub fn nonce(iv: Binary, number: Int) :: Binary do
+    if (Binary.size(iv) != 12), do: Binary.new(12), else: nonce_from(Binary.copy(iv), number, 4)
+  end
+
+  fn nonce_from(sink made: Binary, number: Int, i: Int) :: Binary do
+    if (i >= 12) do
+      made
+    else
+      let b: Int = Binary.at(made, i)
+      let low: UInt8? = (b ^^^ (number >>> ((11 - i) * 8))) &&& 255
+
+      case low do
+        nil -> made
+        found -> nonce_from(Binary.set(made, i, found), number, i + 1)
+      end
+    end
+  end
+
+  pub fn retry_tag(version: Int, original_dcid: Binary, retry: Binary) :: Binary do
+    let key = if (version == version_2()) do
+      from_hex("8fb4b01b56ac48e260fbcbcead7ccc92")
+    else
+      from_hex("be0c690b9f66575a1d766b54e368c84e")
+    end
+    let fixed = if (version == version_2()) do
+      from_hex("d86969bc2d7c6d9990efb04a")
+    else
+      from_hex("461599d35d632bf2239825bb")
+    end
+    let pseudo = bin(
+      String.concat([String.from_byte(Binary.size(original_dcid)), text_of(original_dcid), text_of(retry)])
+    )
+    let handle = QuicCrypto.aead(1, key)
+    let tag = QuicCrypto.sealed(handle, fixed, Binary.new(0), pseudo)
+
+    QuicCrypto.aead_released(handle)
+    case tag do
+      nil -> Binary.new(0)
+      found -> found
+    end
+  end
+
+  fn bin(text: String) :: Binary do
+    let b: Binary = text
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+end

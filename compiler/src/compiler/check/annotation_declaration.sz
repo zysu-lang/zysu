@@ -1,0 +1,132 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program, Types }
+
+mod AnnotationDeclaration do
+  pub fn problems(program: Program, all: [Mod]) :: [Problem.T] do
+    List.flat_map(all, fn m ->
+      case m.annotation do
+        nil -> []
+
+        {at, key, places, _} ->
+          key_problems(m, at, key) ++ place_problems(m, at, places, []) ++ variable_problems(m, at) ++
+            AnnotationWord.problems(m) ++ AnnotationLibrary.problems(program, m) ++ field_problems(program, m, at) ++
+            clash_problems(m, at, all)
+      end
+    end)
+  end
+
+  # The first type variable is the result of the annotated function, so only function annotations may have variables. An
+  # option that is a function must determine the others.
+  fn variable_problems(m: Mod, at: Int) :: [Problem.T] do
+    if (m.vars != [] and Annotation.places(m) != ["fn"]) do
+      Problem.of(m.file, at, Msg.of(:annotation_variables, [m.short]))
+    else
+      List.flat_map(AnnotationVariables.unknown(m), fn name ->
+        Problem.of(m.file, at, Msg.of(:annotation_variable_unknown, [m.short, name]))
+      end)
+    end
+  end
+
+  fn key_problems(m: Mod, at: Int, key: String?) :: [Problem.T] do
+    if (lowercase?(key)), do: [], else: Problem.of(m.file, at, Msg.of(:annotation_key_lowercase, [m.short]))
+  end
+
+  fn lowercase?(key: String?) :: Bool do
+    case key do
+      nil -> true
+
+      "" -> false
+
+      written ->
+        let first = String.slice(written, 0, 1)
+
+        String.compare(first, "a") >= 0 and String.compare(first, "z") <= 0
+    end
+  end
+
+  fn place_problems(m: Mod, at: Int, written: [Ast.Place], seen: [String]) :: [Problem.T] do
+    case written do
+      [] -> if (seen == []), do: Problem.of(m.file, at, Msg.of(:annotation_no_places, [m.short])), else: []
+
+      [{where, name} | rest] ->
+        let others = place_problems(m, at, rest, [name | seen])
+
+        cond do
+          not List.member?(Annotation.places(), name) ->
+            Problem.of(m.file, where, Msg.of(:annotation_bad_place, [name])) ++ others
+
+          List.member?(seen, name) ->
+            Problem.of(m.file, where, Msg.of(:annotation_place_twice, [name, m.short])) ++ others
+
+          true -> others
+        end
+    end
+  end
+
+  fn field_problems(program: Program, m: Mod, at: Int) :: [Problem.T] do
+    List.flat_map(Declaration.fields(m), fn field ->
+      let {name, t} = field
+
+      cond do
+        SelfOption.inside?(t) and Annotation.places(m) != ["struct"] ->
+          Problem.of(m.file, at, Msg.of(:self_option_place, [name, m.short]))
+
+        constant?(program, t) or SelfOption.inside?(t) -> []
+
+        true -> Problem.of(m.file, at, Msg.of(:annotation_field_constant, [name, m.short]))
+      end
+    end)
+  end
+
+  fn constant?(program: Program, t: Type.T) :: Bool do
+    case Types.canonical(program, t) do
+      :int -> true
+      :float -> true
+      :string -> true
+      :bool -> true
+      {:atom, _} -> true
+      {:union, alternatives} -> List.all?(alternatives, fn alternative -> atoms?(program, alternative) end)
+      {:named, _, _, _} -> atoms?(program, t)
+      {:opt, inner} -> constant?(program, inner)
+      {:list, inner} -> constant?(program, inner)
+      {:tuple, items} -> List.all?(items, fn item -> constant?(program, item) end)
+      {:fn, _, _} -> true
+      _ -> OptionReference.kind(program, t) != nil
+    end
+  end
+
+  fn atoms?(program: Program, t: Type.T) :: Bool do
+    case Types.resolve(program, t) do
+      {:atom, _} -> true
+      {:union, alternatives} -> List.all?(alternatives, fn one -> atoms?(program, one) end)
+      _ -> false
+    end
+  end
+
+  fn clash_problems(m: Mod, at: Int, all: [Mod]) :: [Problem.T] do
+    let earlier = List.reverse(List.take_while(all, fn other -> other.name != m.name end))
+
+    case List.flat_map(earlier, fn other -> clashes(m, other) end) do
+      [] -> []
+      [first | _] -> Problem.of(m.file, at, first)
+    end
+  end
+
+  fn clashes(m: Mod, other: Mod) :: [Msg.T] do
+    let key = Annotation.key(m)
+
+    if (key != nil and other.scope == m.scope and Annotation.key(other) == key) do
+      let known = List.filter(Annotation.places(m), fn place -> List.member?(Annotation.places(), place) end)
+      let shared = List.filter(known, fn place -> List.member?(Annotation.places(other), place) end)
+
+      List.map(shared, fn place ->
+        Msg.of(:annotation_clash, [other.short, m.short, Text.or_empty(key), Annotation.place_text(place)])
+      end)
+    else
+      []
+    end
+  end
+end

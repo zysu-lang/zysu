@@ -1,0 +1,145 @@
+from compiler.layout import { Block }
+from compiler.llvm import { CellLoop, Code, Flow, GroupFunction, Value }
+
+# Blocks without owners wait in a linked queue: the count word, no longer needed, holds the previous entry. It allocates
+# nothing, because memory may have run out. An entry is a 48-bit address with the block number in the top 16 bits.
+
+mod DropQueue do
+  pub fn drop(context: Context, inout code: Code, place: Place, group: Int) :: :ok do
+    let queue = Code.slot(&code, "i64")
+
+    Code.store(&code, Value.int("0"), queue)
+    let worker = %Worker{action: :drop, group: group, pending: queue}
+
+    Worker.part(context, &code, worker, place)
+    let found = Code.load(&code, "i64", queue)
+    let nothing = Flow.only_if(&code, Code.set(&code, "icmp ne i64 #{found}, 0"))
+
+    Code.line(&code, "call void @\"#{GroupFunction.name(:drop, group)}\"(ptr #{queue})")
+    Flow.meet(&code, nothing)
+  end
+
+  pub fn next(inout code: Code) :: String do
+    let entry = Code.load(&code, "i64", "%pending")
+    let done = Code.label(&code)
+    let some = Code.label(&code)
+
+    Code.branch(&code, Code.set(&code, "icmp eq i64 #{entry}, 0"), done, some)
+    Code.start(&code, done)
+    Code.finish(&code, "ret void")
+    Code.start(&code, some)
+    entry_address(&code, entry)
+    entry
+  end
+
+  # Puts the address in %at, which the code of each block reads.
+  pub fn entry_address(inout code: Code, entry: String) :: :ok do
+    let bits = Code.set(&code, "and i64 #{entry}, 281474976710655")
+
+    Code.store(&code, Code.value(&code, "ptr", "inttoptr i64 #{bits} to ptr"), "%at")
+  end
+
+  pub fn visited(context: Context, inout code: Code, worker: Worker, block: Block, at: String) :: Bool do
+    let stays = block.kind != :closure and Worker.holds_places?(context, worker, Block.inside(context.program, block))
+
+    if (stays) do
+      let entry = Code.load(&code, "i64", "%pending")
+
+      Code.store(&code, Code.value(&code, "i64", "add i64 #{entry}, 281474976710656"), "%pending")
+    else
+      HeapBlock.unqueued(&code, if (block.kind == :array), do: Code.load(&code, "ptr", at), else: copy at, "%pending")
+    end
+    case block.kind do
+      :list when not stays -> cells(context, &code, worker, block, at)
+
+      :closure ->
+        let dropper = Code.load(&code, "ptr", at)
+
+        Code.line(&code, "call void #{dropper}(ptr #{at}, ptr %pending)")
+
+      _ ->
+        content(context, &code, worker, block, at)
+        if (not stays) do
+          freed(context, &code, block, at)
+        end
+    end
+    stays
+  end
+
+  pub fn released(context: Context, inout code: Code, block: Block, at: String) :: :ok do
+    HeapBlock.unqueued(&code, if (block.kind == :array), do: Code.load(&code, "ptr", at), else: copy at, "%pending")
+    freed(context, &code, block, at)
+  end
+
+  # The captures may come from the queue; the closure's own block is then freed last.
+  pub fn kept_closure(context: Context, inout code: Code, worker: Worker, env: String, dropper: String) :: :ok do
+    let tag = Worker.tag(context, &code, worker, %Block{kind: :closure, holds: :unit})
+
+    Code.store(&code, Value.pointer(dropper), env)
+    HeapBlock.queued(&code, env, Value.pointer(env), "#{tag}", worker.pending)
+  end
+
+  fn content(context: Context, inout code: Code, worker: Worker, block: Block, at: String) :: :ok do
+    let item = block.holds
+
+    case block.kind do
+      :array -> Contents.items(context, &code, {:work, worker}, OwnedBuffer.dead_array(&code, at), item)
+
+      :map -> Contents.entries(context, &code, {:work, worker}, MapParts.of(&code, at), item)
+
+      :list ->
+        Worker.part(context, &code, worker, Lists.head_place(context, &code, at, item))
+        let tail = Lists.tail(context, &code, at, item)
+
+        Worker.pending(&code, worker, tail, tail, "#{Worker.tag(context, &code, worker, block)}")
+
+      _ -> Worker.part(context, &code, worker, %Place{at: at, holds: item, kind: Context.open(context, item)})
+    end
+  end
+
+  fn cells(context: Context, inout code: Code, worker: Worker, block: Block, first: String) :: :ok do
+    let cursor = Code.slot(&code, "ptr")
+
+    Code.store(&code, Value.pointer(first), cursor)
+    let loop = CellLoop.open(&code, cursor)
+
+    Worker.part(context, &code, worker, Lists.head_place(context, &code, loop.cell, block.holds))
+    let tail = Lists.tail(context, &code, loop.cell, block.holds)
+
+    freed(context, &code, block, loop.cell)
+    Code.store(&code, Value.pointer("null"), cursor)
+    let absent = Flow.present(&code, tail.ref)
+    let kept = HeapBlock.if_last_owner(&code, tail.ref)
+
+    Code.store(&code, tail, cursor)
+    Flow.meet(&code, kept)
+    Flow.meet(&code, absent)
+    CellLoop.close(&code, loop)
+  end
+
+  fn freed(context: Context, inout code: Code, block: Block, at: String) :: :ok do
+    case block.kind do
+      :box -> HeapBlock.freed(context, &code, at, HeapBlock.bytes(context, block.holds))
+
+      :list -> HeapBlock.freed(context, &code, at, Code.size_of(&code, Lists.node(context, block.holds)))
+
+      :array ->
+        let buffer = OwnedBuffer.dead_array(&code, at)
+
+        Drop.freed_items(context, &code, buffer.data, buffer.room, block.holds)
+
+      :map -> Drop.freed_map(context, &code, MapParts.of(&code, at), block.holds)
+
+      :closure -> :ok
+    end
+  end
+
+  pub fn push(inout code: Code) :: :ok do
+    let absent = Flow.present(&code, "%block")
+    let kept = HeapBlock.if_last_owner(&code, "%block")
+
+    HeapBlock.queued(&code, "%block", Value.pointer("%at"), "%tag", "%pending")
+    Flow.meet(&code, kept)
+    Flow.meet(&code, absent)
+  end
+end

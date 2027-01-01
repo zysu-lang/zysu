@@ -1,0 +1,144 @@
+from std.net import { TcpSocket }
+from std.net.tls import { Tls, TlsConfig, TlsStream }
+
+mod Https do
+  pub fn available?() :: Bool, do: true
+
+  pub fn server_config(base: TlsConfig) :: TlsConfig? do
+    case Tls.with_alpn(base, ["h2", "http/1.1"]) do
+      {:ok, done} -> done
+      {:error, _} -> nil
+    end
+  end
+
+  pub fn quic_config(base: TlsConfig) :: TlsConfig? do
+    case Tls.with_alpn(base, ["h3"]) do
+      {:ok, done} -> done
+      {:error, _} -> nil
+    end
+  end
+
+  pub fn client_config() :: TlsConfig?, do: client_config_for(["http/1.1"])
+
+  pub fn client_config_for(protocols: [String]) :: TlsConfig? do
+    case Tls.client() do
+      {:error, _} -> nil
+
+      {:ok, base} ->
+        case Tls.with_alpn(base, protocols) do
+          {:ok, done} -> done
+          {:error, _} -> base
+        end
+    end
+  end
+
+  pub fn release(config: TlsConfig) :: :ok, do: Tls.release(config)
+
+  pub fn accept(sink socket: TcpSocket, config: TlsConfig) :: HttpTransport? do
+    case Tls.accept(socket, config) do
+      {:ok, stream} -> wrapped(stream)
+      {:error, _} -> nil
+    end
+  end
+
+  pub fn connect(sink socket: TcpSocket, host: String, config: TlsConfig, session: Binary?) :: HttpTransport? do
+    let made = case session do
+      nil -> Tls.connect(socket, host, config)
+      saved -> Tls.resume(socket, host, config, saved)
+    end
+
+    case made do
+      {:ok, stream} -> wrapped(stream)
+      {:error, _} -> nil
+    end
+  end
+
+  fn layered(stream: TlsStream, step: HttpTransport.Layer, data: Binary) :: HttpIo.Read do
+    let done = case step do
+      :open ->
+        Tls.opened(stream, data)
+
+      :seal ->
+        Tls.sealed(stream, data)
+
+      :send ->
+        with {:ok, _} <- Tls.send_sealed(stream, data) do
+          {:ok, Binary.new(0)}
+        end
+
+      :offer ->
+        with {:ok, count} <- Tls.offer_sealed(stream, data) do
+          {:ok, HttpSender.after(data, count)}
+        end
+    end
+
+    case done do
+      {:ok, bytes} -> {:ok, bytes}
+      {:error, :closed} -> {:error, :closed}
+      {:error, :timeout} -> {:error, :timeout}
+      {:error, _} -> {:error, :failed}
+    end
+  end
+
+  fn wrapped(stream: TlsStream) :: HttpTransport do
+    %HttpTransport{
+      read: fn max ->
+        case Tls.read(stream, max) do
+          {:ok, data} -> {:ok, data}
+          {:error, :closed} -> {:error, :closed}
+          {:error, :truncated} -> {:error, :truncated}
+          {:error, :timeout} -> {:error, :timeout}
+          {:error, {:net, :connection_reset}} -> {:error, :reset}
+          {:error, _} -> {:error, :failed}
+        end
+      end,
+      write: fn data ->
+        case Tls.write_bytes(stream, data) do
+          {:ok, _} -> :ok
+          {:error, :timeout} -> {:error, :timeout}
+          {:error, _} -> {:error, :failed}
+        end
+      end,
+      close: fn -> Tls.close(stream) end,
+      fd: TcpSocket.fd(stream.socket),
+      secure: true,
+      session: fn -> Tls.session(stream) end,
+      recv: fn max ->
+        case TcpSocket.read(stream.socket, max) do
+          {:ok, data} -> {:ok, data}
+          {:error, :closed} -> {:error, :closed}
+          {:error, :timeout} -> {:error, :timeout}
+          {:error, :connection_reset} -> {:error, :reset}
+          {:error, _} -> {:error, :failed}
+        end
+      end,
+      layer: fn step, data -> layered(stream, step, data) end,
+      turn: fn turn ->
+        case turn do
+          :shut_read -> TcpSocket.shutdown_read(stream.socket)
+
+          :shut_write ->
+            let _ = Tls.shutdown_write(stream)
+
+            TcpSocket.shutdown_write(stream.socket)
+
+          :readable ->
+            let _ = Tls.rested(stream)
+
+            :ok
+
+          :arrived ->
+            let _ = TcpSocket.rested(stream.socket)
+
+            :ok
+
+          :rested -> Tls.lightened(stream)
+        end
+      end,
+      alpn: case Tls.alpn(stream) do
+        nil -> ""
+        chosen -> chosen
+      end
+    }
+  end
+end

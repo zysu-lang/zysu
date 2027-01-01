@@ -1,0 +1,9 @@
+mod Use do
+  pub struct
+    later: Ids.T,
+    role: Role.T
+
+  pub fn keep(later: Ids.T) :: Use, do: %Use{later: later, role: :keep}
+
+  pub fn take(later: Ids.T) :: Use, do: %Use{later: later, role: :take}
+end

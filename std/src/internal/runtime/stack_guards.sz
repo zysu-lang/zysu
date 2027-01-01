@@ -1,0 +1,92 @@
+from std.internal.os import { MapLimit, OsMemory }
+
+# The guard page under each stack, for C functions, which do not check the limit. Since Linux 6.13 it is a mark. Before,
+# it costs two mappings per process, of 65530 by default, so there a waiting process may return its guard, and gets it
+# back before it runs.
+mod StackGuards do
+  var mapped_only: Int = 0
+  var mapped: Int = 0
+  var usual: Int = 0
+  var most: Int = 0
+  var counted: Int = 0
+  var told: Int = 0
+
+  pub fn made?(base: Pointer(UInt8), size: Int) :: Bool do
+    if (atomic_load_relaxed(static_word_address(mapped_only)) == 0 and OsMemory.guard(base, size) == 0) do
+      true
+    else
+      limits_known()
+      let room = atomic_load(static_word_address(mapped)) < atomic_load(static_word_address(most))
+
+      if (room and again?(base, size)), do: true, else: told_none()
+    end
+  end
+
+  fn limits_known() :: :ok do
+    if (atomic_load(static_word_address(mapped_only)) == 0), do: marks_refused(MapLimit.mappings()), else: :ok
+  end
+
+  # Switches to guard pages by mapping. Tests call it too.
+  pub fn marks_refused(limit: Int) :: :ok do
+    # Two mappings per guard. The rest of the limit is for the heap, whose failure would end the program.
+    atomic_exchange(static_word_address(most), limit / 16 * 7)
+    atomic_exchange(static_word_address(usual), limit / 8 * 3)
+    atomic_exchange(static_word_address(counted), if (MapLimit.any?()), do: 1, else: 0)
+    atomic_exchange(static_word_address(mapped_only), 1)
+    :ok
+  end
+
+  pub fn wanted?(asleep: Bool) :: Bool do
+    atomic_load_relaxed(static_word_address(counted)) != 0 and (asleep or scarce?())
+  end
+
+  pub fn scarce?() :: Bool do
+    atomic_load_relaxed(static_word_address(mapped)) > atomic_load_relaxed(static_word_address(usual))
+  end
+
+  pub fn given?(base: Pointer(UInt8), size: Int) :: Bool do
+    if (OsMemory.protect(base, size, true) == 0) do
+      changed(-1)
+      true
+    else
+      false
+    end
+  end
+
+  # Called before the process runs again. Ignores the limit of guards: no more processes run than there are workers.
+  pub fn again?(base: Pointer(UInt8), size: Int) :: Bool do
+    changed(1)
+    if (OsMemory.protect(base, size, false) == 0) do
+      true
+    else
+      changed(-1)
+      false
+    end
+  end
+
+  fn told_none() :: Bool do
+    if (atomic_exchange(static_word_address(told), 1) == 0) do
+      Runtime.output_direct(2, "zysu: the system has no mapping left for the stack of a process (vm.max_map_count)\n")
+    end
+    false
+  end
+
+  pub fn released() :: :ok do
+    if (atomic_load_relaxed(static_word_address(mapped_only)) != 0), do: changed(-1), else: :ok
+  end
+
+  pub fn left(base: Pointer(UInt8), size: Int) :: :ok do
+    if (atomic_load_relaxed(static_word_address(mapped_only)) != 0) do
+      let _ = given?(base, size)
+    end
+    :ok
+  end
+
+  pub fn count() :: Int, do: atomic_load(static_word_address(mapped))
+
+  fn changed(by: Int) :: :ok do
+    let seen = atomic_load(static_word_address(mapped))
+
+    if (atomic_compare_exchange(static_word_address(mapped), seen, seen + by) != seen), do: changed(by), else: :ok
+  end
+end

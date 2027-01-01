@@ -1,0 +1,54 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile, Package }
+
+mod LibraryImports do
+  pub fn undeclared(d: Dependencies, package: String, parsed: [Compile.Parsed]) :: [Compile.Problem] do
+    let user = Dependencies.owner(d, package)
+
+    if (d.libraries == []), do: [], else: List.flat_map(parsed, fn file -> in_file(d, user, file) end)
+  end
+
+  fn in_file(d: Dependencies, user: Library?, parsed: Compile.Parsed) :: [Compile.Problem] do
+    case parsed do
+      {file, {:ok, items, _}} -> List.flat_map(items, fn item -> in_item(d, user, file, item) end)
+      {_, {:error, _, _}} -> []
+    end
+  end
+
+  fn in_item(d: Dependencies, user: Library?, file: String, item: Ast.Item) :: [Compile.Problem] do
+    case item do
+      {:load, at, package, _, _} -> checked(d, user, file, at, package)
+      {:pick, at, package, _, _} -> checked(d, user, file, at, package)
+      _ -> []
+    end
+  end
+
+  fn checked(d: Dependencies, user: Library?, file: String, at: Int, package: String) :: [Compile.Problem] do
+    let known = Dependencies.owner(d, package) != nil
+    let faults = case user do
+      nil -> of_program(d, known, at, Package.head(package))
+      library -> of_library(library, known, at, package)
+    end
+
+    List.map(faults, fn fault -> {file, fault} end)
+  end
+
+  fn of_program(d: Dependencies, known: Bool, at: Int, name: String) :: [Msg.Fault] do
+    let declared = not known or List.member?(d.needs, name)
+
+    if (declared), do: [], else: [{at, :dependency_undeclared, [name, d.file]}]
+  end
+
+  fn of_library(library: Library, known: Bool, at: Int, package: String) :: [Msg.Fault] do
+    let name = Package.head(package)
+
+    cond do
+      name == "std" or name == library.name or asks_for?(library, name) -> []
+      known -> [{at, :dependency_undeclared, [name, library.file]}]
+      true -> [{at, :dependency_reaches_out, [library.name, package, library.file]}]
+    end
+  end
+
+  fn asks_for?(library: Library, name: String) :: Bool, do: List.any?(library.asks, fn one -> one.name == name end)
+end

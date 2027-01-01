@@ -1,0 +1,118 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Token }
+
+mod Annotation do
+  pub fn follows?(tokens: Tokens) :: Bool, do: Tokens.at?(Tokens.skip_lines(tokens), :at)
+
+  pub fn list(tokens: Tokens) :: Parsed([Ast.Note]), do: list(tokens, [])
+
+  fn list(tokens: Tokens, found: [Ast.Note]) :: Parsed([Ast.Note]) do
+    case tokens do
+      [{:sym, at, :at} | rest] ->
+        with {:ok, one, rest} <- parse(at, rest) do
+          list(if (follows?(rest)), do: Tokens.skip_lines(rest), else: rest, [one | found])
+        end
+
+      _ ->
+        {:ok, List.reverse(found), tokens}
+    end
+  end
+
+  fn parse(at: Int, tokens: Tokens) :: Parsed(Ast.Note) do
+    case tokens do
+      [{:name, _, key} | rest] ->
+        with_options(at, nil, key, rest)
+
+      [{:module, _, _} | _] ->
+        with {:ok, qualifier, rest} <- ModulePath.parse(tokens) do
+          case rest do
+            [{:sym, _, :dot}, {:name, _, key} | more] -> with_options(at, qualifier, key, more)
+            _ -> Parsed.unexpected(rest, :expected_annotation_key)
+          end
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_annotation_key)
+    end
+  end
+
+  fn with_options(at: Int, qualifier: String?, key: String, tokens: Tokens) :: Parsed(Ast.Note) do
+    let next = Tokens.skip_lines(tokens)
+
+    cond do
+      Tokens.at?(tokens, :lparen) ->
+        with {:ok, options, rest} <- options(Tokens.drop(tokens), []) do
+          {:ok, {:note, at, qualifier, key, options}, rest}
+        end
+
+      Tokens.at?(next, :lparen) -> {:error, Tokens.here(next), Msg.of(:annotation_paren_line, [key])}
+
+      true -> {:ok, {:note, at, qualifier, key, []}, tokens}
+    end
+  end
+
+  fn options(tokens: Tokens, found: [Ast.Option]) :: Parsed([Ast.Option]) do
+    case Tokens.skip_lines(tokens) do
+      [{:sym, _, :rparen} | rest] ->
+        {:ok, List.reverse(found), rest}
+
+      following ->
+        with {:ok, one, rest} <- option(following, found == []) do
+          let next = Tokens.skip_lines(rest)
+
+          case next do
+            [{:sym, _, :comma} | more] -> options(more, [one | found])
+            [{:sym, _, :rparen} | more] -> {:ok, List.reverse([one | found]), more}
+            _ -> Parsed.unexpected(next, :expected_rparen)
+          end
+        end
+    end
+  end
+
+  # Only the first option may have no name; it is "" here.
+  fn option(tokens: Tokens, first: Bool) :: Parsed(Ast.Option) do
+    case {Tokens.key(tokens), tokens} do
+      {{at, name, rest}, _} ->
+        with {:ok, value, rest} <- OptionValue.parse(Tokens.skip_lines(rest)) do
+          {:ok, {at, name, value}, rest}
+        end
+
+      {nil, [{:name, at, name}, after_name | _]} when not joined?(after_name) ->
+        {:ok, {at, name, nil}, Tokens.drop(tokens)}
+
+      _ when first ->
+        let here = Tokens.here(tokens)
+
+        case OptionValue.parse(tokens) do
+          {:ok, value, rest} -> {:ok, {here, "", value}, rest}
+          {:error, at, _} when at == here -> Parsed.unexpected(tokens, :expected_annotation_option)
+          {:error, at, message} -> {:error, at, message}
+        end
+
+      _ ->
+        Parsed.unexpected(tokens, :expected_annotation_option)
+    end
+  end
+
+  # `shop.Cart.total` starts with a package: `shop` is not an option.
+  fn joined?(token: Token.T) :: Bool do
+    case token do
+      {:sym, _, :dot} -> true
+      _ -> false
+    end
+  end
+
+  pub fn misplaced(tokens: Tokens) :: {:error, Int, Msg.T} do
+    {:error, Tokens.here(tokens), Msg.of(:annotation_before, [declared(tokens)])}
+  end
+
+  fn declared(tokens: Tokens) :: String do
+    case tokens do
+      [{:kw, _, :pub} | rest] -> declared(rest)
+      [{:asm, _, _, _} | _] -> "asm"
+      [{:eof, _} | _] -> Msg.text(:end_of_file, [])
+      [first | _] -> Token.show(first)
+      [] -> Msg.text(:end_of_file, [])
+    end
+  end
+end

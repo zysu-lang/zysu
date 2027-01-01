@@ -1,0 +1,205 @@
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Named }
+
+mod RecordDecoder do
+  fn slot(index: Int) :: String, do: "f#{index}"
+
+  fn inline(index: Int) :: String, do: "inline_f#{index}"
+
+  # Holds what was read so far: each field or nil, and a bit for each field seen.
+  pub fn slots(c: Codec, decls: [Ast.FieldDecl]) :: Ast.Item do
+    let fields = List.map_with_index(decls, fn decl, index ->
+      let {_, t} = decl
+
+      {slot(index), optional(c, t)}
+    end)
+    let empty = List.map_with_index(decls, fn _, index -> {slot(index), Node.nothing(c)} end)
+    let defaults = empty ++ [{"seen", Node.int(c, 0)}]
+    let seen = {"seen", Node.type_named(c, "Int", [])}
+
+    {:named_struct, c.at, true, "Slots", c.m.vars, fields ++ [seen], defaults, Ast.none(), []}
+  end
+
+  fn optional(c: Codec, t: Ast.Type) :: Ast.Type, do: if (Ast.optional_type?(t)), do: t, else: {:t_opt, c.at, t}
+
+  pub fn functions(c: Codec, decls: [Ast.FieldDecl], defaults: [Ast.Field]) :: [Decl] do
+    let slots_type = Node.type_named(c, "Slots", Node.variables(c, c.m.vars))
+    let result = Node.result(c, Node.type_named(c, c.m.short, Node.variables(c, c.m.vars)))
+    let held = [FunctionNode.constraint(c) | List.map(c.m.vars, fn name -> {name, c.written} end)]
+    let answer = Node.done(c)
+    let slots = [FunctionNode.decoder(c, :inout), Node.param(c, "s", :inout, slots_type)]
+    let inline = List.map_with_index(decls, fn decl, index ->
+      let {name, t} = decl
+
+      AtomCodec.decoders(c, "#f#{index}", inline(index), Mod.short_of(c.m.short) <> "." <> name, t)
+    end)
+
+    [
+      entry(c, slots_type),
+      %Decl{
+        at: c.at,
+        name: "fields",
+        params: slots,
+        ret: answer,
+        constraints: held,
+        body: next_field(c, decls),
+        private: true
+      },
+      FunctionNode.which(c, "which", "", "field", List.length(decls)),
+      %Decl{
+        at: c.at,
+        name: "finish",
+        params: [FunctionNode.decoder(c, :borrow), Node.param(c, "s", :sink, slots_type)],
+        ret: result,
+        constraints: held,
+        body: finish(c, decls, defaults),
+        private: true
+      }
+    ] ++ List.flatten(inline) ++ if (apart?(decls)), do: readers(c, decls, slots, held), else: []
+  end
+
+  # In large records each field has its own reader function. Otherwise one stack frame would have room for all values.
+  fn readers(c: Codec, decls: [Ast.FieldDecl], slots: [Ast.Param], held: [Ast.Constraint]) :: [Decl] do
+    List.map_with_index(decls, fn decl, index ->
+      %Decl{
+        at: c.at,
+        name: reader(index),
+        params: slots,
+        ret: Node.done(c),
+        constraints: held,
+        body: Node.block(c, [read_field(c, decl, index, Node.atom(c, "ok"))]),
+        private: true
+      }
+    end)
+  end
+
+  fn reader(index: Int) :: String, do: "read_f#{index}"
+
+  fn apart?(decls: [Ast.FieldDecl]) :: Bool, do: List.length(decls) >= 8
+
+  fn entry(c: Codec, slots_type: Ast.Type) :: Decl do
+    let empty = {:record, c.at, "Slots", nil, []}
+    let started = [
+      {:bind, c.at, :var, Node.named(c, "s"), {:typed, c.at, empty, slots_type}},
+      Node.after_done(c, again(c), Node.local(c, "finish", [Node.name(c, "d"), Node.name(c, "s")]))
+    ]
+    let begun = [Node.changed(c, "d"), Node.text(c, Mod.short_of(c.m.short)), Node.name(c, "r")]
+
+    FunctionNode.decode(
+      c,
+      [
+        Node.bound(c, "r", Node.note(c, "", {"struct", -1})),
+        Node.then(c, Node.helped(c, "begin_record", begun), started)
+      ]
+    )
+  end
+
+  fn again(c: Codec) :: Ast.Expr, do: Node.local(c, "fields", passed(c))
+
+  fn passed(c: Codec) :: [Ast.Expr], do: [Node.changed(c, "d"), Node.changed(c, "s")]
+
+  fn next_field(c: Codec, decls: [Ast.FieldDecl]) :: Ast.Expr do
+    let d = [Node.changed(c, "d")]
+    let ended = Node.then(c, Node.helped(c, "end_record", d), [Node.atom(c, "ok")])
+    let skipped = Node.then(c, Node.helped(c, "skip_value", d), [again(c)])
+    let fields = List.map_with_index(decls, fn decl, index ->
+      if (apart?(decls)) do
+        Node.after_done(c, Node.local(c, reader(index), passed(c)), again(c))
+      else
+        read_field(c, decl, index, again(c))
+      end
+    end)
+
+    Node.then(c, Node.helped(c, "next_field", d), ended, FunctionNode.chosen(c, "which", fields, skipped))
+  end
+
+  fn read_field(c: Codec, decl: Ast.FieldDecl, index: Int, last: Ast.Expr) :: Ast.Expr do
+    let {_, t} = decl
+    let bit = Node.int(c, 1 <<< index)
+    let stored = [
+      {:assign, c.at, held(c, slot(index)), Node.name(c, "v")},
+      {:assign, c.at, held(c, "seen"), Node.binary(c, :bor, held(c, "seen"), bit)},
+      last
+    ]
+    let misread = Node.failed(c, Node.under(c, Node.name(c, "e"), "field", written_key(c, index)))
+    let decoded = {
+      :case,
+      c.at,
+      AtomCodec.decoded(c, inline(index), t),
+      [
+        {:clause, c.at, Node.ok_pattern(c, Node.named(c, "v")), nil, stored},
+        Node.clause(c, Node.error_pattern(c), misread)
+      ]
+    }
+    let twice = Node.refused(c, "repeated", [written_key(c, index)])
+
+    {:if, c.at, seen(c, :ne, index), Node.block(c, [twice]), Node.block(c, [decoded])}
+  end
+
+  fn written_key(c: Codec, index: Int) :: Ast.Expr, do: Node.key(c, "", {"field", index})
+
+  fn held(c: Codec, slot: String) :: Ast.Expr, do: Node.field(c, Node.name(c, "s"), slot)
+
+  fn seen(c: Codec, compared: Ast.Op, index: Int) :: Ast.Expr do
+    let bits = Node.binary(c, :band, held(c, "seen"), Node.int(c, 1 <<< index))
+
+    Node.binary(c, compared, bits, Node.int(c, 0))
+  end
+
+  fn finish(c: Codec, decls: [Ast.FieldDecl], defaults: [Ast.Field]) :: Ast.Expr do
+    let values = List.map_with_index(decls, fn decl, index ->
+      let {name, _} = decl
+
+      {name, value(c, name, Named.find(defaults, name), index)}
+    end)
+
+    needed(c, decls, defaults, 0, Node.ok(c, {:record, c.at, c.m.short, nil, values}))
+  end
+
+  fn value(c: Codec, name: String, default: Ast.Expr?, index: Int) :: Ast.Expr do
+    let found = held(c, slot(index))
+    let optional = Codec.optional?(c, name)
+
+    case default do
+      nil -> if (optional), do: found, else: Node.name(c, "v#{index}")
+
+      given ->
+        if (optional) do
+          {:if, c.at, seen(c, :eq, index), Node.block(c, [given]), Node.block(c, [found])}
+        else
+          {
+            :case,
+            c.at,
+            found,
+            [
+              Node.clause(c, Node.nothing_pattern(c), given),
+              Node.clause(c, Node.named(c, "found"), Node.name(c, "found"))
+            ]
+          }
+        end
+    end
+  end
+
+  fn needed(c: Codec, decls: [Ast.FieldDecl], defaults: [Ast.Field], index: Int, built: Ast.Expr) :: Ast.Expr do
+    case decls do
+      [] -> built
+
+      [{name, _} | rest] ->
+        let inner = needed(c, rest, defaults, index + 1, built)
+
+        if (Codec.optional?(c, name) or Named.find(defaults, name) != nil) do
+          inner
+        else
+          {
+            :case,
+            c.at,
+            held(c, slot(index)),
+            [
+              Node.clause(c, Node.nothing_pattern(c), Node.refused(c, "missing", [written_key(c, index)])),
+              Node.clause(c, Node.named(c, "v#{index}"), inner)
+            ]
+          }
+        end
+    end
+  end
+end

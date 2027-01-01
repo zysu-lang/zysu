@@ -1,0 +1,90 @@
+from std.internal.runtime import { Memory }
+
+# Base64 (RFC 4648): section 4, with padding, and the URL form of section 5, without it.
+mod Base64 do
+  pub fn encode(bytes: Binary) :: String do
+    written(bytes, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", (bytes.size + 2) / 3 * 4)
+  end
+
+  pub fn encode_url(bytes: Binary) :: String do
+    written(bytes, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", (bytes.size * 4 + 2) / 3)
+  end
+
+  # nil for a bad letter, a wrong size or a misplaced =.
+  pub fn decode(text: String) :: Binary? do
+    if ((text.size &&& 3) != 0), do: nil, else: read(text, text.size - marks(text), 43, 47)
+  end
+
+  pub fn decode_url(text: String) :: Binary?, do: read(text, text.size, 45, 95)
+
+  fn marks(text: String) :: Int do
+    cond do
+      String.ends_with?(text, "==") -> 2
+      String.ends_with?(text, "=") -> 1
+      true -> 0
+    end
+  end
+
+  fn written(bytes: Binary, alphabet: String, size: Int) :: String do
+    let room = size + 1
+    let made = Memory.allocate(room)
+
+    letters(bytes, alphabet.bytes, made, size, 0)
+    made[size] = 0
+    %String{bytes: made, size: size, capacity: room}
+  end
+
+  fn letters(bytes: Binary, alphabet: Pointer(UInt8), made: Pointer(UInt8), size: Int, at: Int) :: :ok do
+    if (at == size) do
+      :ok
+    else
+      let bit = at * 6
+      let start = bit >>> 3
+      let pair = (byte_at(bytes, start) <<< 8) ||| byte_at(bytes, start + 1)
+
+      made[at] = if (start < bytes.size), do: alphabet[(pair >>> (10 - (bit &&& 7))) &&& 63], else: 61
+      letters(bytes, alphabet, made, size, at + 1)
+    end
+  end
+
+  fn byte_at(bytes: Binary, at: Int) :: Int, do: if (at < bytes.size), do: UInt8.to_int(Binary.at(bytes, at)), else: 0
+
+  fn read(text: String, letters: Int, plus: Int, slash: Int) :: Binary? do
+    if ((letters &&& 3) == 1) do
+      nil
+    else
+      let made = Binary.new(letters * 3 / 4)
+
+      if (taken(text, letters, plus, slash, made.bytes)), do: made, else: nil
+    end
+  end
+
+  fn taken(text: String, letters: Int, plus: Int, slash: Int, made: Pointer(UInt8)) :: Bool do
+    var at = 0
+    var bits = 0
+    var good = true
+
+    while (at < letters) do
+      let value = sextet(String.byte_at(text, at), plus, slash)
+
+      good = good and value >= 0
+      bits = ((bits <<< 6) ||| (value &&& 63)) &&& 16383
+      if ((at &&& 3) != 0) do
+        made[at * 3 / 4] = UInt8.wrap(bits >>> (6 - (at &&& 3) * 2))
+      end
+      at = at + 1
+    end
+    good
+  end
+
+  fn sextet(letter: Int, plus: Int, slash: Int) :: Int do
+    cond do
+      letter >= 65 and letter <= 90 -> letter - 65
+      letter >= 97 and letter <= 122 -> letter - 71
+      letter >= 48 and letter <= 57 -> letter + 4
+      letter == plus -> 62
+      letter == slash -> 63
+      true -> -1
+    end
+  end
+end

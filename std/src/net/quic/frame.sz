@@ -1,0 +1,434 @@
+mod QuicFrame do
+  pub type T =
+    | :padding
+    | :ping
+    | {:ack, Int, Int, [{Int, Int}], Int, Int, Int}
+    | {:reset_stream, Int, Int, Int}
+    | {:stop_sending, Int, Int}
+    | {:crypto, Int, Binary}
+    | {:new_token, Binary}
+    | {:stream, Int, Int, Binary, Bool}
+    | {:max_data, Int}
+    | {:max_stream_data, Int, Int}
+    | {:max_streams, Bool, Int}
+    | {:data_blocked, Int}
+    | {:stream_data_blocked, Int, Int}
+    | {:streams_blocked, Bool, Int}
+    | {:new_connection_id, Int, Int, Binary, Binary}
+    | {:retire_connection_id, Int}
+    | {:path_challenge, Binary}
+    | {:path_response, Binary}
+    | {:connection_close, Bool, Int, Int, Binary}
+    | :handshake_done
+    | {:datagram, Binary}
+
+  pub type Next = {:frame, T, Int} | {:error, Int}
+
+  pub fn frame_encoding_error() :: Int, do: 7
+  pub fn protocol_violation() :: Int, do: 10
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn bad() :: QuicFrame.Next, do: {:error, frame_encoding_error()}
+
+  fn ints(data: Binary, at: Int, count: Int, sink acc: [Int]) :: {[Int], Int}? do
+    if (count <= 0) do
+      {List.reverse(acc), at}
+    else
+      case QuicVarint.read(data, at) do
+        nil -> nil
+        {value, next} -> ints(data, next, count - 1, [value | acc])
+      end
+    end
+  end
+
+  pub fn next(data: Binary, at: Int, datagrams: Bool) :: QuicFrame.Next do
+    let size = Binary.size(data)
+
+    case QuicVarint.read(data, at) do
+      nil -> bad()
+
+      {kind, body} ->
+        cond do
+          body - at != QuicVarint.size_of(kind) -> {:error, protocol_violation()}
+
+          kind == 0 -> {:frame, :padding, padding_end(data, body, size)}
+
+          kind == 1 -> {:frame, :ping, body}
+
+          kind == 2 or kind == 3 -> ack(data, body, kind == 3)
+
+          kind == 4 -> three(data, body, fn a, b, c -> {:reset_stream, a, b, c} end)
+
+          kind == 5 -> two(data, body, fn a, b -> {:stop_sending, a, b} end)
+
+          kind == 6 ->
+            case ints(data, body, 2, []) do
+              {[offset, length], next} ->
+                if (length > size - next or offset + length > QuicVarint.max()) do
+                  bad()
+                else
+                  {:frame, {:crypto, offset, Binary.slice(data, next, length)}, next + length}
+                end
+
+              _ -> bad()
+            end
+
+          kind == 7 ->
+            case QuicVarint.read(data, body) do
+              nil -> bad()
+
+              {length, next} ->
+                if (length == 0 or length > size - next) do
+                  bad()
+                else
+                  {:frame, {:new_token, Binary.slice(data, next, length)}, next + length}
+                end
+            end
+
+          kind >= 8 and kind <= 15 -> stream(data, body, kind, size)
+
+          kind == 16 -> one(data, body, fn a -> {:max_data, a} end)
+
+          kind == 17 -> two(data, body, fn a, b -> {:max_stream_data, a, b} end)
+
+          kind == 18 or kind == 19 -> streams_count(data, body, fn a -> {:max_streams, kind == 18, a} end)
+
+          kind == 20 -> one(data, body, fn a -> {:data_blocked, a} end)
+
+          kind == 21 -> two(data, body, fn a, b -> {:stream_data_blocked, a, b} end)
+
+          kind == 22 or kind == 23 -> streams_count(data, body, fn a -> {:streams_blocked, kind == 22, a} end)
+
+          kind == 24 -> new_connection_id(data, body, size)
+
+          kind == 25 -> one(data, body, fn a -> {:retire_connection_id, a} end)
+
+          kind == 26 ->
+            if (size - body < 8), do: bad(), else: {:frame, {:path_challenge, Binary.slice(data, body, 8)}, body + 8}
+
+          kind == 27 ->
+            if (size - body < 8), do: bad(), else: {:frame, {:path_response, Binary.slice(data, body, 8)}, body + 8}
+
+          kind == 28 ->
+            case ints(data, body, 3, []) do
+              {[code, frame_type, length], next} ->
+                if (length > size - next) do
+                  bad()
+                else
+                  {:frame, {:connection_close, true, code, frame_type, Binary.slice(data, next, length)}, next + length}
+                end
+
+              _ -> bad()
+            end
+
+          kind == 29 ->
+            case ints(data, body, 2, []) do
+              {[code, length], next} ->
+                if (length > size - next) do
+                  bad()
+                else
+                  {:frame, {:connection_close, false, code, 0, Binary.slice(data, next, length)}, next + length}
+                end
+
+              _ -> bad()
+            end
+
+          kind == 30 -> {:frame, :handshake_done, body}
+
+          kind == 48 and datagrams -> {:frame, {:datagram, Binary.slice(data, body, size - body)}, size}
+
+          kind == 49 and datagrams ->
+            case QuicVarint.read(data, body) do
+              nil -> bad()
+
+              {length, next} ->
+                if (length > size - next) do
+                  bad()
+                else
+                  {:frame, {:datagram, Binary.slice(data, next, length)}, next + length}
+                end
+            end
+
+          kind == 48 or kind == 49 -> {:error, protocol_violation()}
+
+          true -> bad()
+        end
+    end
+  end
+
+  fn padding_end(data: Binary, i: Int, size: Int) :: Int do
+    if (i < size and byte(data, i) == 0), do: padding_end(data, i + 1, size), else: i
+  end
+
+  fn one(data: Binary, at: Int, make: (Int) -> QuicFrame.T) :: QuicFrame.Next do
+    case QuicVarint.read(data, at) do
+      nil -> bad()
+      {a, next} -> {:frame, make(a), next}
+    end
+  end
+
+  fn two(data: Binary, at: Int, make: (Int, Int) -> QuicFrame.T) :: QuicFrame.Next do
+    case ints(data, at, 2, []) do
+      {[a, b], next} -> {:frame, make(a, b), next}
+      _ -> bad()
+    end
+  end
+
+  fn three(data: Binary, at: Int, make: (Int, Int, Int) -> QuicFrame.T) :: QuicFrame.Next do
+    case ints(data, at, 3, []) do
+      {[a, b, c], next} -> {:frame, make(a, b, c), next}
+      _ -> bad()
+    end
+  end
+
+  fn streams_count(data: Binary, at: Int, make: (Int) -> QuicFrame.T) :: QuicFrame.Next do
+    case QuicVarint.read(data, at) do
+      nil -> bad()
+      {a, next} -> if (a > 1152921504606846976), do: bad(), else: {:frame, make(a), next}
+    end
+  end
+
+  fn ack(data: Binary, at: Int, ecn: Bool) :: QuicFrame.Next do
+    case ints(data, at, 4, []) do
+      {[largest, delay, count, first], next} ->
+        if (first > largest) do
+          bad()
+        else
+          case ranges(data, next, count, largest - first, [{largest - first, largest}]) do
+            nil -> bad()
+
+            {found, after_ranges} ->
+              if (ecn) do
+                case ints(data, after_ranges, 3, []) do
+                  {[ect0, ect1, ce], stop} -> {:frame, {:ack, largest, delay, found, ect0, ect1, ce}, stop}
+                  _ -> bad()
+                end
+              else
+                {:frame, {:ack, largest, delay, found, -1, -1, -1}, after_ranges}
+              end
+          end
+        end
+
+      _ -> bad()
+    end
+  end
+
+  fn ranges(data: Binary, at: Int, left: Int, smallest: Int, sink acc: [{Int, Int}]) :: {[{Int, Int}], Int}? do
+    if (left <= 0) do
+      {List.reverse(acc), at}
+    else
+      case ints(data, at, 2, []) do
+        {[gap, length], next} ->
+          let largest = smallest - gap - 2
+
+          if (largest < 0 or length > largest) do
+            nil
+          else
+            ranges(data, next, left - 1, largest - length, [{largest - length, largest} | acc])
+          end
+
+        _ -> nil
+      end
+    end
+  end
+
+  fn stream(data: Binary, at: Int, kind: Int, size: Int) :: QuicFrame.Next do
+    let fin = (kind &&& 1) != 0
+
+    case QuicVarint.read(data, at) do
+      nil -> bad()
+
+      {id, after_id} ->
+        let placed = if ((kind &&& 4) != 0), do: QuicVarint.read(data, after_id), else: {0, after_id}
+
+        case placed do
+          nil -> bad()
+
+          {offset, after_offset} ->
+            let sized = if ((kind &&& 2) != 0) do
+              QuicVarint.read(data, after_offset)
+            else
+              {size - after_offset, after_offset}
+            end
+
+            case sized do
+              nil -> bad()
+
+              {length, start} ->
+                cond do
+                  length > size - start -> bad()
+                  offset + length > QuicVarint.max() -> bad()
+                  true -> {:frame, {:stream, id, offset, Binary.slice(data, start, length), fin}, start + length}
+                end
+            end
+        end
+    end
+  end
+
+  fn new_connection_id(data: Binary, at: Int, size: Int) :: QuicFrame.Next do
+    case ints(data, at, 2, []) do
+      {[sequence, retire], next} ->
+        if (next >= size) do
+          bad()
+        else
+          let length = byte(data, next)
+
+          cond do
+            length < 1 or length > 20 or retire > sequence -> bad()
+
+            size - next - 1 < length + 16 -> bad()
+
+            true ->
+              {
+                :frame,
+                {
+                  :new_connection_id,
+                  sequence,
+                  retire,
+                  Binary.slice(data, next + 1, length),
+                  Binary.slice(data, next + 1 + length, 16)
+                },
+                next + 17 + length
+              }
+          end
+        end
+
+      _ -> bad()
+    end
+  end
+
+  fn v(n: Int) :: String, do: QuicVarint.encoded(n)
+
+  pub fn encoded(frame: QuicFrame.T) :: String do
+    case frame do
+      :padding -> String.from_byte(0)
+
+      :ping -> String.from_byte(1)
+
+      {:ack, largest, delay, found, ect0, ect1, ce} -> ack_text(largest, delay, found, ect0, ect1, ce)
+
+      {:reset_stream, id, code, final} -> String.concat([String.from_byte(4), v(id), v(code), v(final)])
+
+      {:stop_sending, id, code} -> String.concat([String.from_byte(5), v(id), v(code)])
+
+      {:crypto, offset, data} -> String.concat([String.from_byte(6), v(offset), v(Binary.size(data)), text_of(data)])
+
+      {:new_token, token} -> String.concat([String.from_byte(7), v(Binary.size(token)), text_of(token)])
+
+      {:stream, id, offset, data, fin} ->
+        let kind = 8 ||| 2 ||| (if (offset > 0), do: 4, else: 0) ||| (if (fin), do: 1, else: 0)
+
+        String.concat(
+          [
+            String.from_byte(kind),
+            v(id),
+            (if (offset > 0), do: v(offset), else: ""),
+            v(Binary.size(data)),
+            text_of(data)
+          ]
+        )
+
+      {:max_data, n} -> String.from_byte(16) <> v(n)
+
+      {:max_stream_data, id, n} -> String.concat([String.from_byte(17), v(id), v(n)])
+
+      {:max_streams, bidi, n} -> String.from_byte(if (bidi), do: 18, else: 19) <> v(n)
+
+      {:data_blocked, n} -> String.from_byte(20) <> v(n)
+
+      {:stream_data_blocked, id, n} -> String.concat([String.from_byte(21), v(id), v(n)])
+
+      {:streams_blocked, bidi, n} -> String.from_byte(if (bidi), do: 22, else: 23) <> v(n)
+
+      {:new_connection_id, sequence, retire, id, token} ->
+        String.concat(
+          [String.from_byte(24), v(sequence), v(retire), String.from_byte(Binary.size(id)), text_of(id), text_of(token)]
+        )
+
+      {:retire_connection_id, sequence} -> String.from_byte(25) <> v(sequence)
+
+      {:path_challenge, data} -> String.from_byte(26) <> text_of(data)
+
+      {:path_response, data} -> String.from_byte(27) <> text_of(data)
+
+      {:connection_close, transport, code, frame_type, reason} ->
+        if (transport) do
+          String.concat([String.from_byte(28), v(code), v(frame_type), v(Binary.size(reason)), text_of(reason)])
+        else
+          String.concat([String.from_byte(29), v(code), v(Binary.size(reason)), text_of(reason)])
+        end
+
+      :handshake_done -> String.from_byte(30)
+
+      {:datagram, data} -> String.concat([String.from_byte(49), v(Binary.size(data)), text_of(data)])
+    end
+  end
+
+  fn ack_text(largest: Int, delay: Int, found: [{Int, Int}], ect0: Int, ect1: Int, ce: Int) :: String do
+    case found do
+      [] -> ""
+
+      [{low, high} | rest] ->
+        let head = [
+          String.from_byte(if (ect0 >= 0), do: 3, else: 2),
+          v(largest),
+          v(delay),
+          v(List.length(rest)),
+          v(high - low)
+        ]
+        let tail = if (ect0 >= 0), do: [v(ect0), v(ect1), v(ce)], else: []
+
+        String.concat(head ++ gaps(rest, low) ++ tail)
+    end
+  end
+
+  fn gaps(found: [{Int, Int}], above: Int) :: [String] do
+    case found do
+      [] -> []
+      [{low, high} | rest] -> [v(above - high - 2), v(high - low) | gaps(rest, low)]
+    end
+  end
+
+  pub fn stream_overhead(id: Int, offset: Int, length: Int) :: Int do
+    1 + QuicVarint.size_of(id) + (if (offset > 0), do: QuicVarint.size_of(offset), else: 0) + QuicVarint.size_of(length)
+  end
+
+  pub fn allowed?(frame: QuicFrame.T, kind: Int) :: Bool do
+    let early = kind == 1
+    let one_rtt = kind == 5
+    let handshaking = kind == 0 or kind == 2
+
+    case frame do
+      :padding -> true
+      :ping -> true
+      {:ack, _, _, _, _, _, _} -> not early
+      {:crypto, _, _} -> not early
+      {:connection_close, transport, _, _, _} -> if (transport), do: not early, else: one_rtt
+      {:new_token, _} -> one_rtt
+      {:path_response, _} -> one_rtt
+      {:retire_connection_id, _} -> one_rtt
+      :handshake_done -> one_rtt
+      _ -> not handshaking
+    end
+  end
+
+  pub fn ack_eliciting?(frame: QuicFrame.T) :: Bool do
+    case frame do
+      :padding -> false
+      {:ack, _, _, _, _, _, _} -> false
+      {:connection_close, _, _, _, _} -> false
+      _ -> true
+    end
+  end
+end

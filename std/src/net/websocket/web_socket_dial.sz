@@ -1,0 +1,198 @@
+from std.net import { IoDeadline }
+from std.os.Clock import { monotonic_ms }
+from std.net.http import { Http, HttpBody, HttpClient, HttpReader, HttpTransport, HttpWire }
+
+# Client handshake over HTTP/1.1 (RFC 6455 4.1).
+mod WebSocketDial do
+  pub struct
+    line: WebSocketWire.Line,
+    subprotocol: String,
+    close: () -> :ok
+
+  pub fn shared(config: WebSocketClientConfig) :: WebSocketConfig do
+    case config.socket do
+      nil -> %WebSocketConfig{}
+      given -> given
+    end
+  end
+
+  # A refusal includes up to `body_bytes` of its body.
+  pub fn opened(
+    url: String,
+    config: WebSocketClientConfig,
+    body_bytes: Int
+  ) :: Result(WebSocketDial, WebSocket.Refusal) do
+    cold()
+
+    with {:ok, target} <- http_url(url), {:ok, key} <- keyed(), {:ok, fields} <- asking(config, key) do
+      var client = client_of(config)
+      let answer = case Http.open(&client, "GET", target, fields, Binary.new(0)) do
+        # The request and its caller have the same limit, and either may fire first.
+        {:error, {:io, :timeout}} -> {:error, :timeout}
+
+        {:error, why} -> {:error, {:failed, why}}
+
+        {:ok, reader} -> answered(&client, reader, config, key, body_bytes)
+      end
+
+      Http.close_client(&client)
+      answer
+    end
+  end
+
+  fn client_of(config: WebSocketClientConfig) :: HttpClient do
+    let plain = Http.with_http2(Http.client(), false)
+    let timed = Http.with_client_timeouts(plain, config.connect_ms, config.open_ms, 0)
+
+    case config.tls do
+      nil -> timed
+      tls -> Http.with_tls(timed, tls)
+    end
+  end
+
+  fn http_url(url: String) :: Result(String, WebSocket.Refusal) do
+    let lowered = String.lower(url)
+
+    cond do
+      String.starts_with?(lowered, "ws://") -> {:ok, "http://" <> after_scheme(url, 5)}
+      String.starts_with?(lowered, "wss://") -> {:ok, "https://" <> after_scheme(url, 6)}
+      String.contains?(lowered, "://") -> {:error, {:failed, :unsupported_scheme}}
+      true -> {:error, {:failed, :bad_url}}
+    end
+  end
+
+  fn after_scheme(url: String, count: Int) :: String, do: String.slice(url, count, String.byte_size(url) - count)
+
+  fn keyed() :: Result(String, WebSocket.Refusal) do
+    case WebSocketKey.fresh() do
+      nil -> {:error, :no_random}
+      key -> {:ok, key}
+    end
+  end
+
+  fn asking(config: WebSocketClientConfig, key: String) :: Result([{String, String}], WebSocket.Refusal) do
+    let spoken = case shared(config).subprotocols do
+      [] -> []
+      names -> [{"Sec-WebSocket-Protocol", String.join(names, ", ")}]
+    end
+    let own = [{"Upgrade", "websocket"}, {"Sec-WebSocket-Version", "13"}, {"Sec-WebSocket-Key", key}]
+
+    if (List.any?(config.fields, fn field -> of_handshake?(field) end)) do
+      {:error, {:failed, :bad_field}}
+    else
+      {:ok, own ++ spoken ++ config.fields}
+    end
+  end
+
+  fn of_handshake?(field: {String, String}) :: Bool do
+    let {name, _} = field
+    let lowered = String.lower(name)
+
+    String.starts_with?(lowered, "sec-websocket-") or
+      List.member?(["host", "connection", "upgrade", "content-length", "transfer-encoding"], lowered)
+  end
+
+  fn answered(
+    inout client: HttpClient,
+    reader: HttpReader,
+    config: WebSocketClientConfig,
+    key: String,
+    body_bytes: Int
+  ) :: Result(WebSocketDial, WebSocket.Refusal) do
+    let found = checked(reader, shared(config).subprotocols, key)
+
+    case found do
+      {:ok, subprotocol} ->
+        {:ok, carried(reader, subprotocol, config.write_ms)}
+
+      {:error, {:refused, status, fields, _}} when body_bytes > 0 ->
+        let wire = %HttpBody{reader.body | wait_ms: body_ms()}
+        let {body, left} = told(%HttpReader{reader | body: wire}, Binary.new(0), body_bytes, monotonic_ms() + body_ms())
+
+        Http.close_response(&client, left)
+        {:error, {:refused, status, fields, body}}
+
+      {:error, why} ->
+        Http.close_response(&client, reader)
+        {:error, why}
+    end
+  end
+
+  # So that an endless body does not delay the refusal.
+  fn body_ms() :: Int, do: 2000
+
+  fn told(reader: HttpReader, body: Binary, most: Int, until: Int) :: {Binary, HttpReader} do
+    var left = reader
+    let piece = Http.read_response_chunk(&left)
+
+    case piece do
+      {:ok, data} when data != nil ->
+        let all = Binary.concat(body, data)
+
+        cond do
+          all.size >= most -> {Binary.slice(all, 0, most), left}
+          monotonic_ms() >= until -> {all, left}
+          true -> told(left, all, most, until)
+        end
+
+      _ -> {body, left}
+    end
+  end
+
+  fn carried(reader: HttpReader, subprotocol: String, write_ms: Int) :: WebSocketDial do
+    let transport = HttpWire.transport(reader.body.wire)
+    let buffer = reader.body.buffer
+    let first = Binary.slice(buffer, reader.body.at, Binary.size(buffer) - reader.body.at)
+
+    %WebSocketDial{
+      line: WebSocketWire.over_tcp(reader.body.wire, first, write_ms),
+      subprotocol: subprotocol,
+      close: fn -> closed(transport) end
+    }
+  end
+
+  # The close_notify of TLS has a deadline: a server that does not read would block it forever.
+  fn closed(transport: HttpTransport) :: :ok do
+    let turn = transport.turn
+    let close = transport.close
+    let _ = IoDeadline.write_guarded(transport.fd, parting_ms(), fn -> turn(:shut_write) end)
+
+    close()
+  end
+
+  fn parting_ms() :: Int, do: 1000
+
+  fn checked(reader: HttpReader, offered: [String], key: String) :: Result(String, WebSocket.Refusal) do
+    let fields = reader.fields
+    let chosen = Http.values_named(fields, "sec-websocket-protocol", [])
+
+    cond do
+      # The TLS config of the program allowed HTTP/2.
+      reader.version >= 20 -> {:error, {:wrong_answer, "an answer in HTTP/2"}}
+
+      reader.status != 101 -> {:error, {:refused, reader.status, fields, Binary.new(0)}}
+
+      reader.version != 11 -> {:error, {:wrong_answer, "an answer in HTTP/1.0"}}
+
+      not Http.has_token?(fields, "upgrade", "websocket") -> {:error, {:wrong_answer, "no Upgrade to websocket"}}
+
+      not Http.has_token?(fields, "connection", "upgrade") -> {:error, {:wrong_answer, "no Connection: Upgrade"}}
+
+      Http.values_named(fields, "sec-websocket-accept", []) != [WebSocketKey.accepted(key)] ->
+        {:error, {:wrong_answer, "a Sec-WebSocket-Accept that is not of this key"}}
+
+      Http.values_named(fields, "sec-websocket-extensions", []) != [] ->
+        {:error, {:wrong_answer, "an extension that was not asked for"}}
+
+      true -> agreed(chosen, offered)
+    end
+  end
+
+  fn agreed(chosen: [String], offered: [String]) :: Result(String, WebSocket.Refusal) do
+    case chosen do
+      [] -> {:ok, ""}
+      [one] when List.member?(offered, one) -> {:ok, one}
+      _ -> {:error, {:wrong_answer, "a subprotocol that was not asked for"}}
+    end
+  end
+end

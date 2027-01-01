@@ -1,0 +1,137 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Value }
+
+mod Operation do
+  pub fn operands(x: Typed.X) :: [Typed.E] do
+    case x do
+      {:int_op, _, a, b} -> [a, b]
+      {:sized_op, _, _, _, a, b} -> [a, b]
+      {:float_op, _, a, b} -> [a, b]
+      {:bit_op, _, _, _, a, b} -> [a, b]
+      {:int_cmp, _, a, b} -> [a, b]
+      {:sized_cmp, _, _, _, a, b} -> [a, b]
+      {:float_cmp, _, a, b} -> [a, b]
+      {:float_pow, a, b} -> [a, b]
+      {:same, _, a, b} -> [a, b]
+      {:load, pointer, index} -> [pointer, index]
+      {:offset, pointer, index} -> [pointer, index]
+      {:store, pointer, index, content} -> [pointer, index, content]
+      {:text_make, bytes, size, room} -> [bytes, size, room]
+      {:array_make, data, size, room} -> [data, size, room]
+      _ -> only_operand(x)
+    end
+  end
+
+  pub fn value(context: Context, inout code: Code, e: Typed.E, given: [Operand]) :: Value do
+    let {_, _, x} = e
+
+    case {x, given} do
+      {{:store, _, _, _}, [pointer, index, content]} -> Memory.store(context, &code, pointer, index.value, content)
+      {{:text_make, _, _, _}, _} -> Code.built(&code, "%zy.text", values(given))
+      {{:array_make, _, _, _}, _} -> Code.built(&code, "%zy.array", values(given))
+      {_, [a, b]} -> binary(context, &code, e, a, b)
+      {_, [a]} -> unary(context, &code, e, a)
+      _ -> Value.unit()
+    end
+  end
+
+  fn values(given: [Operand]) :: [Value], do: List.map(given, fn operand -> operand.value end)
+
+  fn only_operand(x: Typed.X) :: [Typed.E] do
+    case x do
+      {:neg, a} -> [a]
+      {:float_neg, a} -> [a]
+      {:float_fn, _, a} -> [a]
+      {:bit_not, _, _, a} -> [a]
+      {:not, a} -> [a]
+      {:convert, a} -> [a]
+      {:narrow, a} -> [a]
+      {:cast, a} -> [a]
+      {:reinterpret, a} -> [a]
+      {:address, a} -> [a]
+      {:global_set, _, a} -> [a]
+      {:text_part, a, _} -> [a]
+      {:array_part, a, _} -> [a]
+      {:field, a, _} -> [a]
+      {:item, a, _} -> [a]
+      _ -> []
+    end
+  end
+
+  fn binary(context: Context, inout code: Code, e: Typed.E, a: Operand, b: Operand) :: Value do
+    let {_, t, x} = e
+
+    case x do
+      {:int_op, op, _, _} -> Arithmetic.signed(context, &code, op, a.value, b.value)
+
+      {:sized_op, op, _, true, _, _} -> Arithmetic.signed(context, &code, op, a.value, b.value)
+
+      {:sized_op, op, _, false, _, _} -> Arithmetic.unsigned(context, &code, op, a.value, b.value)
+
+      {:float_op, op, _, _} -> Arithmetic.float(&code, op, a.value, b.value)
+
+      {:float_pow, _, _} -> Arithmetic.float_function(&code, "pow", [a.value, b.value])
+
+      {:bit_op, :shl, _, _, _, _} -> BitOperation.shifted(context, &code, "shl", a.value, b.value)
+
+      {:bit_op, :shr, _, signed, _, _} ->
+        BitOperation.shifted(context, &code, if (signed), do: "ashr", else: "lshr", a.value, b.value)
+
+      {:bit_op, op, _, _, _, _} -> BitOperation.value(&code, op, a.value, b.value)
+
+      {:int_cmp, op, _, _} -> Comparison.whole(&code, op, true, a.value, b.value)
+
+      {:sized_cmp, op, _, signed, _, _} -> Comparison.whole(&code, op, signed, a.value, b.value)
+
+      {:float_cmp, op, _, _} -> Comparison.float(&code, op, a.value, b.value)
+
+      {:same, negated, _, _} -> same(context, &code, negated, a, b)
+
+      {:load, _, _} -> Memory.load(context, &code, a, b.value, t)
+
+      _ -> Memory.offset(context, &code, a, b.value)
+    end
+  end
+
+  fn unary(context: Context, inout code: Code, e: Typed.E, a: Operand) :: Value do
+    let {_, t, x} = e
+
+    case x do
+      {:neg, _} -> Arithmetic.negated(context, &code, a.value)
+      {:float_neg, _} -> Code.value(&code, a.value.kind, "fneg #{Value.show(a.value)}")
+      {:float_fn, name, _} -> Arithmetic.float_function(&code, name, [a.value])
+      {:bit_not, _, _, _} -> Arithmetic.plain(&code, "xor", a.value, "-1")
+      {:not, _} -> Comparison.flipped(&code, a.value.ref)
+      {:convert, _} -> NumberConversion.converted(context, &code, a.value, a.holds, t)
+      {:narrow, _} -> NumberConversion.narrowed(context, &code, a.value, a.holds, t)
+      {:cast, inner} -> cast(context, &code, inner, a, t)
+      {:reinterpret, _} -> NumberConversion.cast(&code, "bitcast", a.value, Context.kind(context, t))
+      {:address, _} -> NumberConversion.cast(&code, "ptrtoint", a.value, "i64")
+      {:global_set, symbol, _} -> Memory.store_global(context, &code, symbol, a)
+      {:text_part, _, index} -> part(&code, a.value, index)
+      {:array_part, _, index} -> part(&code, a.value, index)
+      {:field, _, place} -> Fields.field(context, &code, a, place)
+      {:item, _, place} -> Fields.field(context, &code, a, place)
+      _ -> Value.unit()
+    end
+  end
+
+  fn cast(context: Context, inout code: Code, inner: Typed.E, given: Operand, t: Type.T) :: Value do
+    if (Moved.value?(context, inner)) do
+      Conversion.consumed(context, &code, given.value, given.holds, t)
+    else
+      Conversion.converted(context, &code, given.value, given.holds, t)
+    end
+  end
+
+  fn same(context: Context, inout code: Code, negated: Bool, a: Operand, b: Operand) :: Value do
+    let flag = Equality.equal(context, &code, a, b)
+
+    if (negated), do: Comparison.flipped(&code, flag), else: %Value{kind: "i1", ref: flag}
+  end
+
+  fn part(inout code: Code, whole: Value, index: Int) :: Value do
+    %Value{kind: if (index == 0), do: "ptr", else: "i64", ref: Code.extract(&code, whole, index)}
+  end
+end

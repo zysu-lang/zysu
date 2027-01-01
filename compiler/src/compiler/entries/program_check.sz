@@ -1,0 +1,132 @@
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Mod, Program }
+from compiler.check import {
+  Annotation,
+  Budget,
+  CallGraph,
+  Check,
+  Comptime,
+  Evaluator,
+  Problem,
+  ProgramSignature,
+  Value
+}
+
+mod ProgramCheck do
+  # A cache of accepted programs, keyed by everything that the library saw.
+  pub type Known = {(String) -> Bool, (String) -> :ok}
+
+  # `program` only has types.
+  pub struct
+    program: Program,
+    annotations: [Mod],
+    lists: ItemLists,
+    code: ProgramCode
+
+  type Asked = {ProgramCheck, ProgramValue, Fun, CallGraph}
+
+  pub fn all(p: Program, annotations: [Mod], lists: ItemLists, programs: [ProgramCode]) :: [ProgramCheck] do
+    List.map(programs, fn code ->
+      %ProgramCheck{program: p, annotations: annotations, lists: lists, code: code}
+    end)
+  end
+
+  # `p` has all functions, including generated ones.
+  pub fn run(p: Program, checks: [ProgramCheck], known: Known?) :: [Problem.T] do
+    let files = List.uniq(List.map(Program.modules(p, p.names), fn m -> m.file end))
+
+    List.uniq(List.flat_map(checks, fn check ->
+      case asked(p, check, files) do
+        nil -> []
+        found -> if (known == nil), do: judged(p, found), else: remembered(p, found, known)
+      end
+    end))
+  end
+
+  fn asked(p: Program, check: ProgramCheck, files: [String]) :: Asked? do
+    let library = Program.get(p, check.code.library.name)
+    let signature = if (library == nil), do: nil, else: ProgramSignature.of(p, library)
+
+    if (signature == nil) do
+      nil
+    else
+      let value = %ProgramValue{
+        program: check.program,
+        annotations: check.annotations,
+        lists: check.lists,
+        signature: signature,
+        files: files
+      }
+
+      case CallGraph.reach(p, signature.function) do
+        {:ok, graph} -> {check, value, signature.function, graph}
+        _ -> nil
+      end
+    end
+  end
+
+  fn remembered(p: Program, asked: Asked, known: Known) :: [Problem.T] do
+    let {right?, keep} = known
+    let seen = seen(p, asked)
+
+    if (right?(seen)) do
+      []
+    else
+      let wrong = judged(p, asked)
+
+      if (wrong == []) do
+        keep(seen)
+      end
+      wrong
+    end
+  end
+
+  # The cache key: the value without positions, and the files that the function may depend on. Consts in options are in
+  # it by value.
+  fn seen(p: Program, asked: Asked) :: String do
+    let {check, value, _, graph} = asked
+    let owners = List.map(Map.values(graph.bodies), fn body -> body.fun.module end)
+    let files = List.sort(ReadFiles.of(p, [check.code.library.name | owners]), &String.before?/2)
+    let texts = List.map(files, fn file -> Map.get_or(p.texts, file, "") end)
+    var budget = %Budget{}
+    let shape = case made(p, {check, %ProgramValue{value | files: []}, graph}, &budget) do
+      {:ok, found} -> "#{found}"
+      {:stop, why} -> Msg.text(why)
+    end
+
+    String.join([shape | texts], "\n")
+  end
+
+  fn made(p: Program, asked: {ProgramCheck, ProgramValue, CallGraph}, inout budget: Budget) :: Value.Result do
+    let {check, value, graph} = asked
+    let shape = ProgramValue.of(value, check.code)
+
+    case Check.constant(p, check.code.library, shape, value.signature.shape) do
+      {:error, _, why} -> {:stop, why}
+      {:ok, written} -> Evaluator.evaluate(%Evaluator{program: p, graph: graph}, &budget, written)
+    end
+  end
+
+  fn judged(p: Program, asked: Asked) :: [Problem.T] do
+    let {check, value, f, graph} = asked
+    let code = check.code
+    let evaluator = %Evaluator{program: p, graph: graph}
+    var budget = %Budget{}
+    let result = with {:ok, shape} <- made(p, {check, value, graph}, &budget) do
+      Evaluator.invoke(evaluator, &budget, f.symbol, [shape])
+    end
+
+    case result do
+      {:ok, errors} ->
+        let key: String? = Annotation.key(code.use.annotation)
+        let own = {code.module.file, if (key == nil), do: code.library.short, else: key}
+
+        List.flat_map(Value.items(errors), fn error -> Comptime.reported(p, value.files, own, error) end)
+
+      {:stop, why} ->
+        let shown = [CallGraph.shown(p, f), code.module.short, Msg.text(why)]
+
+        Problem.of(code.module.file, code.at, Msg.of(:compile_check_stopped, shown))
+    end
+  end
+end

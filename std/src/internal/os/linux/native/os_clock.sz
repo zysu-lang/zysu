@@ -1,0 +1,22 @@
+from std.internal.runtime import { Memory }
+
+mod OsClock do
+  pub fn wall_ns() :: Int, do: read_clock(0)
+
+  # CLOCK_BOOTTIME. CLOCK_MONOTONIC stops while the machine sleeps, and remote peers and DNS lifetimes do not.
+  pub fn monotonic_ns() :: Int, do: read_clock(7)
+
+  pub fn cpu_ns() :: Int, do: read_clock(2)
+
+  fn read_clock(clock: Int) :: Int do
+    let raw = Memory.allocate(16)
+    let place: Pointer(Int) = raw
+    let address: Int = raw
+
+    Syscalls.invoke_kernel(:clock, clock, address, 0, 0, 0)
+    let found = place[0] * 1000000000 + place[1]
+
+    Memory.release(raw, 16)
+    found
+  end
+end

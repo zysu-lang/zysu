@@ -1,0 +1,183 @@
+from compiler.types import { Type }
+from compiler.program import { Assignable, Types }
+from compiler.llvm import { Code, Constants, Flow, Value }
+from compiler.layout import { Alternatives, LayoutChange, Shape }
+
+mod UnionConversion do
+  pub fn injected(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    cond do
+      Alternatives.enum?(context.program, change.source) -> retagged(context, &code, value, change)
+      Types.head(context.program, change.source) == :union -> from_atoms(context, &code, value, change)
+      true -> from_alternative(context, &code, value, change)
+    end
+  end
+
+  pub fn taken(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    let alts = Alternatives.of(context.program, change.source)
+
+    cond do
+      change.kind == "i32" -> to_atom(context, &code, value, alts)
+      List.member?(alts, change.target) -> payload(context, &code, value, change.target)
+      true -> retagged(context, &code, value, change)
+    end
+  end
+
+  pub fn payload(context: Context, inout code: Code, value: Value, alt: Type.T) :: Value do
+    let stored = stored_payload(context, &code, value, alt)
+
+    if (Context.by_address?(context, alt)) do
+      Address.spilled(&code, stored)
+    else
+      Conversion.toward(context, &code, stored, alt, Context.kind(context, alt))
+    end
+  end
+
+  pub fn stored_payload(context: Context, inout code: Code, value: Value, alt: Type.T) :: Value do
+    let place = Code.temporary(&code, value.kind)
+
+    Code.store(&code, value, place)
+    let payload = Code.field(&code, value.kind, place, 1)
+
+    Code.loaded(&code, Shape.inner(context.program, alt), payload)
+  end
+
+  pub fn retagged(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    let place = Code.temporary(&code, change.kind)
+    let done = Code.label(&code)
+    let tag = Code.extract(&code, value, 0)
+
+    for (pair in List.with_index(Alternatives.of(context.program, change.source))) do
+      let {alt, index} = pair
+
+      if (Assignable.assignable?(context.program, alt, change.target)) do
+        let here = Code.label(&code)
+        let next = Code.label(&code)
+
+        Code.branch(&code, Code.set(&code, "icmp eq i32 #{tag}, #{index}"), here, next)
+        Code.start(&code, here)
+        Code.store(&code, moved(context, &code, value, change, alt), place)
+        Code.jump(&code, done)
+        Code.start(&code, next)
+      end
+    end
+    Flow.meet(&code, done)
+    Code.loaded(&code, change.kind, place)
+  end
+
+  fn moved(context: Context, inout code: Code, value: Value, change: Change, alt: Type.T) :: Value do
+    case List.index_of(Alternatives.of(context.program, change.target), alt) do
+      nil ->
+        remade(context, &code, value, change, alt)
+
+      # Both unions have the same payload, so it stays as it is, boxed or not.
+      index ->
+        let place = tagged_place(&code, change.kind, "#{index}")
+
+        if (not Alternatives.atoms?(context.program, alt)) do
+          let payload = stored_payload(context, &code, value, alt)
+
+          Code.store(&code, payload, Code.field(&code, change.kind, place, 1))
+        end
+        Code.loaded(&code, change.kind, place)
+    end
+  end
+
+  fn remade(context: Context, inout code: Code, value: Value, change: Change, alt: Type.T) :: Value do
+    let found = alternative(context, &code, value, alt)
+    let made = if (change.kind != "ptr" and Shape.indirect?(context.program, change.target)) do
+      let content = Boxing.opened(context, &code, found, alt)
+
+      Conversion.changed(context, &code, content, %Change{change | source: alt})
+    else
+      Conversion.converted(context, &code, found, alt, change.target)
+    end
+
+    Address.inlined(context, &code, made, change.target, change.kind)
+  end
+
+  fn alternative(context: Context, inout code: Code, value: Value, alt: Type.T) :: Value do
+    case Types.resolve(context.program, alt) do
+      {:atom, name} -> %Value{kind: "i32", ref: "#{Constants.atom(&code, name)}"}
+      _ -> payload(context, &code, value, alt)
+    end
+  end
+
+  fn from_alternative(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    let index = LayoutChange.alternative(context.program, change.target, change.source)
+    let alt = Shape.nth(Alternatives.of(context.program, change.target), index)
+    let place = tagged_place(&code, change.kind, "#{index}")
+
+    if (not Alternatives.atoms?(context.program, alt)) do
+      let content = content(context, &code, value, change, alt)
+
+      Code.store(&code, content, Code.field(&code, change.kind, place, 1))
+    end
+    Code.loaded(&code, change.kind, place)
+  end
+
+  fn content(context: Context, inout code: Code, value: Value, change: Change, alt: Type.T) :: Value do
+    let kind = Shape.inner(context.program, alt)
+    let made = Conversion.converted(context, &code, value, change.source, alt)
+
+    Address.inlined(context, &code, Conversion.toward(context, &code, made, alt, kind), alt, kind)
+  end
+
+  # Readers check the tag first, so unused payload words are left uninitialized.
+  fn tagged_place(inout code: Code, kind: String, tag: String) :: String do
+    let place = Code.temporary(&code, kind)
+
+    Code.store(&code, %Value{kind: "i32", ref: tag}, Code.field(&code, kind, place, 0))
+    place
+  end
+
+  fn from_atoms(context: Context, inout code: Code, value: Value, change: Change) :: Value do
+    var tags: [{Int, Int}] = []
+
+    for (alt in Alternatives.of(context.program, change.source)) do
+      case Types.resolve(context.program, alt) do
+        {:atom, name} ->
+          let tag = LayoutChange.alternative(context.program, change.target, alt)
+
+          tags = [{Constants.atom(&code, name), tag} | tags]
+          :ok
+
+        _ ->
+          :ok
+      end
+    end
+    let place = tagged_place(&code, change.kind, chosen(&code, value.ref, tags))
+
+    Code.loaded(&code, change.kind, place)
+  end
+
+  fn to_atom(context: Context, inout code: Code, value: Value, alts: [Type.T]) :: Value do
+    let tag = Code.extract(&code, value, 0)
+    var atoms: [{Int, Int}] = []
+
+    for (pair in List.with_index(alts)) do
+      let {alt, index} = pair
+
+      case Types.resolve(context.program, alt) do
+        {:atom, name} ->
+          atoms = [{index, Constants.atom(&code, name)} | atoms]
+          :ok
+
+        _ ->
+          :ok
+      end
+    end
+    %Value{kind: "i32", ref: chosen(&code, tag, atoms)}
+  end
+
+  fn chosen(inout code: Code, tag: String, pairs: [{Int, Int}]) :: String do
+    var picked = "0"
+
+    for (pair in pairs) do
+      let {found, result} = pair
+      let same = Code.set(&code, "icmp eq i32 #{tag}, #{found}")
+
+      picked = Code.set(&code, "select i1 #{same}, i32 #{result}, i32 #{picked}")
+    end
+    picked
+  end
+end

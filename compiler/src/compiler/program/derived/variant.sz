@@ -1,0 +1,83 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+mod Variant do
+  # The payload of a variant: none, a record, one value or several.
+  pub type Form = :bare | :record | :one | :many
+
+  pub struct
+    index: Int,
+    tag: String,
+    payloads: [Ast.Type],
+    form: Form
+
+  pub fn all(c: Codec, name: String, t: Ast.Type) :: [Variant] do
+    let written = case t do
+      {:t_union, _, alternatives} -> alternatives
+      only -> [only]
+    end
+    let resolved = case Map.get(c.m.types, name) do
+      nil -> []
+      def -> alternatives(def.body)
+    end
+
+    List.map_with_index(written, fn one, index -> of(c.p, one, List.at(resolved, index), index) end)
+  end
+
+  fn alternatives(body: Type.T) :: [Type.T] do
+    case body do
+      {:union, items} -> items
+      only -> [only]
+    end
+  end
+
+  fn of(p: Program, written: Ast.Type, resolved: Type.T?, index: Int) :: Variant do
+    case written do
+      {:t_atom, _, tag} -> %Variant{index: index, tag: tag, payloads: [], form: :bare}
+
+      {:t_tuple, _, [{:t_atom, _, tag} | payloads]} ->
+        %Variant{index: index, tag: tag, payloads: payloads, form: form(p, payloads, resolved)}
+
+      _ -> %Variant{index: index, tag: "", payloads: [], form: :bare}
+    end
+  end
+
+  fn form(p: Program, payloads: [Ast.Type], resolved: Type.T?) :: Form do
+    case payloads do
+      [] -> :bare
+      [_] -> if (record?(p, resolved)), do: :record, else: :one
+      _ -> :many
+    end
+  end
+
+  fn record?(p: Program, resolved: Type.T?) :: Bool do
+    case resolved do
+      {:tuple, [_, only]} ->
+        case Types.canonical(p, only) do
+          {:record, _, _} -> true
+          _ -> false
+        end
+
+      _ -> false
+    end
+  end
+
+  pub fn enum?(variants: [Variant]) :: Bool, do: List.all?(variants, fn variant -> variant.payloads == [] end)
+
+  pub fn form_text(variant: Variant) :: String do
+    case variant.form do
+      :bare -> "bare"
+      :record -> "record"
+      :one -> "one"
+      :many -> "many"
+    end
+  end
+
+  # The annotation key for atoms written inside a value of the variant.
+  pub fn place(variant: Variant, name: String, payload: Int) :: String, do: "#v#{variant.index}:#{payload}:" <> name
+
+  pub fn names(variant: Variant, prefix: String) :: [String] do
+    List.map_with_index(variant.payloads, fn _, index -> "#{prefix}#{index}" end)
+  end
+end

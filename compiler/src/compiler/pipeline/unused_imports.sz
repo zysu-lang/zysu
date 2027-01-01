@@ -1,0 +1,127 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.program import { Mod, Program }
+from compiler.program.collect import { Collect, ImportForm }
+
+mod UnusedImports do
+  pub struct
+    file: String,
+    src: String,
+    start: Int
+
+  pub fn found(p: Program, sources: [Compile.Source], files: Collect.Files) :: [Warnings.Warning] do
+    let texts = Map.from_pairs(sources)
+
+    List.flatten(Parallel.map(files, 32, fn file ->
+      let {path, _, items} = file
+      let imports = ImportForm.loads_of(p, items)
+
+      case Map.get(texts, path) do
+        nil -> []
+
+        src ->
+          let within = %UnusedImports{file: path, src: src, start: body_start(src, imports)}
+
+          List.flat_map(imports, fn item -> of_import(p, within, item) end)
+      end
+    end))
+  end
+
+  fn body_start(src: String, imports: [Ast.Item]) :: Int do
+    let last = List.reduce(imports, 0, fn item, latest ->
+      case item do
+        {:load, at, _, _, _} when at > latest -> at
+        {:pick, at, _, _, _} when at > latest -> at
+        _ -> latest
+      end
+    end)
+    let rest = String.slice(src, last, String.byte_size(src) - last)
+
+    case String.index_of(rest, "\n") do
+      nil -> String.byte_size(src)
+      size -> last + size
+    end
+  end
+
+  fn of_import(p: Program, within: UnusedImports, item: Ast.Item) :: [Warnings.Warning] do
+    case item do
+      {:load, at, package, nil, nil} ->
+        let name = Text.or_empty(List.last(String.split(package, ".")))
+
+        warned(within, at, :unused_package_import, package, not used?(within, name))
+
+      {:load, at, package, module, renamed} ->
+        let local = if (renamed == nil), do: Text.or_empty(module), else: Text.or_empty(renamed)
+        let read = used?(within, local) or annotation_used?(p, within, Mod.full(package, Text.or_empty(module)))
+
+        warned(within, at, :prelude_import, local, prelude?(p, package, local)) ++
+          warned(within, at, :unused_module_import, local, not read)
+
+      {:pick, _, package, module, picks} ->
+        of_picks(p, within, if (module == nil), do: package, else: "", picks)
+
+      _ ->
+        []
+    end
+  end
+
+  fn of_picks(p: Program, within: UnusedImports, package: String, picks: [Ast.Pick]) :: [Warnings.Warning] do
+    let known = List.flat_map(picks, fn pick ->
+      let {at, name, _} = pick
+
+      warned(within, at, :prelude_import, name, prelude?(p, package, name))
+    end)
+
+    known ++ List.flat_map(picks, fn pick ->
+      let {at, name, local} = pick
+      let read = used?(within, local) or package != "" and annotation_used?(p, within, Mod.full(package, name))
+
+      warned(within, at, :unused_import, local, not read)
+    end)
+  end
+
+  fn warned(within: UnusedImports, at: Int, key: Msg.Key, name: String, wrong: Bool) :: [Warnings.Warning] do
+    if (wrong), do: [{within.file, at, Msg.text(key, [name])}], else: []
+  end
+
+  # `Processes` joined the prelude later, so older files that import it get no warning.
+  fn prelude?(p: Program, package: String, name: String) :: Bool do
+    name != "Processes" and Map.get(p.prelude, name) == "#{package}.#{name}"
+  end
+
+  fn annotation_used?(p: Program, within: UnusedImports, module: String) :: Bool do
+    let inside = List.filter(p.names, fn full -> String.starts_with?(full, module <> ".") end)
+
+    List.any?(inside, fn full ->
+      case Warnings.annotation(Program.get(p, full)) do
+        nil -> false
+        key -> used?(within, "@" <> key)
+      end
+    end)
+  end
+
+  fn used?(within: UnusedImports, name: String) :: Bool, do: name != "" and used?(within, name, within.start)
+
+  fn used?(within: UnusedImports, name: String, at: Int) :: Bool do
+    let stop = at + String.byte_size(name)
+
+    cond do
+      stop > String.byte_size(within.src) -> false
+      not String.matches_at?(within.src, at, name) -> used?(within, name, at + 1)
+      edge?(within.src, at - 1) and edge?(within.src, stop) -> true
+      true -> used?(within, name, at + 1)
+    end
+  end
+
+  fn edge?(src: String, at: Int) :: Bool do
+    if (at < 0 or at >= String.byte_size(src)) do
+      true
+    else
+      let byte = String.byte_at(src, at)
+
+      not (Text.letter?(byte) or Text.digit?(byte) or byte == 95)
+    end
+  end
+end

@@ -1,0 +1,561 @@
+from std.internal.runtime import { Intrinsics, Memory }
+
+# Decompresses a stream in parts, cut anywhere. Make one with `Gzip`, `Zlib` or `Deflate`.
+mod Decompressor do
+  # The numbers are: header bytes read or to skip; bytes left of a stored block; and for the code lengths, how many
+  # literal codes, how many in all, and how many were read.
+  pub type Stage =
+    | {:head, Int}
+    | :extra
+    | {:passed, Int}
+    | :name
+    | :comment
+    | :head_sum
+    | :block
+    | :stored_size
+    | {:stored, Int}
+    | :counts
+    | {:orders, Int, Int, Int, Int}
+    | {:lengths, Int, Int, Int}
+    | :codes
+    | :sum
+    | :size
+    | :between
+    | :done
+
+  # `output` holds up to 32 KB of history and then the new bytes, up to `used`. `first` is where this gzip member
+  # starts, and `summed` how far its checksum goes. `work` holds the code lengths and the memory to sort them.
+  pub struct
+    frame: Checksum.Frame,
+    limit: Int,
+    stage: Stage,
+    input: BitInput,
+    output: Binary,
+    used: Int = 0,
+    first: Int = 0,
+    summed: Int = 0,
+    given: Int = 0,
+    tables: Binary,
+    work: Binary,
+    checksum: Checksum.Kind,
+    sum: Int,
+    head_sum: Int = 0,
+    size: Int = 0,
+    flags: Int = 0,
+    last: Bool = false,
+    fault: CompressError? = nil
+
+  type Step = :again | :wait | {:fault, CompressError}
+
+  pub fn new(frame: Checksum.Frame, max: Int, room: Int = 4096) :: Decompressor do
+    let checksum = Checksum.of(frame)
+    let limit = Int.max(0, max)
+
+    %Decompressor{
+      frame: frame,
+      limit: limit,
+      stage: if (frame == :none), do: :block, else: {:head, 0},
+      input: %BitInput{},
+      output: Bytes.room(Int.min(limit, room) + SymbolReader.slack() + 1),
+      tables: Bytes.room((CodeTable.room(:bytes) + CodeTable.room(:distances)) * 4),
+      work: Bytes.room(1024),
+      checksum: checksum,
+      sum: Checksum.start(checksum)
+    }
+  end
+
+  # Returns what this part gives, which may be empty. After an error every call returns the same error.
+  pub fn add(inout d: Decompressor, part: Binary) :: Result(Binary, CompressError) do
+    let start = d.used
+
+    with {:ok, _} <- read(&d, part) do
+      let made = Bytes.taken(d.output, start, d.used - start)
+
+      slid(&d)
+      {:ok, made}
+    end
+  end
+
+  # `max` limits the output of this part alone, and not of the whole stream: for a long-lived stream of messages.
+  pub fn add(inout d: Decompressor, part: Binary, max: Int) :: Result(Binary, CompressError) do
+    d.limit = d.given + d.used + Int.max(0, max)
+    add(&d, part)
+  end
+
+  # :truncated unless the stream ended.
+  pub fn finish(d: Decompressor) :: Result(:ok, CompressError) do
+    case d.fault do
+      nil -> if (d.stage == :done or d.stage == :between), do: {:ok, :ok}, else: {:error, :truncated}
+      why -> {:error, why}
+    end
+  end
+
+  pub fn whole(frame: Checksum.Frame, bytes: Binary, max: Int) :: Result(Binary, CompressError) do
+    var d = new(frame, max, room: expected(frame, bytes))
+
+    with {:ok, _} <- read(&d, bytes), {:ok, _} <- finish(d) do
+      let wasted = d.output.size - d.used
+
+      {:ok, if (wasted > d.used / 4 + 512), do: Bytes.taken(d.output, 0, d.used), else: Binary.shrink(d.output, d.used)}
+    end
+  end
+
+  # The gzip trailer claims a size, but anyone can write it: trust it only up to 32 times the input.
+  fn expected(frame: Checksum.Frame, bytes: Binary) :: Int do
+    let usual = Int.max(1024, bytes.size * 4)
+    let told = if (frame == :gzip and bytes.size > 18), do: Bytes.word32(bytes.bytes + bytes.size - 4), else: usual
+
+    if (told <= bytes.size * 32), do: told, else: usual
+  end
+
+  fn read(inout d: Decompressor, part: Binary) :: Result(:ok, CompressError) do
+    case d.fault do
+      nil -> steps(&d, part)
+      why -> {:error, why}
+    end
+  end
+
+  fn steps(inout d: Decompressor, part: Binary) :: Result(:ok, CompressError) do
+    d.output = Bytes.owned(d.output)
+    d.tables = Bytes.owned(d.tables)
+    d.work = Bytes.owned(d.work)
+    d.input = BitInput.again(d.input)
+    var step: Step = :again
+
+    while (step == :again) do
+      step = stepped(&d, part.bytes, part.size)
+    end
+    case step do
+      {:fault, why} ->
+        d.fault = why
+        {:error, why}
+
+      _ ->
+        added_up(&d)
+        {:ok, :ok}
+    end
+  end
+
+  fn stepped(inout d: Decompressor, bytes: Pointer(UInt8), size: Int) :: Step do
+    case d.stage do
+      :codes -> codes(&d, bytes, size)
+      {:stored, left} -> stored(&d, bytes, size, left)
+      {:lengths, literals, all, got} -> lengths(&d, bytes, size, literals, all, got)
+      :done -> if (rest?(d, size)), do: {:fault, :trailing}, else: :wait
+      :between -> if (rest?(d, size)), do: another(&d), else: :wait
+      _ -> small(&d, bytes, size)
+    end
+  end
+
+  fn rest?(d: Decompressor, size: Int) :: Bool, do: d.input.held > 0 or d.input.at < size
+
+  fn small(inout d: Decompressor, bytes: Pointer(UInt8), size: Int) :: Step do
+    d.input = BitInput.clean(BitInput.filled(d.input, bytes, size))
+    let count = wanted(d)
+
+    if (d.input.held < count) do
+      :wait
+    else
+      let value = BitInput.low(d.input, count)
+
+      d.input = BitInput.without(d.input, count)
+      taken(&d, value)
+    end
+  end
+
+  fn wanted(d: Decompressor) :: Int do
+    case d.stage do
+      {:head, _} -> 8
+      :extra -> 16
+      {:passed, _} -> 8
+      :name -> 8
+      :comment -> 8
+      :head_sum -> 16
+      :block -> 3
+      :counts -> 14
+      {:orders, _, _, _, _} -> 3
+      _ -> 32
+    end
+  end
+
+  fn taken(inout d: Decompressor, value: Int) :: Step do
+    case d.stage do
+      {:head, at} -> if (d.frame == :gzip), do: gzip_head(&d, at, value), else: zlib_head(&d, at, value)
+      :extra -> extra(&d, value)
+      {:passed, left} -> passed(&d, left, value)
+      :name -> text(&d, value)
+      :comment -> text(&d, value)
+      :head_sum -> if (value == (d.head_sum &&& 65535)), do: next(&d, :block), else: damaged("the sum of its head")
+      :block -> block(&d, value)
+      :stored_size -> stored_size(&d, value)
+      :counts -> counts(&d, value)
+      {:orders, literals, all, count, got} -> order(&d, literals, all, count, got, value)
+      :sum -> sum(&d, value)
+      _ -> if (value == (d.size &&& 4294967295)), do: next(&d, :between), else: damaged("its size")
+    end
+  end
+
+  fn next(inout d: Decompressor, stage: Stage) :: Step do
+    d.stage = stage
+    :again
+  end
+
+  fn damaged(what: String) :: Step, do: {:fault, {:damaged, what}}
+
+  # RFC 1952, 2.3. Time, OS and names are ignored.
+  fn gzip_head(inout d: Decompressor, at: Int, value: Int) :: Step do
+    headed(&d, value)
+    cond do
+      (at == 0 and value != 31) or (at == 1 and value != 139) ->
+        if (d.given + d.used == 0), do: damaged("this is not gzip"), else: {:fault, :trailing}
+
+      at == 2 and value != 8 -> damaged("a method that is not DEFLATE")
+
+      at == 3 and value > 31 -> damaged("a bit of the head that is reserved")
+
+      at == 9 -> after_head(&d)
+
+      true ->
+        if (at == 3) do
+          d.flags = value
+        end
+        next(&d, {:head, at + 1})
+    end
+  end
+
+  fn headed(inout d: Decompressor, value: Int) :: :ok do
+    let place = d.work.bytes + 1000
+
+    place[0] = UInt8.wrap(value)
+    d.head_sum = Checksum.added(d.checksum, d.head_sum, place, 1)
+    :ok
+  end
+
+  fn after_head(inout d: Decompressor) :: Step do
+    let flags = d.flags
+
+    cond do
+      (flags &&& 4) != 0 -> flagged(&d, 4, :extra)
+      (flags &&& 8) != 0 -> flagged(&d, 8, :name)
+      (flags &&& 16) != 0 -> flagged(&d, 16, :comment)
+      (flags &&& 2) != 0 -> flagged(&d, 2, :head_sum)
+      true -> next(&d, :block)
+    end
+  end
+
+  fn flagged(inout d: Decompressor, flag: Int, stage: Stage) :: Step do
+    d.flags = d.flags - flag
+    next(&d, stage)
+  end
+
+  fn extra(inout d: Decompressor, value: Int) :: Step do
+    headed(&d, value &&& 255)
+    headed(&d, value >>> 8)
+    if (value == 0), do: after_head(&d), else: next(&d, {:passed, value})
+  end
+
+  fn passed(inout d: Decompressor, left: Int, value: Int) :: Step do
+    headed(&d, value)
+    if (left == 1), do: after_head(&d), else: next(&d, {:passed, left - 1})
+  end
+
+  fn text(inout d: Decompressor, value: Int) :: Step do
+    headed(&d, value)
+    if (value == 0), do: after_head(&d), else: :again
+  end
+
+  # RFC 1950, 2.2.
+  fn zlib_head(inout d: Decompressor, at: Int, value: Int) :: Step do
+    cond do
+      at == 0 and ((value &&& 15) != 8 or value > 127) ->
+        damaged("this is not zlib")
+
+      at == 0 ->
+        d.flags = value
+        next(&d, {:head, 1})
+
+      Int.rem(d.flags * 256 + value, 31) != 0 -> damaged("this is not zlib")
+
+      (value &&& 32) != 0 -> damaged("it needs a dictionary")
+
+      true -> next(&d, :block)
+    end
+  end
+
+  fn block(inout d: Decompressor, value: Int) :: Step do
+    d.last = (value &&& 1) == 1
+    case value >>> 1 do
+      0 ->
+        d.input = BitInput.aligned(d.input)
+        next(&d, :stored_size)
+
+      1 -> fixed(&d)
+
+      2 -> next(&d, :counts)
+
+      _ -> damaged("a kind of block that does not exist")
+    end
+  end
+
+  fn stored_size(inout d: Decompressor, value: Int) :: Step do
+    let size = value &&& 65535
+
+    if (size + (value >>> 16) != 65535) do
+      damaged("the size of a stored block")
+    else
+      next(&d, {:stored, size})
+    end
+  end
+
+  fn stored(inout d: Decompressor, bytes: Pointer(UInt8), size: Int, left: Int) :: Step do
+    d.input = BitInput.clean(d.input)
+    let here = d.input.held / 8 + size - d.input.at
+    let count = Int.min(left, here)
+
+    cond do
+      left == 0 -> block_ended(&d)
+
+      count == 0 -> :wait
+
+      count > room_left(d) -> {:fault, :too_large}
+
+      true ->
+        with_room(&d, count)
+        let target = d.output.bytes + d.used
+        var at = 0
+
+        while (at < count and d.input.held > 0) do
+          target[at] = UInt8.wrap(d.input.bits)
+          d.input = BitInput.without(d.input, 8)
+          at = at + 1
+        end
+        Memory.copy_bytes(target + at, bytes + d.input.at, count - at)
+        d.input = %BitInput{d.input | at: d.input.at + count - at}
+        d.used = d.used + count
+        next(&d, {:stored, left - count})
+    end
+  end
+
+  fn room_left(d: Decompressor) :: Int, do: d.limit - d.given - d.used
+
+  # Also leaves room for what SymbolReader writes past the end.
+  fn with_room(inout d: Decompressor, count: Int) :: :ok do
+    let needed = d.used + count + SymbolReader.slack()
+
+    if (needed > d.output.size) do
+      let most = d.used + room_left(d) + 1 + SymbolReader.slack()
+
+      d.output = Bytes.grown(d.output, d.used, Int.max(needed, Int.min(most, d.output.size * 2)))
+    end
+    :ok
+  end
+
+  # RFC 1951, 3.2.6.
+  fn fixed(inout d: Decompressor) :: Step do
+    let lengths = d.work.bytes
+
+    Intrinsics.fill(lengths, 8, 144)
+    Intrinsics.fill(lengths + 144, 9, 112)
+    Intrinsics.fill(lengths + 256, 7, 24)
+    Intrinsics.fill(lengths + 280, 8, 8)
+    Intrinsics.fill(lengths + 288, 5, 32)
+    tabled(&d, 288, 320)
+  end
+
+  fn counts(inout d: Decompressor, value: Int) :: Step do
+    let literals = (value &&& 31) + 257
+    let distances = ((value >>> 5) &&& 31) + 1
+
+    if (literals > 286 or distances > 30) do
+      damaged("too many codes")
+    else
+      Intrinsics.fill(d.work.bytes, 0, 19)
+      next(&d, {:orders, literals, literals + distances, (value >>> 10) + 4, 0})
+    end
+  end
+
+  fn order(inout d: Decompressor, literals: Int, all: Int, count: Int, got: Int, value: Int) :: Step do
+    let lengths = d.work.bytes
+
+    lengths[CodeTable.order(got)] = UInt8.wrap(value)
+    cond do
+      got + 1 < count -> next(&d, {:orders, literals, all, count, got + 1})
+      CodeTable.made?(:lengths, lengths, 19, distances(d), sorting(d)) -> next(&d, {:lengths, literals, all, 0})
+      true -> damaged("the codes of the lengths")
+    end
+  end
+
+  fn distances(d: Decompressor) :: Pointer(UInt32) do
+    let words: Pointer(UInt32) = d.tables.bytes
+
+    words + CodeTable.room(:bytes)
+  end
+
+  fn sorting(d: Decompressor) :: Pointer(UInt16) do
+    let words: Pointer(UInt16) = d.work.bytes + 320
+
+    words
+  end
+
+  # Code lengths are run-length encoded (RFC 1951, 3.2.7).
+  fn lengths(inout d: Decompressor, bytes: Pointer(UInt8), size: Int, literals: Int, all: Int, from_got: Int) :: Step do
+    let table = distances(d)
+    let lengths = d.work.bytes
+    var input = d.input
+    var got = from_got
+    var step: Step = :again
+
+    while (step == :again and got < all) do
+      input = BitInput.filled(input, bytes, size)
+      let entry: Int = table[BitInput.low(input, 7)]
+      let symbol = entry >>> 16
+      let count = if (symbol < 16) do
+        1
+      else
+        CodeTable.extra(UInt64.wrap(input.bits), entry) + if (symbol == 18), do: 11, else: 3
+      end
+
+      step = cond do
+        (entry &&& 255) > input.held -> :wait
+        symbol == 16 and got == 0 -> damaged("nothing to repeat")
+        got + count > all -> damaged("too many lengths")
+        true -> :again
+      end
+      if (step == :again) do
+        repeated_length(lengths + got, symbol, count)
+        input = BitInput.without(input, entry &&& 255)
+        got = got + count
+      end
+    end
+    d.input = input
+    d.stage = {:lengths, literals, all, got}
+    if (step == :again), do: tabled(&d, literals, all), else: step
+  end
+
+  # 16 repeats the previous length; 17 and 18 are runs of zeros.
+  fn repeated_length(place: Pointer(UInt8), symbol: Int, count: Int) :: :ok do
+    let before = place - 1
+
+    cond do
+      symbol < 16 -> place[0] = UInt8.wrap(symbol)
+      symbol == 16 -> Intrinsics.fill(place, before[0], count)
+      true -> Intrinsics.fill(place, 0, count)
+    end
+    :ok
+  end
+
+  fn tabled(inout d: Decompressor, literals: Int, all: Int) :: Step do
+    let lengths = d.work.bytes
+    let bytes: Pointer(UInt32) = d.tables.bytes
+    let end_length: Int = lengths[256]
+
+    cond do
+      end_length == 0 -> damaged("a block without an end")
+
+      not CodeTable.made?(:bytes, lengths, literals, bytes, sorting(d)) -> damaged("the codes of the bytes")
+
+      not CodeTable.made?(:distances, lengths + literals, all - literals, distances(d), sorting(d)) ->
+        damaged("the codes of the distances")
+
+      true -> next(&d, :codes)
+    end
+  end
+
+  fn codes(inout d: Decompressor, bytes: Pointer(UInt8), size: Int) :: Step do
+    with_room(&d, 1)
+    let limit = d.used + room_left(d)
+    let table: Pointer(UInt32) = d.tables.bytes
+    let reader = %SymbolReader{
+      bytes: table,
+      distances: distances(d),
+      input: bytes,
+      size: size,
+      output: d.output.bytes,
+      first: d.first
+    }
+    let stop = Int.min(d.output.size - SymbolReader.slack(), limit + 1)
+    let {why, input, at} = SymbolReader.read(reader, d.input, d.used, stop)
+
+    d.input = input
+    d.used = at
+    if (at > limit) do
+      {:fault, :too_large}
+    else
+      case why do
+        :input -> :wait
+        :output -> :again
+        :ended -> block_ended(&d)
+        :bad_code -> damaged("a code that does not exist")
+        :bad_distance -> damaged("a distance before the start")
+      end
+    end
+  end
+
+  fn block_ended(inout d: Decompressor) :: Step do
+    if (not d.last) do
+      next(&d, :block)
+    else
+      d.input = BitInput.aligned(d.input)
+      added_up(&d)
+      next(&d, if (d.frame == :none), do: :done, else: :sum)
+    end
+  end
+
+  # Must run before the bytes leave the buffer.
+  fn added_up(inout d: Decompressor) :: :ok do
+    let count = d.used - d.summed
+
+    d.sum = Checksum.added(d.checksum, d.sum, d.output.bytes + d.summed, count)
+    d.size = d.size + count
+    d.summed = d.used
+    :ok
+  end
+
+  # The gzip checksum is little-endian, and the zlib one big-endian.
+  fn sum(inout d: Decompressor, value: Int) :: Step do
+    let turned = ((value &&& 255) <<< 24) ||| ((value &&& 65280) <<< 8) ||| ((value >>> 8) &&& 65280) ||| (value >>> 24)
+
+    cond do
+      (if (d.frame == :gzip), do: value, else: turned) != d.sum -> damaged("its sum")
+      d.frame == :gzip -> next(&d, :size)
+      true -> next(&d, :done)
+    end
+  end
+
+  # A gzip stream may have several members; their texts are joined.
+  fn another(inout d: Decompressor) :: Step do
+    d.first = d.used
+    d.summed = d.used
+    d.sum = Checksum.start(d.checksum)
+    d.head_sum = 0
+    d.size = 0
+    next(&d, {:head, 0})
+  end
+
+  # Keeps the 32 KB window, and shrinks a buffer that grew for one large part.
+  fn slid(inout d: Decompressor) :: :ok do
+    let gone = d.used - 32768
+    let usual = 65536 + SymbolReader.slack()
+
+    if (gone > 0 and (d.output.size > usual or d.output.size - d.used < 16384)) do
+      d.output = moved(d.output, gone, usual)
+      d.given = d.given + gone
+      d.used = 32768
+      d.summed = 32768
+      d.first = Int.max(0, d.first - gone)
+    end
+    :ok
+  end
+
+  fn moved(sink output: Binary, gone: Int, usual: Int) :: Binary do
+    if (output.size > usual) do
+      let kept = Bytes.room(usual)
+
+      Memory.copy_bytes(kept.bytes, output.bytes + gone, 32768)
+      kept
+    else
+      Intrinsics.move(output.bytes, output.bytes + gone, 32768)
+      output
+    end
+  end
+end

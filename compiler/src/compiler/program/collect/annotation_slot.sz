@@ -1,0 +1,139 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Mod, Program, Try }
+
+mod AnnotationSlot do
+  pub type Fill = {String, Type.T}
+
+  fn names() :: [String], do: ["struct_note", "type_note", "field_note", "variant_note"]
+
+  fn place(slot: String) :: String, do: String.replace(slot, "_note", "")
+
+  fn place_text(slot: String) :: String do
+    case place(slot) do
+      "struct" -> Msg.text(:note_place_struct, [])
+      "type" -> Msg.text(:note_place_type, [])
+      "field" -> Msg.text(:note_place_field, [])
+      _ -> Msg.text(:note_place_variant, [])
+    end
+  end
+
+  fn name(place: Ast.Place) :: String do
+    let {_, found} = place
+
+    found
+  end
+
+  pub fn declared(slots: [Ast.Place]) :: [String] do
+    let written = List.map(slots, fn slot -> name(slot) end)
+
+    List.uniq(List.filter(written, fn slot -> List.member?(names(), slot) end))
+  end
+
+  pub fn misnamed(slots: [Ast.Place], seen: [String]) :: [Msg.Fault] do
+    case slots do
+      [] -> []
+
+      [{at, slot} | rest] ->
+        cond do
+          not List.member?(names(), slot) -> Msg.faults(at, Msg.of(:slot_name_bad, [slot])) ++ misnamed(rest, seen)
+          List.member?(seen, slot) -> Msg.faults(at, Msg.of(:slot_twice, [slot])) ++ misnamed(rest, seen)
+          true -> misnamed(rest, [slot | seen])
+        end
+    end
+  end
+
+  pub fn has_slot?(p: Program, protocol_name: String, slot: String) :: Bool do
+    List.member?(slots_of(p, protocol_name), slot)
+  end
+
+  fn slots_of(p: Program, protocol_name: String) :: [String] do
+    case Program.get(p, protocol_name) do
+      nil -> []
+      m -> m.slots
+    end
+  end
+
+  pub fn filled(p: Program, m: Mod, at: Int, protocol_name: String, target: Type.T) :: {[Fill], [Msg.Fault]} do
+    let slots = slots_of(p, protocol_name)
+    let written = List.map(m.fills, fn fill -> written_slot(fill) end)
+    let results = List.map_with_index(m.fills, fn fill, index ->
+      let {place, slot, _} = fill
+
+      cond do
+        not List.member?(slots, slot) ->
+          {:error, place, Msg.of(:slot_unknown, [Mod.short_of(protocol_name), slot])}
+
+        List.index_of(written, slot) != index -> {:error, place, Msg.of(:slot_filled_twice, [slot])}
+
+        true -> checked(p, m, fill)
+      end
+    end)
+    let {fills, faults} = Try.split(results)
+    let unfilled = List.flat_map(List.filter(slots, fn slot -> not List.member?(written, slot) end), fn slot ->
+      let named = Mod.short_of(protocol_name) <> ", for: " <> Type.show(target)
+
+      Msg.faults(at, Msg.of(:slot_unfilled, [named, slot]))
+    end)
+
+    {fills, faults ++ unfilled}
+  end
+
+  fn written_slot(fill: Ast.Fill) :: String do
+    let {_, slot, _} = fill
+
+    slot
+  end
+
+  fn checked(p: Program, m: Mod, fill: Ast.Fill) :: Try.T(Fill) do
+    let {at, slot, written} = fill
+
+    with {:ok, t} <- TypeReference.type_of(p, m, [], written) do
+      if (fits?(p, t, slot)) do
+        {:ok, {slot, t}}
+      else
+        {:error, at, Msg.of(:slot_bad_fill, [Type.show(t), slot, place_text(slot)])}
+      end
+    end
+  end
+
+  fn fits?(p: Program, t: Type.T, slot: String) :: Bool do
+    case t do
+      {:record, module, _} ->
+        case annotation_of(p, module) do
+          nil -> false
+          {_, _, places, _} -> List.any?(places, fn found -> name(found) == place(slot) end)
+        end
+
+      _ -> false
+    end
+  end
+
+  fn annotation_of(p: Program, module: String) :: {Int, String?, [Ast.Place], [Ast.Option]}? do
+    case Program.get(p, module) do
+      nil -> nil
+      m -> m.annotation
+    end
+  end
+
+  pub fn known(p: Program, m: Mod, slots: [String]) :: [Fill] do
+    let {fills, _} = Try.split(List.map(m.fills, fn fill -> resolved(p, m, fill) end))
+
+    List.filter(fills, fn fill -> List.member?(slots, slot_of(fill)) end)
+  end
+
+  fn resolved(p: Program, m: Mod, fill: Ast.Fill) :: Try.T(Fill) do
+    let {_, slot, written} = fill
+
+    with {:ok, t} <- TypeReference.type_of(p, m, [], written) do
+      {:ok, {slot, t}}
+    end
+  end
+
+  fn slot_of(fill: Fill) :: String do
+    let {slot, _} = fill
+
+    slot
+  end
+end

@@ -1,0 +1,82 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, ConstDecl, Lines }
+
+# `const name: Type = value`. `const` is a keyword only before a name.
+mod ConstantItem do
+  type Named = {Int, String}
+
+  pub fn follows?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:name, _, "const"}, {:key, _, _} | _] -> true
+      [{:name, _, "const"}, {:name, _, _} | _] -> true
+      [{:name, _, "const"}, {:kw_key, _, _} | _] -> true
+      _ -> false
+    end
+  end
+
+  pub fn parse(tokens: Tokens, private: Bool, notes: [Ast.Note]) :: Parsed(Ast.Item) do
+    with {:ok, {at, name, t}, rest} <- named(Tokens.drop(tokens)), {:ok, value, rest} <- Expression.value(rest) do
+      {:ok, {:const, %ConstDecl{at: at, name: name, written: t, value: value, private: private, notes: notes}}, rest}
+    end
+  end
+
+  # A missing type is reported later, with the type that the value has.
+  pub fn named(tokens: Tokens) :: Parsed({Int, String, Ast.Type?}) do
+    case tokens do
+      [{:kw_key, at, name} | _] -> Parsed.reserved(at, name)
+
+      [{:key, at, name} | rest] ->
+        with {:ok, t, rest} <- Parsed.ended(WrittenType.parse(rest), :assign, :expected_assign_value) do
+          {:ok, {at, name, t}, rest}
+        end
+
+      _ ->
+        with {:ok, at, name, rest} <- Parsed.name(tokens, :expected_constant),
+             {:ok, rest} <- Parsed.expect(rest, :assign, :expected_assign_value) do
+          {:ok, {at, name, nil}, rest}
+        end
+    end
+  end
+
+  # A const shares its name with nothing else in the module.
+  pub fn apart(lines: Lines, items: [Ast.Item]) :: Parsed.Done do
+    let consts = List.map(Ast.consts(items), fn c -> {c.at, c.name} end)
+    let all = consts ++ List.map(Ast.functions(items), fn d -> {d.at, d.name} end)
+
+    taken(lines, all, consts)
+  end
+
+  fn taken(lines: Lines, all: [Named], consts: [Named]) :: Parsed.Done do
+    let later = List.find(all, fn one -> earlier(rivals(all, consts, one), one) != nil end)
+
+    case later do
+      nil -> :ok
+
+      {at, name} ->
+        let {line, _} = Lines.locate(lines, place(earlier(rivals(all, consts, {at, name}), {at, name})))
+
+        {:error, at, Msg.of(:constant_name_taken, [name, "#{line}"])}
+    end
+  end
+
+  fn rivals(all: [Named], consts: [Named], one: Named) :: [Named] do
+    if (List.member?(consts, one)), do: all, else: consts
+  end
+
+  fn earlier(others: [Named], one: Named) :: Named? do
+    let {at, name} = one
+
+    List.find(others, fn other ->
+      let {place, found} = other
+
+      found == name and place < at
+    end)
+  end
+
+  fn place(found: Named?) :: Int do
+    case found do
+      nil -> 0
+      {at, _} -> at
+    end
+  end
+end

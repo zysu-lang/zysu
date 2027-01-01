@@ -1,0 +1,512 @@
+from compiler.work import { Deep }
+from compiler.types import { Type }
+from compiler.program import { Layout }
+
+mod Tree do
+  pub fn children(x: Typed.X) :: [Typed.E] do
+    case x do
+      {:block, items} -> items
+      {:call, _, args} -> args
+      _ -> List.reverse(fold_children(x, [], fn child, acc -> [child | acc] end))
+    end
+  end
+
+  pub fn parts(e: Typed.E) :: [Typed.E] do
+    let {_, _, x} = e
+
+    children(x)
+  end
+
+  # Every walk recurses through here. Leaves, half of all nodes, return at once without checking the stack.
+  pub fn fold_children(x: Typed.X, acc: s, visit: (Typed.E, s) -> s) :: s do
+    case x do
+      {:var, _} ->
+        acc
+
+      {:take_var, _} ->
+        acc
+
+      {:int, _, _} ->
+        acc
+
+      {:text, _} ->
+        acc
+
+      {:atom, _} ->
+        acc
+
+      {:bool, _} ->
+        acc
+
+      {:global, _} ->
+        acc
+
+      {:const, _} ->
+        acc
+
+      _ ->
+        if (Deep.low?()) do
+          Deep.grown({x, acc, visit}, fn held ->
+            let {node, sum, each} = held
+
+            fold_children(node, sum, each)
+          end)
+        else
+          fold_within(x, acc, visit, :none, fn child, inner, each, _ -> each(child, inner) end)
+        end
+    end
+  end
+
+  pub fn fold_within(x: Typed.X, acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case x do
+      {:store, l, m, r} -> visit(r, visit(m, visit(l, acc, first, second), first, second), first, second)
+
+      {:text_make, l, m, r} -> visit(r, visit(m, visit(l, acc, first, second), first, second), first, second)
+
+      {:array_make, l, m, r} -> visit(r, visit(m, visit(l, acc, first, second), first, second), first, second)
+
+      {:block, items} -> fold_items(items, acc, first, second, visit)
+
+      {:call, _, args} -> fold_items(args, acc, first, second, visit)
+
+      {:call_c, _, args, _, _} -> fold_items(args, acc, first, second, visit)
+
+      {:native, _, args} -> fold_items(args, acc, first, second, visit)
+
+      {:again, args} -> fold_items(args, acc, first, second, visit)
+
+      {:call_io, _, args, _} -> fold_items(args, acc, first, second, visit)
+
+      {:if, l, r, no} -> fold_maybe(no, visit(r, visit(l, acc, first, second), first, second), first, second, visit)
+
+      {:cond, tests} -> fold_tests(tests, acc, first, second, visit)
+
+      {:case, subject, arms} -> fold_arms(arms, visit(subject, acc, first, second), first, second, visit)
+
+      {:tuple, _, placed} -> fold_placed(placed, acc, first, second, visit)
+
+      {:record, _, _, _, placed} -> fold_placed(placed, acc, first, second, visit)
+
+      {:update, base, _, placed} -> fold_placed(placed, visit(base, acc, first, second), first, second, visit)
+
+      {:list, items, rest} -> fold_maybe(rest, fold_items(items, acc, first, second, visit), first, second, visit)
+
+      {:array, items} -> fold_items(items, acc, first, second, visit)
+
+      {:apply, target, args} -> fold_items(args, visit(target, acc, first, second), first, second, visit)
+
+      {:with, _, steps, code, other} ->
+        fold_maybe(
+          other,
+          visit(code, fold_steps(steps, acc, first, second, visit), first, second),
+          first,
+          second,
+          visit
+        )
+
+      _ -> fold_two(x, acc, first, second, visit)
+    end
+  end
+
+  pub fn branching?(x: Typed.X) :: Bool do
+    case x do
+      {:block, _} -> true
+      {:if, _, _, _} -> true
+      {:cond, _} -> true
+      {:case, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn results(x: Typed.X) :: [Typed.E] do
+    case x do
+      {:block, [first | rest]} -> [last([first | rest])]
+      {:if, _, yes, no} -> [yes | present(no)]
+      {:cond, tests} -> answers(tests)
+      {:case, _, arms} -> bodies(arms)
+      _ -> []
+    end
+  end
+
+  pub fn with_results(x: Typed.X, made: [Typed.E]) :: Typed.X do
+    case x do
+      {:block, items} -> {:block, List.take(items, List.length(items) - 1) ++ made}
+      {:if, test, _, nil} -> {:if, test, nth(made, 0), nil}
+      {:if, test, _, _} -> {:if, test, nth(made, 0), nth(made, 1)}
+      {:cond, tests} -> {:cond, with_answers(tests, made)}
+      {:case, subject, arms} -> {:case, subject, with_bodies(arms, made)}
+      _ -> x
+    end
+  end
+
+  pub fn tails(e: Typed.E) :: [Typed.E] do
+    let {_, _, x} = e
+
+    if (branching?(x)), do: List.flat_map(results(x), fn item -> tails(item) end), else: [e]
+  end
+
+  pub fn bodies(arms: [Typed.Arm]) :: [Typed.E] do
+    case arms do
+      [] -> []
+      [{_, _, body} | rest] -> [body | bodies(rest)]
+    end
+  end
+
+  pub fn answers(tests: [Typed.Test]) :: [Typed.E] do
+    case tests do
+      [] -> []
+      [{_, body} | rest] -> [body | answers(rest)]
+    end
+  end
+
+  pub fn mapped(x: Typed.X, change: (Typed.E) -> Typed.E) :: Typed.X do
+    if (Deep.low?()) do
+      Deep.grown({x, change}, fn held ->
+        let {node, each} = held
+
+        mapped(node, each)
+      end)
+    else
+      case x do
+        {:lambda, ids, captured, code} -> {:lambda, ids, captured, change(code)}
+        _ -> rebuilt(x, List.map(children(x), change))
+      end
+    end
+  end
+
+  pub fn rebuilt(x: Typed.X, kids: [Typed.E]) :: Typed.X do
+    case x do
+      {:store, _, _, _} -> {:store, nth(kids, 0), nth(kids, 1), nth(kids, 2)}
+
+      {:text_make, _, _, _} -> {:text_make, nth(kids, 0), nth(kids, 1), nth(kids, 2)}
+
+      {:array_make, _, _, _} -> {:array_make, nth(kids, 0), nth(kids, 1), nth(kids, 2)}
+
+      {:block, _} -> {:block, kids}
+
+      {:call, symbol, _} -> {:call, symbol, kids}
+
+      {:call_c, name, _, kinds, result} -> {:call_c, name, kids, kinds, result}
+
+      {:native, operation, _} -> {:native, operation, kids}
+
+      {:again, _} -> {:again, kids}
+
+      {:call_io, symbol, _, outs} -> {:call_io, symbol, kids, outs}
+
+      {:if, _, _, nil} -> {:if, nth(kids, 0), nth(kids, 1), nil}
+
+      {:if, _, _, _} -> {:if, nth(kids, 0), nth(kids, 1), nth(kids, 2)}
+
+      {:cond, _} -> {:cond, tests(kids)}
+
+      {:case, _, arms} -> {:case, nth(kids, 0), refilled_arms(arms, List.drop(kids, 1))}
+
+      {:tuple, n, placed} -> {:tuple, n, replaced_places(placed, kids)}
+
+      {:record, name, count, bytes, placed} -> {:record, name, count, bytes, replaced_places(placed, kids)}
+
+      {:update, _, n, placed} -> {:update, nth(kids, 0), n, replaced_places(placed, List.drop(kids, 1))}
+
+      {:list, _, nil} -> {:list, kids, nil}
+
+      {:list, items, _} -> {:list, List.take(kids, List.length(items)), nth(kids, List.length(items))}
+
+      {:array, _} -> {:array, kids}
+
+      {:apply, _, _} -> {:apply, nth(kids, 0), List.drop(kids, 1)}
+
+      {:with, holder, steps, _, other} ->
+        let {made, rest} = refilled_steps(steps, kids, [])
+
+        {:with, holder, made, nth(rest, 0), if (other == nil), do: nil, else: nth(rest, 1)}
+
+      _ -> rebuilt_two(x, kids)
+    end
+  end
+
+  pub fn renamed(e: Typed.E, pair: {Int, Int}) :: Typed.E do
+    let {old_id, to_id} = pair
+    let {at, t, x} = e
+    let fixed = fn id: Int -> if (id == old_id), do: to_id, else: id end
+    let here = case x do
+      {:var, id} -> {:var, fixed(id)}
+
+      {:assign, id, inner} -> {:assign, fixed(id), renamed(inner, pair)}
+
+      {:lambda, ids, captured, code} -> {:lambda, ids, List.map(captured, fixed), renamed(code, pair)}
+
+      {:call_io, symbol, args, outs} ->
+        {:call_io, symbol, List.map(args, fn arg -> renamed(arg, pair) end), List.map(outs, fixed)}
+
+      _ -> mapped(x, fn child -> renamed(child, pair) end)
+    end
+
+    {at, t, here}
+  end
+
+  pub fn bound(id: Int, value: Typed.E) :: Typed.E, do: Typed.new(:unit, {:let, id, value})
+
+  pub fn name(t: Type.T, id: Int) :: Typed.E, do: Typed.new(t, {:var, id})
+
+  pub fn block(t: Type.T, items: [Typed.E]) :: Typed.E, do: Typed.new(t, {:block, items})
+
+  pub fn discarded(e: Typed.E) :: Typed.E do
+    case Typed.type_of(e) do
+      :unit -> e
+      :never -> e
+      {:atom, _} -> e
+      _ -> block(:unit, [e, unit()])
+    end
+  end
+
+  pub fn nth(items: [Typed.E], i: Int) :: Typed.E do
+    case items do
+      [] -> unit()
+      [first | rest] -> if (i == 0), do: first, else: nth(rest, i - 1)
+    end
+  end
+
+  pub fn last(items: [Typed.E]) :: Typed.E do
+    case items do
+      [] -> unit()
+      [only] -> only
+      [_ | rest] -> last(rest)
+    end
+  end
+
+  pub fn or_unit(e: Typed.E?) :: Typed.E do
+    case e do
+      nil -> unit()
+      found -> found
+    end
+  end
+
+  pub fn present(e: Typed.E?) :: [Typed.E] do
+    case e do
+      nil -> []
+      found -> [found]
+    end
+  end
+
+  pub fn unit() :: Typed.E, do: Typed.new(:unit, {:unit})
+
+  pub fn values(placed: [Typed.Placed]) :: [Typed.E], do: List.map(placed, fn slot -> placed_value(slot) end)
+
+  pub fn placed_value(slot: Typed.Placed) :: Typed.E do
+    let {_, value} = slot
+
+    value
+  end
+
+  pub fn slot_place(slot: Typed.Placed) :: Layout.Place do
+    let {place, _} = slot
+
+    place
+  end
+
+  pub fn replaced_places(placed: [Typed.Placed], made: [Typed.E]) :: [Typed.Placed] do
+    case {placed, made} do
+      {[{place, _} | slots], [value | values]} -> [{place, value} | replaced_places(slots, values)]
+      _ -> []
+    end
+  end
+
+  fn fold_two(x: Typed.X, acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case x do
+      {:concat, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:int_op, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:int_cmp, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:float_op, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:float_cmp, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:float_pow, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:same, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:both, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:either, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:list_concat, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:sized_op, _, _, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:sized_cmp, _, _, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:bit_op, _, _, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:load, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:offset, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:while, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:for, _, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      {:for_range, _, l, r} -> visit(r, visit(l, acc, first, second), first, second)
+      _ -> fold_one(x, acc, first, second, visit)
+    end
+  end
+
+  fn fold_one(x: Typed.X, acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case x do
+      {:neg, l} -> visit(l, acc, first, second)
+      {:convert, l} -> visit(l, acc, first, second)
+      {:narrow, l} -> visit(l, acc, first, second)
+      {:cast, l} -> visit(l, acc, first, second)
+      {:not, l} -> visit(l, acc, first, second)
+      {:float_neg, l} -> visit(l, acc, first, second)
+      {:bit_not, _, _, l} -> visit(l, acc, first, second)
+      {:text_part, l, _} -> visit(l, acc, first, second)
+      {:array_part, l, _} -> visit(l, acc, first, second)
+      {:stride, l} -> visit(l, acc, first, second)
+      {:address, l} -> visit(l, acc, first, second)
+      {:float_fn, _, l} -> visit(l, acc, first, second)
+      {:reinterpret, l} -> visit(l, acc, first, second)
+      {:global_set, _, l} -> visit(l, acc, first, second)
+      {:copy, l} -> visit(l, acc, first, second)
+      {:last_call, _, l} -> visit(l, acc, first, second)
+      {:field, l, _} -> visit(l, acc, first, second)
+      {:item, l, _} -> visit(l, acc, first, second)
+      {:let, _, l} -> visit(l, acc, first, second)
+      {:assign, _, l} -> visit(l, acc, first, second)
+      {:match, _, v} -> visit(v, acc, first, second)
+      {:known, _, l} -> visit(l, acc, first, second)
+      {:map_data, l} -> visit(l, acc, first, second)
+      _ -> acc
+    end
+  end
+
+  fn with_answers(tests: [Typed.Test], made: [Typed.E]) :: [Typed.Test] do
+    case {tests, made} do
+      {[{test, _} | others], [body | rest]} -> [{test, body} | with_answers(others, rest)]
+      _ -> []
+    end
+  end
+
+  fn with_bodies(arms: [Typed.Arm], made: [Typed.E]) :: [Typed.Arm] do
+    case {arms, made} do
+      {[{pat, guard, _} | others], [body | rest]} -> [{pat, guard, body} | with_bodies(others, rest)]
+      _ -> []
+    end
+  end
+
+  fn rebuilt_two(x: Typed.X, kids: [Typed.E]) :: Typed.X do
+    case x do
+      {:concat, _, _} -> {:concat, nth(kids, 0), nth(kids, 1)}
+      {:int_op, op, _, _} -> {:int_op, op, nth(kids, 0), nth(kids, 1)}
+      {:int_cmp, op, _, _} -> {:int_cmp, op, nth(kids, 0), nth(kids, 1)}
+      {:float_op, op, _, _} -> {:float_op, op, nth(kids, 0), nth(kids, 1)}
+      {:float_cmp, op, _, _} -> {:float_cmp, op, nth(kids, 0), nth(kids, 1)}
+      {:float_pow, _, _} -> {:float_pow, nth(kids, 0), nth(kids, 1)}
+      {:same, equal, _, _} -> {:same, equal, nth(kids, 0), nth(kids, 1)}
+      {:both, _, _} -> {:both, nth(kids, 0), nth(kids, 1)}
+      {:either, _, _} -> {:either, nth(kids, 0), nth(kids, 1)}
+      {:list_concat, _, _} -> {:list_concat, nth(kids, 0), nth(kids, 1)}
+      {:sized_op, op, bits, signed, _, _} -> {:sized_op, op, bits, signed, nth(kids, 0), nth(kids, 1)}
+      {:sized_cmp, op, bits, signed, _, _} -> {:sized_cmp, op, bits, signed, nth(kids, 0), nth(kids, 1)}
+      {:bit_op, op, bits, signed, _, _} -> {:bit_op, op, bits, signed, nth(kids, 0), nth(kids, 1)}
+      {:load, _, _} -> {:load, nth(kids, 0), nth(kids, 1)}
+      {:offset, _, _} -> {:offset, nth(kids, 0), nth(kids, 1)}
+      {:while, _, _} -> {:while, nth(kids, 0), nth(kids, 1)}
+      {:for, id, array, _, _} -> {:for, id, array, nth(kids, 0), nth(kids, 1)}
+      {:for_range, id, _, _} -> {:for_range, id, nth(kids, 0), nth(kids, 1)}
+      _ -> rebuilt_one(x, nth(kids, 0))
+    end
+  end
+
+  fn rebuilt_one(x: Typed.X, kid: Typed.E) :: Typed.X do
+    case x do
+      {:neg, _} -> {:neg, kid}
+      {:convert, _} -> {:convert, kid}
+      {:narrow, _} -> {:narrow, kid}
+      {:cast, _} -> {:cast, kid}
+      {:not, _} -> {:not, kid}
+      {:float_neg, _} -> {:float_neg, kid}
+      {:bit_not, bits, signed, _} -> {:bit_not, bits, signed, kid}
+      {:text_part, _, i} -> {:text_part, kid, i}
+      {:array_part, _, i} -> {:array_part, kid, i}
+      {:stride, _} -> {:stride, kid}
+      {:address, _} -> {:address, kid}
+      {:float_fn, name, _} -> {:float_fn, name, kid}
+      {:reinterpret, _} -> {:reinterpret, kid}
+      {:global_set, name, _} -> {:global_set, name, kid}
+      {:copy, _} -> {:copy, kid}
+      {:last_call, number, _} -> {:last_call, number, kid}
+      {:field, _, place} -> {:field, kid, place}
+      {:item, _, place} -> {:item, kid, place}
+      {:let, id, _} -> {:let, id, kid}
+      {:assign, id, _} -> {:assign, id, kid}
+      {:match, pat, _} -> {:match, pat, kid}
+      {:known, names, _} -> {:known, names, kid}
+      {:map_data, _} -> {:map_data, kid}
+      _ -> x
+    end
+  end
+
+  fn tests(kids: [Typed.E]) :: [Typed.Test] do
+    case kids do
+      [test, body | rest] -> [{test, body} | tests(rest)]
+      _ -> []
+    end
+  end
+
+  fn refilled_arms(arms: [Typed.Arm], kids: [Typed.E]) :: [Typed.Arm] do
+    case {arms, kids} do
+      {[{pat, nil, _} | others], [body | rest]} -> [{pat, nil, body} | refilled_arms(others, rest)]
+      {[{pat, _, _} | others], [guard, body | rest]} -> [{pat, guard, body} | refilled_arms(others, rest)]
+      _ -> []
+    end
+  end
+
+  fn refilled_steps(steps: [Typed.Step], kids: [Typed.E], sink acc: [Typed.Step]) :: {[Typed.Step], [Typed.E]} do
+    case {steps, kids} do
+      {[{:set, pat, _} | others], [value | rest]} -> refilled_steps(others, rest, [{:set, pat, value} | acc])
+
+      {[{:try, pat, nil, _} | others], [value | rest]} -> refilled_steps(others, rest, [{:try, pat, nil, value} | acc])
+
+      {[{:try, pat, _, _} | others], [value, guard | rest]} ->
+        refilled_steps(others, rest, [{:try, pat, guard, value} | acc])
+
+      _ -> {List.reverse(acc), kids}
+    end
+  end
+
+  fn fold_items(items: [Typed.E], acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case items do
+      [] -> acc
+      [item | rest] -> fold_items(rest, visit(item, acc, first, second), first, second, visit)
+    end
+  end
+
+  fn fold_maybe(item: Typed.E?, acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case item do
+      nil -> acc
+      found -> visit(found, acc, first, second)
+    end
+  end
+
+  fn fold_tests(tests: [Typed.Test], acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case tests do
+      [] -> acc
+      [{l, r} | rest] -> fold_tests(rest, visit(r, visit(l, acc, first, second), first, second), first, second, visit)
+    end
+  end
+
+  fn fold_arms(arms: [Typed.Arm], acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case arms do
+      [] -> acc
+
+      [{_, guard, body} | rest] ->
+        fold_arms(rest, visit(body, fold_maybe(guard, acc, first, second, visit), first, second), first, second, visit)
+    end
+  end
+
+  fn fold_placed(placed: [Typed.Placed], acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case placed do
+      [] -> acc
+      [{_, v} | rest] -> fold_placed(rest, visit(v, acc, first, second), first, second, visit)
+    end
+  end
+
+  fn fold_steps(steps: [Typed.Step], acc: s, first: f, second: g, visit: (Typed.E, s, f, g) -> s) :: s do
+    case steps do
+      [] -> acc
+
+      [{:set, _, value} | rest] -> fold_steps(rest, visit(value, acc, first, second), first, second, visit)
+
+      [{:try, _, guard, value} | rest] ->
+        let here = visit(value, acc, first, second)
+
+        fold_steps(rest, fold_maybe(guard, here, first, second, visit), first, second, visit)
+    end
+  end
+end

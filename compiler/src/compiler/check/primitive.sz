@@ -1,0 +1,398 @@
+from compiler.program import { Fun }
+from compiler.messages import { Msg }
+
+mod Primitive do
+  pub struct
+    module: String,
+    name: String
+
+  pub fn of(f: Fun) :: Primitive? do
+    if (List.member?(names(f.module), f.name)), do: %Primitive{module: f.module, name: f.name}, else: nil
+  end
+
+  fn names(module: String) :: [String] do
+    case module do
+      "std.text.String" ->
+        [
+          "byte_size",
+          "byte_at",
+          "slice",
+          "from_byte",
+          "concat",
+          "appended",
+          "byte_appended",
+          "compare",
+          "upper",
+          "lower",
+          "split",
+          "join",
+          "replace",
+          "to_int",
+          "index_of",
+          "contains?",
+          "starts_with?",
+          "ends_with?",
+          "matches_at?",
+          "trim",
+          "length",
+          "repeat",
+          "parse_int",
+          "chars",
+          "reverse",
+          "capitalize",
+          "pad_start",
+          "pad_end",
+          "lines",
+          "words"
+        ]
+
+      "std.collections.Map" ->
+        [
+          "new",
+          "put",
+          "get",
+          "has?",
+          "pairs",
+          "size",
+          "keys",
+          "values",
+          "delete",
+          "get_or",
+          "from_pairs",
+          "empty?",
+          "pairs_like"
+        ]
+
+      "std.numbers.Float" -> ["from_int", "show", "to_int", "floor", "ceil", "round", "sqrt", "abs"]
+
+      "std.internal.runtime.Runtime" ->
+        [
+          "concat",
+          "concat_into",
+          "text_eq",
+          "show_int",
+          "int_appended",
+          "overflow",
+          "div_by_zero",
+          "no_match",
+          "out_of_bounds",
+          "out_of_memory",
+          "bad_argument"
+        ]
+
+      "std.os.Processes" -> ["raised"]
+
+      _ -> []
+    end
+  end
+
+  pub fn map_of_pairs() :: Primitive, do: %Primitive{module: "std.collections.Map", name: "from_pairs"}
+
+  pub fn run(inout budget: Budget, primitive: Primitive, args: [Value.T]) :: Value.Result do
+    let first = Value.or_nil(List.at(args, 0))
+    let second = Value.or_nil(List.at(args, 1))
+    let third = Value.or_nil(List.at(args, 2))
+
+    case spent(&budget, primitive.name, first, second, third) do
+      nil ->
+        if (outside?(primitive.name, first, Value.int(second), Value.int(third))) do
+          {:stop, Msg.of(:compile_stop_bounds, [])}
+        else
+          result(primitive, first, second, third)
+        end
+
+      why -> {:stop, why}
+    end
+  end
+
+  # Charges reading before it happens, and memory before it is allocated.
+  fn spent(inout budget: Budget, name: String, first: Value.T, second: Value.T, third: Value.T) :: Msg.T? do
+    case Budget.work(&budget, read_size(name, first, second, third)) do
+      nil -> Budget.grow(&budget, 32 + result_size(name, first, second, third, budget.byte_limit))
+      why -> why
+    end
+  end
+
+  # One step is 64 bytes of text, 32 list items, or 8 map keys copied.
+  fn read_size(name: String, first: Value.T, second: Value.T, third: Value.T) :: Int do
+    let size = String.byte_size(Value.text(first))
+    let other = String.byte_size(Value.text(second))
+
+    cond do
+      constant?(name) -> 0
+
+      name == "starts_with?" or name == "ends_with?" -> other / 64
+
+      name == "matches_at?" -> String.byte_size(Value.text(third)) / 64
+
+      name == "text_eq" or name == "compare" -> Int.min(size, other) / 64
+
+      # Worst case: the pattern is compared at each position.
+      name == "pairs_like" -> (Map.size(Value.entries(first)) + Map.size(Value.entries(second))) / 8
+
+      searches?(name) -> size / 64 * (1 + other / 64)
+
+      true -> size / 64 + List.length(Value.items(first)) / 32 + Map.size(Value.entries(first)) / 8
+    end
+  end
+
+  fn constant?(name: String) :: Bool do
+    List.member?(["byte_size", "byte_at", "slice", "from_byte", "get", "get_or", "has?", "size", "empty?", "new"], name)
+  end
+
+  fn searches?(name: String) :: Bool, do: List.member?(["split", "replace", "index_of", "contains?"], name)
+
+  # In bytes, 40 for each list item. Map.put copies the map only here, not in the program, so entries cost little.
+  fn result_size(name: String, first: Value.T, second: Value.T, third: Value.T, most: Int) :: Int do
+    let text = Value.text(first)
+    let start = String.byte_size(text)
+    let entries = Map.size(Value.entries(first))
+
+    case name do
+      "slice" -> Int.max(0, Int.min(Value.int(third), start))
+
+      "repeat" -> repeated_size(start, Value.int(second), most)
+
+      "pad_start" -> start + repeated_size(String.byte_size(Value.text(third)), Value.int(second), most)
+
+      "pad_end" -> start + repeated_size(String.byte_size(Value.text(third)), Value.int(second), most)
+
+      "concat" -> start + String.byte_size(Value.text(second)) + 4 * List.length(numbers(first)) + parts_size(first)
+
+      "concat_into" -> start + String.byte_size(Value.text(second))
+
+      "appended" -> start + String.byte_size(Value.text(second))
+
+      "byte_appended" -> start + 1
+
+      "int_appended" -> start + 20
+
+      "join" ->
+        parts_size(first) + List.length(Value.items(first)) * String.byte_size(Value.text(second))
+
+      "split" -> start + 40 * found(text, Value.text(second))
+
+      "replace" ->
+        let pattern = Value.text(second)
+        let times = found(text, pattern)
+
+        # The pieces exist at the same time as the result.
+        start + times * (40 + String.byte_size(Value.text(third)))
+
+      "lines" -> start + 40 * found(text, "\n")
+
+      "words" -> 21 * start
+
+      "chars" -> 41 * start
+
+      "put" -> 2 * entries + String.byte_size(Value.text(second))
+
+      "delete" -> 2 * entries
+
+      "keys" -> 40 * entries
+
+      "values" -> 40 * entries
+
+      "pairs" -> 80 * entries
+
+      "pairs_like" -> 80 * Map.size(Value.entries(second))
+
+      "from_pairs" -> 80 * List.length(Value.items(first))
+
+      _ -> if (same_size?(name)), do: start, else: 0
+    end
+  end
+
+  fn same_size?(name: String) :: Bool do
+    List.member?(["upper", "lower", "capitalize", "trim", "reverse"], name)
+  end
+
+  fn parts_size(parts: Value.T) :: Int do
+    List.fold(Value.items(parts), 0, fn part, sum -> sum + String.byte_size(Value.text(part)) end)
+  end
+
+  fn found(text: String, part: String) :: Int do
+    if (part == ""), do: 0, else: found(text, part, String.byte_at(part, 0), 0, 0)
+  end
+
+  fn found(text: String, part: String, first: Int, at: Int, count: Int) :: Int do
+    cond do
+      at > String.byte_size(text) - String.byte_size(part) -> count
+
+      String.byte_at(text, at) == first and String.matches_at?(text, at, part) ->
+        found(text, part, first, at + String.byte_size(part), count + 1)
+
+      true -> found(text, part, first, at + 1, count)
+    end
+  end
+
+  fn repeated_size(unit: Int, count: Int, most: Int) :: Int do
+    cond do
+      count <= 0 or unit == 0 -> 0
+      count > most / unit -> most
+      true -> count * unit
+    end
+  end
+
+  fn outside?(name: String, first: Value.T, start: Int, count: Int) :: Bool do
+    let size = String.byte_size(Value.text(first))
+
+    case name do
+      "byte_at" -> start < 0 or start >= size
+      "slice" -> start < 0 or count < 0 or start > size or count > size - start
+      "from_byte" -> Value.int(first) < 0 or Value.int(first) > 255
+      _ -> false
+    end
+  end
+
+  fn result(primitive: Primitive, first: Value.T, second: Value.T, third: Value.T) :: Value.Result do
+    case primitive.module do
+      "std.text.String" ->
+        case made_text(primitive.name, first, second) do
+          nil -> {:ok, text_result(primitive.name, Value.text(first), second, third)}
+          made -> {:ok, made}
+        end
+
+      "std.collections.Map" when primitive.name == "pairs_like" ->
+        {:ok, {:list, Value.pairs_like(Value.entries(first), Value.entries(second))}}
+
+      "std.collections.Map" -> {:ok, map_result(primitive.name, first, Value.text(second), third)}
+
+      "std.numbers.Float" -> float_result(primitive.name, first)
+
+      "std.os.Processes" -> {:stop, Msg.of(:compile_stop_raise, [told(Value.text(second), Value.text(third))])}
+
+      _ -> runtime_result(primitive.name, first, second)
+    end
+  end
+
+  fn told(name: String, detail: String) :: String, do: if (detail == ""), do: name, else: name <> ": " <> detail
+
+  fn text_result(name: String, text: String, second: Value.T, third: Value.T) :: Value.T do
+    let other = Value.text(second)
+    let count = Value.int(second)
+
+    case name do
+      "byte_size" -> {:int, String.byte_size(text)}
+      "byte_at" -> {:int, String.byte_at(text, count)}
+      "slice" -> {:text, String.slice(text, count, Value.int(third))}
+      "appended" -> {:text, text <> other}
+      "byte_appended" -> {:text, String.byte_appended(copy text, count)}
+      "compare" -> {:int, String.compare(text, other)}
+      "upper" -> {:text, String.upper(text)}
+      "lower" -> {:text, String.lower(text)}
+      "split" -> Value.texts(String.split(text, other))
+      "replace" -> {:text, String.replace(text, other, Value.text(third))}
+      "to_int" -> Value.int_or_nil(String.to_int(text))
+      "parse_int" -> Value.int_or_nil(String.parse_int(text, count))
+      "index_of" -> Value.int_or_nil(String.index_of(text, other))
+      "contains?" -> {:bool, String.contains?(text, other)}
+      "starts_with?" -> {:bool, String.starts_with?(text, other)}
+      "ends_with?" -> {:bool, String.ends_with?(text, other)}
+      "matches_at?" -> {:bool, String.matches_at?(text, count, Value.text(third))}
+      "trim" -> {:text, String.trim(text)}
+      "length" -> {:int, String.length(text)}
+      "repeat" -> {:text, String.repeat(text, count)}
+      "chars" -> Value.texts(String.chars(text))
+      "reverse" -> {:text, String.reverse(text)}
+      "capitalize" -> {:text, String.capitalize(text)}
+      "pad_start" -> {:text, String.pad_start(text, count, Value.text(third))}
+      "pad_end" -> {:text, String.pad_end(text, count, Value.text(third))}
+      "lines" -> Value.texts(String.lines(text))
+      _ -> Value.texts(String.words(text))
+    end
+  end
+
+  fn made_text(name: String, first: Value.T, second: Value.T) :: Value.T? do
+    let parts = List.map(Value.items(first), fn part -> Value.text(part) end)
+
+    case name do
+      "from_byte" -> {:text, String.from_byte(Value.int(first))}
+      "concat" -> {:text, String.concat(parts)}
+      "join" -> {:text, String.join(parts, Value.text(second))}
+      _ -> nil
+    end
+  end
+
+  fn map_result(name: String, first: Value.T, key: String, third: Value.T) :: Value.T do
+    let entries = Value.entries(first)
+
+    case name do
+      "new" -> {:map, Map.new()}
+      "put" -> {:map, Map.put(copy entries, key, third)}
+      "get" -> Value.or_nil(Map.get(entries, key))
+      "get_or" -> if (Map.has?(entries, key)), do: Value.or_nil(Map.get(entries, key)), else: third
+      "has?" -> {:bool, Map.has?(entries, key)}
+      "delete" -> {:map, Map.delete(copy entries, key)}
+      "size" -> {:int, Map.size(entries)}
+      "empty?" -> {:bool, Map.size(entries) == 0}
+      "keys" -> Value.texts(Map.keys(entries))
+      "values" -> {:list, Map.values(entries)}
+      "pairs" -> {:list, Value.pairs(entries)}
+      _ -> {:map, List.fold(Value.items(first), Map.new(), fn pair, acc -> with_pair(acc, pair) end)}
+    end
+  end
+
+  fn with_pair(sink entries: %{String => Value.T}, pair: Value.T) :: %{String => Value.T} do
+    case pair do
+      {:tuple, [{_, key}, {_, value}]} -> Map.put(entries, Value.text(key), value)
+      _ -> entries
+    end
+  end
+
+  fn float_result(name: String, first: Value.T) :: Value.Result do
+    case name do
+      "from_int" -> {:ok, {:float, Float.from_int(Value.int(first))}}
+      "show" -> {:ok, {:text, Float.show(Value.float(first))}}
+      "to_int" -> {:ok, Value.int_or_nil(Float.to_int(Value.float(first)))}
+      _ -> Arithmetic.float_function(name, Value.float(first))
+    end
+  end
+
+  # The arguments of `Runtime.concat({triples, rows, count})`: 32-bit numbers, rows in reverse.
+  fn numbers(value: Value.T) :: [Int] do
+    case value do
+      {:tuple, [{_, {:list, triples}}, {_, {:list, rows}}, _]} ->
+        let tuples = triples ++ List.flat_map(List.reverse(rows), &Value.items/1)
+
+        List.flat_map(tuples, fn one -> List.map(parts(one), &Value.int/1) end)
+
+      _ -> []
+    end
+  end
+
+  fn parts(row: Value.T) :: [Value.T] do
+    case row do
+      {:tuple, slots} ->
+        let {_, found} = List.unzip(slots)
+
+        found
+
+      _ -> []
+    end
+  end
+
+  fn four_bytes(number: Int) :: String do
+    String.concat(List.map([0, 8, 16, 24], fn shift -> String.from_byte((number >>> shift) &&& 255) end))
+  end
+
+  fn runtime_result(name: String, first: Value.T, second: Value.T) :: Value.Result do
+    let text = Value.text(first)
+    let words = if (name == "concat"), do: List.map(numbers(first), &four_bytes/1), else: []
+
+    case name do
+      "show_int" -> {:ok, {:text, "#{Value.int(first)}"}}
+      "int_appended" -> {:ok, {:text, text <> "#{Value.int(second)}"}}
+      "concat" when words != [] -> {:ok, {:text, String.concat(words)}}
+      "concat" -> {:ok, {:text, text <> Value.text(second)}}
+      "concat_into" -> {:ok, {:text, text <> Value.text(second)}}
+      "text_eq" -> {:ok, {:bool, text == Value.text(second)}}
+      "out_of_bounds" -> {:stop, Msg.of(:compile_stop_bounds, [])}
+      "div_by_zero" -> {:stop, Msg.of(:compile_stop_zero, [])}
+      "no_match" -> {:stop, Msg.of(:compile_stop_match, [])}
+      "out_of_memory" -> {:stop, Msg.of(:compile_stop_memory, [])}
+      "bad_argument" when text != "" -> {:stop, Msg.of(:compile_stop_told, [text])}
+      _ -> {:stop, Msg.of(:compile_stop_raise, [name])}
+    end
+  end
+end

@@ -1,0 +1,29 @@
+from std.internal.runtime import { FdMode, Memory }
+
+mod FdKind do
+  extern "C" do
+    fn statx(dir: Int32, path: Pointer(UInt8), flags: Int32, mask: UInt32, buffer: Pointer(UInt8)) :: Int32
+  end
+
+  pub fn described(fd: Int, into: Pointer(Int)) :: Bool do
+    let raw = Memory.allocate(264)
+
+    raw[256] = 0
+    let mask: UInt32 = 257
+    let read = statx(Int32.wrap(fd), raw + 256, Int32.wrap(4096), mask, raw)
+    let ok = Int32.to_int(read) == 0
+
+    if (ok) do
+      FdMode.filled(
+        into,
+        FdMode.u16(raw, 28),
+        (FdMode.u32(raw, 136) <<< 32) ||| FdMode.u32(raw, 140),
+        FdMode.u64(raw, 32)
+      )
+    end
+    Memory.release(raw, 264)
+    ok
+  end
+
+  pub fn pipe_chunk() :: Int, do: 4096
+end

@@ -1,0 +1,154 @@
+from compiler.llvm import { Value }
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.program import { Fun }
+from compiler.layout import { Shape }
+
+mod ThreadedCall do
+  pub struct
+    symbol: String,
+    args: [Typed.E],
+    returns: Type.T,
+    parameter: Int,
+    pattern: Typed.Pat,
+    id: Int,
+    holds: Type.T,
+    holder: Int? = nil,
+    at: Int = 0
+
+  pub fn passes?(context: Context, symbol: String, args: [Typed.E], returns: Type.T, field: Int?) :: Bool do
+    case contract(context, symbol, args, returns) do
+      nil -> false
+      found -> found.field == field
+    end
+  end
+
+  pub fn contract(context: Context, symbol: String, args: [Typed.E], returns: Type.T) :: Contract? do
+    case {Map.get(context.contracts, symbol), Map.get(context.functions, symbol)} do
+      {%Contract{parameter: parameter, field: field}, %Fun{params: params, ret: ret}} ->
+        let taken = taken?(List.at(args, parameter), Shape.nth(params, parameter))
+
+        if (ret == returns and taken), do: %Contract{parameter: parameter, field: field}, else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  pub fn aimed(context: Context, e: Typed.E) :: Typed.E do
+    case e do
+      {at, t, {:call, symbol, args}} when whole?(context, e) ->
+        {at, t, {:call, ThreadedResult.symbol(symbol), args}}
+
+      _ ->
+        e
+    end
+  end
+
+  pub fn home(context: Context, symbol: String, values: [Value]) :: String do
+    let index = case Map.get(context.contracts, symbol) do
+      nil -> 0
+      contract -> contract.parameter
+    end
+
+    case List.at(values, index) do
+      nil -> "null"
+      value -> value.ref
+    end
+  end
+
+  fn whole?(context: Context, e: Typed.E) :: Bool, do: whole_parameter(context, e) != nil
+
+  pub fn whole_parameter(context: Context, e: Typed.E) :: Int? do
+    case e do
+      {_, t, {:call, symbol, args}} ->
+        case contract(context, symbol, args, t) do
+          %Contract{parameter: parameter, field: nil} -> parameter
+          _ -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  pub fn of(context: Context, pat: Typed.Pat, e: Typed.E) :: ThreadedCall? do
+    case e do
+      {at, t, {:call, symbol, args}} ->
+        case contract(context, symbol, args, t) do
+          nil ->
+            nil
+
+          found ->
+            let site = %ThreadedCall{
+              symbol: symbol,
+              args: args,
+              returns: t,
+              parameter: found.parameter,
+              pattern: pat,
+              id: -1,
+              holds: :never,
+              at: at
+            }
+
+            at_field(context, site, found.field)
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  pub fn held(context: Context, first: Typed.E, rest: [Typed.E]) :: ThreadedCall? do
+    case {first, rest} do
+      {{_, _, {:let, holder, e}}, [{_, _, {:match, pat, {_, _, {:var, found}}}} | _]} when found == holder ->
+        case of(context, pat, e) do
+          nil -> nil
+          site -> %ThreadedCall{site | holder: holder}
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  fn at_field(context: Context, site: ThreadedCall, field: Int?) :: ThreadedCall? do
+    case field do
+      nil -> nil
+
+      index ->
+        let holds = Shape.nth(Shape.items(context.program, site.returns), index)
+
+        bound(context, %ThreadedCall{site | holds: holds}, index)
+    end
+  end
+
+  fn taken?(e: Typed.E?, param: Type.T) :: Bool do
+    case e do
+      {_, t, {:take_var, _}} -> t == param
+      _ -> false
+    end
+  end
+
+  fn bound(context: Context, site: ThreadedCall, index: Int) :: ThreadedCall? do
+    let {parts, others} = case site.pattern do
+      {:tuple, flag, count, parts} -> {parts, {:tuple, flag, count, without(context, parts, site.returns, index)}}
+      {:record, flag, t, parts} -> {parts, {:record, flag, t, without(context, parts, site.returns, index)}}
+      other -> {[], other}
+    end
+    let found = List.find(parts, fn part -> Fields.index_of(context, site.returns, Pair.first(part)) == index end)
+
+    case found do
+      {_, {:bind, id, holds}} when holds == site.holds -> %ThreadedCall{site | id: id, pattern: others}
+      _ -> nil
+    end
+  end
+
+  fn without(context: Context, parts: [Typed.PatPlaced], t: Type.T, index: Int) :: [Typed.PatPlaced] do
+    List.map(parts, fn part ->
+      let {place, pat} = part
+
+      {place, if (Fields.index_of(context, t, place) == index), do: {:any}, else: pat}
+    end)
+  end
+end

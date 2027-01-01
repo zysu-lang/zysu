@@ -1,0 +1,221 @@
+from compiler.types import { Type }
+from compiler.program import { Program }
+from compiler.syntax import { Ast, Decl }
+
+# Generates one function for each module and library that returns its items, grouped if the module has a group
+# annotation. It takes the program values needed by its entries and by those inside its group.
+mod ItemLists do
+  pub struct
+    program: Program,
+    graph: ProviderGraph,
+    parts: %{String => ModuleEntries},
+    # Libraries whose programs answer reasons with different functions.
+    split: [String] = [],
+    # For a program that replaces providers used in a run, or answers reasons itself: the replaced keys, the suffix of
+    # the functions written again, the library, and the modules in it.
+    swapped: [String] = [],
+    suffix: String = "",
+    library: String = "",
+    modules: [String] = []
+
+  pub fn of(p: Program, graph: ProviderGraph, parts: [ModuleEntries]) :: ItemLists do
+    let named = Map.from_pairs(List.map(parts, fn part -> {part.module.name, part} end))
+
+    %ItemLists{program: p, graph: graph, parts: named}
+  end
+
+  fn libraries(part: ModuleEntries) :: [String] do
+    let used = List.map(part.entries, fn e -> e.library.module.name end)
+
+    List.uniq(used ++ List.map(part.groups, fn group -> group.library.name end))
+  end
+
+  fn entries(part: ModuleEntries, library: String) :: [EntryCode] do
+    List.filter(part.entries, fn e -> e.library.module.name == library end)
+  end
+
+  fn group(part: ModuleEntries, library: String) :: ModuleGroup? do
+    List.find(part.groups, fn group -> group.library.name == library end)
+  end
+
+  pub fn decls(lists: ItemLists, part: ModuleEntries) :: [Decl] do
+    List.flat_map(libraries(part), fn library ->
+      let own = entries(part, library)
+      let shared = shared(lists, own)
+
+      cond do
+        lists.suffix != "" ->
+          let inside = lists.library == library and List.member?(lists.modules, part.module.name)
+
+          if (inside and changes?(lists, part, library)), do: again(lists, part, library, shared), else: []
+
+        List.member?(lists.split, library) ->
+          List.flat_map(own, fn e ->
+            if (changed?(lists, e)), do: [], else: EntryCode.functions(e, lists.graph, shared)
+          end) ++ if (changes?(lists, part, library)), do: [], else: list(lists, part, library, shared)
+
+        true ->
+          List.flat_map(own, fn e -> EntryCode.functions(e, lists.graph, shared) end) ++
+            list(lists, part, library, shared)
+      end
+    end)
+  end
+
+  fn again(lists: ItemLists, part: ModuleEntries, library: String, shared: [Provider]) :: [Decl] do
+    let made = List.flat_map(entries(part, library), fn e ->
+      EntryCode.again(e, lists.graph, shared, lists.suffix, changed?(lists, e))
+    end)
+
+    made ++ list(lists, part, library, shared)
+  end
+
+  # Whether the run differs between programs: it uses a replaced provider, or refuses where programs answer differently.
+  fn changed?(lists: ItemLists, e: EntryCode) :: Bool do
+    (lists.swapped != [] and EntryCode.asks_for?(e, lists.graph, lists.swapped)) or
+      (List.member?(lists.split, e.library.module.name) and EntryCode.answered?(e, lists.graph))
+  end
+
+  fn changes?(lists: ItemLists, part: ModuleEntries, library: String) :: Bool do
+    if (lists.swapped == [] and lists.split == []) do
+      false
+    else
+      List.any?(reached(lists, [{part.module.name, 0}], library), fn e -> changed?(lists, e) end)
+    end
+  end
+
+  # Includes the modules inside their groups.
+  pub fn modules(lists: ItemLists, named: [NamedModules.Found], library: String) :: [String] do
+    List.flat_map(named, fn one ->
+      let {name, _} = one
+      let found = case Map.get(lists.parts, name) do
+        nil -> nil
+        part -> group(part, library)
+      end
+
+      case found do
+        nil -> [name]
+        group -> [name | modules(lists, NamedModules.of(lists.program, group.use), library)]
+      end
+    end)
+  end
+
+  pub fn reached(lists: ItemLists, named: [NamedModules.Found], library: String) :: [EntryCode] do
+    List.flat_map(named, fn one ->
+      let {name, _} = one
+
+      case Map.get(lists.parts, name) do
+        nil -> []
+
+        part ->
+          let inside = case group(part, library) do
+            nil -> []
+            group -> reached(lists, NamedModules.of(lists.program, group.use), library)
+          end
+
+          entries(part, library) ++ inside
+      end
+    end)
+  end
+
+  fn shared(lists: ItemLists, entries: [EntryCode]) :: [Provider] do
+    let held = List.flat_map(entries, fn e -> ProviderGraph.held(lists.graph, e.sources) end)
+
+    ProviderGraph.named(lists.graph, List.uniq(List.map(held, fn one -> one.key end)))
+  end
+
+  pub fn needed(lists: ItemLists, named: [NamedModules.Found], library: String) :: [Provider] do
+    let held = shared(lists, reached(lists, named, library))
+
+    ProviderGraph.needed(lists.graph, List.map(held, fn one -> one.key end))
+  end
+
+  fn taken(lists: ItemLists, part: ModuleEntries, library: String) :: [Provider] do
+    shared(lists, reached(lists, [{part.module.name, 0}], library))
+  end
+
+  fn list(lists: ItemLists, part: ModuleEntries, library: String, shared: [Provider]) :: [Decl] do
+    let own = entries(part, library)
+
+    case {group(part, library), own} do
+      {nil, []} -> []
+
+      {nil, [first | _]} ->
+        let made = {first.at, {:list, first.library.item}, plain(lists, first.at, own, shared)}
+
+        [decl(lists, part, library, made)]
+
+      _ -> grouped(lists, part, library, shared)
+    end
+  end
+
+  fn grouped(lists: ItemLists, part: ModuleEntries, library: String, shared: [Provider]) :: [Decl] do
+    case group(part, library) do
+      nil -> []
+
+      group ->
+        let own = plain(lists, group.at, entries(part, library), shared)
+        let inside = given_by(lists, group.at, NamedModules.of(lists.program, group.use), library)
+        let all = case {own, inside} do
+          {_, {:list, _, [], nil}} -> own
+          {{:list, _, [], nil}, _} -> inside
+          _ -> {:binary, group.at, :concat, own, inside}
+        end
+
+        [decl(lists, part, library, {group.at, group.items, ModuleGroup.applied(group, all)})]
+    end
+  end
+
+  # `made` has the position, the type and the items.
+  fn decl(lists: ItemLists, part: ModuleEntries, library: String, made: {Int, Type.T, Ast.Expr}) :: Decl do
+    let {at, t, items} = made
+    let ret = KnownType.written(at, t)
+    let params = List.map(taken(lists, part, library), fn one -> ProviderCode.param(one, at) end)
+
+    %Decl{at: at, name: name(lists, part, library), params: params, ret: ret, body: WrittenCode.block(at, items)}
+  end
+
+  fn plain(lists: ItemLists, at: Int, entries: [EntryCode], shared: [Provider]) :: Ast.Expr do
+    let count = "#{List.length(shared)}"
+    let functions = List.map(entries, fn e -> {:capture, at, "", EntryCode.item_name(e, lists.suffix), count} end)
+
+    WrittenCode.each_called(
+      lists.program,
+      at,
+      "map",
+      functions,
+      List.map(shared, fn one -> ProviderCode.value(one, at) end)
+    )
+  end
+
+  # Concatenates the items of the modules. Modules without items have no function.
+  pub fn given_by(lists: ItemLists, at: Int, named: [NamedModules.Found], library: String) :: Ast.Expr do
+    let functions = List.flat_map(named, fn found ->
+      let {module, _} = found
+
+      case Map.get(lists.parts, module) do
+        nil -> []
+        part -> if (List.member?(libraries(part), library)), do: [reference(lists, at, part, library)], else: []
+      end
+    end)
+
+    WrittenCode.each_called(lists.program, at, "flat_map", functions, [])
+  end
+
+  fn reference(lists: ItemLists, at: Int, part: ModuleEntries, library: String) :: Ast.Expr do
+    let values = List.map(taken(lists, part, library), fn one -> ProviderCode.value(one, at) end)
+    let module = Program.reference(part.module.name)
+    let function = name(lists, part, library)
+
+    if (values == []) do
+      {:capture, at, module, function, "0"}
+    else
+      {:lambda, at, [], {:remote, at, module, function, values}}
+    end
+  end
+
+  fn name(lists: ItemLists, part: ModuleEntries, library: String) :: String do
+    let own = "entries@" <> String.replace(library, ".", "_")
+
+    if (changes?(lists, part, library)), do: own <> lists.suffix, else: own
+  end
+end

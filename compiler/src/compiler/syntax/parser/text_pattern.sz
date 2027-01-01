@@ -1,0 +1,52 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+
+# `"/hello/" <> name`: a literal prefix, and a pattern for the rest.
+mod TextPattern do
+  pub fn of(e: Ast.Expr) :: Parsed.Checked(Ast.Pat), do: started(Ast.start(e), pieces(e), "")
+
+  fn pieces(e: Ast.Expr) :: [Ast.Expr] do
+    case e do
+      {:binary, _, :scat, left, right} -> pieces(left) ++ pieces(right)
+      _ -> [e]
+    end
+  end
+
+  fn started(at: Int, pieces: [Ast.Expr], start: String) :: Parsed.Checked(Ast.Pat) do
+    case pieces do
+      [] -> {:ok, {:p_text, at, start}}
+
+      [last] -> ended(at, start, last)
+
+      [piece | rest] ->
+        with {:ok, text} <- literal(piece, :text_pattern_start) do
+          started(at, rest, start <> text)
+        end
+    end
+  end
+
+  fn ended(at: Int, start: String, last: Ast.Expr) :: Parsed.Checked(Ast.Pat) do
+    case last do
+      {:name, place, name} -> {:ok, {:p_prefix, at, start, {:p_name, place, name}}}
+
+      _ ->
+        with {:ok, text} <- literal(last, :text_pattern_rest) do
+          {:ok, {:p_text, at, start <> text}}
+        end
+    end
+  end
+
+  fn literal(e: Ast.Expr, refusal: Msg.Key) :: Parsed.Checked(String) do
+    case e do
+      {:string, _, _} ->
+        with {:ok, pattern} <- Pattern.of(e) do
+          case pattern do
+            {:p_text, _, text} -> {:ok, text}
+            _ -> {:error, Ast.at(e), Msg.of(refusal, [])}
+          end
+        end
+
+      _ -> {:error, Ast.start(e), Msg.of(refusal, [])}
+    end
+  end
+end

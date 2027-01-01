@@ -1,0 +1,86 @@
+from compiler.llvm import { AllocaSize, FieldKinds }
+mod AllocaSize do
+  type Measure = {Int, Int}
+
+  pub fn page_bytes() :: Int, do: 4096
+
+  pub fn of_row(row: String) :: Int do
+    case if (String.starts_with?(row, "  store ")), do: nil, else: String.index_of(row, " = alloca ") do
+      nil -> 0
+      at -> of_kind(before_align(String.slice(row, at + 10, String.byte_size(row) - at - 10)))
+    end
+  end
+
+  pub fn of_kind(kind: String) :: Int do
+    case kind do
+      "ptr" -> 8
+
+      "%zy.text" -> 24
+
+      _ ->
+        let {bytes, _} = measured(String.trim(kind))
+
+        bytes
+    end
+  end
+
+  fn before_align(text: String) :: String do
+    case String.split_once(text, ", align") do
+      nil -> text
+      {kind, _} -> kind
+    end
+  end
+
+  fn measured(kind: String) :: Measure do
+    cond do
+      String.starts_with?(kind, "{") -> structure(FieldKinds.all(kind))
+      String.starts_with?(kind, "[") or String.starts_with?(kind, "<") -> repeated(kind)
+      kind == "ptr" or kind == "double" -> {8, 8}
+      kind == "%zy.text" or kind == "%zy.array" -> {24, 8}
+      kind == "%zy.fn" -> {16, 8}
+      true -> number(kind)
+    end
+  end
+
+  fn structure(fields: [String]) :: Measure do
+    let {size, align} = List.reduce(fields, {0, 1}, fn field, before -> after_field(before, field) end)
+
+    {rounded(size, align), align}
+  end
+
+  fn after_field(before: Measure, field: String) :: Measure do
+    let {size, align} = before
+    let {bytes, own} = measured(field)
+
+    {rounded(size, own) + bytes, if (own > align), do: own, else: align}
+  end
+
+  fn repeated(kind: String) :: Measure do
+    case FieldKinds.repeated(kind) do
+      nil ->
+        {page_bytes(), 8}
+
+      {count, item} ->
+        let {bytes, align} = measured(item)
+
+        {count * bytes, align}
+    end
+  end
+
+  fn number(kind: String) :: Measure do
+    case String.to_int(String.slice(kind, 1, String.byte_size(kind) - 1)) do
+      nil ->
+        {page_bytes(), 8}
+
+      bits ->
+        let bytes = List.find([1, 2, 4, 8], fn size -> bits <= size * 8 end)
+
+        case bytes do
+          nil -> {16, 16}
+          size -> {size, size}
+        end
+    end
+  end
+
+  fn rounded(size: Int, align: Int) :: Int, do: (size + align - 1) / align * align
+end

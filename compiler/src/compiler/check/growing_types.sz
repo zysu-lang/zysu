@@ -1,0 +1,41 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.program import { Named }
+
+mod GrowingTypes do
+  pub fn shown(need: Need.T, path: [Need.T]) :: String do
+    case need do
+      {:instance, f, env} ->
+        let name = largest(env)
+        let own = List.flat_map(path, fn one ->
+          case one do
+            {:instance, other, bound} when other.name == f.name and other.module == f.module -> types(bound, name)
+            _ -> []
+          end
+        end)
+
+        if (List.length(own) < 3), do: "", else: String.join(List.take(own, 3) ++ ["..."], " -> ")
+
+      _ -> ""
+    end
+  end
+
+  fn types(env: Unify.Env, name: String) :: [String] do
+    case Named.find(env, name) do
+      nil -> []
+      t -> [Text.shortened(Type.show(t), 40)]
+    end
+  end
+
+  fn largest(env: Unify.Env) :: String do
+    let {name, _} = List.reduce(env, {"", 0}, fn bound, best ->
+      let {name, t} = bound
+      let {_, most} = best
+      let size = String.byte_size(Type.key(t))
+
+      if (size > most), do: {name, size}, else: best
+    end)
+
+    name
+  end
+end

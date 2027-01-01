@@ -1,0 +1,55 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+mod Trivial do
+  pub fn type?(p: Program, t: Type.T) :: Bool, do: plain?(p, t, [])
+
+  # Whether, besides, a name holds the value itself. A large record is an address: two names share its place, so it
+  # cannot be changed in place without knowing that nobody else reads it.
+  pub fn by_value?(p: Program, t: Type.T) :: Bool, do: type?(p, t) and not Shape.by_address?(p, t)
+
+  pub fn resource_unit(name: String) :: String do
+    case name do
+      "std.internal.runtime.Descriptor" -> "Descriptors"
+      "std.os.TaskCell" -> "TaskCell"
+      _ -> ""
+    end
+  end
+
+  fn plain?(p: Program, t: Type.T, seen: [String]) :: Bool do
+    case KnownShapes.known_of(p, t) do
+      nil -> computed(p, t, seen)
+      known -> known.trivial
+    end
+  end
+
+  fn computed(p: Program, t: Type.T, seen: [String]) :: Bool do
+    case Recursion.key(p, t) do
+      nil -> all_plain?(p, t, seen)
+      key -> not List.member?(seen, key) and all_plain?(p, t, [key | seen])
+    end
+  end
+
+  fn all_plain?(p: Program, t: Type.T, seen: [String]) :: Bool do
+    case Types.resolve(p, t) do
+      :int -> true
+      :float -> true
+      :bool -> true
+      :nothing -> true
+      :unit -> true
+      :never -> true
+      :range -> true
+      {:sized, _, _} -> true
+      {:atom, _} -> true
+      {:pointer, _} -> true
+      {:pid, _} -> true
+      {:reply, _} -> true
+      {:tuple, items} -> List.all?(items, fn item -> plain?(p, item, seen) end)
+      {:record, name, _} when resource_unit(name) != "" -> false
+      {:record, name, args} -> List.all?(Types.record_types(p, name, args), fn item -> plain?(p, item, seen) end)
+      {:opt, wrapped} -> plain?(p, wrapped, seen)
+      {:union, alts} -> List.all?(alts, fn alt -> plain?(p, alt, seen) end)
+      _ -> false
+    end
+  end
+end

@@ -1,0 +1,29 @@
+mod Term do
+  pub struct
+    library: String,
+    positive: Bool,
+    span: Span
+
+  pub fn unknown(library: String) :: Term, do: outside(library, Span.nothing())
+
+  pub fn outside(library: String, span: Span) :: Term, do: %Term{library: library, positive: false, span: span}
+
+  pub fn exactly(library: String, version: Version) :: Term do
+    %Term{library: library, positive: true, span: Span.only(version)}
+  end
+
+  pub fn opposite(term: Term) :: Term, do: %Term{term | positive: not term.positive}
+
+  pub fn both(a: Term, b: Term) :: Term do
+    case {a.positive, b.positive} do
+      {true, true} -> %Term{a | span: Span.both(a.span, b.span)}
+      {true, false} -> %Term{a | span: Span.both(a.span, Span.except(b.span))}
+      {false, true} -> %Term{b | span: Span.both(b.span, Span.except(a.span))}
+      {false, false} -> %Term{a | span: Span.either(a.span, b.span)}
+    end
+  end
+
+  pub fn impossible?(term: Term) :: Bool, do: term.positive and Span.empty?(term.span)
+
+  pub fn implies?(a: Term, b: Term) :: Bool, do: impossible?(both(a, opposite(b)))
+end

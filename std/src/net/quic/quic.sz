@@ -1,0 +1,1791 @@
+from std.net.tls import { TlsConfig }
+from std.os.Processes import { ExitReason }
+from std.internal.crypto import { QuicCrypto }
+from std.internal.runtime import { Naps, StackRoom }
+from std.os import { Clock, Mailbox, Processes, Random }
+from std.net import { Ip, NetError, Udp, UdpBatch, UdpSocket }
+
+mod Quic do
+  pub type Msg =
+    | {:datagram, Binary, Ip.Address, Int}
+    | {:open, Bool, Pid(Answer)}
+    | {:write, Int, Binary, Bool, Pid(Answer)}
+    | {:read, Int, Int, Pid(Answer)}
+    | {:next_of, Int, Int, (Binary, Bool) -> :ok}
+    | {:rest, Int, Pid(Answer)}
+    | {:accept, Pid(Answer)}
+    | {:reset, Int, Int}
+    | {:stop, Int, Int}
+    | {:leaving, Int, () -> :ok, Pid(Answer)}
+    | {:send_datagram, Binary, Pid(Answer)}
+    | {:recv_datagram, Pid(Answer)}
+    | {:ready, Pid(Answer)}
+    | {:update_keys, Pid(Answer)}
+    | {:token, Pid(Answer)}
+    | {:watch, (Int, Binary, Bool) -> :ok}
+    | {:written, Int, Pid(Answer)}
+    | {:delivered, Pid(Answer)}
+    | {:priority, Int, Int, Bool}
+    | {:may_open, Int, Pid(Answer)}
+    | {:address, Pid(Answer)}
+    | {:keep, Int}
+    | {:close, Int, String}
+    | :reader_ended
+    | :sent
+
+  pub type Out = {:send, [{Ip.Address, Int, Binary}]} | :stop
+
+  pub type Answer =
+    | :done
+    | {:opened, Int}
+    | {:data, Binary, Bool}
+    | {:reset, Int}
+    | {:stopped, Int}
+    | {:stream, Int}
+    | {:datagram, Binary}
+    | {:token, Binary}
+    | {:address, Ip.Address, Int}
+    | :refused
+    | {:closed, Int, Bool, String}
+
+  pub type Control = {:cid, Binary, Pid(Msg)} | {:gone, [Binary]} | {:down, Int, ExitReason} | :stop | :halt
+
+  pub type Accepted = {:conn, Pid(Msg), String, Int} | :ended
+
+  pub type Error = :closed | :timeout | :refused | {:connection, Int, Bool, String} | {:reset, Int} | {:stopped, Int}
+
+  pub type Read = {:data, Binary, Bool} | {:error, Error}
+
+  pub fn config() :: QuicConfig, do: QuicConn.config()
+
+  pub fn with_congestion(config: QuicConfig, which: :cubic | :new_reno) :: QuicConfig do
+    %QuicConfig{config | cubic: which == :cubic}
+  end
+
+  pub fn with_idle_timeout(config: QuicConfig, ms: Int) :: QuicConfig, do: %QuicConfig{config | idle_ms: ms}
+
+  pub fn with_handshake_timeout(config: QuicConfig, ms: Int) :: QuicConfig, do: %QuicConfig{config | handshake_ms: ms}
+
+  pub fn with_retry(config: QuicConfig, on: Bool) :: QuicConfig, do: %QuicConfig{config | retry: on}
+
+  pub fn with_streams(config: QuicConfig, bidirectional: Int, unidirectional: Int) :: QuicConfig do
+    %QuicConfig{config | streams_bidi: bidirectional, streams_uni: unidirectional}
+  end
+
+  pub fn with_version(config: QuicConfig, version: Int) :: QuicConfig, do: %QuicConfig{config | version: version}
+
+  pub fn with_token(config: QuicConfig, token: Binary) :: QuicConfig, do: %QuicConfig{config | token: token}
+
+  pub fn with_limits(config: QuicConfig, connections: Int, per_address: Int) :: QuicConfig do
+    %QuicConfig{config | half_open: connections, per_address: per_address}
+  end
+
+  fn now_us() :: Int, do: Clock.monotonic_ns() / 1000
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn no_endpoint() :: Pid(Quic.Control), do: Processes.pid_from(0)
+
+  fn driver(
+    conn: QuicConn,
+    me: Pid(Quic.Msg),
+    socket: UdpSocket,
+    endpoint: Pid(Quic.Control),
+    accepted: Pid(Quic.Accepted),
+    own_socket: Bool
+  ) :: QuicDriver do
+    %QuicDriver{
+      conn: conn,
+      me: me,
+      socket: socket,
+      endpoint: endpoint,
+      accepted: accepted,
+      readers: [],
+      writers: [],
+      acceptors: [],
+      streams: [],
+      openers: [],
+      receivers: [],
+      waiters: [],
+      ended: false,
+      code: -1,
+      application: false,
+      reason: "",
+      cids: [],
+      own_socket: own_socket,
+      token: Binary.new(0),
+      watch: [],
+      sender: [],
+      sending: 0,
+      naps: %Naps{}
+    }
+  end
+
+  type Pause = :over | {:quiet, QuicDriver}
+
+  # Sleeps here, where the stack is shallow, and returns the stack pages below this point.
+  fn resting(sink pause: Pause) :: :ok do
+    case pause do
+      :over -> :ok
+
+      {:quiet, d} ->
+        let me = d.me
+        let left = until_due(d)
+
+        resting(woken(d, StackRoom.asleep(fn -> Processes.take(me, left) end)))
+    end
+  end
+
+  fn woken(sink d: QuicDriver, got: Processes.Taken(Quic.Msg)) :: Pause do
+    cold()
+    driving(d, got)
+  end
+
+  fn until_due(d: QuicDriver) :: Int do
+    let next = QuicConn.deadline(d.conn)
+    let at = now_us()
+
+    if (next == 0), do: -1, else: if (next <= at), do: 0, else: (next - at + 999) / 1000
+  end
+
+  # Idle. The sender has sent everything, since only this process gives it work, so it ends until the next answer.
+  fn calmed(sink d: QuicDriver) :: Pause do
+    cold()
+
+    let work = QuicConn.work(d.conn)
+
+    if (d.dozing) do
+      # 8: a WebSocket pong is 6 bytes in an HTTP/3 DATA frame.
+      let {naps, sleeps} = Naps.again(d.naps, now_us() / 1000, work, 8)
+
+      if (sleeps) do
+        {:quiet, %QuicDriver{d | naps: naps}}
+      else
+        driving(%QuicDriver{d | dozing: false}, :empty)
+      end
+    else
+      let naps = %Naps{work: work}
+
+      if (d.sending == 0) do
+        List.each(d.sender, fn s -> Processes.post(s, :stop) end)
+        {:quiet, %QuicDriver{d | dozing: true, naps: naps, sender: []}}
+      else
+        {:quiet, %QuicDriver{d | dozing: true, naps: naps}}
+      end
+    end
+  end
+
+  fn driving(sink given: QuicDriver, got: Processes.Taken(Quic.Msg)) :: Pause do
+    let d = case got do
+      {:value, msg} -> batch(handled(given, msg), 32)
+      :empty -> given
+    end
+    let now = now_us()
+    let due = QuicConn.deadline(d.conn)
+    let timed = if (due > 0 and now >= due), do: %QuicDriver{d | conn: QuicConn.on_timer(d.conn, now)}, else: d
+    let sent = dispatched(transmitted(%QuicDriver{timed | conn: QuicConn.flush(timed.conn, now)}))
+    let flushed = if (sent.writers == []), do: sent, else: writers_served(sent)
+
+    if (QuicConn.closed?(flushed.conn)) do
+      finished(flushed)
+      :over
+    else
+      let left = until_due(flushed)
+      let most = if (flushed.dozing), do: Naps.together_ms(), else: Naps.quiet_ms()
+      let long = left < 0 or left > most
+      let found = Processes.take(flushed.me, if (long), do: most, else: left)
+
+      case found do
+        :empty when long -> calmed(flushed)
+        _ -> driving(flushed, found)
+      end
+    end
+  end
+
+  fn writers_served(sink d: QuicDriver) :: QuicDriver do
+    let ready = List.filter(d.writers, fn w -> QuicConn.goes_on?(d.conn, writer_id(w)) end)
+
+    if (ready == []) do
+      d
+    else
+      List.each(ready, fn w -> Processes.post(writer_pid(w), :done) end)
+      %QuicDriver{d | writers: List.filter(d.writers, fn w -> not List.member?(ready, w) end)}
+    end
+  end
+
+  fn batch(sink d: QuicDriver, left: Int) :: QuicDriver do
+    if (left <= 0) do
+      d
+    else
+      case Processes.take(d.me, 0) do
+        :empty -> d
+        {:value, msg} -> batch(handled(d, msg), left - 1)
+      end
+    end
+  end
+
+  fn transmitted(sink d: QuicDriver) :: QuicDriver do
+    let socket = d.socket
+    let out = d.conn.out
+
+    case out do
+      [] -> d
+
+      [one] ->
+        if (d.sending == 0) do
+          sent(socket, one)
+          %QuicDriver{d | conn: QuicConn.out_cleared(d.conn)}
+        else
+          handed(%QuicDriver{d | conn: QuicConn.out_cleared(d.conn)}, out)
+        end
+
+      _ ->
+        if (d.sending == 0 and not QuicConn.established?(d.conn)) do
+          all_sent(socket, List.reverse(out))
+          %QuicDriver{d | conn: QuicConn.out_cleared(d.conn)}
+        else
+          handed(%QuicDriver{d | conn: QuicConn.out_cleared(d.conn)}, out)
+        end
+    end
+  end
+
+  fn handed(sink d: QuicDriver, newest: [{Ip.Address, Int, Binary}]) :: QuicDriver do
+    let batch = List.reverse(newest)
+    let count = d.sending + 1
+
+    case d.sender do
+      [pid | _] ->
+        Processes.post(pid, {:send, batch})
+        %QuicDriver{d | sending: count}
+
+      [] ->
+        let me = d.me
+        let socket = d.socket
+        let pid = spawn_link fn -> sending(socket, me) end
+
+        Processes.post(pid, {:send, batch})
+        %QuicDriver{d | sender: [pid], sending: count}
+    end
+  end
+
+  fn sending(socket: UdpSocket, conn: Pid(Quic.Msg)) :: :ok receives Quic.Out do
+    case Processes.take(self(), -1) do
+      {:value, {:send, batch}} ->
+        all_sent(socket, batch)
+        Processes.post(conn, :sent)
+        sending(socket, conn)
+
+      {:value, :stop} -> :ok
+
+      :empty -> sending(socket, conn)
+    end
+  end
+
+  fn all_sent(socket: UdpSocket, items: [{Ip.Address, Int, Binary}]) :: :ok do
+    case items do
+      [] -> :ok
+
+      [{address, port, data} | rest] ->
+        let step = Binary.size(data)
+        let {run, later} = run_of(rest, address, port, step, [data])
+
+        case run do
+          [one] -> sent(socket, {address, port, one})
+
+          _ ->
+            let joined = Binary.from_string(String.concat(List.map(List.reverse(run), fn part -> text_of(part) end)))
+            let _ = Udp.write_segmented(socket, joined, step, address, port)
+
+            :ok
+        end
+        all_sent(socket, later)
+    end
+  end
+
+  fn run_of(
+    items: [{Ip.Address, Int, Binary}],
+    address: Ip.Address,
+    port: Int,
+    step: Int,
+    acc: [Binary]
+  ) :: {[Binary], [{Ip.Address, Int, Binary}]} do
+    case items do
+      [{a, p, data} | rest] ->
+        let size = Binary.size(data)
+
+        cond do
+          a != address or p != port or size > step or size == 0 -> {acc, items}
+          size == step -> run_of(rest, address, port, step, [data | acc])
+          true -> {[data | acc], rest}
+        end
+
+      [] -> {acc, items}
+    end
+  end
+
+  fn sent(socket: UdpSocket, item: {Ip.Address, Int, Binary}) :: :ok do
+    let {address, port, data} = item
+    let _ = Udp.write_to(socket, address, port, data)
+
+    :ok
+  end
+
+  fn dispatched(sink d: QuicDriver) :: QuicDriver do
+    let events = List.reverse(d.conn.events)
+
+    if (events == []) do
+      d
+    else
+      dispatched(transmitted_if(each_event(%QuicDriver{d | conn: QuicConn.events_cleared(d.conn)}, events)))
+    end
+  end
+
+  fn transmitted_if(sink d: QuicDriver) :: QuicDriver do
+    let now = now_us()
+
+    transmitted(%QuicDriver{d | conn: QuicConn.flush(d.conn, now)})
+  end
+
+  fn each_event(sink d: QuicDriver, events: [QuicConn.Event]) :: QuicDriver do
+    case events do
+      [] -> d
+      [e | rest] -> each_event(on_event(d, e), rest)
+    end
+  end
+
+  fn on_event(sink d: QuicDriver, e: QuicConn.Event) :: QuicDriver do
+    case e do
+      :established ->
+        let alpn = case QuicConn.alpn(d.conn) do
+          nil -> ""
+          found -> found
+        end
+
+        Processes.post(d.accepted, {:conn, d.me, alpn, QuicConn.streams_allowed(d.conn)})
+        List.each(d.waiters, fn w -> Processes.post(w, :done) end)
+        %QuicDriver{d | waiters: []}
+
+      {:stream, id} ->
+        case d.watch do
+          [tell | _] -> announced(d, tell, id)
+
+          [] ->
+            case d.acceptors do
+              [first | rest] ->
+                Processes.post(first, {:stream, id})
+                %QuicDriver{d | acceptors: rest}
+
+              [] -> %QuicDriver{d | streams: d.streams ++ [id]}
+            end
+        end
+
+      {:readable, id} ->
+        let awake = if (d.resters == []), do: d, else: resters_woken(d, id)
+        let read = if (awake.readers == []), do: awake, else: readers_served(awake, id)
+
+        if ((id &&& 2) != 0), do: next_served(read, id), else: read
+
+      {:writable, id} ->
+        let code = QuicConn.stop_code(d.conn, id)
+
+        if (code < 0) do
+          d
+        else
+          let mine = List.filter(d.writers, fn w -> writer_id(w) == id end)
+
+          List.each(mine, fn w -> Processes.post(writer_pid(w), {:stopped, code}) end)
+          List.each(List.filter(d.leaving, fn one -> leaving_id(one) == id end), fn one -> leaving_told(one) end)
+          unwatched(%QuicDriver{d | writers: List.filter(d.writers, fn w -> writer_id(w) != id end)}, id)
+        end
+
+      {:streams, bidi} -> openers_served(d, bidi)
+
+      :datagram ->
+        case d.receivers do
+          [] -> d
+          [first | rest] -> datagram_given(%QuicDriver{d | receivers: rest}, first)
+        end
+
+      {:closed, code, application, reason} ->
+        all_closed(%QuicDriver{d | ended: true, code: code, application: application, reason: reason})
+
+      {:cid, id} ->
+        Processes.post(d.endpoint, {:cid, id, d.me})
+        %QuicDriver{d | cids: [id | d.cids]}
+
+      {:cid_retired, id} ->
+        Processes.post(d.endpoint, {:gone, [id]})
+        d
+
+      {:token, token} -> %QuicDriver{d | token: token}
+    end
+  end
+
+  fn announced(sink d: QuicDriver, tell: (Int, Binary, Bool) -> :ok, id: Int) :: QuicDriver do
+    if (QuicConn.pending?(d.conn, id)) do
+      let next = %QuicDriver{d | conn: QuicConn.read_into(d.conn, id, 65536)}
+      let got = next.conn.got
+
+      case got do
+        {:data, data, last} ->
+          tell(id, data, last)
+          next
+
+        _ ->
+          tell(id, Binary.new(0), false)
+          next
+      end
+    else
+      tell(id, Binary.new(0), false)
+      d
+    end
+  end
+
+  fn writer_id(w: {Int, Pid(Quic.Answer)}) :: Int do
+    let {id, _} = w
+
+    id
+  end
+
+  fn writer_pid(w: {Int, Pid(Quic.Answer)}) :: Pid(Quic.Answer) do
+    let {_, pid} = w
+
+    pid
+  end
+
+  fn leaving_id(one: {Int, () -> :ok}) :: Int do
+    let {id, _} = one
+
+    id
+  end
+
+  fn leaving_told(one: {Int, () -> :ok}) :: :ok do
+    let {_, tell} = one
+
+    tell()
+  end
+
+  fn unwatched(sink d: QuicDriver, id: Int) :: QuicDriver do
+    case d.leaving do
+      [] -> d
+      some -> %QuicDriver{d | leaving: List.filter(some, fn one -> leaving_id(one) != id end)}
+    end
+  end
+
+  fn closed_reply(d: QuicDriver) :: Quic.Answer, do: {:closed, d.code, d.application, d.reason}
+
+  fn all_closed(sink d: QuicDriver) :: QuicDriver do
+    let answer = closed_reply(d)
+
+    List.each(d.readers, fn r -> Processes.post(reader_pid(r), answer) end)
+    List.each(d.writers, fn w -> Processes.post(writer_pid(w), answer) end)
+    List.each(d.resters, fn w -> Processes.post(writer_pid(w), answer) end)
+    List.each(d.acceptors, fn a -> Processes.post(a, answer) end)
+    List.each(d.openers, fn o -> Processes.post(opener_pid(o), answer) end)
+    List.each(d.receivers, fn r -> Processes.post(r, answer) end)
+    List.each(d.waiters, fn w -> Processes.post(w, answer) end)
+    List.each(d.watch, fn tell -> tell(-1, Binary.new(0), true) end)
+    List.each(d.leaving, fn one -> leaving_told(one) end)
+    let quiet = %QuicDriver{d | readers: [], writers: [], acceptors: [], openers: [], receivers: []}
+
+    %QuicDriver{quiet | waiters: [], watch: [], leaving: [], nexts: [], resters: []}
+  end
+
+  fn reader_pid(r: {Int, Int, Pid(Quic.Answer)}) :: Pid(Quic.Answer) do
+    let {_, _, pid} = r
+
+    pid
+  end
+
+  fn reader_id(r: {Int, Int, Pid(Quic.Answer)}) :: Int do
+    let {id, _, _} = r
+
+    id
+  end
+
+  fn opener_pid(o: {Bool, Pid(Quic.Answer)}) :: Pid(Quic.Answer) do
+    let {_, pid} = o
+
+    pid
+  end
+
+  fn readers_served(sink d: QuicDriver, id: Int) :: QuicDriver do
+    let mine = List.filter(d.readers, fn r -> reader_id(r) == id end)
+    let others = List.filter(d.readers, fn r -> reader_id(r) != id end)
+
+    List.reduce(mine, %QuicDriver{d | readers: others}, fn r, acc -> read_for(acc, r) end)
+  end
+
+  fn read_for(sink d: QuicDriver, r: {Int, Int, Pid(Quic.Answer)}) :: QuicDriver do
+    let {id, max, pid} = r
+    let next = %QuicDriver{d | conn: QuicConn.read_into(d.conn, id, max)}
+    let got = next.conn.got
+
+    case got do
+      {:data, data, last} ->
+        Processes.post(pid, {:data, data, last})
+        next
+
+      {:reset, code} ->
+        Processes.post(pid, {:reset, code})
+        next
+
+      :wait -> %QuicDriver{next | readers: next.readers ++ [r]}
+
+      :none ->
+        Processes.post(pid, :refused)
+        next
+    end
+  end
+
+  fn resters_woken(sink d: QuicDriver, id: Int) :: QuicDriver do
+    let {mine, others} = List.partition(d.resters, fn w -> writer_id(w) == id end)
+
+    List.each(mine, fn w -> Processes.post(writer_pid(w), :done) end)
+    %QuicDriver{d | resters: others}
+  end
+
+  fn next_id(n: {Int, Int, (Binary, Bool) -> :ok}) :: Int do
+    let {id, _, _} = n
+
+    id
+  end
+
+  fn next_served(sink d: QuicDriver, id: Int) :: QuicDriver do
+    let {mine, others} = List.partition(d.nexts, fn n -> next_id(n) == id end)
+
+    List.reduce(mine, %QuicDriver{d | nexts: others}, fn n, acc -> next_for(acc, n) end)
+  end
+
+  # Tells the next bytes now, or when they come. Flow control credit is granted here, so not asking again slows the peer
+  # down. A reset stream gives an empty end, and an unknown one nothing.
+  fn next_for(sink d: QuicDriver, n: {Int, Int, (Binary, Bool) -> :ok}) :: QuicDriver do
+    let {id, max, tell} = n
+    let next = %QuicDriver{d | conn: QuicConn.read_into(d.conn, id, max)}
+
+    case next.conn.got do
+      {:data, data, last} ->
+        tell(data, last)
+        next
+
+      {:reset, _} ->
+        tell(Binary.new(0), true)
+        next
+
+      :wait -> %QuicDriver{next | nexts: [n | next.nexts]}
+
+      :none -> next
+    end
+  end
+
+  fn openers_served(sink d: QuicDriver, bidi: Bool) :: QuicDriver do
+    let mine = List.filter(d.openers, fn o -> opener_bidi(o) == bidi end)
+    let others = List.filter(d.openers, fn o -> opener_bidi(o) != bidi end)
+
+    List.reduce(mine, %QuicDriver{d | openers: others}, fn o, acc -> open_for(acc, bidi, opener_pid(o)) end)
+  end
+
+  fn opener_bidi(o: {Bool, Pid(Quic.Answer)}) :: Bool do
+    let {bidi, _} = o
+
+    bidi
+  end
+
+  fn open_for(sink d: QuicDriver, bidi: Bool, pid: Pid(Quic.Answer)) :: QuicDriver do
+    let next = %QuicDriver{d | conn: QuicConn.open_into(d.conn, bidi)}
+    let id = next.conn.opened
+
+    if (id >= 0) do
+      Processes.post(pid, {:opened, id})
+      next
+    else
+      if (QuicConn.open?(next.conn)) do
+        %QuicDriver{next | openers: next.openers ++ [{bidi, pid}]}
+      else
+        Processes.post(pid, closed_reply(next))
+        next
+      end
+    end
+  end
+
+  fn datagram_given(sink d: QuicDriver, pid: Pid(Quic.Answer)) :: QuicDriver do
+    let next = %QuicDriver{d | conn: QuicConn.datagram_into(d.conn)}
+    let got = next.conn.taken
+
+    case got do
+      [data | _] ->
+        Processes.post(pid, {:datagram, data})
+        next
+
+      [] -> %QuicDriver{next | receivers: next.receivers ++ [pid]}
+    end
+  end
+
+  fn handled(sink d: QuicDriver, msg: Quic.Msg) :: QuicDriver do
+    let now = now_us()
+
+    case msg do
+      {:datagram, data, address, port} -> %QuicDriver{d | conn: QuicConn.received(d.conn, data, address, port, now)}
+
+      {:open, bidi, pid} ->
+        if (d.ended) do
+          Processes.post(pid, closed_reply(d))
+          d
+        else
+          open_for(d, bidi, pid)
+        end
+
+      {:write, id, data, fin, pid} ->
+        if (d.ended) do
+          Processes.post(pid, closed_reply(d))
+          d
+        else
+          let still = if (fin), do: unwatched(d, id), else: d
+          let next = %QuicDriver{still | conn: QuicConn.write_into(still.conn, id, data, fin)}
+          let ok = next.conn.ok
+          let code = QuicConn.stop_code(next.conn, id)
+
+          cond do
+            not ok ->
+              Processes.post(pid, if (code >= 0), do: {:stopped, code}, else: :refused)
+              next
+
+            not fin and not QuicConn.room?(next.conn, id) ->
+              %QuicDriver{next | writers: next.writers ++ [{id, pid}]}
+
+            true ->
+              Processes.post(pid, :done)
+              next
+          end
+        end
+
+      {:read, id, max, pid} ->
+        if (d.ended) do
+          Processes.post(pid, closed_reply(d))
+          d
+        else
+          read_for(d, {id, max, pid})
+        end
+
+      {:next_of, id, max, tell} -> if (d.ended), do: d, else: next_for(d, {id, max, tell})
+
+      {:rest, id, pid} ->
+        if (not d.ended and QuicConn.silent?(d.conn, id)) do
+          %QuicDriver{d | resters: [{id, pid} | d.resters]}
+        else
+          Processes.post(pid, :done)
+          d
+        end
+
+      {:accept, pid} ->
+        case d.streams do
+          [id | rest] ->
+            Processes.post(pid, {:stream, id})
+            %QuicDriver{d | streams: rest}
+
+          [] ->
+            if (d.ended) do
+              Processes.post(pid, closed_reply(d))
+              d
+            else
+              %QuicDriver{d | acceptors: d.acceptors ++ [pid]}
+            end
+        end
+
+      {:reset, id, code} -> unwatched(%QuicDriver{d | conn: QuicConn.reset(d.conn, id, code)}, id)
+
+      {:leaving, id, tell, pid} ->
+        let code = QuicConn.stop_code(d.conn, id)
+
+        if (d.ended or code >= 0) do
+          Processes.post(pid, if (d.ended), do: closed_reply(d), else: {:stopped, code})
+          d
+        else
+          Processes.post(pid, :done)
+          %QuicDriver{d | leaving: [{id, tell} | d.leaving]}
+        end
+
+      {:stop, id, code} -> unread(%QuicDriver{d | conn: QuicConn.stop(d.conn, id, code)}, id)
+
+      {:send_datagram, data, pid} ->
+        let next = %QuicDriver{d | conn: QuicConn.write_datagram_into(d.conn, data)}
+
+        Processes.post(pid, if (next.conn.ok), do: :done, else: :refused)
+        next
+
+      {:recv_datagram, pid} ->
+        if (d.ended) do
+          Processes.post(pid, closed_reply(d))
+          d
+        else
+          datagram_given(d, pid)
+        end
+
+      {:ready, pid} ->
+        cond do
+          d.ended ->
+            Processes.post(pid, closed_reply(d))
+            d
+
+          QuicConn.established?(d.conn) ->
+            Processes.post(pid, :done)
+            d
+
+          true -> %QuicDriver{d | waiters: d.waiters ++ [pid]}
+        end
+
+      {:update_keys, pid} ->
+        let next = %QuicDriver{d | conn: QuicConn.update_keys_into(d.conn, now)}
+
+        Processes.post(pid, if (next.conn.ok), do: :done, else: :refused)
+        next
+
+      {:token, pid} ->
+        Processes.post(pid, {:token, d.token})
+        d
+
+      {:watch, tell} ->
+        if (d.ended) do
+          tell(-1, Binary.new(0), true)
+          d
+        else
+          let waiting = d.streams
+
+          List.reduce(waiting, %QuicDriver{d | streams: [], watch: [tell]}, fn id, acc -> announced(acc, tell, id) end)
+        end
+
+      {:written, id, pid} ->
+        Processes.post(pid, if (QuicConn.written?(d.conn, id)), do: :done, else: :refused)
+        d
+
+      {:delivered, pid} ->
+        Processes.post(pid, if (QuicConn.delivered?(d.conn)), do: :done, else: :refused)
+        d
+
+      {:priority, id, urgency, incremental} ->
+        if (id < 0) do
+          %QuicDriver{d | conn: QuicConn.prioritized_by_default(d.conn, urgency, incremental)}
+        else
+          %QuicDriver{d | conn: QuicConn.prioritized(d.conn, id, urgency, incremental)}
+        end
+
+      {:may_open, id, pid} ->
+        Processes.post(pid, if (QuicConn.peer_may_open?(d.conn, id)), do: :done, else: :refused)
+        d
+
+      {:address, pid} ->
+        let {address, port} = QuicConn.peer_address(d.conn)
+
+        Processes.post(pid, {:address, address, port})
+        d
+
+      {:keep, id} -> %QuicDriver{d | conn: QuicConn.kept_by(d.conn, id)}
+
+      {:close, code, reason} ->
+        let closing = %QuicDriver{d | conn: QuicConn.close(d.conn, code, reason, now)}
+
+        if (closing.ended) do
+          closing
+        else
+          all_closed(%QuicDriver{closing | ended: true, code: code, application: true, reason: reason})
+        end
+
+      :reader_ended -> %QuicDriver{d | conn: QuicConn.close(d.conn, 0, "", now)}
+
+      :sent ->
+        let left = d.sending - 1
+
+        %QuicDriver{d | sending: left}
+    end
+  end
+
+  fn unread(sink given: QuicDriver, id: Int) :: QuicDriver do
+    let {resting, others} = List.partition(given.resters, fn w -> writer_id(w) == id end)
+    let d = %QuicDriver{given | resters: others}
+
+    List.each(resting, fn w -> Processes.post(writer_pid(w), :refused) end)
+    if (d.readers == []) do
+      d
+    else
+      let mine = List.filter(d.readers, fn r -> reader_id(r) == id end)
+
+      if (mine == []) do
+        d
+      else
+        List.each(mine, fn r -> Processes.post(reader_pid(r), :refused) end)
+        %QuicDriver{d | readers: List.filter(d.readers, fn r -> reader_id(r) != id end)}
+      end
+    end
+  end
+
+  fn finished(sink d: QuicDriver) :: :ok do
+    let last = all_closed(%QuicDriver{d | ended: true})
+
+    List.each(last.sender, fn s -> Processes.post(s, :stop) end)
+    Processes.post(last.endpoint, {:gone, last.cids})
+    QuicConn.released(last.conn)
+    :ok
+  end
+
+  fn versions() :: [Int], do: [QuicKeys.version_1(), QuicKeys.version_2()]
+
+  fn max_stateless() :: Int, do: 50
+
+  fn retry_token_ms() :: Int, do: 10000
+
+  fn routing(sink r: QuicRouter) :: :ok do
+    var slots = Udp.batch(32, 1500)
+
+    routing_with(r, &slots)
+  end
+
+  fn routing_with(sink r: QuicRouter, inout slots: UdpBatch) :: :ok do
+    let ready = controls(r)
+
+    if (ready.stopping and ready.connections <= 0) do
+      router_ended(ready)
+    else
+      case Udp.read_batch(ready.socket, &slots, timeout: 100) do
+        {:ok, n} -> routing_with(each_routed(ready, slots, 0, n), &slots)
+
+        {:error, :timeout} -> routing_with(ready, &slots)
+
+        {:error, :closed} -> router_ended(ready)
+
+        # Other failures are temporary, as a lack of memory. The endpoint must survive.
+        {:error, _} ->
+          let quiet: Mailbox(Bool) = Mailbox.open()
+          let _ = Mailbox.take(quiet, 20)
+
+          Mailbox.close(quiet)
+          routing_with(ready, &slots)
+      end
+    end
+  end
+
+  fn router_ended(sink r: QuicRouter) :: :ok do
+    QuicCrypto.aead_released(r.token_key)
+    Udp.close(r.socket)
+    Processes.post(r.accepted, :ended)
+    Processes.post(r.finished, true)
+    :ok
+  end
+
+  fn each_routed(sink r: QuicRouter, slots: UdpBatch, i: Int, n: Int) :: QuicRouter do
+    if (i >= n) do
+      r
+    else
+      let m = Udp.meta_of(slots, i)
+
+      each_routed(routed(controls(r), Binary.copy(Udp.datagram(slots, i)), m.source, m.port), slots, i + 1, n)
+    end
+  end
+
+  fn controls(sink r: QuicRouter) :: QuicRouter do
+    case Processes.take(r.me, 0) do
+      :empty -> r
+
+      {:value, msg} ->
+        case msg do
+          {:cid, id, pid} ->
+            let key = "#{Processes.pid_key(pid)}"
+            let mine = Map.get_or(r.owned, key, [])
+            let tabled = %QuicRouter{r | table: Map.put(r.table, text_of(id), pid)}
+
+            controls(%QuicRouter{tabled | owned: Map.put(tabled.owned, key, [text_of(id) | mine])})
+
+          {:gone, ids} ->
+            controls(%QuicRouter{r | table: List.reduce(ids, r.table, fn id, acc -> Map.delete(acc, text_of(id)) end)})
+
+          {:down, key, _} ->
+            let name = "#{key}"
+            let mine = Map.get_or(r.owned, name, [])
+            let left = r.connections - 1
+            let tabled = %QuicRouter{
+              r | connections: left,
+              table: List.reduce(mine, r.table, fn id, acc -> Map.delete(acc, id) end)
+            }
+
+            controls(%QuicRouter{tabled | owned: Map.delete(tabled.owned, name)})
+
+          :stop -> controls(%QuicRouter{r | stopping: true})
+
+          :halt ->
+            List.each(List.uniq(Map.values(r.table)), fn pid -> Processes.post(pid, {:close, 0, ""}) end)
+            %QuicRouter{r | stopping: true, connections: 0}
+        end
+    end
+  end
+
+  fn routed(sink r: QuicRouter, data: Binary, address: Ip.Address, port: Int) :: QuicRouter do
+    case QuicPacket.header(data, 0, QuicConn.cid_size()) do
+      nil -> r
+
+      h ->
+        case Map.get(r.table, text_of(h.dcid)) do
+          nil -> unknown(r, data, h, address, port)
+
+          pid ->
+            Processes.post(pid, {:datagram, data, address, port})
+            r
+        end
+    end
+  end
+
+  fn allowed_stateless(sink r: QuicRouter) :: {QuicRouter, Bool} do
+    let now = now_us()
+    let fresh = now - r.resets_at > 1000000
+    let count = if (fresh), do: 1, else: r.resets + 1
+    let at = if (fresh), do: now, else: r.resets_at
+
+    {%QuicRouter{r | resets: count, resets_at: at}, count <= max_stateless()}
+  end
+
+  fn random_bytes(count: Int) :: Binary do
+    case Random.bytes(count) do
+      nil -> Binary.new(count)
+      found -> found
+    end
+  end
+
+  fn unknown(sink r: QuicRouter, data: Binary, h: QuicHeader, address: Ip.Address, port: Int) :: QuicRouter do
+    let size = Binary.size(data)
+
+    cond do
+      h.kind < 0 ->
+        let {next, ok} = allowed_stateless(r)
+
+        if (size >= 1200 and ok) do
+          let answer = QuicPacket.negotiation_packet(h.dcid, h.scid, versions(), 42)
+          let _ = Udp.write_to(next.socket, address, port, answer)
+
+          next
+        else
+          next
+        end
+
+      h.kind == QuicPacket.initial() ->
+        if (size < 1200 or Binary.size(h.dcid) < 8), do: r, else: initial(r, data, h, address, port)
+
+      h.kind == QuicPacket.short() ->
+        let {next, ok} = allowed_stateless(r)
+
+        if (size < 43 or not ok) do
+          next
+        else
+          let length = if (size - 1 > 64), do: 64, else: size - 1
+          let noise = random_bytes(length - 16)
+          let first = String.from_byte(64 ||| (String.byte_at(text_of(noise), 0) &&& 63))
+          let packet = String.concat(
+            [first, String.slice(text_of(noise), 1, length - 17), text_of(QuicConn.reset_token(next.secret, h.dcid))]
+          )
+          let _ = Udp.write_to(next.socket, address, port, Binary.from_string(packet))
+
+          next
+        end
+
+      true -> r
+    end
+  end
+
+  fn u64_text(n: Int) :: String do
+    String.concat(List.map([56, 48, 40, 32, 24, 16, 8, 0], fn shift -> String.from_byte((n >>> shift) &&& 255) end))
+  end
+
+  fn u64_of(data: Binary, at: Int) :: Int do
+    List.reduce(List.range(0, 8), 0, fn i, acc -> (acc <<< 8) ||| byte(data, at + i) end)
+  end
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn token_retry() :: Int, do: 1
+  fn token_new() :: Int, do: 2
+
+  fn new_token_ms() :: Int, do: 3600000
+
+  fn max_used() :: Int, do: 4096
+  fn max_recent() :: Int, do: 4096
+
+  fn token_kind(token: Binary) :: Int, do: if (Binary.size(token) < 1 + 12 + 8 + 16), do: 0, else: byte(token, 0)
+
+  fn token_bound(kind: Int, address: Ip.Address, port: Int) :: Binary do
+    if (kind == token_retry()) do
+      Binary.from_string("retry #{Ip.text(address)}:#{port}")
+    else
+      Binary.from_string("new #{Ip.text(address)}")
+    end
+  end
+
+  fn token_sealed(key: Int, kind: Int, plain: Binary, address: Ip.Address, port: Int) :: Binary do
+    let nonce = random_bytes(12)
+
+    case QuicCrypto.sealed(key, nonce, plain, token_bound(kind, address, port)) do
+      nil -> Binary.new(0)
+      body -> Binary.from_string(String.concat([String.from_byte(kind), text_of(nonce), text_of(body)]))
+    end
+  end
+
+  fn token_opened(key: Int, kind: Int, token: Binary, address: Ip.Address, port: Int, ms: Int) :: Binary? do
+    let size = Binary.size(token)
+
+    case QuicCrypto.opened(
+      key,
+      Binary.slice(token, 1, 12),
+      Binary.slice(token, 13, size - 13),
+      token_bound(kind, address, port)
+    ) do
+      nil -> nil
+      plain ->
+        let age = Clock.monotonic_ms() - u64_of(plain, 0)
+
+        if (Binary.size(plain) < 8 or age < 0 or age > ms), do: nil, else: plain
+    end
+  end
+
+  fn retry_token(r: QuicRouter, original: Binary, address: Ip.Address, port: Int) :: Binary do
+    token_sealed(
+      r.token_key,
+      token_retry(),
+      Binary.from_string(String.concat([u64_text(Clock.monotonic_ms()), text_of(original)])),
+      address,
+      port
+    )
+  end
+
+  fn token_original(r: QuicRouter, token: Binary, address: Ip.Address, port: Int) :: Binary? do
+    case token_opened(r.token_key, token_retry(), token, address, port, retry_token_ms()) do
+      nil -> nil
+      plain -> Binary.slice(plain, 8, Binary.size(plain) - 8)
+    end
+  end
+
+  fn new_token(key: Int, address: Ip.Address) :: Binary do
+    token_sealed(key, token_new(), Binary.from_string(u64_text(Clock.monotonic_ms())), address, 0)
+  end
+
+  fn token_spent(sink r: QuicRouter, token: Binary, address: Ip.Address) :: {QuicRouter, Bool} do
+    case token_opened(r.token_key, token_new(), token, address, 0, new_token_ms()) do
+      nil -> {r, false}
+
+      plain ->
+        let name = String.slice(text_of(token), 1, 12)
+
+        cond do
+          u64_of(plain, 0) < r.token_floor or Map.has?(r.used, name) -> {r, false}
+
+          Map.size(r.used) >= max_used() ->
+            {%QuicRouter{r | used: Map.put(Map.new(), name, true), token_floor: Clock.monotonic_ms()}, true}
+
+          true -> {%QuicRouter{r | used: Map.put(r.used, name, true)}, true}
+        end
+    end
+  end
+
+  fn refusal(h: QuicHeader, code: Int) :: Binary? do
+    let {client_keys, server_keys} = QuicKeys.initial(h.version, h.dcid)
+    let f: QuicFrame.T = {:connection_close, true, code, 0, Binary.new(0)}
+    let payload = Binary.from_string(QuicFrame.encoded(f) <> text_of(Binary.new(20)))
+    let packet = QuicPacket.long_sealed(
+      h.version,
+      QuicPacket.initial(),
+      h.scid,
+      h.dcid,
+      Binary.new(0),
+      0,
+      2,
+      payload,
+      server_keys
+    )
+
+    QuicKeys.released(client_keys)
+    QuicKeys.released(server_keys)
+    packet
+  end
+
+  fn refused(sink r: QuicRouter, h: QuicHeader, code: Int, address: Ip.Address, port: Int) :: QuicRouter do
+    let {next, ok} = allowed_stateless(r)
+
+    if (ok) do
+      case refusal(h, code) do
+        nil -> next
+
+        packet ->
+          let _ = Udp.write_to(next.socket, address, port, packet)
+
+          next
+      end
+    else
+      next
+    end
+  end
+
+  fn initial(sink r: QuicRouter, data: Binary, h: QuicHeader, address: Ip.Address, port: Int) :: QuicRouter do
+    let kind = token_kind(h.token)
+    let wants_retry = r.config.retry or r.connections * 2 >= r.config.half_open
+
+    cond do
+      r.stopping -> r
+
+      r.connections >= r.config.half_open -> refused(r, h, QuicConn.connection_refused(), address, port)
+
+      kind == token_retry() ->
+        case token_original(r, h.token, address, port) do
+          nil -> refused(r, h, QuicConn.invalid_token(), address, port)
+          original -> admitted(r, data, h, original, h.dcid, address, port, true)
+        end
+
+      kind == token_new() ->
+        let {next, ok} = token_spent(r, h.token, address)
+
+        cond do
+          ok -> admitted(next, data, h, h.dcid, Binary.new(0), address, port, true)
+          wants_retry -> retry_sent(next, h, address, port)
+          true -> admitted(next, data, h, h.dcid, Binary.new(0), address, port, false)
+        end
+
+      wants_retry -> retry_sent(r, h, address, port)
+
+      true -> admitted(r, data, h, h.dcid, Binary.new(0), address, port, false)
+    end
+  end
+
+  fn retry_sent(sink r: QuicRouter, h: QuicHeader, address: Ip.Address, port: Int) :: QuicRouter do
+    let scid = QuicConn.new_cid()
+    let packet = QuicPacket.retry_packet(h.version, h.scid, scid, retry_token(r, h.dcid, address, port), h.dcid, 7)
+    let _ = Udp.write_to(r.socket, address, port, packet)
+
+    r
+  end
+
+  fn admitted(
+    sink r: QuicRouter,
+    data: Binary,
+    h: QuicHeader,
+    original: Binary,
+    retry_scid: Binary,
+    address: Ip.Address,
+    port: Int,
+    validated: Bool
+  ) :: QuicRouter do
+    let now = now_us()
+    let timed = if (now - r.recent_at > 1000000), do: %QuicRouter{r | recent: Map.new(), recent_at: now}, else: r
+    let name = Ip.text(address)
+    let count = Map.get_or(timed.recent, name, 0) + 1
+
+    cond do
+      count > timed.config.per_address -> timed
+
+      count == 1 and Map.size(timed.recent) >= max_recent() ->
+        if (validated) do
+          accepted(timed, data, h, original, retry_scid, address, port, validated)
+        else
+          retry_sent(timed, h, address, port)
+        end
+
+      true ->
+        accepted(
+          %QuicRouter{timed | recent: Map.put(timed.recent, name, count)},
+          data,
+          h,
+          original,
+          retry_scid,
+          address,
+          port,
+          validated
+        )
+    end
+  end
+
+  fn accepted(
+    sink r: QuicRouter,
+    data: Binary,
+    h: QuicHeader,
+    original: Binary,
+    retry_scid: Binary,
+    address: Ip.Address,
+    port: Int,
+    validated: Bool
+  ) :: QuicRouter do
+    let scid = QuicConn.new_cid()
+    let config = r.config
+    let tls = r.tls
+    let secret = r.secret
+    let socket = r.socket
+    let endpoint = r.me
+    let acceptor = r.accepted
+    let version = h.version
+    let dcid = h.dcid
+    let peer_cid = h.scid
+    let issue = new_token(r.token_key, address)
+    let pid: Pid(Quic.Msg) = Processes.launch_monitored(
+      fn ->
+        let begun = serving(
+          config,
+          tls,
+          secret,
+          version,
+          dcid,
+          original,
+          retry_scid,
+          peer_cid,
+          scid,
+          address,
+          port,
+          validated,
+          data,
+          socket,
+          endpoint,
+          acceptor,
+          issue
+        )
+
+        resting(begun)
+      end,
+      endpoint,
+      fn who, why -> {:down, Processes.pid_key(who), why} end
+    )
+    let key = "#{Processes.pid_key(pid)}"
+    let more = r.connections + 1
+    let tabled = %QuicRouter{
+      r | connections: more,
+      table: Map.put(Map.put(r.table, text_of(dcid), pid), text_of(scid), pid)
+    }
+
+    %QuicRouter{tabled | owned: Map.put(tabled.owned, key, [text_of(dcid), text_of(scid)])}
+  end
+
+  fn serving(
+    config: QuicConfig,
+    tls: TlsConfig,
+    secret: Binary,
+    version: Int,
+    dcid: Binary,
+    original: Binary,
+    retry_scid: Binary,
+    peer_cid: Binary,
+    scid: Binary,
+    address: Ip.Address,
+    port: Int,
+    validated: Bool,
+    first: Binary,
+    socket: UdpSocket,
+    endpoint: Pid(Quic.Control),
+    acceptor: Pid(Quic.Accepted),
+    issue: Binary
+  ) :: Pause receives Quic.Msg do
+    cold()
+
+    let me = self()
+    let now = now_us()
+
+    case QuicConn.server(
+      config,
+      tls,
+      secret,
+      version,
+      dcid,
+      original,
+      retry_scid,
+      peer_cid,
+      scid,
+      address,
+      port,
+      now,
+      validated,
+      issue
+    ) do
+      nil -> :over
+
+      conn ->
+        let begun = QuicConn.received(conn, first, address, port, now)
+
+        driving(driver(begun, me, socket, endpoint, acceptor, false), :empty)
+    end
+  end
+
+  # One socket serves all connections, and the 208 KiB default of Linux is about 90 packets. We may get less.
+  fn roomy(bound: Result(UdpSocket, NetError)) :: Result(UdpSocket, NetError) do
+    case bound do
+      {:ok, socket} ->
+        let _ = Udp.buffers(socket, 4194304, 0)
+
+        {:ok, socket}
+
+      refused ->
+        refused
+    end
+  end
+
+  pub fn listen(address: Ip.Address, port: Int, tls_config: TlsConfig, config: QuicConfig) :: QuicEndpoint? do
+    case roomy(Udp.bind(address, port)) do
+      {:error, _} -> nil
+
+      {:ok, socket} ->
+        let accepted: Mailbox(Quic.Accepted) = Mailbox.open()
+        let finished: Mailbox(Bool) = Mailbox.open()
+        let conns = Mailbox.pid(accepted)
+        let done = Mailbox.pid(finished)
+        let bound = socket.port
+        let secret = random_bytes(32)
+        let task = spawn fn -> endpoint_task(socket, conns, done, config, tls_config, secret) end
+
+        Processes.monitor(task, conns, fn _, _ -> :ended end)
+        %QuicEndpoint{socket: socket, port: bound, task: task, accepted: accepted, finished: finished}
+    end
+  end
+
+  fn endpoint_task(
+    socket: UdpSocket,
+    accepted: Pid(Quic.Accepted),
+    finished: Pid(Bool),
+    config: QuicConfig,
+    tls: TlsConfig,
+    secret: Binary
+  ) :: :ok receives Quic.Control do
+    let me = self()
+    let key = QuicCrypto.aead(
+      1,
+      QuicCrypto.expand(
+        1,
+        QuicCrypto.extract(1, secret, Binary.from_string("token")),
+        Binary.from_string("quic token"),
+        16
+      )
+    )
+
+    routing(
+      %QuicRouter{
+        socket: socket,
+        me: me,
+        accepted: accepted,
+        finished: finished,
+        config: config,
+        tls: tls,
+        secret: secret,
+        table: Map.new(),
+        owned: Map.new(),
+        connections: 0,
+        stopping: false,
+        resets: 0,
+        resets_at: 0,
+        token_key: key,
+        recent: Map.new(),
+        recent_at: 0,
+        used: Map.new(),
+        token_floor: Clock.monotonic_ms()
+      }
+    )
+  end
+
+  # nil when the endpoint has ended. That also arrives in this mailbox, so there is no polling.
+  pub fn accept(endpoint: QuicEndpoint) :: QuicPeer? do
+    case Mailbox.take(endpoint.accepted, 0) do
+      :empty ->
+        if (Processes.exit_reason(endpoint.task) != nil) do
+          nil
+        else
+          accepted(Mailbox.take(endpoint.accepted, -1))
+        end
+
+      taken ->
+        accepted(taken)
+    end
+  end
+
+  fn accepted(taken: Processes.Taken(Quic.Accepted)) :: QuicPeer? do
+    case taken do
+      {:value, {:conn, task, alpn, streams}} -> %QuicPeer{task: task, alpn: alpn, streams: streams}
+      {:value, :ended} -> nil
+      :empty -> nil
+    end
+  end
+
+  pub fn close_endpoint(endpoint: QuicEndpoint) :: :ok do
+    Processes.post(endpoint.task, :stop)
+    if (not ended(endpoint, 100)) do
+      Processes.post(endpoint.task, :halt)
+      let _ = ended(endpoint, 10)
+    end
+    unaccepted(endpoint)
+    let _ = Mailbox.take(endpoint.finished, 300)
+
+    :ok
+  end
+
+  fn unaccepted(endpoint: QuicEndpoint) :: :ok do
+    case Mailbox.take(endpoint.accepted, 0) do
+      {:value, {:conn, task, _, _}} ->
+        Processes.post(task, {:close, 0, ""})
+        unaccepted(endpoint)
+
+      {:value, :ended} -> Processes.post(Mailbox.pid(endpoint.accepted), :ended)
+
+      :empty -> :ok
+    end
+  end
+
+  fn ended(endpoint: QuicEndpoint, left: Int) :: Bool do
+    if (left <= 0) do
+      false
+    else
+      unaccepted(endpoint)
+      case Mailbox.take(endpoint.finished, 100) do
+        {:value, _} -> true
+        :empty -> ended(endpoint, left - 1)
+      end
+    end
+  end
+
+  fn asked(task: Pid(Quic.Msg), make: (Pid(Quic.Answer)) -> Quic.Msg, ms: Int) :: Quic.Answer? do
+    let box: Mailbox(Quic.Answer) = Mailbox.open()
+
+    Processes.post(task, make(Mailbox.pid(box)))
+    let deadline = if (ms < 0), do: -1, else: Clock.monotonic_ms() + ms
+
+    # Most answers come quickly. Monitoring the connection costs more than one of them, so only long waits do it.
+    case Mailbox.take(box, if (ms >= 0 and ms < 500), do: ms, else: 500) do
+      {:value, got} -> got
+
+      :empty ->
+        let left = if (ms < 0), do: -1, else: deadline - Clock.monotonic_ms()
+
+        if (ms >= 0 and left <= 0) do
+          nil
+        else
+          told_when_gone(task, box)
+          case Mailbox.take(box, left) do
+            {:value, got} -> got
+            :empty -> nil
+          end
+        end
+    end
+  end
+
+  fn told_when_gone(task: Pid(Quic.Msg), box: Mailbox(Quic.Answer)) :: :ok do
+    Processes.monitor(task, Mailbox.pid(box), fn _, _ -> {:closed, -1, false, "connection gone"} end)
+  end
+
+  # Sleeps until the stream has data or ends, for long waits; then read. Returns the stack pages below this point. false
+  # when the stream is no longer wanted or the connection is gone.
+  pub fn rest(stream: QuicStreamRef) :: Bool do
+    let box: Mailbox(Quic.Answer) = Mailbox.open()
+
+    Processes.post(stream.task, {:rest, stream.id, Mailbox.pid(box)})
+    told_when_gone(stream.task, box)
+
+    case StackRoom.asleep(fn -> Mailbox.take(box, -1) end) do
+      {:value, :done} -> true
+      _ -> false
+    end
+  end
+
+  fn failure(got: Quic.Answer?) :: Quic.Error do
+    case got do
+      nil -> :timeout
+      {:closed, code, application, reason} -> {:connection, code, application, reason}
+      {:reset, code} -> {:reset, code}
+      {:stopped, code} -> {:stopped, code}
+      :refused -> :refused
+      _ -> :closed
+    end
+  end
+
+  pub fn connect(
+    address: Ip.Address,
+    port: Int,
+    name: String,
+    tls_config: TlsConfig,
+    config: QuicConfig
+  ) :: Result(QuicPeer, Quic.Error) do
+    let local = if (Ip.v4?(address)), do: Ip.any4(), else: Ip.any6()
+
+    case Udp.bind(local, 0) do
+      {:error, _} -> {:error, :refused}
+
+      {:ok, socket} ->
+        let established: Mailbox(Quic.Accepted) = Mailbox.open()
+        let told = Mailbox.pid(established)
+        let task = spawn fn -> connecting(socket, address, port, name, tls_config, config, told) end
+
+        case asked(task, fn box -> {:ready, box} end, config.handshake_ms + 1000) do
+          :done ->
+            let alpn = case Mailbox.take(established, 0) do
+              {:value, {:conn, _, found, _}} -> found
+              _ -> ""
+            end
+
+            {:ok, %QuicPeer{task: task, alpn: alpn, streams: config.streams_bidi}}
+
+          other ->
+            Processes.post(task, {:close, 0, ""})
+            {:error, failure(other)}
+        end
+    end
+  end
+
+  fn connecting(
+    socket: UdpSocket,
+    address: Ip.Address,
+    port: Int,
+    name: String,
+    tls_config: TlsConfig,
+    config: QuicConfig,
+    established: Pid(Quic.Accepted)
+  ) :: :ok receives Quic.Msg do
+    let me = self()
+
+    case QuicConn.client(config, tls_config, name, address, port, now_us()) do
+      nil -> :ok
+
+      conn ->
+        let reader = spawn_link fn -> client_reading(socket, me) end
+
+        resting(driving(driver(conn, me, socket, no_endpoint(), established, true), :empty))
+        Processes.exit_signal(reader, :cancelled)
+    end
+  end
+
+  fn client_reading(socket: UdpSocket, conn: Pid(Quic.Msg)) :: :ok do
+    var slots = Udp.batch(32, 1500)
+
+    client_batches(socket, conn, &slots)
+  end
+
+  fn client_batches(socket: UdpSocket, conn: Pid(Quic.Msg), inout slots: UdpBatch) :: :ok do
+    case Udp.read_batch(socket, &slots) do
+      {:ok, n} ->
+        each_posted(conn, slots, 0, n)
+        client_batches(socket, conn, &slots)
+
+      {:error, _} -> Processes.post(conn, :reader_ended)
+    end
+  end
+
+  fn each_posted(conn: Pid(Quic.Msg), slots: UdpBatch, i: Int, n: Int) :: :ok do
+    if (i < n) do
+      let m = Udp.meta_of(slots, i)
+
+      Processes.post(conn, {:datagram, Binary.copy(Udp.datagram(slots, i)), m.source, m.port})
+      each_posted(conn, slots, i + 1, n)
+    end
+    :ok
+  end
+
+  pub fn close(peer: QuicPeer, code: Int, reason: String) :: :ok, do: Processes.post(peer.task, {:close, code, reason})
+
+  pub fn wait_closed(peer: QuicPeer, ms: Int) :: Quic.Error do
+    case asked(peer.task, fn box -> {:ready, box} end, 1000) do
+      :done ->
+        if (ms <= 0) do
+          :timeout
+        else
+          let nap: Mailbox(Bool) = Mailbox.open()
+          let _ = Mailbox.take(nap, 20)
+
+          wait_closed(peer, ms - 20)
+        end
+
+      other -> failure(other)
+    end
+  end
+
+  pub fn gone?(peer: QuicPeer) :: Bool, do: Processes.exit_reason(peer.task) != nil
+
+  pub fn update_keys(peer: QuicPeer) :: Bool, do: asked(peer.task, fn box -> {:update_keys, box} end, 5000) == :done
+
+  pub fn token(peer: QuicPeer) :: Binary do
+    case asked(peer.task, fn box -> {:token, box} end, 5000) do
+      {:token, found} -> found
+      _ -> Binary.new(0)
+    end
+  end
+
+  pub fn open_stream(peer: QuicPeer, kind: :bidi | :uni) :: Result(QuicStreamRef, Quic.Error) do
+    case asked(peer.task, fn box -> {:open, kind == :bidi, box} end, -1) do
+      {:opened, id} -> {:ok, %QuicStreamRef{task: peer.task, id: id}}
+      other -> {:error, failure(other)}
+    end
+  end
+
+  pub fn accept_stream(peer: QuicPeer) :: Result(QuicStreamRef, Quic.Error) do
+    case asked(peer.task, fn box -> {:accept, box} end, -1) do
+      {:stream, id} -> {:ok, %QuicStreamRef{task: peer.task, id: id}}
+      other -> {:error, failure(other)}
+    end
+  end
+
+  pub fn watch_streams(peer: QuicPeer, tell: (Int, Binary, Bool) -> :ok) :: :ok do
+    Processes.post(peer.task, {:watch, tell})
+  end
+
+  pub fn watch_end(peer: QuicPeer, me: Pid(m), gone: m) :: :ok do
+    Processes.monitor(peer.task, me, fn _, _ -> gone end)
+  end
+
+  pub fn set_priority(stream: QuicStreamRef, urgency: Int, incremental: Bool) :: :ok do
+    Processes.post(stream.task, {:priority, stream.id, urgency, incremental})
+  end
+
+  pub fn set_default_priority(peer: QuicPeer, urgency: Int, incremental: Bool) :: :ok do
+    Processes.post(peer.task, {:priority, -1, urgency, incremental})
+  end
+
+  pub fn peer_may_open?(peer: QuicPeer, id: Int) :: Bool do
+    asked(peer.task, fn box -> {:may_open, id, box} end, 5000) == :done
+  end
+
+  # The last validated peer address. nil when the connection has ended.
+  pub fn peer_address(stream: QuicStreamRef) :: {Ip.Address, Int}? do
+    case asked(stream.task, fn box -> {:address, box} end, 5000) do
+      {:address, address, port} -> {Ip.unmapped(address), port}
+      _ -> nil
+    end
+  end
+
+  # No idle timeout while this stream is open. A peer that stops answering is still detected.
+  pub fn keep_alive(stream: QuicStreamRef) :: :ok, do: Processes.post(stream.task, {:keep, stream.id})
+
+  pub fn written?(stream: QuicStreamRef) :: Bool do
+    let id = stream.id
+
+    asked(stream.task, fn box -> {:written, id, box} end, 5000) != :refused
+  end
+
+  # Whether the peer has everything written to the streams it opened. `close` drops the rest.
+  pub fn delivered?(peer: QuicPeer) :: Bool do
+    asked(peer.task, fn box -> {:delivered, box} end, 5000) != :refused
+  end
+
+  pub fn bidirectional?(stream: QuicStreamRef) :: Bool, do: (stream.id &&& 2) == 0
+
+  pub fn read(stream: QuicStreamRef, max: Int) :: Quic.Read, do: read_within(stream, max, -1)
+
+  pub fn read_within(stream: QuicStreamRef, max: Int, ms: Int) :: Quic.Read do
+    let id = stream.id
+
+    case asked(stream.task, fn box -> {:read, id, max, box} end, ms) do
+      {:data, data, last} -> {:data, data, last}
+      other -> {:error, failure(other)}
+    end
+  end
+
+  # Calls `tell` once with the next bytes, `max` at most, and whether they are the last. It runs in the connection
+  # process, so only notify from it. The peer gets credit only for what was told: ask again after using it. A reset
+  # stream ends empty. `tell` is not called if the connection ends first.
+  pub fn next_of(stream: QuicStreamRef, max: Int, tell: (Binary, Bool) -> :ok) :: :ok do
+    Processes.post(stream.task, {:next_of, stream.id, max, tell})
+  end
+
+  pub fn write(stream: QuicStreamRef, data: Binary) :: :ok | {:error, Quic.Error}, do: write_within(stream, data, -1)
+
+  pub fn write_within(stream: QuicStreamRef, data: Binary, ms: Int) :: :ok | {:error, Quic.Error} do
+    let id = stream.id
+
+    case asked(stream.task, fn box -> {:write, id, data, false, box} end, ms) do
+      :done -> :ok
+      other -> {:error, failure(other)}
+    end
+  end
+
+  pub fn finish_with(stream: QuicStreamRef, last: Binary) :: :ok | {:error, Quic.Error} do
+    let id = stream.id
+
+    case asked(stream.task, fn box -> {:write, id, last, true, box} end, -1) do
+      :done -> :ok
+      other -> {:error, failure(other)}
+    end
+  end
+
+  pub fn stream_of(peer: QuicPeer, id: Int) :: QuicStreamRef, do: %QuicStreamRef{task: peer.task, id: id}
+
+  pub fn finish(stream: QuicStreamRef) :: :ok | {:error, Quic.Error}, do: finish_with(stream, Binary.new(0))
+
+  pub fn reset(stream: QuicStreamRef, code: Int) :: :ok, do: Processes.post(stream.task, {:reset, stream.id, code})
+
+  pub fn stop(stream: QuicStreamRef, code: Int) :: :ok, do: Processes.post(stream.task, {:stop, stream.id, code})
+
+  # Calls `tell` once on STOP_SENDING or the end of the connection, but not if this side ended the stream first.
+  pub fn on_leaving(stream: QuicStreamRef, tell: () -> :ok) :: :ok do
+    let id = stream.id
+
+    if (asked(stream.task, fn box -> {:leaving, id, tell, box} end, -1) == :done), do: :ok, else: tell()
+  end
+
+  pub fn write_datagram(peer: QuicPeer, data: Binary) :: Bool do
+    asked(peer.task, fn box -> {:send_datagram, data, box} end, -1) == :done
+  end
+
+  pub fn read_datagram(peer: QuicPeer) :: Result(Binary, Quic.Error) do
+    case asked(peer.task, fn box -> {:recv_datagram, box} end, -1) do
+      {:datagram, data} -> {:ok, data}
+      other -> {:error, failure(other)}
+    end
+  end
+end
+
+mod QuicStreamRef do
+  pub struct
+    task: Pid(Quic.Msg),
+    id: Int
+end
+
+mod QuicDriver do
+  pub struct
+    conn: QuicConn,
+    me: Pid(Quic.Msg),
+    socket: UdpSocket,
+    endpoint: Pid(Quic.Control),
+    accepted: Pid(Quic.Accepted),
+    readers: [{Int, Int, Pid(Quic.Answer)}],
+    writers: [{Int, Pid(Quic.Answer)}],
+    acceptors: [Pid(Quic.Answer)],
+    streams: [Int],
+    openers: [{Bool, Pid(Quic.Answer)}],
+    receivers: [Pid(Quic.Answer)],
+    waiters: [Pid(Quic.Answer)],
+    ended: Bool,
+    code: Int,
+    application: Bool,
+    reason: String,
+    cids: [Binary],
+    own_socket: Bool,
+    token: Binary,
+    watch: [(Int, Binary, Bool) -> :ok],
+    sender: [Pid(Quic.Out)],
+    sending: Int,
+    leaving: [{Int, () -> :ok}] = [],
+    nexts: [{Int, Int, (Binary, Bool) -> :ok}] = [],
+    resters: [{Int, Pid(Quic.Answer)}] = [],
+    dozing: Bool = false,
+    naps: Naps
+end
+
+mod QuicRouter do
+  pub struct
+    socket: UdpSocket,
+    me: Pid(Quic.Control),
+    accepted: Pid(Quic.Accepted),
+    finished: Pid(Bool),
+    config: QuicConfig,
+    tls: TlsConfig,
+    secret: Binary,
+    table: %{String => Pid(Quic.Msg)},
+    owned: %{String => [String]},
+    connections: Int,
+    stopping: Bool,
+    resets: Int,
+    resets_at: Int,
+    token_key: Int,
+    recent: %{String => Int},
+    recent_at: Int,
+    used: %{String => Bool},
+    token_floor: Int
+end

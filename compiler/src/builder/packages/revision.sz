@@ -1,0 +1,17 @@
+mod Revision do
+  pub struct
+    address: String,
+    commit: String,
+    tag: String? = nil
+
+  pub fn tagged(address: String, commit: String, version: String) :: Revision do
+    %Revision{address: address, commit: commit, tag: "v" <> version}
+  end
+
+  pub fn label(revision: Revision) :: String do
+    case revision.tag do
+      nil -> revision.commit
+      tag -> tag
+    end
+  end
+end

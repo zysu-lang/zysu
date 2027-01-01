@@ -1,0 +1,85 @@
+from std.internal.os import { OsFiles, OsProcess }
+from std.internal.runtime import { Blocking, Runtime, StackRoom, StackSize, StopSignals }
+
+mod Process do
+  # `:terminate` is SIGTERM, from `docker stop` and systemd. `:interrupt` is SIGINT, from Ctrl and C.
+  pub type StopSignal = :terminate | :interrupt
+
+  pub fn cwd() :: String do
+    case OsProcess.cwd() do
+      nil -> "."
+      found -> found
+    end
+  end
+
+  pub fn set_env(name: String, value: String) :: Result(String) do
+    let code = OsProcess.set_env(name, value)
+
+    if (code == 0), do: :ok, else: {:error, OsFiles.error_text(code)}
+  end
+
+  pub fn pid() :: Int, do: OsProcess.pid()
+
+  pub fn host() :: {String, String}, do: OsProcess.host()
+
+  # The address space limit at the start of the program (`ulimit -v`), in bytes, or the largest Int.
+  pub fn address_limit() :: Int, do: StackSize.address_limit()
+
+  # For deep recursion: with less than `red` bytes of stack left, runs `work(held)` in a new piece of at least `bytes`,
+  # up to 1 GiB in all. `held` avoids a closure, so the fast path of the caller stays small.
+  pub fn deep(red: Int, bytes: Int, held: a, work: (a) -> t) :: t do
+    cold()
+    StackRoom.given(red, bytes, held, work)
+  end
+
+  # Sends the first SIGTERM or SIGINT to `me`. A second one ends the program, and so does the first if `me` is dead.
+  # Only one process can listen: the others get `:taken`.
+  pub fn on_stop(me: Pid(m), notice: (StopSignal) -> m) :: Result(:ok, :taken) do
+    if (StopSignals.listened()) do
+      let _ = Processes.launch_task(fn -> stopped(me, notice) end)
+
+      {:ok, :ok}
+    else
+      {:error, :taken}
+    end
+  end
+
+  fn stopped(me: Pid(m), notice: (StopSignal) -> m) :: :ok do
+    let signal = StopSignals.awaited()
+
+    if (Processes.exit_reason(me) != nil) do
+      Runtime.stop(128 + signal)
+    else
+      Processes.post(me, notice(if (signal == StopSignals.interrupt()), do: :interrupt, else: :terminate))
+    end
+  end
+
+  # Sends each SIGHUP to `me`. Several may arrive as one. If `me` is dead, the next one ends the program. Only one
+  # process can listen: the others get `:taken`.
+  pub fn on_hangup(me: Pid(m), notice: () -> m) :: Result(:ok, :taken) do
+    if (StopSignals.hearing_hangups()) do
+      let _ = Processes.launch_task(fn -> hung_up(me, notice) end)
+
+      {:ok, :ok}
+    else
+      {:error, :taken}
+    end
+  end
+
+  fn hung_up(me: Pid(m), notice: () -> m) :: :ok do
+    StopSignals.hangup_awaited()
+    if (Processes.exit_reason(me) != nil), do: Runtime.stop(128 + StopSignals.hangup())
+    Processes.post(me, notice())
+    hung_up(me, notice)
+  end
+
+  # Runs a shell command. It shares the standard input, without what `Console` has buffered.
+  pub fn capture(command: String) :: {Int, String}, do: Blocking.waited(fn -> OsProcess.capture(command) end)
+
+  # As `capture`, but the output goes to the one of this program.
+  pub fn run(command: String) :: Int, do: Blocking.waited(fn -> OsProcess.run(command) end)
+
+  pub fn exit(code: Int) :: Never, do: Runtime.stop(code)
+
+  pub fn env(name: String) :: String?, do: OsProcess.env(name)
+end

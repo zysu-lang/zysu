@@ -1,0 +1,2464 @@
+from std.os import { Mailbox, Processes }
+from std.net import { IoDeadline, Ip, Tcp }
+from std.os.Processes import { ExitReason }
+from std.os.Clock import { now, monotonic_ms }
+from std.internal.runtime import { Deadlines, Naps, StackRoom }
+from std.net.http import {
+  Http,
+  HttpBody,
+  HttpExchange,
+  HttpIo,
+  HttpReading,
+  HttpSender,
+  HttpServerConfig,
+  HttpTransport,
+  HttpWire
+}
+
+mod Http2 do
+  pub type Msg =
+    | {:bytes, Binary}
+    | {:eof, Int}
+    | {:pull, Int}
+    | {:head, Int, Int, [{String, String}], Binary, Bool}
+    | {:data, Int, Binary, Bool}
+    | {:trailers, Int, [{String, String}]}
+    | {:give_up, Int}
+    | {:leaving, Int, () -> :ok, Reply(Int)}
+    | {:peer, ({Ip.Address, Int}?) -> :ok, Reply(Int)}
+    | {:down, Int, ExitReason}
+    | :goodbye
+    | {:quiet, Bool}
+    | {:running, Reply(Int)}
+    | {:written, Bool}
+
+  pub type Reply = {:chunk, Binary} | {:end, [{String, String}]} | :wrote | :reset
+
+  pub type Feed = :more | :stop
+
+  pub type Out = {:bytes, Binary, Bool, Bool} | {:tail, [{String, String}]}
+
+  pub type Outcome = {:response, Int, [{String, String}], Binary, [{String, String}]} | {:failed, Int}
+
+  pub fn max_streams() :: Int, do: 100
+
+  pub fn stream_window() :: Int, do: 262144
+
+  pub fn connection_window() :: Int, do: 1048576
+
+  fn our_frame() :: Int, do: 16384
+
+  fn flood_window_ms() :: Int, do: 10000
+  fn max_pings() :: Int, do: 200
+  fn max_settings() :: Int, do: 200
+  fn max_resets() :: Int, do: 1000
+  fn max_empties() :: Int, do: 1000
+  fn max_priorities() :: Int, do: 10000
+  fn max_strays() :: Int, do: 10000
+  fn max_continuations() :: Int, do: 64
+  fn client_header_bytes() :: Int, do: 65536
+  fn client_fields() :: Int, do: 200
+  fn client_stream_window() :: Int, do: 4194304
+  fn client_connection_window() :: Int, do: 1073741824
+
+  pub fn preface?(data: Binary) :: Bool do
+    let p = H2Frame.preface()
+    let size = Binary.size(data)
+    let n = if (size < 24), do: size, else: 24
+    let head: String = Binary.slice(data, 0, n)
+
+    head == String.slice(p, 0, n)
+  end
+
+  type Pause = {:over, H2Conn} | {:quiet, H2Conn, Int}
+
+  pub fn served(wire: [HttpWire], handler: (HttpExchange) -> HttpExchange, initial: Binary) :: :ok receives Http2.Msg do
+    resting(begun(wire, handler, initial, self()))
+  end
+
+  # Sleeps here, where the stack is shallow, and frees the TLS buffers and the stack pages below this point.
+  fn resting(pause: Pause) :: :ok do
+    case pause do
+      {:over, c} -> ended(c)
+
+      {:quiet, c, left} ->
+        let turn = c.transport.turn
+        let me = c.me
+
+        turn(:rested)
+        resting(woken(c, StackRoom.asleep(fn -> Processes.take(me, left) end)))
+    end
+  end
+
+  fn begun(wire: [HttpWire], handler: (HttpExchange) -> HttpExchange, initial: Binary, me: Pid(Http2.Msg)) :: Pause do
+    cold()
+
+    let transport = HttpWire.transport(wire)
+    let config = HttpWire.config(wire)
+
+    Deadlines.set_phase(transport.fd, 4)
+    # The closure lives as long as the connection, so it holds the wire, one pointer.
+    let reader = spawn_link fn -> reading(HttpWire.transport(wire), me) end
+    let c = %H2Conn{
+      transport: transport,
+      config: config,
+      streams_wire: Http.stream_wire(transport.secure, config),
+      handler: handler,
+      me: me,
+      reader: reader,
+      buffer: Binary.new(0),
+      at: 0,
+      preface: false,
+      settled: false,
+      dec: Hpack.table(4096),
+      enc: Hpack.table(4096),
+      table_change: -1,
+      streams: [],
+      last_id: 0,
+      served: 0,
+      peer_window: 65535,
+      peer_frame: 16384,
+      peer_list: 0,
+      conn_send: 65535,
+      conn_credit: 0,
+      conn_recv: connection_window(),
+      cont: 0,
+      cont_flags: 0,
+      cont_block: [],
+      cont_size: 0,
+      cont_frames: 0,
+      goaway: false,
+      peer_goaway: false,
+      parting: false,
+      out: [],
+      ended: false,
+      reader_done: false,
+      window_at: monotonic_ms(),
+      pings: 0,
+      settings: 0,
+      resets: 0,
+      empties: 0,
+      priorities: 0,
+      naps: %Naps{},
+      blocked_at: 0
+    }
+    let pairs = [
+      {H2Frame.max_concurrent_streams(), max_streams()},
+      {H2Frame.initial_window_size(), stream_window()},
+      {H2Frame.max_header_list_size(), config.header_bytes},
+      {H2Frame.enable_connect_protocol(), 1},
+      {H2Frame.no_rfc7540_priorities(), 1}
+    ]
+    let greeted = queued(c, H2Frame.settings_frame(pairs) <> H2Frame.window_frame(0, connection_window() - 65535))
+    let layer = transport.layer
+    let first = case layer(:open, Binary.new(0)) do
+      {:ok, more} -> if (Binary.size(more) > 0), do: Binary.concat(initial, more), else: initial
+      {:error, _} -> initial
+    end
+    let started = if (Binary.size(first) > 0), do: taken_in(greeted, first), else: greeted
+
+    looping(sent(started))
+  end
+
+  fn ended(given: H2Conn) :: :ok do
+    cold()
+
+    let said = all_sent(given)
+    let c = if (said.parting), do: parted(said, monotonic_ms() + 1000), else: said
+    let turn = c.transport.turn
+
+    turn(:shut_read)
+    Processes.post(c.reader, :stop)
+    let swept = waiters_reset(c)
+    let drained = if (swept.reader_done), do: swept, else: drained_until_eof(swept, monotonic_ms() + 2000)
+    let _ = drained_now(drained)
+    let close = c.transport.close
+
+    close()
+  end
+
+  # After the GOAWAY the client closes. Closing first, with unread frames, would destroy data still on its way to it.
+  fn parted(c: H2Conn, limit: Int) :: H2Conn do
+    let left = limit - monotonic_ms()
+
+    if (c.reader_done or left <= 0) do
+      c
+    else
+      case Processes.take(c.me, left) do
+        {:value, {:eof, _}} ->
+          %H2Conn{c | reader_done: true}
+
+        {:value, {:bytes, _}} ->
+          Processes.post(c.reader, :more)
+          parted(c, limit)
+
+        {:value, _} -> parted(c, limit)
+
+        :empty -> c
+      end
+    end
+  end
+
+  fn waiters_reset(c: H2Conn) :: H2Conn do
+    let waiting = List.filter(c.streams, fn s -> s.pulling or waiting_write?(s.pending) end)
+
+    List.each(waiting, fn s -> Processes.post(s.task, :reset) end)
+    let told = List.reduce(c.streams, c, fn s, acc -> leaving_told(acc, s) end)
+
+    %H2Conn{told | streams: List.map(c.streams, fn s -> %H2Stream{s | reset: true, pulling: false, pending: []} end)}
+  end
+
+  fn leaving_told(c: H2Conn, s: H2Stream) :: H2Conn do
+    let {mine, others} = List.partition(c.leaving, fn one -> leaving_id(one) == s.id end)
+
+    if (answering?(s)) do
+      List.each(mine, fn one ->
+        let {_, tell} = one
+
+        tell()
+      end)
+    end
+    %H2Conn{c | leaving: others}
+  end
+
+  fn leaving_id(one: {Int, () -> :ok}) :: Int do
+    let {id, _} = one
+
+    id
+  end
+
+  fn answering?(s: H2Stream) :: Bool, do: s.running and s.state != 3 and s.state != 4
+
+  fn drained_now(c: H2Conn) :: H2Conn do
+    case Processes.take(c.me, 0) do
+      :empty -> c
+
+      {:value, msg} ->
+        case msg do
+          {:pull, id} -> drained_now(reset_reply(c, id))
+          {:data, id, _, _} -> drained_now(reset_reply(c, id))
+          {:leaving, id, tell, r} -> drained_now(leaving(c, id, tell, r))
+          _ -> drained_now(c)
+        end
+    end
+  end
+
+  fn drained_until_eof(c: H2Conn, deadline: Int) :: H2Conn do
+    let left = deadline - monotonic_ms()
+
+    if (left <= 0) do
+      c
+    else
+      case Processes.take(c.me, left) do
+        :empty -> c
+
+        {:value, msg} ->
+          case msg do
+            {:eof, _} -> c
+            {:pull, id} -> drained_until_eof(reset_reply(c, id), deadline)
+            {:data, id, _, _} -> drained_until_eof(reset_reply(c, id), deadline)
+            {:leaving, id, tell, r} -> drained_until_eof(leaving(c, id, tell, r), deadline)
+            _ -> drained_until_eof(c, deadline)
+          end
+      end
+    end
+  end
+
+  fn reset_reply(c: H2Conn, id: Int) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+
+      s ->
+        Processes.post(s.task, :reset)
+        c
+    end
+  end
+
+  fn reading(transport: HttpTransport, conn: Pid(Http2.Msg)) :: :ok receives Http2.Feed do
+    let why = read_loop(transport, conn, 2, HttpReading.begun(transport))
+
+    HttpReading.ended(transport)
+    Processes.post(conn, {:eof, why})
+  end
+
+  fn read_loop(
+    transport: HttpTransport,
+    conn: Pid(Http2.Msg),
+    credit: Int,
+    reading: HttpReading
+  ) :: Int receives Http2.Feed do
+    if (credit <= 0) do
+      receive do
+        :more -> read_loop(transport, conn, credit + 1, reading)
+        :stop -> 0
+      end
+    else
+      let {got, next} = HttpReading.read(reading, transport, fn still -> Processes.post(conn, {:quiet, still}) end)
+
+      case got do
+        {:ok, data} ->
+          Processes.post(conn, {:bytes, data})
+          read_loop(transport, conn, credit - 1, next)
+
+        {:error, why} -> if (why == :closed), do: 0, else: 1
+      end
+    end
+  end
+
+  fn active(c: H2Conn) :: Int, do: List.length(List.filter(c.streams, fn s -> s.running or s.state != 4 end))
+
+  fn woken(c: H2Conn, got: Processes.Taken(Http2.Msg)) :: Pause do
+    cold()
+
+    case got do
+      :empty -> looping(lapsed(c))
+      {:value, msg} -> looping(heard(c, msg))
+    end
+  end
+
+  fn heard(c: H2Conn, msg: Http2.Msg) :: H2Conn do
+    let next = handled(c, msg)
+
+    sent(if (blocked_since(next) != 0), do: stalled(next), else: next)
+  end
+
+  fn lapsed(c: H2Conn) :: H2Conn do
+    if (c.streams == [] or not c.preface or c.cont != 0) do
+      let said = sent(goodbye(c, H2Frame.no_error(), ""))
+
+      %H2Conn{said | ended: true}
+    else
+      sent(stalled(c))
+    end
+  end
+
+  fn looping(c: H2Conn) :: Pause do
+    if (c.ended) do
+      {:over, c}
+    else
+      let idle = c.streams == []
+
+      cond do
+        idle and (c.goaway or c.peer_goaway) -> {:over, c}
+
+        true ->
+          let wait = cond do
+            not c.preface or c.cont != 0 -> c.config.header_ms
+
+            idle and c.writing -> -1
+
+            idle -> c.config.idle_ms
+
+            blocked_since(c) != 0 and c.config.write_ms > 0 ->
+              positive(blocked_since(c) + c.config.write_ms - monotonic_ms())
+
+            true -> -1
+          end
+
+          # While the client is active the reader tells when it goes quiet, so this needs no extra timer.
+          if (c.still) do
+            dozing(c, wait)
+          else
+            case Processes.take(c.me, wait) do
+              {:value, {:quiet, true}} ->
+                {:quiet, %H2Conn{c | still: true, naps: %Naps{work: work(c)}}, after_quiet(wait)}
+
+              {:value, msg} -> looping(heard(c, msg))
+
+              :empty -> looping(lapsed(c))
+            end
+          end
+      end
+    end
+  end
+
+  # The client is quiet, and this message may come alone: waits briefly for others and sleeps again.
+  fn dozing(c: H2Conn, wait: Int) :: Pause do
+    let short = wait >= 0 and wait <= Naps.together_ms()
+
+    case Processes.take(c.me, if (short), do: wait, else: Naps.together_ms()) do
+      {:value, msg} -> looping(heard(c, msg))
+
+      :empty when short -> looping(lapsed(c))
+
+      :empty ->
+        let {naps, sleeps} = Naps.again(c.naps, monotonic_ms(), work(c), 0)
+        let next = %H2Conn{c | naps: naps}
+        let quiet = Http.quiet_ms()
+        let long = wait < 0 or wait > quiet
+
+        if (sleeps) do
+          {:quiet, next, wait}
+        else
+          case Processes.take(c.me, if (long), do: quiet, else: wait) do
+            {:value, msg} -> looping(heard(next, msg))
+            :empty when long -> {:quiet, next, after_quiet(wait)}
+            :empty -> looping(lapsed(next))
+          end
+        end
+    end
+  end
+
+  fn work(c: H2Conn) :: Int, do: c.last_id + c.words
+
+  fn positive(ms: Int) :: Int, do: if (ms < 1), do: 1, else: ms
+
+  # The rest of a wait after `quiet_ms`. The reader may report late, so the connection can end that much late.
+  fn after_quiet(wait: Int) :: Int, do: if (wait < 0), do: -1, else: positive(wait - Http.quiet_ms())
+
+  fn stalled(c: H2Conn) :: H2Conn do
+    if (c.config.write_ms <= 0) do
+      c
+    else
+      let moment = monotonic_ms()
+      let whole = c.blocked_at != 0 and moment - c.blocked_at >= c.config.write_ms
+      let late = List.filter(c.streams, fn s ->
+        s.pending != [] and (whole or s.blocked_at != 0 and moment - s.blocked_at >= c.config.write_ms)
+      end)
+      let cut = List.reduce(late, c, fn s, acc -> stream_failed(acc, s.id, H2Frame.cancel()) end)
+
+      if (whole), do: %H2Conn{cut | blocked_at: 0}, else: cut
+    end
+  end
+
+  fn blocked_since(c: H2Conn) :: Int do
+    List.reduce(c.streams, c.blocked_at, fn s, acc ->
+      if (s.blocked_at != 0 and (acc == 0 or s.blocked_at < acc)), do: s.blocked_at, else: acc
+    end)
+  end
+
+  fn handled(c: H2Conn, msg: Http2.Msg) :: H2Conn do
+    case msg do
+      {:bytes, raw} ->
+        let layer = c.transport.layer
+
+        case layer(:open, raw) do
+          {:ok, plain} ->
+            let next = taken_in(c, plain)
+
+            if (not next.ended), do: Processes.post(next.reader, :more)
+            next
+
+          {:error, _} -> %H2Conn{c | ended: true}
+        end
+
+      {:eof, _} -> %H2Conn{c | ended: true, reader_done: true}
+
+      {:pull, id} -> pulled(c, id)
+
+      {:head, id, status, fields, body, last} -> head_out(c, id, status, fields, body, last)
+
+      {:data, id, data, last} -> enqueued(c, id, {:bytes, data, last, true})
+
+      {:trailers, id, fields} -> enqueued(c, id, {:tail, fields})
+
+      {:give_up, id} -> given_up(c, id)
+
+      {:leaving, id, tell, r} -> leaving(c, id, tell, r)
+
+      {:peer, tell, r} ->
+        let found = if (c.known_peer == []), do: Tcp.peer(c.transport.fd), else: List.first(c.known_peer)
+
+        tell(found)
+        reply r, 0
+        case found do
+          nil -> c
+          known -> %H2Conn{c | known_peer: [known]}
+        end
+
+      {:down, id, why} -> stream_down(c, id, why)
+
+      :goodbye -> goodbye(c, H2Frame.no_error(), "")
+
+      {:quiet, still} -> %H2Conn{c | still: still}
+
+      {:written, true} -> flushed(%H2Conn{c | writing: false})
+
+      {:written, false} -> %H2Conn{c | writing: false, out: [], ended: true}
+
+      {:running, r} ->
+        let count = List.length(List.filter(c.streams, fn s -> s.state != 4 end))
+
+        reply r, count
+        c
+    end
+  end
+
+  fn given_up(c: H2Conn, id: Int) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+      s when s.state == 3 or s.state == 4 -> c
+      _ -> stream_failed(unwatched(c, id), id, H2Frame.internal_error())
+    end
+  end
+
+  fn unwatched(c: H2Conn, id: Int) :: H2Conn do
+    %H2Conn{c | leaving: List.filter(c.leaving, fn one -> leaving_id(one) != id end)}
+  end
+
+  fn leaving(c: H2Conn, id: Int, tell: () -> :ok, sink r: Reply(Int)) :: H2Conn do
+    reply r, 0
+    case stream_of(c, id) do
+      nil -> c
+
+      s when s.reset ->
+        tell()
+        c
+
+      s -> if (answering?(s)), do: %H2Conn{c | leaving: [{id, tell} | c.leaving]}, else: c
+    end
+  end
+
+  fn queued(c: H2Conn, text: String) :: H2Conn, do: %H2Conn{c | out: [text | c.out]}
+
+  # Writes without waiting. While a separate process writes the rest, control frames stay in `out` and data in its
+  # streams. So a client that writes a lot before it reads is still read.
+  fn sent(c: H2Conn) :: H2Conn do
+    if (c.writing or c.out == []) do
+      c
+    else
+      let me = c.me
+      let kept = %H2Conn{c | out: []}
+
+      case HttpSender.offered(c.transport, Binary.from_string(String.concat(List.reverse(c.out)))) do
+        :left -> kept
+
+        {:rest, rest} ->
+          HttpSender.later(c.transport, rest, c.config.write_ms, fn left -> Processes.post(me, {:written, left}) end)
+          %H2Conn{kept | writing: true}
+
+        {:error, _} -> %H2Conn{kept | ended: true}
+      end
+    end
+  end
+
+  fn all_sent(given: H2Conn) :: H2Conn do
+    let c = sent(given)
+
+    if (not c.writing) do
+      c
+    else
+      case Processes.take(c.me, -1) do
+        :empty -> all_sent(c)
+
+        {:value, msg} ->
+          case msg do
+            {:written, left} -> all_sent(%H2Conn{c | writing: false, out: if (left), do: c.out, else: []})
+
+            {:bytes, _} ->
+              Processes.post(c.reader, :more)
+              all_sent(c)
+
+            {:eof, _} -> all_sent(%H2Conn{c | reader_done: true})
+
+            {:pull, id} -> all_sent(reset_reply(c, id))
+
+            {:data, id, _, _} -> all_sent(reset_reply(c, id))
+
+            {:leaving, id, tell, r} -> all_sent(leaving(c, id, tell, r))
+
+            _ -> all_sent(c)
+          end
+      end
+    end
+  end
+
+  fn goodbye(c: H2Conn, code: Int, debug: String) :: H2Conn do
+    if (c.goaway) do
+      %H2Conn{c | ended: c.ended or code != 0}
+    else
+      let next = queued(c, H2Frame.goaway_frame(c.last_id, code, debug))
+
+      %H2Conn{next | goaway: true, parting: code == 0 and next.streams != [], ended: code != 0 or next.streams == []}
+    end
+  end
+
+  fn failed(c: H2Conn, code: Int) :: H2Conn, do: goodbye(%H2Conn{c | cont: 0}, code, "")
+
+  # Resets and counts, as a client can flood us. High limit: good clients also send to streams just closed.
+  fn strayed(c: H2Conn, id: Int, code: Int) :: H2Conn do
+    checked_calm(stream_failed(%H2Conn{c | strays: c.strays + 1}, id, code))
+  end
+
+  fn stream_failed(c: H2Conn, id: Int, code: Int) :: H2Conn do
+    let sent_reset = queued(c, H2Frame.rst_frame(id, code))
+
+    closed_stream(sent_reset, id)
+  end
+
+  fn closed_stream(c: H2Conn, id: Int) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+
+      s ->
+        let dropped = inbound_size(s.inbound)
+
+        if (s.pulling), do: Processes.post(s.task, :reset)
+        if (waiting_write?(s.pending)), do: Processes.post(s.task, :reset)
+        let gone = %H2Stream{s | state: 4, reset: true, inbound: [], pending: [], pulling: false}
+
+        credited(stored(leaving_told(c, s), gone), 0, dropped)
+    end
+  end
+
+  fn waiting_write?(pending: [Http2.Out]) :: Bool do
+    List.any?(pending, fn o -> case o do
+      {:bytes, _, _, wants} -> wants
+      {:tail, _} -> false
+    end end)
+  end
+
+  fn inbound_size(parts: [Binary]) :: Int, do: List.reduce(parts, 0, fn p, n -> n + Binary.size(p) end)
+
+  fn stream_of(c: H2Conn, id: Int) :: H2Stream? do
+    List.find(c.streams, fn s -> s.id == id end)
+  end
+
+  fn stored(c: H2Conn, s: H2Stream) :: H2Conn do
+    let kept = if (s.state == 4 and not s.running) do
+      List.filter(c.streams, fn x -> x.id != s.id end)
+    else
+      List.map(c.streams, fn x -> if (x.id == s.id), do: s, else: x end)
+    end
+    let next = %H2Conn{c | streams: kept}
+
+    if (next.goaway and next.streams == []), do: %H2Conn{next | ended: true}, else: next
+  end
+
+  fn stream_down(c: H2Conn, id: Int, why: ExitReason) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+
+      s ->
+        let finished = %H2Stream{s | running: false}
+
+        cond do
+          s.state == 4 or s.state == 3 and s.pending == [] -> after_response(stored(c, finished), finished)
+
+          not s.head_sent ->
+            let answered = head_out(stored(c, finished), id, 500, Http.own_fields(c.config), Binary.new(0), true)
+
+            case stream_of(answered, id) do
+              nil -> answered
+              t -> after_response(answered, t)
+            end
+
+          s.pending == [] -> stream_failed(stored(c, finished), id, H2Frame.internal_error())
+
+          true ->
+            if (why == :normal) do
+              stored(c, finished)
+            else
+              stream_failed(stored(c, finished), id, H2Frame.internal_error())
+            end
+        end
+    end
+  end
+
+  fn after_response(c: H2Conn, s: H2Stream) :: H2Conn do
+    if (s.state == 3 and s.pending == [] and not s.running) do
+      stream_failed(c, s.id, H2Frame.no_error())
+    else
+      stored(c, s)
+    end
+  end
+
+  fn pulled(c: H2Conn, id: Int) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+
+      s ->
+        cond do
+          s.reset ->
+            Processes.post(s.task, :reset)
+            c
+
+          s.inbound != [] ->
+            let data = joined(List.reverse(s.inbound))
+
+            Processes.post(s.task, {:chunk, data})
+            credited(stored(c, %H2Stream{s | inbound: [], pulling: false}), id, Binary.size(data))
+
+          s.state == 2 or s.state == 4 ->
+            Processes.post(s.task, {:end, s.trailers})
+            c
+
+          true -> stored(c, %H2Stream{s | pulling: true})
+        end
+    end
+  end
+
+  fn joined(parts: [Binary]) :: Binary do
+    case parts do
+      [one] -> one
+
+      many ->
+        let text = String.concat(List.map(many, fn p -> text_of(p) end))
+
+        Binary.from_string(text)
+    end
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn credited(c: H2Conn, id: Int, size: Int) :: H2Conn do
+    if (size <= 0) do
+      c
+    else
+      let owed = c.conn_credit + size
+      let c1 = if (owed >= connection_window() / 2) do
+        %H2Conn{queued(c, H2Frame.window_frame(0, owed)) | conn_credit: 0, conn_recv: c.conn_recv + owed}
+      else
+        %H2Conn{c | conn_credit: owed}
+      end
+
+      case (if (id == 0), do: nil, else: stream_of(c1, id)) do
+        nil -> c1
+
+        s ->
+          let stream_owed = s.credit + size
+
+          if ((s.state == 1 or s.state == 3) and stream_owed >= stream_window() / 2) do
+            stored(
+              queued(c1, H2Frame.window_frame(id, stream_owed)),
+              %H2Stream{s | credit: 0, recv_window: s.recv_window + stream_owed}
+            )
+          else
+            stored(c1, %H2Stream{s | credit: stream_owed})
+          end
+      end
+    end
+  end
+
+  fn connection_field?(name: String) :: Bool do
+    name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or
+      name == "upgrade"
+  end
+
+  pub fn response_fields(fields: [{String, String}]) :: [{String, String}] do
+    let lowered = List.map(fields, fn f -> lowered_field(f) end)
+
+    List.filter(lowered, fn f -> kept_field?(f) end)
+  end
+
+  fn lowered_field(f: {String, String}) :: {String, String} do
+    let {n, v} = f
+
+    {String.lower(n), v}
+  end
+
+  fn kept_field?(f: {String, String}) :: Bool do
+    let {n, _} = f
+
+    not connection_field?(n) and n != "date" and not String.starts_with?(n, ":")
+  end
+
+  fn header_block(c: H2Conn, fields: [{String, String}]) :: {String, H2Conn} do
+    let update = if (c.table_change >= 0), do: Hpack.size_update(c.table_change), else: ""
+    let {block, table} = Hpack.encoded(c.enc, fields)
+
+    {update <> text_of(block), %H2Conn{c | enc: table, table_change: -1}}
+  end
+
+  fn head_out(c: H2Conn, id: Int, status: Int, fields: [{String, String}], body: Binary, last: Bool) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+
+      s ->
+        if (s.reset or s.state == 4 or s.state == 3) do
+          c
+        else
+          let informational = status < 200
+          let no_body = s.head_only or status == 204 or status == 304 or informational
+          let all = [{":status", "#{status}"}, {"date", Http.imf_date(now())} | response_fields(fields)]
+          let {block, c1} = header_block(c, all)
+          let ends = not informational and (no_body and last or last and Binary.size(body) == 0)
+          let c2 = queued(c1, H2Frame.header_frames(id, block, ends, c1.peer_frame))
+          let s1 = %H2Stream{s | head_sent: s.head_sent or not informational}
+
+          if (ends) do
+            local_end(c2, s1)
+          else
+            if (informational or (no_body and not last)) do
+              stored(c2, s1)
+            else
+              flushed(
+                stored(
+                  c2,
+                  %H2Stream{s1 | pending: s1.pending ++ (if (no_body), do: [], else: [{:bytes, body, last, false}])}
+                )
+              )
+            end
+          end
+        end
+    end
+  end
+
+  fn local_end(c: H2Conn, s: H2Stream) :: H2Conn do
+    let state = if (s.state == 2), do: 4, else: 3
+    let done = %H2Stream{s | state: state, pending: []}
+
+    if (state == 3 and not s.running), do: after_response(c, done), else: stored(unwatched(c, s.id), done)
+  end
+
+  fn enqueued(c: H2Conn, id: Int, item: Http2.Out) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+
+      s ->
+        if (s.reset or s.state == 4 or s.state == 3) do
+          case item do
+            {:bytes, _, _, true} -> Processes.post(s.task, :reset)
+            _ -> :ok
+          end
+          c
+        else
+          let wanted = case item do
+            {:bytes, _, last, wants} -> if (s.head_only), do: {:bytes, Binary.new(0), last, wants}, else: item
+            _ -> item
+          end
+
+          flushed(stored(c, %H2Stream{s | pending: s.pending ++ [wanted]}))
+        end
+    end
+  end
+
+  # While a write is in progress data stays in its streams, so writers wait with it.
+  fn flushed(c: H2Conn) :: H2Conn do
+    if (c.writing) do
+      unblocked(c)
+    else
+      let ready = List.filter(c.streams, fn s -> s.pending != [] end)
+      let ordered = List.sort(ready, fn a, b -> a.urgency < b.urgency or a.urgency == b.urgency and a.id < b.id end)
+
+      List.reduce(ordered, c, fn s, acc -> stream_flushed(acc, s.id) end)
+    end
+  end
+
+  fn unblocked(c: H2Conn) :: H2Conn do
+    let streams = List.map(c.streams, fn s ->
+      if (s.blocked_at != 0 and s.send_window > 0), do: %H2Stream{s | blocked_at: 0}, else: s
+    end)
+
+    %H2Conn{c | blocked_at: if (c.conn_send > 0), do: 0, else: c.blocked_at, streams: streams}
+  end
+
+  fn stream_flushed(c: H2Conn, id: Int) :: H2Conn do
+    case stream_of(c, id) do
+      nil -> c
+
+      s ->
+        case s.pending do
+          [] -> c
+
+          [item | rest] ->
+            case item do
+              {:tail, fields} ->
+                let lowered = List.filter(List.map(fields, fn f -> lowered_field(f) end), fn f -> kept_field?(f) end)
+
+                if (lowered == []) do
+                  let c1 = queued(c, H2Frame.frame(H2Frame.data(), H2Frame.end_stream(), id, ""))
+
+                  local_end(c1, %H2Stream{s | pending: rest})
+                else
+                  let {block, c1} = header_block(c, lowered)
+
+                  local_end(
+                    queued(c1, H2Frame.header_frames(id, block, true, c1.peer_frame)),
+                    %H2Stream{s | pending: rest}
+                  )
+                end
+
+              {:bytes, data, last, wants} ->
+                let size = Binary.size(data)
+                let room = min_of(c.conn_send, s.send_window)
+
+                cond do
+                  size == 0 ->
+                    if (wants), do: Processes.post(s.task, :wrote)
+                    if (last) do
+                      local_end(
+                        queued(c, H2Frame.frame(H2Frame.data(), H2Frame.end_stream(), id, "")),
+                        %H2Stream{s | pending: rest}
+                      )
+                    else
+                      stream_flushed(stored(c, %H2Stream{s | pending: rest}), id)
+                    end
+
+                  room <= 0 ->
+                    let marked = if (s.send_window <= 0 and s.blocked_at == 0) do
+                      stored(c, %H2Stream{s | blocked_at: monotonic_ms()})
+                    else
+                      c
+                    end
+
+                    if (c.conn_send <= 0 and marked.blocked_at == 0) do
+                      %H2Conn{marked | blocked_at: monotonic_ms()}
+                    else
+                      marked
+                    end
+
+                  size <= room ->
+                    let c1 = %H2Conn{
+                      queued(c, H2Frame.data_frames(id, data, last, c.peer_frame)) | conn_send: c.conn_send - size,
+                      blocked_at: 0
+                    }
+                    let s1 = %H2Stream{s | pending: rest, send_window: s.send_window - size, blocked_at: 0}
+
+                    if (wants), do: Processes.post(s.task, :wrote)
+                    if (last), do: local_end(c1, s1), else: stream_flushed(stored(c1, s1), id)
+
+                  true ->
+                    let part = Binary.slice(data, 0, room)
+                    let left = Binary.slice(data, room, size - room)
+                    let moment = monotonic_ms()
+                    let c1 = %H2Conn{
+                      queued(c, H2Frame.data_frames(id, part, false, c.peer_frame)) | conn_send: c.conn_send - room,
+                      blocked_at: if (c.conn_send - room <= 0), do: moment, else: 0
+                    }
+
+                    stored(
+                      c1,
+                      %H2Stream{
+                        s | pending: [{:bytes, left, last, wants} | rest],
+                        send_window: s.send_window - room,
+                        blocked_at: if (s.send_window - room <= 0), do: moment, else: 0
+                      }
+                    )
+                end
+            end
+        end
+    end
+  end
+
+  fn min_of(a: Int, b: Int) :: Int, do: if (a < b), do: a, else: b
+
+  fn taken_in(c: H2Conn, plain: Binary) :: H2Conn do
+    let size = Binary.size(c.buffer)
+    let buffer = cond do
+      c.at >= size -> plain
+      c.at == 0 -> Binary.concat(c.buffer, plain)
+      true -> Binary.concat(Binary.slice(c.buffer, c.at, size - c.at), plain)
+    end
+    let fresh = %H2Conn{c | buffer: buffer, at: 0}
+
+    if (fresh.preface), do: framed(fresh), else: prefaced(fresh)
+  end
+
+  fn prefaced(c: H2Conn) :: H2Conn do
+    let size = Binary.size(c.buffer)
+
+    cond do
+      not preface?(c.buffer) -> failed(%H2Conn{c | ended: true}, H2Frame.protocol_error())
+      size < 24 -> c
+      true -> framed(%H2Conn{c | preface: true, at: 24})
+    end
+  end
+
+  fn framed(c: H2Conn) :: H2Conn do
+    if (c.ended or c.goaway and c.streams == [] and c.cont == 0) do
+      c
+    else
+      case H2Frame.next(c.buffer, c.at, our_frame()) do
+        :need -> c
+        {:too_big, _} -> failed(c, H2Frame.frame_size_error())
+        {:frame, f, next} -> framed(on_frame(%H2Conn{c | at: next}, f))
+      end
+    end
+  end
+
+  fn flood_counted(c: H2Conn) :: H2Conn do
+    let t = monotonic_ms()
+
+    if (t - c.window_at > flood_window_ms()) do
+      %H2Conn{c | window_at: t, pings: 0, settings: 0, resets: 0, empties: 0, priorities: 0, strays: 0}
+    else
+      c
+    end
+  end
+
+  fn calm?(c: H2Conn) :: Bool do
+    c.pings <= max_pings() and c.settings <= max_settings() and c.resets <= max_resets() and
+      c.empties <= max_empties() and c.priorities <= max_priorities() and c.strays <= max_strays()
+  end
+
+  fn on_frame(given: H2Conn, f: H2Frame) :: H2Conn do
+    let c = flood_counted(given)
+    let k = f.kind
+
+    cond do
+      not c.settled and k != H2Frame.settings() -> failed(c, H2Frame.protocol_error())
+      not c.settled and (f.flags &&& H2Frame.ack()) != 0 -> failed(c, H2Frame.protocol_error())
+      c.cont != 0 and (k != H2Frame.continuation() or f.id != c.cont) -> failed(c, H2Frame.protocol_error())
+      k == H2Frame.data() -> data_in(c, f)
+      k == H2Frame.headers() -> headers_in(c, f)
+      k == H2Frame.priority() -> priority_in(c, f)
+      k == H2Frame.rst_stream() -> reset_in(c, f)
+      k == H2Frame.settings() -> settings_in(c, f)
+      k == H2Frame.push_promise() -> failed(c, H2Frame.protocol_error())
+      k == H2Frame.ping() -> ping_in(c, f)
+      k == H2Frame.goaway() -> goaway_in(c, f)
+      k == H2Frame.window_update() -> window_in(c, f)
+      k == H2Frame.continuation() -> continuation_in(c, f)
+      k == H2Frame.priority_update() -> priority_update_in(c, f)
+      true -> c
+    end
+  end
+
+  fn checked_calm(c: H2Conn) :: H2Conn, do: if (calm?(c)), do: c, else: failed(c, H2Frame.enhance_your_calm())
+
+  fn data_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    let length = Binary.size(f.payload)
+
+    cond do
+      f.id == 0 -> failed(c, H2Frame.protocol_error())
+
+      f.id > c.last_id or (f.id &&& 1) == 0 -> failed(c, H2Frame.protocol_error())
+
+      length > c.conn_recv -> failed(c, H2Frame.flow_control_error())
+
+      true ->
+        # An empty WebSocket frame, as a pong, has 6 bytes. Anything larger is real data.
+        let words = if (length > 6), do: c.words + 1, else: c.words
+
+        stream_data_in(%H2Conn{c | conn_recv: c.conn_recv - length, words: words}, f, length)
+    end
+  end
+
+  # Count empty frames before looking at the stream: a flood can go on after it was answered.
+  fn stream_data_in(given: H2Conn, f: H2Frame, length: Int) :: H2Conn do
+    case H2Frame.unpadded(f, 0) do
+      nil -> failed(given, H2Frame.protocol_error())
+
+      content ->
+        let idle = Binary.size(content) == 0 and (f.flags &&& H2Frame.end_stream()) == 0
+        let c = if (idle), do: checked_calm(%H2Conn{given | empties: given.empties + 1}), else: given
+
+        case stream_of(c, f.id) do
+          nil ->
+            strayed(credited(c, 0, length), f.id, H2Frame.stream_closed())
+
+          s ->
+            cond do
+              s.state == 2 or s.state == 4 -> strayed(credited(c, 0, length), f.id, H2Frame.stream_closed())
+
+              length > s.recv_window -> strayed(credited(c, 0, length), f.id, H2Frame.flow_control_error())
+
+              true ->
+                let size = Binary.size(content)
+                let last = (f.flags &&& H2Frame.end_stream()) != 0
+                let received = s.received + size
+
+                cond do
+                  s.declared >= 0 and (received > s.declared or last and received != s.declared) ->
+                    strayed(credited(c, 0, length), f.id, H2Frame.protocol_error())
+
+                  true ->
+                    let inbound = if (size > 0), do: [content | s.inbound], else: s.inbound
+                    let s1 = %H2Stream{
+                      s | recv_window: s.recv_window - length,
+                      received: received,
+                      inbound: inbound,
+                      state: if (last), do: (if (s.state == 3), do: 4, else: 2), else: s.state
+                    }
+                    let c2 = credited(stored(c, s1), f.id, length - size)
+
+                    if (s1.pulling and (inbound != [] or last)) do
+                      pulled(stored(c2, %H2Stream{s1 | pulling: false}), f.id)
+                    else
+                      c2
+                    end
+                end
+            end
+        end
+    end
+  end
+
+  fn headers_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    let prioritized = (f.flags &&& H2Frame.has_priority()) != 0
+
+    cond do
+      f.id == 0 or (f.id &&& 1) == 0 -> failed(c, H2Frame.protocol_error())
+
+      true ->
+        case H2Frame.unpadded(f, if (prioritized), do: 5, else: 0) do
+          nil -> failed(c, H2Frame.protocol_error())
+
+          fragment ->
+            let self_dependent = prioritized and
+              H2Frame.u31(f.payload, if ((f.flags &&& H2Frame.padded()) != 0), do: 1, else: 0) == f.id
+            let flags = if (self_dependent), do: f.flags ||| 256, else: f.flags
+
+            if ((f.flags &&& H2Frame.end_headers()) != 0) do
+              block_in(c, f.id, flags, fragment)
+            else
+              %H2Conn{
+                c | cont: f.id,
+                cont_flags: flags,
+                cont_block: [fragment],
+                cont_size: Binary.size(fragment),
+                cont_frames: 0
+              }
+            end
+        end
+    end
+  end
+
+  fn continuation_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    if (c.cont == 0) do
+      failed(c, H2Frame.protocol_error())
+    else
+      let size = c.cont_size + Binary.size(f.payload)
+      let frames = c.cont_frames + 1
+
+      cond do
+        size > c.config.header_bytes + 1024 or frames > max_continuations() -> failed(c, H2Frame.enhance_your_calm())
+
+        (f.flags &&& H2Frame.end_headers()) != 0 ->
+          let block = joined(List.reverse([f.payload | c.cont_block]))
+          let id = c.cont
+
+          block_in(%H2Conn{c | cont: 0, cont_block: [], cont_size: 0, cont_frames: 0}, id, c.cont_flags, block)
+
+        true -> %H2Conn{c | cont_block: [f.payload | c.cont_block], cont_size: size, cont_frames: frames}
+      end
+    end
+  end
+
+  fn block_in(c: H2Conn, id: Int, flags: Int, block: Binary) :: H2Conn do
+    case Hpack.decoded(c.dec, block, c.config.header_bytes, c.config.fields) do
+      {:error, :too_large} -> failed(c, H2Frame.enhance_your_calm())
+
+      {:error, :compression} -> failed(c, H2Frame.compression_error())
+
+      {:ok, fields, table} ->
+        let c1 = %H2Conn{c | dec: table}
+        let last = (flags &&& H2Frame.end_stream()) != 0
+
+        cond do
+          id > c1.last_id -> request_in(%H2Conn{c1 | last_id: id}, id, flags, fields)
+
+          true ->
+            case stream_of(c1, id) do
+              nil -> failed(c1, H2Frame.stream_closed())
+
+              s ->
+                cond do
+                  s.state == 2 or s.state == 4 -> strayed(c1, id, H2Frame.stream_closed())
+
+                  not last -> strayed(c1, id, H2Frame.protocol_error())
+
+                  not trailers_valid?(fields) -> strayed(c1, id, H2Frame.protocol_error())
+
+                  s.declared >= 0 and s.received != s.declared -> strayed(c1, id, H2Frame.protocol_error())
+
+                  true ->
+                    let s1 = %H2Stream{s | trailers: fields, state: if (s.state == 3), do: 4, else: 2}
+
+                    if (s1.pulling), do: pulled(stored(c1, %H2Stream{s1 | pulling: false}), id), else: stored(c1, s1)
+                end
+            end
+        end
+    end
+  end
+
+  pub fn trailers_valid?(fields: [{String, String}]) :: Bool do
+    List.all?(fields, fn f -> regular_valid?(f) end)
+  end
+
+  fn regular_valid?(f: {String, String}) :: Bool do
+    let {n, v} = f
+
+    not String.starts_with?(n, ":") and name_valid?(n) and value_valid?(v) and not connection_field?(n) and
+      (n != "te" or v == "trailers")
+  end
+
+  fn name_valid?(n: String) :: Bool, do: String.byte_size(n) > 0 and name_from?(n, 0)
+
+  fn name_from?(n: String, i: Int) :: Bool do
+    if (i >= String.byte_size(n)) do
+      true
+    else
+      let b = String.byte_at(n, i)
+      let ok = (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 33 or
+        b == 35 or b == 36 or b == 37 or b == 38 or b == 39 or b == 42 or b == 43 or b == 94 or b == 96 or b == 124 or
+        b == 126
+
+      ok and name_from?(n, i + 1)
+    end
+  end
+
+  fn value_valid?(v: String) :: Bool do
+    let size = String.byte_size(v)
+
+    if (size == 0) do
+      true
+    else
+      let first = String.byte_at(v, 0)
+      let last = String.byte_at(v, size - 1)
+
+      first != 32 and first != 9 and last != 32 and last != 9 and value_from?(v, 0)
+    end
+  end
+
+  fn value_from?(v: String, i: Int) :: Bool do
+    if (i >= String.byte_size(v)) do
+      true
+    else
+      let b = String.byte_at(v, i)
+
+      b != 0 and b != 10 and b != 13 and value_from?(v, i + 1)
+    end
+  end
+
+  fn split_pseudo(
+    fields: [{String, String}],
+    pseudo: [{String, String}]
+  ) :: {[{String, String}], [{String, String}]}? do
+    case fields do
+      [] -> {List.reverse(pseudo), []}
+
+      [{n, v} | rest] ->
+        if (String.starts_with?(n, ":")) do
+          let known = n == ":method" or n == ":scheme" or n == ":authority" or n == ":path" or n == ":protocol"
+
+          if (not known or List.any?(pseudo, fn p -> first_of(p) == n end)) do
+            nil
+          else
+            split_pseudo(rest, [{n, v} | pseudo])
+          end
+        else
+          if (List.all?(rest, fn f -> not String.starts_with?(first_of(f), ":") end)) do
+            {List.reverse(pseudo), fields}
+          else
+            nil
+          end
+        end
+    end
+  end
+
+  fn first_of(p: {String, String}) :: String do
+    let {a, _} = p
+
+    a
+  end
+
+  pub fn request_of(fields: [{String, String}]) :: H2Asked? do
+    case split_pseudo(fields, []) do
+      nil -> nil
+
+      {pseudo, regular} ->
+        let method = pseudo_of(pseudo, ":method")
+        let scheme = pseudo_of(pseudo, ":scheme")
+        let path = pseudo_of(pseudo, ":path")
+        let authority = pseudo_of(pseudo, ":authority")
+        let extended = pseudo_of(pseudo, ":protocol")
+        let connect = method == "CONNECT"
+        let shape_ok = cond do
+          method == nil or extended == "" or (extended != nil and not connect) -> false
+          connect and extended == nil -> scheme == nil and path == nil and authority != nil
+          true -> scheme != nil and path != nil and path != "" and named?(authority, regular)
+        end
+        let declared = case Http.field_of(regular, "content-length") do
+          nil -> -1
+
+          text -> case String.to_int(text) do
+            nil -> -2
+            n -> if (n < 0), do: -2, else: n
+          end
+        end
+
+        if (not shape_ok or declared == -2 or not List.all?(regular, fn f -> regular_valid?(f) end)) do
+          nil
+        else
+          %H2Asked{
+            method: unwrap(method),
+            extended: unwrap(extended),
+            path: unwrap(path),
+            authority: unwrap(authority),
+            fields: cookies_joined(regular),
+            declared: declared
+          }
+        end
+    end
+  end
+
+  # `:authority` or `Host` is required, and both must agree (RFC 9113 8.3.1, RFC 9114 4.3.1, RFC 9110 4.2).
+  fn named?(authority: String?, fields: [{String, String}]) :: Bool do
+    let hosts = Http.values_named(fields, "host", [])
+
+    case {unwrap(authority), hosts} do
+      {"", [host]} -> authority == nil and host != ""
+      {"", _} -> false
+      {_, []} -> true
+      {name, [host]} -> String.lower(name) == String.lower(host)
+      _ -> false
+    end
+  end
+
+  fn pseudo_of(pseudo: [{String, String}], name: String) :: String? do
+    case List.find(pseudo, fn p -> first_of(p) == name end) do
+      nil -> nil
+      {_, v} -> v
+    end
+  end
+
+  fn request_in(c: H2Conn, id: Int, flags: Int, fields: [{String, String}]) :: H2Conn do
+    let last = (flags &&& H2Frame.end_stream()) != 0
+
+    cond do
+      c.goaway or c.peer_goaway -> c
+
+      (flags &&& 256) != 0 -> strayed(c, id, H2Frame.protocol_error())
+
+      active(c) >= max_streams() ->
+        checked_calm(%H2Conn{queued(c, H2Frame.rst_frame(id, H2Frame.refused_stream())) | resets: c.resets + 1})
+
+      true ->
+        case request_of(fields) do
+          asked when asked != nil and not (last and asked.declared > 0) -> launched(c, id, last, asked)
+          _ -> strayed(c, id, H2Frame.protocol_error())
+        end
+    end
+  end
+
+  fn unwrap(v: String?) :: String do
+    case v do
+      nil -> ""
+      s -> s
+    end
+  end
+
+  fn cookies_joined(fields: [{String, String}]) :: [{String, String}] do
+    let crumbs = Http.values_named(fields, "cookie", [])
+
+    case crumbs do
+      [] -> fields
+      [_] -> fields
+      many -> List.filter(fields, fn f -> first_of(f) != "cookie" end) ++ [{"cookie", String.join(many, "; ")}]
+    end
+  end
+
+  fn nobody() :: Pid(Http2.Reply), do: Processes.pid_from(0)
+
+  fn launched(c: H2Conn, id: Int, last: Bool, asked: H2Asked) :: H2Conn do
+    case Http.h2_exchange(asked, c.streams_wire, last) do
+      {:error, status} ->
+        let s = new_stream(c, id, nobody(), last, asked)
+        let c1 = %H2Conn{c | streams: c.streams ++ [%H2Stream{s | running: false}]}
+
+        head_out(c1, id, status, Http.own_fields(c.config), Binary.new(0), true)
+
+      {:ok, made} ->
+        let conn = c.me
+        let handler = c.handler
+        let ex = if (c.known_peer == []), do: made, else: %HttpExchange{made | known_peer: c.known_peer}
+        let task: Pid(Http2.Reply) = Processes.launch_monitored(
+          fn -> stream_task(conn, id, ex, handler) end,
+          conn,
+          fn _, why -> {:down, id, why} end
+        )
+
+        if (c.config.stop != nil), do: Processes.tie(task, conn)
+        let s = new_stream(c, id, task, last, asked)
+        let served = c.served + 1
+        let c1 = %H2Conn{c | streams: c.streams ++ [s], served: served}
+
+        if (c.config.requests > 0 and served >= c.config.requests), do: goodbye(c1, H2Frame.no_error(), ""), else: c1
+    end
+  end
+
+  fn new_stream(c: H2Conn, id: Int, task: Pid(Http2.Reply), last: Bool, asked: H2Asked) :: H2Stream do
+    let {urgency, incremental} = priority_of(Http.field_of(asked.fields, "priority"))
+
+    %H2Stream{
+      id: id,
+      task: task,
+      state: if (last), do: 2, else: 1,
+      running: true,
+      reset: false,
+      send_window: c.peer_window,
+      recv_window: stream_window(),
+      credit: 0,
+      inbound: [],
+      trailers: [],
+      pulling: false,
+      pending: [],
+      head_sent: false,
+      head_only: asked.method == "HEAD",
+      declared: asked.declared,
+      received: 0,
+      urgency: urgency,
+      incremental: incremental,
+      blocked_at: 0
+    }
+  end
+
+  pub fn priority_of(value: String?) :: {Int, Bool} do
+    case value do
+      nil -> {3, false}
+
+      text ->
+        let parts = List.map(String.split(text, ","), fn p -> String.trim(p) end)
+        let u = List.reduce(parts, 3, fn p, acc -> urgency_in(p, acc) end)
+
+        {u, List.any?(parts, fn p -> p == "i" or p == "i=?1" end)}
+    end
+  end
+
+  fn urgency_in(p: String, acc: Int) :: Int do
+    if (String.starts_with?(p, "u=") and String.byte_size(p) == 3) do
+      let d = String.byte_at(p, 2) - 48
+
+      if (d >= 0 and d <= 7), do: d, else: acc
+    else
+      acc
+    end
+  end
+
+  fn priority_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    let c1 = checked_calm(%H2Conn{c | priorities: c.priorities + 1})
+
+    cond do
+      f.id == 0 -> failed(c1, H2Frame.protocol_error())
+      Binary.size(f.payload) != 5 -> stream_failed(c1, f.id, H2Frame.frame_size_error())
+      H2Frame.u31(f.payload, 0) == f.id -> stream_failed(c1, f.id, H2Frame.protocol_error())
+      true -> c1
+    end
+  end
+
+  fn priority_update_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    let c1 = checked_calm(%H2Conn{c | priorities: c.priorities + 1})
+
+    cond do
+      f.id != 0 -> failed(c1, H2Frame.protocol_error())
+
+      Binary.size(f.payload) < 4 -> failed(c1, H2Frame.frame_size_error())
+
+      true ->
+        let target = H2Frame.u31(f.payload, 0)
+        let value = text_of(Binary.slice(f.payload, 4, Binary.size(f.payload) - 4))
+
+        case stream_of(c1, target) do
+          nil -> c1
+
+          s ->
+            let {u, i} = priority_of(value)
+
+            stored(c1, %H2Stream{s | urgency: u, incremental: i})
+        end
+    end
+  end
+
+  fn reset_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    cond do
+      f.id == 0 -> failed(c, H2Frame.protocol_error())
+      Binary.size(f.payload) != 4 -> failed(c, H2Frame.frame_size_error())
+      f.id > c.last_id -> failed(c, H2Frame.protocol_error())
+      true -> checked_calm(closed_stream(%H2Conn{c | resets: c.resets + 1}, f.id))
+    end
+  end
+
+  fn settings_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    let c1 = checked_calm(%H2Conn{c | settings: c.settings + 1})
+
+    cond do
+      f.id != 0 -> failed(c1, H2Frame.protocol_error())
+
+      (f.flags &&& H2Frame.ack()) != 0 ->
+        if (Binary.size(f.payload) != 0), do: failed(c1, H2Frame.frame_size_error()), else: c1
+
+      true ->
+        case H2Frame.settings_of(f.payload) do
+          nil -> failed(c1, H2Frame.frame_size_error())
+
+          pairs ->
+            queued(
+              List.reduce(pairs, %H2Conn{c1 | settled: true}, fn p, acc -> setting_applied(acc, p) end),
+              H2Frame.settings_ack()
+            )
+        end
+    end
+  end
+
+  fn setting_applied(c: H2Conn, p: {Int, Int}) :: H2Conn do
+    let {k, v} = p
+
+    cond do
+      c.ended -> c
+
+      k == H2Frame.enable_push() -> if (v > 1), do: failed(c, H2Frame.protocol_error()), else: c
+
+      k == H2Frame.initial_window_size() ->
+        if (v > 2147483647) do
+          failed(c, H2Frame.flow_control_error())
+        else
+          let delta = v - c.peer_window
+          let moved = List.map(c.streams, fn s -> %H2Stream{s | send_window: s.send_window + delta} end)
+
+          if (List.any?(moved, fn s -> s.send_window > 2147483647 end)) do
+            failed(c, H2Frame.flow_control_error())
+          else
+            flushed(%H2Conn{c | peer_window: v, streams: moved})
+          end
+        end
+
+      k == H2Frame.max_frame_size() ->
+        if (v < 16384 or v > 16777215), do: failed(c, H2Frame.protocol_error()), else: %H2Conn{c | peer_frame: v}
+
+      k == H2Frame.header_table_size() ->
+        let limit = if (v < 4096), do: v, else: 4096
+
+        if (limit != c.enc.limit), do: %H2Conn{c | enc: Hpack.resized(c.enc, limit), table_change: limit}, else: c
+
+      k == H2Frame.max_header_list_size() -> %H2Conn{c | peer_list: v}
+
+      true -> c
+    end
+  end
+
+  fn ping_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    let c1 = checked_calm(%H2Conn{c | pings: c.pings + 1})
+
+    cond do
+      f.id != 0 -> failed(c1, H2Frame.protocol_error())
+      Binary.size(f.payload) != 8 -> failed(c1, H2Frame.frame_size_error())
+      (f.flags &&& H2Frame.ack()) != 0 -> c1
+      c1.ended -> c1
+      true -> queued(c1, H2Frame.ping_frame(H2Frame.ack(), f.payload))
+    end
+  end
+
+  fn goaway_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    cond do
+      f.id != 0 -> failed(c, H2Frame.protocol_error())
+
+      Binary.size(f.payload) < 8 -> failed(c, H2Frame.frame_size_error())
+
+      true ->
+        goodbye(%H2Conn{c | peer_goaway: true}, H2Frame.no_error(), "")
+    end
+  end
+
+  fn window_in(c: H2Conn, f: H2Frame) :: H2Conn do
+    cond do
+      Binary.size(f.payload) != 4 -> failed(c, H2Frame.frame_size_error())
+
+      true ->
+        let increment = H2Frame.u31(f.payload, 0)
+
+        cond do
+          f.id == 0 ->
+            cond do
+              increment == 0 -> failed(c, H2Frame.protocol_error())
+              c.conn_send + increment > 2147483647 -> failed(c, H2Frame.flow_control_error())
+              true -> flushed(%H2Conn{c | conn_send: c.conn_send + increment})
+            end
+
+          f.id > c.last_id -> failed(c, H2Frame.protocol_error())
+
+          increment == 0 -> strayed(c, f.id, H2Frame.protocol_error())
+
+          true ->
+            case stream_of(c, f.id) do
+              nil -> c
+
+              s ->
+                cond do
+                  increment == 0 -> strayed(c, f.id, H2Frame.protocol_error())
+                  s.send_window + increment > 2147483647 -> strayed(c, f.id, H2Frame.flow_control_error())
+                  true -> flushed(stored(c, %H2Stream{s | send_window: s.send_window + increment}))
+                end
+            end
+        end
+    end
+  end
+
+  fn stream_task(
+    conn: Pid(Http2.Msg),
+    id: Int,
+    ex: HttpExchange,
+    handler: (HttpExchange) -> HttpExchange
+  ) :: :ok receives Http2.Reply do
+    let me = self()
+    let ready = %HttpExchange{ex | h2: %Http2Port{conn: conn, id: id, me: me}}
+
+    # The end of the connection arrives as a message after its answers, so waits need no timer.
+    Processes.monitor(conn, me, fn _, _ -> :reset end)
+    List.each(answered(ready, handler), fn run -> run() end)
+  end
+
+  fn answered(ex: HttpExchange, handler: (HttpExchange) -> HttpExchange) :: [() -> :ok] do
+    let given = handler(ex)
+    let done = cond do
+      given.response == 0 -> Http.respond_broken(given)
+      given.response == 2 -> Http.finish(given)
+      true -> given
+    end
+
+    done.later
+  end
+
+  pub fn on_leaving(port: Http2Port, tell: () -> :ok) :: :ok do
+    case try_call(port.conn, fn r -> {:leaving, port.id, tell, r} end, timeout: -1) do
+      {:ok, _} -> :ok
+      {:error, _} -> tell()
+    end
+  end
+
+  # Ask the connection process: the descriptor may already belong to another connection.
+  pub fn peer(port: Http2Port) :: {Ip.Address, Int}? do
+    let box: Mailbox({Ip.Address, Int}?) = Mailbox.open()
+    let to = Mailbox.pid(box)
+    let _ = try_call(port.conn, fn r -> {:peer, fn found -> Processes.post(to, found) end, r} end, timeout: 5000)
+
+    case Mailbox.take(box, 0) do
+      {:value, found} -> found
+      :empty -> nil
+    end
+  end
+
+  pub fn read_chunk(ex: HttpExchange, port: Http2Port) :: {:ok, Binary?, HttpExchange} | {:error, Int, HttpExchange} do
+    if (ex.body.mode == 4) do
+      {:ok, nil, ex}
+    else
+      Processes.post(port.conn, {:pull, port.id})
+      case answer_of(port, ex.body.wait_ms) do
+        nil -> {:error, 408, %HttpExchange{ex | keep: false, failed: ex.response != 0}}
+
+        answer ->
+          case answer do
+            {:chunk, data} ->
+              let taken = ex.body.taken + Binary.size(data)
+
+              if (ex.body.limit > 0 and taken > ex.body.limit) do
+                {:error, 413, %HttpExchange{ex | body: %HttpBody{ex.body | taken: taken}, keep: false}}
+              else
+                {:ok, data, %HttpExchange{ex | body: %HttpBody{ex.body | taken: taken}}}
+              end
+
+            {:end, trailers} -> {:ok, nil, %HttpExchange{ex | body: %HttpBody{ex.body | mode: 4, trailers: trailers}}}
+
+            _ -> {:error, 400, %HttpExchange{ex | keep: false, failed: true}}
+          end
+      end
+    end
+  end
+
+  pub fn respond(
+    ex: HttpExchange,
+    port: Http2Port,
+    status: Int,
+    fields: [{String, String}],
+    body: Binary
+  ) :: HttpExchange do
+    let sized = if (status == 204 or status == 304) do
+      fields
+    else
+      [
+        {"content-length", "#{Binary.size(body)}"} | List.filter(fields, fn f ->
+          String.lower(first_of(f)) != "content-length"
+        end)
+      ]
+    end
+
+    Processes.post(port.conn, {:head, port.id, status, sized, body, true})
+    %HttpExchange{ex | response: 4, status: status}
+  end
+
+  pub fn start(ex: HttpExchange, port: Http2Port, status: Int, fields: [{String, String}]) :: HttpExchange do
+    Processes.post(port.conn, {:head, port.id, status, fields, Binary.new(0), false})
+    %HttpExchange{ex | response: 2, status: status}
+  end
+
+  pub fn informational(_ex: HttpExchange, port: Http2Port, status: Int) :: :ok do
+    Processes.post(port.conn, {:head, port.id, status, [], Binary.new(0), false})
+  end
+
+  pub fn write(ex: HttpExchange, port: Http2Port, data: Binary) :: HttpExchange do
+    Processes.post(port.conn, {:data, port.id, data, false})
+    let wait = if (HttpWire.write_ms(ex.body.wire) > 0), do: HttpWire.write_ms(ex.body.wire), else: -1
+
+    if (wrote_reply(port, wait)), do: ex, else: %HttpExchange{ex | failed: true, keep: false}
+  end
+
+  fn wrote_reply(port: Http2Port, wait: Int) :: Bool do
+    case answer_of(port, wait) do
+      nil -> false
+
+      answer ->
+        case answer do
+          :wrote -> true
+          {:chunk, _} -> wrote_reply(port, wait)
+          {:end, _} -> wrote_reply(port, wait)
+          :reset -> false
+        end
+    end
+  end
+
+  fn answer_of(port: Http2Port, wait: Int) :: Http2.Reply? do
+    case Processes.take(port.me, wait) do
+      {:value, answer} -> answer
+      :empty -> nil
+    end
+  end
+
+  pub fn finish_with(ex: HttpExchange, port: Http2Port, trailers: [{String, String}]) :: HttpExchange do
+    if (ex.response == 2) do
+      Processes.post(port.conn, {:trailers, port.id, trailers})
+    end
+    %HttpExchange{ex | response: 4}
+  end
+
+  pub fn ended(port: Http2Port) :: :ok, do: Processes.post(port.conn, {:trailers, port.id, []})
+
+  # Sends RST_STREAM, so that the answer does not look complete.
+  pub fn give_up(port: Http2Port) :: :ok, do: Processes.post(port.conn, {:give_up, port.id})
+
+  pub fn client_connection(origin: String, transport: HttpTransport) :: H2Client do
+    let pairs = [
+      {H2Frame.enable_push(), 0},
+      {H2Frame.initial_window_size(), client_stream_window()},
+      {H2Frame.max_concurrent_streams(), 0}
+    ]
+    let opening = H2Frame.preface() <> H2Frame.settings_frame(pairs) <>
+      H2Frame.window_frame(0, client_connection_window() - 65535)
+
+    %H2Client{
+      origin: origin,
+      transport: transport,
+      enc: Hpack.table(4096),
+      dec: Hpack.table(4096),
+      table_change: -1,
+      next_id: 1,
+      peer_window: 65535,
+      peer_frame: 16384,
+      peer_streams: 100,
+      conn_send: 65535,
+      credit: 0,
+      buffer: Binary.new(0),
+      at: 0,
+      last_allowed: 2147483647,
+      dead: false,
+      used: monotonic_ms(),
+      cont: 0,
+      cont_flags: 0,
+      cont_block: [],
+      out: [opening]
+    }
+  end
+
+  pub fn client_closed(k: H2Client) :: :ok do
+    if (not k.dead) do
+      let writer = k.transport.write
+      let farewell = Binary.from_string(H2Frame.goaway_frame(0, H2Frame.no_error(), ""))
+      let _ = IoDeadline.write_guarded(k.transport.fd, 1000, fn -> writer(farewell) end)
+    end
+    let close = k.transport.close
+
+    close()
+  end
+
+  pub fn usable?(k: H2Client) :: Bool, do: not k.dead and k.next_id < 2147483000 and k.last_allowed == 2147483647
+
+  pub fn calls(
+    given: H2Client,
+    requests: [H2Request],
+    limit: Int,
+    wait_ms: Int,
+    most: Int
+  ) :: {[Http2.Outcome], H2Client} do
+    let all = Array.from_list(requests)
+    let {last, done, next} = driven(given, [], all, 0, [], wait_ms, limit, most)
+    let k = without_sender(last)
+    let ordered = List.sort(done, fn a, b -> id_of(a) < id_of(b) end)
+    let outcomes = List.map(ordered, fn d -> second_of(d) end)
+    let unsent = Array.length(all) - next
+
+    {outcomes ++ List.map(List.range(0, unsent), fn _ -> {:failed, 6} end), %H2Client{k | used: monotonic_ms()}}
+  end
+
+  fn id_of(d: {Int, Http2.Outcome}) :: Int do
+    let {id, _} = d
+
+    id
+  end
+
+  fn second_of(d: {Int, Http2.Outcome}) :: Http2.Outcome do
+    let {_, o} = d
+
+    o
+  end
+
+  fn topped_up(
+    k: H2Client,
+    calls: [H2Call],
+    requests: Array(H2Request),
+    next: Int,
+    open: Int,
+    most: Int
+  ) :: {H2Client, [H2Call], Int} do
+    let peer = if (k.peer_streams > 0), do: k.peer_streams, else: 1
+    let allowed = if (most > 0 and most < peer), do: most, else: peer
+
+    if (next >= Array.length(requests) or open >= allowed or not usable?(k)) do
+      {k, calls, next}
+    else
+      let {k1, calls1} = call_opened({k, calls}, Array.at(requests, next))
+
+      topped_up(k1, calls1, requests, next + 1, open + 1, most)
+    end
+  end
+
+  fn outcome_of(st: H2Call) :: Http2.Outcome do
+    case st.outcome do
+      nil -> {:failed, 1}
+      o -> o
+    end
+  end
+
+  fn without_sender(k: H2Client) :: H2Client do
+    case k.sender do
+      nil -> k
+
+      sender ->
+        HttpSender.last(sender)
+        %H2Client{k | sender: nil, dead: k.dead or not HttpSender.done?(sender, 1000)}
+    end
+  end
+
+  fn client_queued(k: H2Client, text: String) :: H2Client, do: %H2Client{k | out: [text | k.out]}
+
+  fn client_written(k: H2Client) :: H2Client do
+    if (k.out == [] or k.dead) do
+      %H2Client{k | out: []}
+    else
+      let text = Binary.from_string(String.concat(List.reverse(k.out)))
+      let kept = %H2Client{k | out: []}
+
+      case k.sender do
+        nil ->
+          case HttpSender.offered(k.transport, text) do
+            :left -> kept
+
+            {:rest, rest} ->
+              let sender = HttpSender.started(k.transport)
+
+              HttpSender.give(sender, rest)
+              %H2Client{kept | sender: sender}
+
+            {:error, _} -> %H2Client{kept | dead: true}
+          end
+
+        sender ->
+          let seal = k.transport.layer
+
+          case seal(:seal, text) do
+            {:ok, records} ->
+              HttpSender.give(sender, records)
+              kept
+
+            {:error, _} -> %H2Client{kept | dead: true}
+          end
+      end
+    end
+  end
+
+  # Reads while bodies go out, because a server may answer before it read them.
+  fn client_read(k: H2Client, wait_ms: Int) :: HttpIo.Read do
+    case k.sender do
+      nil ->
+        let reader = k.transport.read
+
+        reader(65536)
+
+      sender -> HttpSender.read(sender, k.transport, wait_ms, 65536)
+    end
+  end
+
+  fn request_field?(f: {String, String}) :: Bool do
+    let {n, _} = f
+
+    not connection_field?(n) and n != "host" and n != "te" and n != "content-length" and not String.starts_with?(n, ":")
+  end
+
+  fn call_opened(state: {H2Client, [H2Call]}, r: H2Request) :: {H2Client, [H2Call]} do
+    let {k, acc} = state
+    let id = k.next_id
+    let size = Binary.size(r.body)
+    let user = List.filter(List.map(r.fields, fn f -> lowered_field(f) end), fn f -> request_field?(f) end)
+    let length = if (size > 0 or r.method == "POST" or r.method == "PUT" or r.method == "PATCH") do
+      [{"content-length", "#{size}"}]
+    else
+      []
+    end
+    let pseudo = if (r.method == "CONNECT") do
+      [{":method", r.method}, {":authority", r.authority}]
+    else
+      [{":method", r.method}, {":scheme", r.scheme}, {":authority", r.authority}, {":path", r.path}]
+    end
+    let update = if (k.table_change >= 0), do: Hpack.size_update(k.table_change), else: ""
+    let {block, table} = Hpack.encoded(k.enc, pseudo ++ user ++ length)
+    let k1 = client_queued(
+      %H2Client{k | enc: table, table_change: -1, next_id: id + 2},
+      H2Frame.header_frames(id, update <> text_of(block), size == 0, k.peer_frame)
+    )
+    let st = %H2Call{
+      id: id,
+      head_only: r.method == "HEAD",
+      status: 0,
+      fields: [],
+      parts: [],
+      size: 0,
+      trailers: [],
+      outcome: nil,
+      body: r.body,
+      sent: if (size == 0), do: -1, else: 0,
+      send_window: k.peer_window,
+      credit: 0
+    }
+
+    {k1, [st | acc]}
+  end
+
+  fn bodies_sent(k: H2Client, calls: [H2Call]) :: {H2Client, [H2Call]} do
+    let {k1, rev} = List.reduce(calls, {k, []}, fn st, state -> body_part_sent(state, st) end)
+
+    {k1, List.reverse(rev)}
+  end
+
+  fn body_part_sent(state: {H2Client, [H2Call]}, st: H2Call) :: {H2Client, [H2Call]} do
+    let {k, acc} = state
+
+    if (st.sent < 0 or st.outcome != nil) do
+      {k, [st | acc]}
+    else
+      let left = Binary.size(st.body) - st.sent
+      let room = min_of(min_of(k.conn_send, st.send_window), left)
+
+      if (room <= 0) do
+        {k, [st | acc]}
+      else
+        let last = room == left
+        let part = Binary.slice(st.body, st.sent, room)
+        let k1 = %H2Client{
+          client_queued(k, H2Frame.data_frames(st.id, part, last, k.peer_frame)) | conn_send: k.conn_send - room
+        }
+        let next = %H2Call{
+          st | sent: if (last), do: -1, else: st.sent + room,
+          send_window: st.send_window - room,
+          body: if (last), do: Binary.new(0), else: st.body
+        }
+
+        {k1, [next | acc]}
+      end
+    end
+  end
+
+  fn settled(calls: [H2Call], sink done: [{Int, Http2.Outcome}]) :: [{Int, Http2.Outcome}] do
+    case calls do
+      [] -> done
+      [c | rest] -> if (c.outcome == nil), do: settled(rest, done), else: settled(rest, [{c.id, outcome_of(c)} | done])
+    end
+  end
+
+  fn driven(
+    given: H2Client,
+    calls0: [H2Call],
+    requests: Array(H2Request),
+    next0: Int,
+    sink done0: [{Int, Http2.Outcome}],
+    wait_ms: Int,
+    limit: Int,
+    most: Int
+  ) :: {H2Client, [{Int, Http2.Outcome}], Int} do
+    let done = settled(calls0, done0)
+    let open = List.filter(calls0, fn c -> c.outcome == nil end)
+    let {k0, calls1, next} = if (given.dead) do
+      {given, open, next0}
+    else
+      topped_up(given, open, requests, next0, List.length(open), most)
+    end
+    let {k1, calls} = if (List.any?(calls1, fn c -> c.sent >= 0 end)), do: bodies_sent(k0, calls1), else: {k0, calls1}
+    let k = client_written(k1)
+
+    cond do
+      calls == [] -> {k, done, next}
+
+      k.dead -> {k, settled(failed_all(calls, 1), done), next}
+
+      true ->
+        let {got, fired} = IoDeadline.read_guarded(k.transport.fd, wait_ms, fn -> client_read(k, wait_ms) end)
+
+        case got do
+          {:error, why} ->
+            let code = cond do
+              fired or why == :timeout -> 2
+              why == :reset -> 9
+              true -> 1
+            end
+
+            {%H2Client{k | dead: true}, settled(cut_off(k, calls, code), done), next}
+
+          {:ok, data} ->
+            let size = Binary.size(k.buffer)
+            let buffer = if (k.at >= size) do
+              data
+            else
+              Binary.concat(Binary.slice(k.buffer, k.at, size - k.at), data)
+            end
+            let {k2, calls2} = client_framed(%H2Client{k | buffer: buffer, at: 0}, calls, limit)
+
+            driven(k2, calls2, requests, next, done, wait_ms, limit, most)
+        end
+    end
+  end
+
+  fn failed_all(calls: [H2Call], code: Int) :: [H2Call] do
+    List.map(calls, fn c -> if (c.outcome == nil), do: %H2Call{c | outcome: {:failed, code}}, else: c end)
+  end
+
+  # Code 1 closed, 9 reset. A call that may have part of its answer becomes 8 or 3, which are never retried.
+  fn cut_off(k: H2Client, calls: [H2Call], code: Int) :: [H2Call] do
+    let partial = k.cont != 0 or Binary.size(k.buffer) > k.at
+
+    List.map(calls, fn c ->
+      let begun = partial or c.hinted or c.status != 0
+
+      let told = case code do
+        1 when begun -> 8
+        9 when begun -> 3
+        _ -> code
+      end
+
+      if (c.outcome == nil), do: %H2Call{c | outcome: {:failed, told}}, else: c
+    end)
+  end
+
+  fn call_of(calls: [H2Call], id: Int) :: H2Call?, do: List.find(calls, fn c -> c.id == id end)
+
+  fn call_stored(calls: [H2Call], st: H2Call) :: [H2Call] do
+    List.map(calls, fn c -> if (c.id == st.id), do: st, else: c end)
+  end
+
+  fn client_failed(k: H2Client, calls: [H2Call], code: Int) :: {H2Client, [H2Call]} do
+    let k1 = client_queued(k, H2Frame.goaway_frame(0, code, ""))
+
+    {%H2Client{client_written(k1) | dead: true}, failed_all(calls, 4)}
+  end
+
+  fn client_framed(k: H2Client, calls: [H2Call], limit: Int) :: {H2Client, [H2Call]} do
+    if (k.dead) do
+      {k, calls}
+    else
+      case H2Frame.next(k.buffer, k.at, our_frame()) do
+        :need -> {k, calls}
+
+        {:too_big, _} -> client_failed(k, calls, H2Frame.frame_size_error())
+
+        {:frame, f, next} ->
+          let {k1, calls1} = client_frame(%H2Client{k | at: next}, calls, f, limit)
+
+          client_framed(k1, calls1, limit)
+      end
+    end
+  end
+
+  fn client_frame(k: H2Client, calls: [H2Call], f: H2Frame, limit: Int) :: {H2Client, [H2Call]} do
+    let kind = f.kind
+
+    cond do
+      k.cont != 0 and (kind != H2Frame.continuation() or f.id != k.cont) ->
+        client_failed(k, calls, H2Frame.protocol_error())
+
+      kind == H2Frame.data() -> client_data(k, calls, f, limit)
+
+      kind == H2Frame.headers() ->
+        let prioritized = (f.flags &&& H2Frame.has_priority()) != 0
+
+        case H2Frame.unpadded(f, if (prioritized), do: 5, else: 0) do
+          nil -> client_failed(k, calls, H2Frame.protocol_error())
+
+          fragment ->
+            if ((f.flags &&& H2Frame.end_headers()) != 0) do
+              client_block(k, calls, f.id, f.flags, fragment)
+            else
+              {%H2Client{k | cont: f.id, cont_flags: f.flags, cont_block: [fragment]}, calls}
+            end
+        end
+
+      kind == H2Frame.continuation() ->
+        cond do
+          k.cont == 0 -> client_failed(k, calls, H2Frame.protocol_error())
+
+          List.length(k.cont_block) > max_continuations() or
+            inbound_size(k.cont_block) + Binary.size(f.payload) > client_header_bytes() + 1024 ->
+            client_failed(k, calls, H2Frame.enhance_your_calm())
+
+          (f.flags &&& H2Frame.end_headers()) != 0 ->
+            let block = joined(List.reverse([f.payload | k.cont_block]))
+
+            client_block(%H2Client{k | cont: 0, cont_block: []}, calls, k.cont, k.cont_flags, block)
+
+          true -> {%H2Client{k | cont_block: [f.payload | k.cont_block]}, calls}
+        end
+
+      kind == H2Frame.rst_stream() ->
+        if (Binary.size(f.payload) != 4) do
+          client_failed(k, calls, H2Frame.frame_size_error())
+        else
+          case call_of(calls, f.id) do
+            nil -> {k, calls}
+
+            st ->
+              let code = H2Frame.u32(f.payload, 0)
+              let finished = st.outcome != nil
+
+              if (finished) do
+                {k, calls}
+              else
+                {
+                  k,
+                  call_stored(
+                    calls,
+                    %H2Call{st | outcome: {:failed, if (code == H2Frame.refused_stream()), do: 6, else: 3}}
+                  )
+                }
+              end
+          end
+        end
+
+      kind == H2Frame.settings() ->
+        cond do
+          f.id != 0 -> client_failed(k, calls, H2Frame.protocol_error())
+
+          (f.flags &&& H2Frame.ack()) != 0 -> {k, calls}
+
+          true ->
+            case H2Frame.settings_of(f.payload) do
+              nil -> client_failed(k, calls, H2Frame.frame_size_error())
+
+              pairs ->
+                let {k1, calls1} = List.reduce(pairs, {k, calls}, fn p, state -> client_setting(state, p) end)
+
+                {client_queued(k1, H2Frame.settings_ack()), calls1}
+            end
+        end
+
+      kind == H2Frame.ping() ->
+        cond do
+          Binary.size(f.payload) != 8 -> client_failed(k, calls, H2Frame.frame_size_error())
+          (f.flags &&& H2Frame.ack()) != 0 -> {k, calls}
+          true -> {client_queued(k, H2Frame.ping_frame(H2Frame.ack(), f.payload)), calls}
+        end
+
+      kind == H2Frame.goaway() ->
+        if (Binary.size(f.payload) < 8) do
+          client_failed(k, calls, H2Frame.frame_size_error())
+        else
+          let last = H2Frame.u31(f.payload, 0)
+          let moved = List.map(calls, fn c ->
+            if (c.id > last and c.outcome == nil), do: %H2Call{c | outcome: {:failed, 6}}, else: c
+          end)
+
+          {%H2Client{k | last_allowed: last}, moved}
+        end
+
+      kind == H2Frame.window_update() ->
+        if (Binary.size(f.payload) != 4) do
+          client_failed(k, calls, H2Frame.frame_size_error())
+        else
+          let increment = H2Frame.u31(f.payload, 0)
+
+          cond do
+            f.id == 0 and increment == 0 -> client_failed(k, calls, H2Frame.protocol_error())
+
+            f.id == 0 and k.conn_send + increment > 2147483647 -> client_failed(k, calls, H2Frame.flow_control_error())
+
+            f.id == 0 -> {%H2Client{k | conn_send: k.conn_send + increment}, calls}
+
+            increment == 0 -> client_stream_failed(k, calls, f.id, H2Frame.protocol_error())
+
+            true ->
+              case call_of(calls, f.id) do
+                nil -> {k, calls}
+
+                st ->
+                  if (st.send_window + increment > 2147483647) do
+                    client_stream_failed(k, calls, f.id, H2Frame.flow_control_error())
+                  else
+                    {k, call_stored(calls, %H2Call{st | send_window: st.send_window + increment})}
+                  end
+              end
+          end
+        end
+
+      kind == H2Frame.push_promise() -> client_failed(k, calls, H2Frame.protocol_error())
+
+      true -> {k, calls}
+    end
+  end
+
+  fn client_stream_failed(k: H2Client, calls: [H2Call], id: Int, code: Int) :: {H2Client, [H2Call]} do
+    let reset = client_queued(k, H2Frame.rst_frame(id, code))
+
+    case call_of(calls, id) do
+      nil -> {reset, calls}
+
+      st ->
+        if (st.outcome != nil) do
+          {reset, calls}
+        else
+          {reset, call_stored(calls, %H2Call{st | outcome: {:failed, 4}})}
+        end
+    end
+  end
+
+  fn client_setting(state: {H2Client, [H2Call]}, p: {Int, Int}) :: {H2Client, [H2Call]} do
+    let {k, calls} = state
+    let {key, v} = p
+
+    cond do
+      key == H2Frame.initial_window_size() ->
+        if (v > 2147483647) do
+          client_failed(k, calls, H2Frame.flow_control_error())
+        else
+          let delta = v - k.peer_window
+
+          {%H2Client{k | peer_window: v}, List.map(calls, fn c -> %H2Call{c | send_window: c.send_window + delta} end)}
+        end
+
+      key == H2Frame.max_frame_size() ->
+        if (v < 16384 or v > 16777215) do
+          client_failed(k, calls, H2Frame.protocol_error())
+        else
+          {%H2Client{k | peer_frame: v}, calls}
+        end
+
+      key == H2Frame.max_concurrent_streams() -> {%H2Client{k | peer_streams: v}, calls}
+
+      key == H2Frame.header_table_size() ->
+        let lim = if (v < 4096), do: v, else: 4096
+
+        if (lim != k.enc.limit) do
+          {%H2Client{k | enc: Hpack.resized(k.enc, lim), table_change: lim}, calls}
+        else
+          {k, calls}
+        end
+
+      key == H2Frame.enable_push() -> client_failed(k, calls, H2Frame.protocol_error())
+
+      true -> {k, calls}
+    end
+  end
+
+  fn client_data(k: H2Client, calls: [H2Call], f: H2Frame, limit: Int) :: {H2Client, [H2Call]} do
+    let length = Binary.size(f.payload)
+
+    case H2Frame.unpadded(f, 0) do
+      nil -> client_failed(k, calls, H2Frame.protocol_error())
+
+      content ->
+        let owed = k.credit + length
+        let k1 = if (owed >= client_connection_window() / 2) do
+          %H2Client{client_queued(k, H2Frame.window_frame(0, owed)) | credit: 0}
+        else
+          %H2Client{k | credit: owed}
+        end
+
+        case call_of(calls, f.id) do
+          nil -> {k1, calls}
+
+          st ->
+            if (st.outcome != nil or st.status == 0) do
+              {k1, calls}
+            else
+              let size = st.size + Binary.size(content)
+
+              if (limit > 0 and size > limit) do
+                {
+                  client_queued(k1, H2Frame.rst_frame(f.id, H2Frame.cancel())),
+                  call_stored(calls, %H2Call{st | outcome: {:failed, 5}})
+                }
+              else
+                let parts = if (Binary.size(content) > 0), do: [content | st.parts], else: st.parts
+                let stream_owed = st.credit + length
+                let last = (f.flags &&& H2Frame.end_stream()) != 0
+                let k2 = if (not last and stream_owed >= client_stream_window() / 2) do
+                  client_queued(k1, H2Frame.window_frame(f.id, stream_owed))
+                else
+                  k1
+                end
+                let credit = if (not last and stream_owed >= client_stream_window() / 2), do: 0, else: stream_owed
+                let next = %H2Call{st | parts: parts, size: size, credit: credit}
+
+                {k2, call_stored(calls, if (last), do: completed(next), else: next)}
+              end
+            end
+        end
+    end
+  end
+
+  fn completed(st: H2Call) :: H2Call do
+    let body = if (st.parts == []), do: Binary.new(0), else: joined(List.reverse(st.parts))
+
+    %H2Call{st | parts: [], outcome: {:response, st.status, st.fields, body, st.trailers}}
+  end
+
+  fn client_block(k: H2Client, calls: [H2Call], id: Int, flags: Int, block: Binary) :: {H2Client, [H2Call]} do
+    case Hpack.decoded(k.dec, block, client_header_bytes(), client_fields()) do
+      {:error, :too_large} -> client_failed(k, calls, H2Frame.enhance_your_calm())
+
+      {:error, :compression} -> client_failed(k, calls, H2Frame.compression_error())
+
+      {:ok, fields, table} ->
+        let k1 = %H2Client{k | dec: table}
+        let last = (flags &&& H2Frame.end_stream()) != 0
+
+        case call_of(calls, id) do
+          nil -> {k1, calls}
+
+          st ->
+            if (st.outcome != nil) do
+              {k1, calls}
+            else
+              if (st.status == 0) do
+                let status = case Http.field_of(fields, ":status") do
+                  nil -> -1
+
+                  text -> case String.to_int(text) do
+                    nil -> -1
+                    n -> n
+                  end
+                end
+
+                cond do
+                  status < 100 or status > 999 ->
+                    {
+                      client_queued(k1, H2Frame.rst_frame(id, H2Frame.protocol_error())),
+                      call_stored(calls, %H2Call{st | outcome: {:failed, 4}})
+                    }
+
+                  status < 200 -> {k1, call_stored(calls, %H2Call{st | hinted: true})}
+
+                  true ->
+                    let regular = List.filter(fields, fn f -> not String.starts_with?(first_of(f), ":") end)
+                    let next = %H2Call{st | status: status, fields: regular}
+
+                    {k1, call_stored(calls, if (last or st.head_only and last), do: completed(next), else: next)}
+                end
+              else
+                let next = %H2Call{
+                  st | trailers: List.filter(fields, fn f -> not String.starts_with?(first_of(f), ":") end)
+                }
+
+                {k1, call_stored(calls, if (last), do: completed(next), else: next)}
+              end
+            end
+        end
+    end
+  end
+end
+
+mod H2Call do
+  pub struct
+    id: Int,
+    head_only: Bool,
+    status: Int,
+    hinted: Bool = false,
+    fields: [{String, String}],
+    parts: [Binary],
+    size: Int,
+    trailers: [{String, String}],
+    outcome: Http2.Outcome?,
+    body: Binary,
+    sent: Int,
+    send_window: Int,
+    credit: Int
+end
+
+mod Http2Port do
+  pub struct
+    conn: Pid(Http2.Msg),
+    id: Int,
+    me: Pid(Http2.Reply)
+end
+
+mod H2Stream do
+  pub struct
+    id: Int,
+    task: Pid(Http2.Reply),
+    state: Int,
+    running: Bool,
+    reset: Bool,
+    send_window: Int,
+    recv_window: Int,
+    credit: Int,
+    inbound: [Binary],
+    trailers: [{String, String}],
+    pulling: Bool,
+    pending: [Http2.Out],
+    head_sent: Bool,
+    head_only: Bool,
+    declared: Int,
+    received: Int,
+    urgency: Int,
+    incremental: Bool,
+    blocked_at: Int
+end
+
+mod H2Conn do
+  pub struct
+    transport: HttpTransport,
+    config: HttpServerConfig,
+    streams_wire: [HttpWire],
+    handler: (HttpExchange) -> HttpExchange,
+    me: Pid(Http2.Msg),
+    reader: Pid(Http2.Feed),
+    buffer: Binary,
+    at: Int,
+    preface: Bool,
+    settled: Bool,
+    dec: HpackTable,
+    enc: HpackTable,
+    table_change: Int,
+    streams: [H2Stream],
+    last_id: Int,
+    served: Int,
+    peer_window: Int,
+    peer_frame: Int,
+    peer_list: Int,
+    conn_send: Int,
+    conn_credit: Int,
+    conn_recv: Int,
+    cont: Int,
+    cont_flags: Int,
+    cont_block: [Binary],
+    cont_size: Int,
+    cont_frames: Int,
+    goaway: Bool,
+    peer_goaway: Bool,
+    parting: Bool,
+    out: [String],
+    # Another process is writing. Write nothing until `:written`.
+    writing: Bool = false,
+    ended: Bool,
+    reader_done: Bool,
+    window_at: Int,
+    pings: Int,
+    settings: Int,
+    resets: Int,
+    empties: Int,
+    priorities: Int,
+    strays: Int = 0,
+    still: Bool = false,
+    words: Int = 0,
+    naps: Naps,
+    blocked_at: Int,
+    leaving: [{Int, () -> :ok}] = [],
+    known_peer: [{Ip.Address, Int}] = []
+end

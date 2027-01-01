@@ -1,0 +1,200 @@
+from compiler.types import { Type }
+from compiler.layout import { Trivial }
+from compiler.check import { Body, Tree, Typed }
+from compiler.program import { Layout, Program }
+
+# In `%State{s | all: Map.put(all, k, v)}`, where `all` is an alias of `s.all`, writes `s.all` instead of the alias. The
+# update can then move the field out of `s`; with the alias, the whole map would be copied.
+mod OwnFields do
+  type Name = {Int, Typed.E}
+
+  pub fn body(program: Program, b: Body) :: Body do
+    let {code, _} = seen(program, b.code, [])
+
+    %Body{b | code: code}
+  end
+
+  fn seen(program: Program, e: Typed.E, names: [Name]) :: {Typed.E, [Name]} do
+    let {at, t, x} = e
+
+    case x do
+      {:block, items} ->
+        let {made, last} = in_order(program, items, names, [])
+
+        {{at, t, {:block, made}}, last}
+
+      {:let, id, value} ->
+        let {made, left} = seen(program, value, names)
+        let known = without(left, [id])
+
+        {{at, t, {:let, id, made}}, own(program, id, made) ++ known}
+
+      {:assign, id, value} ->
+        let {made, left} = seen(program, value, names)
+
+        {{at, t, {:assign, id, made}}, without(left, [id])}
+
+      {:match, pattern, value} ->
+        let {made, left} = seen(program, value, names)
+
+        {{at, t, {:match, pattern, made}}, taken(program, pattern, made) ++ left}
+
+      {:case, subject, arms} ->
+        let {made, left} = seen(program, subject, names)
+        let inside = still(left, x)
+
+        {{at, t, {:case, made, in_arms(program, arms, made, inside)}}, inside}
+
+      {:update, base, size, placed} ->
+        let inside = still(names, x)
+
+        {{at, t, {:update, base, size, in_places(program, placed, base, inside)}}, inside}
+
+      # A lambda runs later, so it must capture the alias and not the whole record.
+      {:lambda, ids, captured, code} ->
+        let {made, _} = seen(program, code, [])
+
+        {{at, t, {:lambda, ids, captured, made}}, names}
+
+      _ ->
+        let inside = still(names, x)
+
+        {{at, t, Tree.rebuilt(x, List.map(Tree.children(x), fn kid -> alone(program, kid, inside) end))}, inside}
+    end
+  end
+
+  fn alone(program: Program, e: Typed.E, names: [Name]) :: Typed.E do
+    let {code, _} = seen(program, e, names)
+
+    code
+  end
+
+  fn in_arms(program: Program, arms: [Typed.Arm], subject: Typed.E, names: [Name]) :: [Typed.Arm] do
+    List.map(arms, fn arm ->
+      let {pattern, guard, code} = arm
+
+      {pattern, guard, alone(program, code, taken(program, pattern, subject) ++ names)}
+    end)
+  end
+
+  fn in_places(program: Program, placed: [Typed.Placed], base: Typed.E, names: [Name]) :: [Typed.Placed] do
+    List.map(placed, fn slot ->
+      let {place, value} = slot
+
+      {place, written(alone(program, value, names), of_field(names, base, place))}
+    end)
+  end
+
+  fn in_order(program: Program, items: [Typed.E], names: [Name], sink done: [Typed.E]) :: {[Typed.E], [Name]} do
+    case items do
+      [] -> {List.reverse(done), names}
+
+      [item | rest] ->
+        let {made, left} = seen(program, item, names)
+
+        in_order(program, rest, left, [made | done])
+    end
+  end
+
+  fn own(program: Program, id: Int, value: Typed.E) :: [Name] do
+    case value do
+      {_, t, {:field, {_, _, {:var, _}}, _}} -> if (Trivial.by_value?(program, t)), do: [], else: [{id, value}]
+      _ -> []
+    end
+  end
+
+  # `%State{all: all} = s`. Not for boxed records, whose layout differs.
+  fn taken(program: Program, pattern: Typed.Pat, value: Typed.E) :: [Name] do
+    case {pattern, value} do
+      {{:record, false, t, slots}, {_, held, {:var, _}}} when held == t ->
+        List.flat_map(slots, fn slot ->
+          case slot do
+            {place, {:bind, id, field}} -> own(program, id, Typed.new(field, {:field, value, place}))
+            _ -> []
+          end
+        end)
+
+      _ -> []
+    end
+  end
+
+  fn of_field(names: [Name], base: Typed.E, place: Layout.Place) :: [Name] do
+    List.filter(names, fn name ->
+      case {name, base} do
+        {{_, {_, _, {:field, {_, _, {:var, owner}}, at}}}, {_, _, {:var, updated}}} -> owner == updated and at == place
+        _ -> false
+      end
+    end)
+  end
+
+  fn written(e: Typed.E, names: [Name]) :: Typed.E do
+    let {at, t, x} = e
+
+    case x do
+      _ when names == [] -> e
+
+      {:var, id} ->
+        case List.find(names, fn name -> of?(name, id) end) do
+          nil -> e
+          {_, field} -> read_as(field, t, at)
+        end
+
+      {:lambda, _, _, _} -> e
+
+      _ ->
+        let kids = Tree.children(x)
+
+        if (kids == []), do: e, else: {at, t, Tree.rebuilt(x, List.map(kids, fn kid -> written(kid, names) end))}
+    end
+  end
+
+  # After a nil test the alias has the type without `?`, but the field still has the full type, so it needs a cast.
+  fn read_as(field: Typed.E, t: Type.T, at: Int) :: Typed.E do
+    let whole = Typed.type_of(field)
+
+    if (whole == t), do: Typed.placed({0, t, field_of(field)}, at), else: {at, t, {:cast, field}}
+  end
+
+  fn field_of(e: Typed.E) :: Typed.X do
+    let {_, _, x} = e
+
+    x
+  end
+
+  fn of?(name: Name, id: Int) :: Bool do
+    let {found, _} = name
+
+    found == id
+  end
+
+  fn still(names: [Name], x: Typed.X) :: [Name], do: if (names == []), do: [], else: without(names, changed(x, []))
+
+  # Drops aliases that were reassigned, or whose record was.
+  fn without(names: [Name], ids: [Int]) :: [Name] do
+    if (ids == []) do
+      names
+    else
+      List.filter(names, fn name ->
+        case name do
+          {id, {_, _, {:field, {_, _, {:var, owner}}, _}}} -> not List.member?(ids, id) and not List.member?(ids, owner)
+          _ -> false
+        end
+      end)
+    end
+  end
+
+  fn changed(x: Typed.X, acc: [Int]) :: [Int] do
+    let own = case x do
+      {:let, id, _} -> [id | acc]
+      {:assign, id, _} -> [id | acc]
+      {:call_io, _, _, outs} -> List.filter(outs, fn id -> id >= 0 end) ++ acc
+      _ -> acc
+    end
+
+    List.fold(Tree.children(x), own, fn child, found ->
+      let {_, _, inner} = child
+
+      changed(inner, found)
+    end)
+  end
+end

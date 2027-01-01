@@ -1,0 +1,143 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+mod Shape do
+  pub fn of(p: Program, t: Type.T) :: String do
+    if (indirect?(p, t) or by_address?(p, t)), do: "ptr", else: open(p, t)
+  end
+
+  pub fn held(p: Program, t: Type.T) :: String, do: if (by_address?(p, t)), do: open(p, t), else: of(p, t)
+
+  pub fn by_address?(p: Program, t: Type.T) :: Bool do
+    if (p.address_limit <= 0 or Types.slice_item(p, t) != nil) do
+      false
+    else
+      case Types.resolve(p, t) do
+        {:tuple, _} -> large?(p, t)
+        {:record, _, _} -> large?(p, t)
+        _ -> false
+      end
+    end
+  end
+
+  pub fn indirect?(p: Program, t: Type.T) :: Bool do
+    case t do
+      {:named, _, _, _} ->
+        case KnownShapes.known_of(p, Types.canonical(p, t)) do
+          nil -> false
+          known -> known.recursive and known.bytes > 32 and String.starts_with?(known.shape, "{ i32, [")
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  pub fn open(p: Program, t: Type.T) :: String do
+    case KnownShapes.known_of(p, t) do
+      nil -> computed(p, t)
+      known -> known.shape
+    end
+  end
+
+  pub fn inner(p: Program, t: Type.T) :: String do
+    case KnownShapes.known_of(p, t) do
+      nil -> if (Recursion.recursive?(p, t)), do: "ptr", else: computed(p, t)
+      known -> if (known.recursive), do: "ptr", else: known.shape
+    end
+  end
+
+  pub fn items(p: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(p, t) do
+      {:tuple, items} -> items
+      {:record, name, args} -> Types.record_types(p, name, args)
+      :range -> [:int, :int]
+      _ -> []
+    end
+  end
+
+  pub fn nullable?(p: Program, t: Type.T) :: Bool do
+    case Types.resolve(p, t) do
+      {:list, _} -> true
+      {:pointer, _} -> true
+      {:opt, _} -> true
+      :nothing -> true
+      _ -> false
+    end
+  end
+
+  pub fn nth(items: [Type.T], index: Int) :: Type.T do
+    case List.at(items, index) do
+      nil -> :never
+      t -> t
+    end
+  end
+
+  pub fn computed(p: Program, t: Type.T) :: String do
+    case Types.resolve(p, t) do
+      :int -> "i64"
+
+      :float -> "double"
+
+      :bool -> "i1"
+
+      {:sized, bits, _} -> "i#{bits}"
+
+      :string -> "%zy.text"
+
+      :binary -> "%zy.text"
+
+      :range -> "{ i64, i64 }"
+
+      {:atom, _} -> "i32"
+
+      :nothing -> "ptr"
+
+      :unit -> "{}"
+
+      :never -> "{}"
+
+      {:list, _} -> "ptr"
+
+      {:map, _} -> "ptr"
+
+      {:pointer, _} -> "ptr"
+
+      {:pid, _} -> "ptr"
+
+      {:reply, _} -> "ptr"
+
+      {:array, _} -> "%zy.array"
+
+      {:fn, _, _} -> "%zy.fn"
+
+      {:tuple, items} -> structure(p, items)
+
+      {:record, name, args} -> structure(p, Types.record_types(p, name, args))
+
+      {:opt, wrapped} -> optional(p, wrapped)
+
+      {:union, _} ->
+        if (Alternatives.atoms?(p, t)), do: "i32", else: "{ i32, [#{Size.words(p, Alternatives.of(p, t))} x i64] }"
+
+      _ -> "i64"
+    end
+  end
+
+  # A recursive type is boxed by its container, and the address of a value would be taken for that box.
+  fn large?(p: Program, t: Type.T) :: Bool do
+    let {bytes, _} = Size.size(p, t)
+
+    bytes > p.address_limit and inner(p, t) != "ptr"
+  end
+
+  fn optional(p: Program, wrapped: Type.T) :: String do
+    let content = inner(p, wrapped)
+
+    if (content == "ptr" and not nullable?(p, wrapped)), do: "ptr", else: "{ i1, #{content} }"
+  end
+
+  fn structure(p: Program, items: [Type.T]) :: String do
+    if (items == []), do: "{}", else: "{ #{String.join(List.map(items, fn t -> inner(p, t) end), ", ")} }"
+  end
+end

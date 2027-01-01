@@ -1,0 +1,37 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Program }
+from compiler.check import { AnnotationUse }
+
+# Writes a resolved type back as syntax, with full names, for modules that do not import them.
+mod KnownType do
+  pub fn written(at: Int, t: Type.T) :: Ast.Type do
+    case t do
+      :nothing -> {:t_atom, at, "nil"}
+      {:atom, name} -> {:t_atom, at, name}
+      {:var, name} -> {:t_var, at, name}
+      {:tuple, items} -> {:t_tuple, at, all(at, items)}
+      {:union, items} -> {:t_union, at, all(at, items)}
+      {:opt, inner} -> {:t_opt, at, written(at, inner)}
+      {:fn, params, ret} -> {:t_fn, at, List.map(params, fn one -> {false, written(at, one)} end), written(at, ret)}
+      {:record, name, args} -> {:t_named, at, Program.reference(name), all(at, args)}
+      {:named, module, name, args} -> {:t_named, at, Program.reference(module) <> "." <> name, all(at, args)}
+      {:list, item} -> {:t_named, at, "List", [written(at, item)]}
+      {:array, item} -> {:t_named, at, "Array", [written(at, item)]}
+      {:map, item} -> {:t_named, at, "Map", [{:t_named, at, "String", []}, written(at, item)]}
+      {:pointer, item} -> {:t_named, at, "Pointer", [written(at, item)]}
+      {:pid, :nothing} -> {:t_named, at, "AnyPid", []}
+      {:pid, item} -> {:t_named, at, "Pid", [written(at, item)]}
+      {:reply, item} -> {:t_named, at, "Reply", [written(at, item)]}
+      _ -> {:t_named, at, Type.show(t), []}
+    end
+  end
+
+  pub fn noted(use: AnnotationUse, at: Int) :: Ast.Expr do
+    let value = AnnotationUse.value(use, at)
+
+    if (use.args == []), do: value, else: {:typed, at, value, written(at, AnnotationUse.type_of(use))}
+  end
+
+  fn all(at: Int, types: [Type.T]) :: [Ast.Type], do: List.map(types, fn t -> written(at, t) end)
+end

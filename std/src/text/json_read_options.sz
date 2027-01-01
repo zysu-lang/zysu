@@ -1,0 +1,7 @@
+mod JsonReadOptions do
+  pub struct
+    buffer: Int = 65536,
+    window: Int = 1048576,
+    limit: Int = 0,
+    depth: Int = 256
+end

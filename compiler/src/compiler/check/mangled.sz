@@ -1,0 +1,27 @@
+mod Mangled do
+  pub fn onto(sink prefix: String, text: String) :: String, do: mangled(prefix, text, 0)
+
+  fn mangled(sink done: String, text: String, at: Int) :: String do
+    if (at == String.byte_size(text)) do
+      done
+    else
+      let byte = String.byte_at(text, at)
+
+      mangled(if (plain?(byte)), do: String.byte_appended(done, byte), else: done <> escaped(byte), text, at + 1)
+    end
+  end
+
+  fn plain?(byte: Int) :: Bool do
+    let lower = byte ||| 32
+
+    (byte >= 48 and byte <= 57) or (lower >= 97 and lower <= 122)
+  end
+
+  fn escaped(byte: Int) :: String do
+    let underscore = 95
+
+    if (byte == underscore), do: "__", else: "_" <> digit(byte / 16) <> digit(byte - byte / 16 * 16)
+  end
+
+  fn digit(value: Int) :: String, do: String.slice("0123456789abcdef", value, 1)
+end

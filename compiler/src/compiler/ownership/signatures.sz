@@ -1,0 +1,173 @@
+from compiler.check import { Body }
+from compiler.program import { Fun }
+from compiler.work import { Parallel }
+
+# The mode of each parameter, and which one the result borrows from. First borrows are added until stable; then steps
+# only remove a borrow or take a parameter. So it always ends, with the same result for any order of bodies.
+
+mod Signatures do
+  # `stale`: bodies to redo because their signature, or that of a callee, changed.
+  pub struct
+    context: Context,
+    callers: Array(Caller),
+    graph: CallGraph,
+    stale: Array(Bool)
+
+  type Change = {:modes, [ParameterMode.T]} | {:lend, Int?}
+  type Step = (Context, Caller) -> Change
+
+  pub fn settled(context: Context, callers: [Caller]) :: Signatures do
+    let graph = CallGraph.of(callers)
+    var signatures = %Signatures{
+      context: context,
+      callers: Array.from_list(callers),
+      stale: Array.fill(List.length(callers), true),
+      graph: graph
+    }
+
+    settle(&signatures, Pending.all(signatures.graph.heights), fn known, caller -> lent(known, caller) end)
+    settle(&signatures, Pending.all(signatures.graph.heights), fn known, caller -> taken(known, caller) end)
+    signatures
+  end
+
+  pub fn widened(inout signatures: Signatures, wanted: [{Int, Ids.T}]) :: :ok do
+    var pending = Pending.none(signatures.graph.heights)
+
+    for (pair in wanted) do
+      let {place, wants} = pair
+      let symbol = Caller.symbol(Array.at(signatures.callers, place))
+      let change = {:modes, ParameterModes.owned_at(ParameterModes.of(signatures.context.modes, symbol), wants, 0)}
+
+      if (new?(signatures.context, symbol, change)) do
+        note(&signatures, &pending, place, change)
+      end
+    end
+    settle(&signatures, pending, fn known, caller -> taken(known, caller) end)
+  end
+
+  # Registers changed calls and new bodies, and marks them all as stale.
+  pub fn changed(inout signatures: Signatures, changes: [{Int, Body}], more: [{Body, [Int]}]) :: :ok do
+    var places: [Int] = []
+    var graph = signatures.graph
+
+    for (change in changes) do
+      let {place, b} = change
+
+      signatures.callers = Array.set(signatures.callers, place, Caller.of(b))
+      places = [place | places]
+    end
+    for (one in more) do
+      let {b, taken} = one
+      let modes = ParameterModes.owned_at(ParameterModes.declared(b), Ids.from_list(taken), 0)
+
+      signatures.context = with_function(signatures.context, b.fun, modes)
+      places = [Array.length(signatures.callers) | places]
+      signatures.callers = Array.push(signatures.callers, Caller.of(b))
+      signatures.stale = Array.push(signatures.stale, true)
+      CallGraph.add(&graph, b.fun.symbol)
+    end
+    for (place in places) do
+      CallGraph.calls(&graph, place, Array.at(signatures.callers, place).callees)
+    end
+    signatures.graph = graph
+    var pending = Pending.none(signatures.graph.heights)
+
+    for (place in places) do
+      signatures.stale = Array.set(signatures.stale, place, true)
+      Pending.add(&pending, signatures.graph.heights, place)
+    end
+    settle(&signatures, pending, fn known, caller -> taken(known, caller) end)
+  end
+
+  fn with_function(sink context: Context, f: Fun, modes: [ParameterMode.T]) :: Context do
+    let known = %Context{context | functions: Map.put(context.functions, f.symbol, %Fun{f | decl: nil})}
+
+    %Context{known | modes: Map.put(known.modes, f.symbol, modes)}
+  end
+
+  pub fn renewed(inout signatures: Signatures) :: [Int] do
+    let places = List.filter(List.range(0, Array.length(signatures.stale)), fn place ->
+      Array.at(signatures.stale, place)
+    end)
+
+    signatures.stale = Array.fill(Array.length(signatures.stale), false)
+    places
+  end
+
+  fn lent(context: Context, caller: Caller) :: Change do
+    case Map.get(context.lends, Caller.symbol(caller)) do
+      nil -> {:lend, LentResult.found(context, caller)}
+      slot -> {:lend, slot}
+    end
+  end
+
+  fn taken(context: Context, caller: Caller) :: Change do
+    let lend = Map.get(context.lends, Caller.symbol(caller))
+
+    if (lend == nil or LentResult.found(context, caller) == lend) do
+      {:modes, ParameterModes.widened(context, caller)}
+    else
+      {:lend, nil}
+    end
+  end
+
+  fn settle(inout signatures: Signatures, sink left: Pending, step: Step) :: :ok do
+    var pending = left
+    let places = Pending.next(&pending)
+
+    if (places == []) do
+      :ok
+    else
+      for (found in changes(signatures.context, signatures.callers, places, step)) do
+        let {place, change} = found
+
+        note(&signatures, &pending, place, change)
+      end
+      settle(&signatures, pending, step)
+    end
+  end
+
+  fn changes(context: Context, callers: Array(Caller), places: [Int], step: Step) :: [{Int, Change}] do
+    List.flatten(Parallel.parts(places, 256, fn part ->
+      let found = List.map(part, fn place -> {place, step(context, Array.at(callers, place))} end)
+
+      List.filter(found, fn pair ->
+        let {place, change} = pair
+
+        new?(context, Caller.symbol(Array.at(callers, place)), change)
+      end)
+    end))
+  end
+
+  fn new?(context: Context, symbol: String, change: Change) :: Bool do
+    case change do
+      {:modes, modes} -> modes != ParameterModes.of(context.modes, symbol)
+      {:lend, slot} -> slot != Map.get(context.lends, symbol)
+    end
+  end
+
+  fn note(inout signatures: Signatures, inout pending: Pending, place: Int, change: Change) :: :ok do
+    let symbol = Caller.symbol(Array.at(signatures.callers, place))
+
+    signatures.context = changed(signatures.context, symbol, change)
+    for (reader in [place | Array.at(signatures.graph.callers, place)]) do
+      signatures.stale = Array.set(signatures.stale, reader, true)
+      Pending.add(&pending, signatures.graph.heights, reader)
+    end
+    :ok
+  end
+
+  fn changed(sink context: Context, symbol: String, change: Change) :: Context do
+    case change do
+      {:modes, modes} -> %Context{context | modes: Map.put(context.modes, symbol, modes)}
+      {:lend, slot} -> %Context{context | lends: with_lend(context.lends, symbol, slot)}
+    end
+  end
+
+  fn with_lend(sink lends: Context.Lends, symbol: String, slot: Int?) :: Context.Lends do
+    case slot do
+      nil -> Map.delete(lends, symbol)
+      found -> Map.put(lends, symbol, found)
+    end
+  end
+end

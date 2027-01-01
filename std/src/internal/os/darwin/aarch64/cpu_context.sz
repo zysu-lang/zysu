@@ -1,0 +1,92 @@
+mod CpuContext do
+  pub asm(@aarch64.gnu) fn switch(origin: Pointer(Int), to: Pointer(Int)) :: :ok do
+    stp x19, x20, [x0, #8]
+    stp x21, x22, [x0, #24]
+    stp x23, x24, [x0, #40]
+    stp x25, x26, [x0, #56]
+    stp x27, x28, [x0, #72]
+    stp x29, x30, [x0, #88]
+    mov x2, sp
+    str x2, [x0, #0]
+    stp d8, d9, [x0, #104]
+    stp d10, d11, [x0, #120]
+    stp d12, d13, [x0, #136]
+    stp d14, d15, [x0, #152]
+    mrs x2, fpcr
+    mrs x3, fpsr
+    stp w2, w3, [x0, #168]
+
+    ldr x2, [x1, #0]
+    mov sp, x2
+    ldp x19, x20, [x1, #8]
+    ldp x21, x22, [x1, #24]
+    ldp x23, x24, [x1, #40]
+    ldp x25, x26, [x1, #56]
+    ldp x27, x28, [x1, #72]
+    ldp x29, x30, [x1, #88]
+    ldp d8, d9, [x1, #104]
+    ldp d10, d11, [x1, #120]
+    ldp d12, d13, [x1, #136]
+    ldp d14, d15, [x1, #152]
+    ldp w2, w3, [x1, #168]
+    msr fpcr, x2
+    msr fpsr, x3
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn enter() :: :ok as "zy_context_enter" do
+    mov x0, x19
+    br x20
+  end
+
+  pub asm(@aarch64.gnu) fn seed_task(task: Pointer(Int)) :: :ok do
+    sub x6, x0, #176
+    sub x2, x0, #192
+    adrp x3, _zy_context_enter@PAGE
+    add x3, x3, _zy_context_enter@PAGEOFF
+    str x3, [x2, #0]
+    str xzr, [x2, #8]
+    str x3, [x6, #96]
+    str x2, [x6, #0]
+    adrp x3, _zy_enter_task@PAGE
+    add x3, x3, _zy_enter_task@PAGEOFF
+    str x3, [x6, #16]
+    str x0, [x6, #8]
+    mrs x4, fpcr
+    mrs x5, fpsr
+    stp w4, w5, [x6, #168]
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn call_task_function(code: Pointer(Int), first: Pointer(Int), second: Pointer(Int)) :: :ok do
+    mov x9, x0
+    mov x0, x1
+    mov x1, x2
+    br x9
+  end
+
+  pub asm(@aarch64.gnu) fn drive(scheduler: Pointer(Int), blocking: Int32, slot: Pointer(Int)) :: Int32 do
+    sub sp, sp, #320
+    stp x29, x30, [sp, #304]
+    mov x3, x2
+    mov x2, sp
+    bl _zy_scheduler_run_impl
+    ldp x29, x30, [sp, #304]
+    add sp, sp, #320
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn task_entry() :: Pointer(Int) do
+    adrp x0, _zy_zysu_invoke@PAGE
+    add x0, x0, _zy_zysu_invoke@PAGEOFF
+    ret
+  end
+
+  pub fn frame_words() :: Int, do: 24
+
+  pub fn task_frame(task: Pointer(Int)) :: Pointer(Int), do: task - 22
+
+  pub fn task_bytes() :: Int, do: 256
+
+  pub fn main_task_bytes() :: Int, do: 8388608
+end

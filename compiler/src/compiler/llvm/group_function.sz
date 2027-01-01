@@ -1,0 +1,19 @@
+from compiler.layout import { Block }
+
+mod GroupFunction do
+  pub type Action = :drop | :share
+
+  pub struct
+    action: Action,
+    group: Int,
+    number: Int,
+    block: Block
+
+  pub fn name(action: Action, group: Int) :: String, do: "zy.#{action}.group.#{group}"
+
+  pub fn name(member: GroupFunction) :: String, do: name(member.action, member.group)
+
+  pub fn key(action: Action, block: String) :: String, do: "#{action} #{block}"
+
+  pub fn push(action: Action) :: String, do: "zy.#{action}.push"
+end

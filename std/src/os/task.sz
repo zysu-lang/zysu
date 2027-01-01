@@ -1,0 +1,116 @@
+from std.os.Clock import { monotonic_ms }
+from std.os.Processes import { ExitReason }
+
+mod Frame do
+  pub struct
+    function: String,
+    file: String,
+    line: Int
+end
+
+mod Failure do
+  pub struct
+    reason: ExitReason,
+    trace: [Frame]
+end
+
+mod Task do
+  pub type Msg(t) = {:ok, t} | {:exit, ExitReason}
+
+  pub type Task(t) = {TaskCell, Pid(Msg(t))}
+
+  pub type Yielded(t) = {:ok, t} | {:exit, Failure}
+
+  # `stack` is how many bytes of stack the work may use, for deep recursion. The memory is taken only as it is used.
+  pub fn async(shared work: () -> t, stack: Int = 0) :: Task(t) do
+    let box: Pid(Msg(t)) = Processes.mailbox()
+    let child = Processes.launch_monitored(
+      fn -> Processes.post(box, {:ok, work()}) end,
+      box,
+      fn _, why -> {:exit, why} end,
+      stack
+    )
+
+    {TaskCell.made(Processes.pid_key(child), Processes.pid_key(box)), box}
+  end
+
+  pub fn await(sink handle: Task(t), ms: Int) :: t do
+    case try_await(handle, ms) do
+      {:ok, value} -> value
+      {:error, failure} -> Processes.ended_with(failure.reason)
+    end
+  end
+
+  pub fn try_await(sink handle: Task(t), ms: Int) :: Result(t, Failure) do
+    let {cell, box} = handle
+
+    if (TaskCell.settled?(cell)) do
+      {:error, %Failure{reason: :noproc, trace: []}}
+    else
+      case Processes.take(box, ms) do
+        {:value, {:ok, value}} ->
+          TaskCell.settle(cell)
+          {:ok, value}
+
+        {:value, {:exit, why}} ->
+          TaskCell.settle(cell)
+          {:error, %Failure{reason: if (why == :normal), do: :noproc, else: why, trace: []}}
+
+        :empty ->
+          {:error, %Failure{reason: :timeout, trace: []}}
+      end
+    end
+  end
+
+  pub fn yield(handle: Task(t), ms: Int) :: Yielded(t)? do
+    let {cell, box} = handle
+
+    if (TaskCell.settled?(cell)) do
+      {:exit, %Failure{reason: :noproc, trace: []}}
+    else
+      case Processes.take(box, ms) do
+        {:value, {:ok, value}} ->
+          TaskCell.settle(cell)
+          {:ok, value}
+
+        {:value, {:exit, why}} ->
+          TaskCell.settle(cell)
+          {:exit, %Failure{reason: if (why == :normal), do: :noproc, else: why, trace: []}}
+
+        :empty ->
+          nil
+      end
+    end
+  end
+
+  pub fn shutdown(handle: Task(t)) :: :ok do
+    let {cell, _} = handle
+
+    Processes.exit_signal(Processes.pid_from(TaskCell.child(cell)), :cancelled)
+  end
+
+  pub fn await_many(sink handles: [Task(t)], ms: Int) :: [t] do
+    awaited(handles, if (ms < 0), do: -1, else: monotonic_ms() + ms, [])
+  end
+
+  fn awaited(sink handles: [Task(t)], deadline: Int, sink acc: [t]) :: [t] do
+    case handles do
+      [] -> reversed(acc, [])
+
+      [first | rest] ->
+        let left = if (deadline < 0), do: -1, else: remaining(deadline - monotonic_ms())
+        let value = await(first, left)
+
+        awaited(rest, deadline, [value | acc])
+    end
+  end
+
+  fn remaining(left: Int) :: Int, do: if (left < 0), do: 0, else: left
+
+  fn reversed(sink items: [t], sink acc: [t]) :: [t] do
+    case items do
+      [] -> acc
+      [first | rest] -> reversed(rest, [first | acc])
+    end
+  end
+end

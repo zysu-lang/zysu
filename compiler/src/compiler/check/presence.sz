@@ -1,0 +1,135 @@
+from compiler.syntax import { Ast }
+
+# Which names are known not to be nil: inside `if (x != nil)`, x is not nil until it is assigned.
+mod Presence do
+  # A variable and field names, such as `user.address.city`. Consts have no variable number: they use -1, and the name
+  # is the first field.
+  pub type Path = {Int, [String]}
+
+  pub fn path(scope: Scope, e: Ast.Expr) :: Path? do
+    case e do
+      {:name, _, name} ->
+        case Scope.find(scope, name) do
+          nil -> {-1, [name]}
+          {_, id, _} -> {id, []}
+        end
+
+      {:field, _, target, name} ->
+        case path(scope, target) do
+          nil -> nil
+          {id, fields} -> {id, fields ++ [name]}
+        end
+
+      _ -> nil
+    end
+  end
+
+  pub fn of_function?(scope: Scope, e: Ast.Expr) :: Bool do
+    case path(scope, e) do
+      nil -> false
+      {id, _} -> id >= 0
+    end
+  end
+
+  pub fn known?(scope: Scope, e: Ast.Expr) :: Bool do
+    case path(scope, e) do
+      nil -> false
+      found -> List.member?(scope.present, found)
+    end
+  end
+
+  # The knowledge after the test answered `truth`. Names that the test assigns are left out.
+  pub fn learned(tested: Scope, before: Scope, test: Ast.Expr, truth: Bool) :: Scope do
+    knowing(tested, Scope.unwritten(tested, before, of(before, test, truth)))
+  end
+
+  pub fn knowing(scope: Scope, paths: [Path]) :: Scope do
+    let more = List.filter(paths, fn path -> not List.member?(scope.present, path) end)
+
+    if (more == []), do: scope, else: %Scope{scope | present: more ++ scope.present}
+  end
+
+  pub fn common(first: [Path], second: [Path]) :: [Path] do
+    List.filter(first, fn path -> List.member?(second, path) end)
+  end
+
+  pub fn knowing_name(scope: Scope, e: Ast.Expr) :: Scope do
+    case path(scope, e) do
+      nil -> scope
+      found -> knowing(scope, [found])
+    end
+  end
+
+  # Gives the value its declared type again: to compare it with nil, to match nil, or for a `var` that may become nil.
+  pub fn doubting(scope: Scope, e: Ast.Expr) :: Scope do
+    case path(scope, e) do
+      nil -> scope
+      found -> %Scope{scope | present: List.filter(scope.present, fn other -> other != found end)}
+    end
+  end
+
+  pub fn restored(checked: Scope, before: Scope) :: Scope do
+    knowing(checked, Scope.unwritten(checked, before, before.present))
+  end
+
+  # A `case` with a nil arm needs the declared type, also for parts of a tuple subject.
+  pub fn for_arms(scope: Scope, subject: Ast.Expr, patterns: [Ast.Pat]) :: Scope do
+    case subject do
+      {:tuple, _, items} ->
+        List.fold(List.with_index(items), scope, fn pair, acc ->
+          let {item, index} = pair
+
+          for_arms(acc, item, List.flat_map(patterns, fn pattern -> column(pattern, index) end))
+        end)
+
+      _ -> if (List.any?(patterns, fn pattern -> nothing?(pattern) end)), do: doubting(scope, subject), else: scope
+    end
+  end
+
+  fn column(pattern: Ast.Pat, index: Int) :: [Ast.Pat] do
+    case pattern do
+      {:p_tuple, _, items} -> List.take(List.drop(items, index), 1)
+      _ -> []
+    end
+  end
+
+  fn nothing?(pattern: Ast.Pat) :: Bool do
+    case pattern do
+      {:p_nothing, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn of(scope: Scope, test: Ast.Expr, truth: Bool) :: [Path] do
+    case test do
+      {:binary, _, :ne, left, right} -> if (truth), do: compared(scope, left, right), else: []
+      {:binary, _, :eq, left, right} -> if (truth), do: [], else: compared(scope, left, right)
+      {:binary, _, :and, left, right} -> joined(scope, {left, right}, truth, truth)
+      {:binary, _, :or, left, right} -> joined(scope, {left, right}, truth, not truth)
+      {:unary, _, :not, inner} -> of(scope, inner, not truth)
+      _ -> []
+    end
+  end
+
+  # If both sides must be `truth`, their facts add up; otherwise only common facts hold.
+  fn joined(scope: Scope, sides: {Ast.Expr, Ast.Expr}, truth: Bool, both: Bool) :: [Path] do
+    let {left, right} = sides
+    let first = of(scope, left, truth)
+    let second = of(scope, right, truth)
+
+    if (both), do: first ++ second, else: common(first, second)
+  end
+
+  fn compared(scope: Scope, left: Ast.Expr, right: Ast.Expr) :: [Path] do
+    let value = case {left, right} do
+      {_, {:nothing, _}} -> left
+      {{:nothing, _}, _} -> right
+      _ -> {:nothing, 0}
+    end
+
+    case path(scope, value) do
+      nil -> []
+      found -> [found]
+    end
+  end
+end

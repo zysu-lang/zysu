@@ -1,0 +1,69 @@
+from compiler.llvm import { Code, Flow }
+mod Flow do
+  pub struct
+    first: String,
+    other: String,
+    done: String
+
+  pub fn only_if(inout code: Code, flag: String) :: String do
+    let yes = Code.label(&code)
+    let done = Code.label(&code)
+
+    Code.branch(&code, flag, yes, done)
+    Code.start(&code, yes)
+    done
+  end
+
+  pub fn present(inout code: Code, pointer: String) :: String do
+    only_if(&code, Code.set(&code, "icmp ne ptr #{pointer}, null"))
+  end
+
+  pub fn required(inout code: Code, flag: String, off: String) :: :ok do
+    let on = Code.label(&code)
+
+    Code.branch(&code, flag, on, off)
+    Code.start(&code, on)
+  end
+
+  pub fn fork(inout code: Code, flag: String) :: Flow do
+    let fork = %Flow{first: Code.label(&code), other: Code.label(&code), done: Code.label(&code)}
+
+    Code.branch(&code, flag, fork.first, fork.other)
+    Code.start(&code, fork.first)
+    fork
+  end
+
+  pub fn otherwise(inout code: Code, fork: Flow) :: :ok do
+    Code.jump(&code, fork.done)
+    Code.start(&code, fork.other)
+  end
+
+  pub fn meet(inout code: Code, fork: Flow) :: :ok, do: meet(&code, fork.done)
+
+  pub fn meet(inout code: Code, done: String) :: :ok do
+    Code.jump(&code, done)
+    Code.start(&code, done)
+  end
+
+  pub fn fail(inout code: Code, reason: String) :: :ok do
+    Code.invoke(&code, "call void @\"#{reason}\"() cold")
+    Code.finish(&code, "unreachable")
+  end
+
+  # Unreachable: the case covers its type. So nothing is released.
+  pub fn uncovered(inout code: Code, reason: String) :: :ok do
+    Code.line_said(&code)
+    Code.line(&code, "call void @\"#{reason}\"() cold")
+    Code.finish(&code, "unreachable")
+  end
+
+  pub fn fail_if(inout code: Code, flag: String, reason: String) :: :ok do
+    let bad = Code.label(&code)
+    let good = Code.label(&code)
+
+    Code.branch(&code, flag, bad, good)
+    Code.start(&code, bad)
+    fail(&code, reason)
+    Code.start(&code, good)
+  end
+end

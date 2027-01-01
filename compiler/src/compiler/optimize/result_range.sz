@@ -1,0 +1,143 @@
+from compiler.program import { Types }
+from compiler.work import { Parallel }
+from compiler.check import { Body, Tree, Typed }
+
+mod ResultRange do
+  pub fn all(
+    context: RangeContext,
+    bodies: [RangeContext.Known],
+    sink acc: %{String => Interval.T}
+  ) :: %{String => Interval.T} do
+    let found = Parallel.map(bodies, 256, fn pair ->
+      let {b, _} = pair
+      let counts = Types.resolve(context.p, b.fun.ret) == :int
+      let range = if (counts), do: returned(RangeContext.within(context, pair), b), else: Interval.whole()
+
+      {b.fun.symbol, range}
+    end)
+
+    List.reduce(found, acc, fn pair, all ->
+      let {symbol, range} = pair
+
+      if (range == Interval.whole()), do: all, else: Map.put(all, symbol, range)
+    end)
+  end
+
+  pub fn looked(context: RangeContext, args: [Typed.E], facts: Facts.T) :: Interval.T do
+    case List.index_of(context.ids, context.measure) do
+      nil ->
+        Interval.whole()
+
+      i ->
+        let {lo, hi} = Span.of(context, Tree.nth(args, i), facts)
+        let known = lo == hi and lo >= context.floor and lo < context.top
+
+        if (known), do: Interval.or_whole(List.at(context.table, context.top - 1 - lo)), else: Interval.whole()
+    end
+  end
+
+  pub fn result(context: RangeContext, e: Typed.E, facts: Facts.T) :: Interval.T? do
+    let {at, t, x} = e
+
+    case x do
+      {:block, []} -> nil
+
+      {:block, [last]} -> result(context, last, facts)
+
+      {:block, [item | rest]} -> result(context, {at, t, {:block, rest}}, Span.bound_by(context, item, facts))
+
+      {:cond, []} -> nil
+
+      {:cond, [{test, body} | rest]} ->
+        result(context, {at, t, {:if, test, body, {at, t, {:cond, rest}}}}, facts)
+
+      {:if, test, yes, no} ->
+        case Span.decided(context, test, facts) do
+          true -> branch(context, test, true, yes, facts)
+          false -> branch(context, test, false, no, facts)
+          nil -> Interval.joined(branch(context, test, true, yes, facts), branch(context, test, false, no, facts))
+        end
+
+      {:case, _, arms} ->
+        let none: Interval.T? = nil
+
+        List.reduce(Tree.bodies(arms), none, fn body, acc -> Interval.joined(acc, result(context, body, facts)) end)
+
+      {:again, args} -> if (context.measure >= 0), do: looked(context, args, facts), else: nil
+
+      _ -> if (t == :never), do: nil, else: Span.of(context, e, facts)
+    end
+  end
+
+  fn branch(context: RangeContext, test: Typed.E, truth: Bool, e: Typed.E?, facts: Facts.T) :: Interval.T? do
+    case e do
+      nil -> nil
+      found -> result(context, found, RangeContext.learned(context, test, truth, facts))
+    end
+  end
+
+  fn returned(context: RangeContext, b: Body) :: Interval.T do
+    let facts = RangeContext.start(context)
+    let direct = Interval.or_whole(result(context, b.code, facts))
+
+    case measured(context, b) do
+      nil ->
+        direct
+
+      {id, {lo, hi}} ->
+        let counting = %RangeContext{context | measure: id, floor: lo, top: lo, table: []}
+
+        Interval.narrowed(direct, tabled(counting, b, hi, facts, nil))
+    end
+  end
+
+  fn measured(context: RangeContext, b: Body) :: {Int, Interval.T}? do
+    let known = if (context.tracked), do: Map.get(context.params, context.symbol), else: nil
+
+    case known do
+      nil ->
+        nil
+
+      bounds ->
+        let found = CallSites.sites(%RangeContext{context | open: Map.new()}, b, bounds)
+
+        if (found == []), do: nil, else: falling(List.zip(context.ids, bounds), found, 0)
+    end
+  end
+
+  fn falling(params: Facts.T, found: [CallSites.Site], i: Int) :: {Int, Interval.T}? do
+    case params do
+      [] ->
+        nil
+
+      [{id, bound} | rest] ->
+        let falls = case LoopRange.pace(found, i) do
+          nil -> false
+          {_, hi} -> hi <= -1
+        end
+
+        if (falls and small?(bound)), do: {id, bound}, else: falling(rest, found, i + 1)
+    end
+  end
+
+  fn small?(bound: Interval.T) :: Bool do
+    let {lo, hi} = bound
+
+    case Interval.subtracted(hi, lo) do
+      nil -> false
+      wide -> wide >= 0 and wide <= 2048
+    end
+  end
+
+  fn tabled(context: RangeContext, b: Body, hi: Int, facts: Facts.T, total: Interval.T?) :: Interval.T do
+    let n = context.top
+    let found = Interval.or_whole(result(context, b.code, [{context.measure, {n, n}} | facts]))
+    let all = Interval.or_whole(Interval.joined(total, found))
+
+    if (n >= hi or Interval.whole?(found)) do
+      if (n > hi), do: Interval.or_whole(total), else: Interval.or_whole(Interval.joined(all, found))
+    else
+      tabled(%RangeContext{context | table: [found | context.table], top: n + 1}, b, hi, facts, all)
+    end
+  end
+end

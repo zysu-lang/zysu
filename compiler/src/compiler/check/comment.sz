@@ -1,0 +1,62 @@
+from compiler.program import { Mod, Program }
+from compiler.syntax import { Ast, CommentLines, Decl }
+
+mod Comment do
+  # `starts`: positions of the declaration and its annotations, topmost first. `before`: words that may precede it on
+  # the line.
+  pub fn above(p: Program, file: String, starts: [Int], before: [String]) :: String do
+    case {Map.get(p.texts, file), starts} do
+      {text, [first | rest]} when text != nil ->
+        let start = List.reduce(rest, first, fn at, least -> Int.min(at, least) end)
+        let line = CommentLines.line_start(text, start)
+        let lead = String.trim(String.slice(text, line, start - line))
+
+        if (start > 0 and List.member?(before, lead)), do: CommentLines.above(text, line), else: ""
+
+      _ -> ""
+    end
+  end
+
+  pub fn of_function(p: Program, m: Mod, d: Decl) :: String do
+    above(p, m.file, [d.at | places(d.notes)], ["", "pub", "pub fn", "fn"])
+  end
+
+  pub fn of_parameter(p: Program, m: Mod, d: Decl, name: String, at: Int) :: String do
+    above(p, m.file, [at | places(Decl.notes_of(d, name))], [""])
+  end
+
+  pub fn of_module(p: Program, m: Mod) :: String, do: above(p, m.file, [m.at | places(m.notes)], ["", "mod"])
+
+  pub fn of_type(p: Program, m: Mod, type_name: String) :: String do
+    let site = %AnnotationSite{
+      owner: m.name,
+      place: if (type_name == ""), do: "struct", else: "type",
+      member: type_name
+    }
+    let starts = [Declaration.position(m, type_name) | places(AnnotationSite.written(m, site))]
+    let own = above(p, m.file, starts, ["", "pub", "pub struct", "struct", "pub type", "type"])
+    let alone = type_name == "" or type_name == Mod.short_of(m.short)
+
+    if (own == "" and alone), do: of_module(p, m), else: own
+  end
+
+  pub fn of_field(p: Program, m: Mod, index: Int, name: String, written: Ast.Type) :: String do
+    let site = %AnnotationSite{owner: m.name, place: "field", member: name, index: index}
+
+    above(p, m.file, [Ast.type_at(written) | places(AnnotationSite.written(m, site))], ["", name <> ":"])
+  end
+
+  pub fn of_variant(p: Program, m: Mod, type_name: String, index: Int, written: Ast.Type) :: String do
+    let site = %AnnotationSite{owner: m.name, place: "variant", member: type_name, index: index}
+
+    above(p, m.file, [Ast.type_at(written) | places(AnnotationSite.written(m, site))], ["", "|"])
+  end
+
+  fn places(notes: [Ast.Note]) :: [Int] do
+    List.map(notes, fn note ->
+      let {:note, at, _, _, _} = note
+
+      at
+    end)
+  end
+end

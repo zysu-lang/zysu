@@ -1,0 +1,51 @@
+from compiler.messages import { Msg }
+
+mod Try do
+  pub type T(t) = {:ok, t} | {:error, Int, Msg.T}
+  pub type Done = :ok | {:error, Int, Msg.T}
+
+  pub fn split(results: [T(t)]) :: {[t], [Msg.Fault]}, do: split(results, [], [])
+
+  fn split(results: [T(t)], values: [t], faults: [Msg.Fault]) :: {[t], [Msg.Fault]} do
+    case results do
+      [] -> {List.reverse(values), faults}
+      [{:ok, value} | rest] -> split(rest, [value | values], faults)
+      [{:error, at, message} | rest] -> split(rest, values, faults ++ Msg.faults(at, message))
+    end
+  end
+
+  pub fn all(results: [T(t)]) :: T([t]) do
+    case split(results) do
+      {values, []} -> {:ok, values}
+      {_, faults} -> Msg.joined(faults)
+    end
+  end
+
+  pub fn both(first: T(a), second: T(b)) :: T({a, b}) do
+    case {first, second} do
+      {{:ok, a}, {:ok, b}} -> {:ok, {a, b}}
+      _ -> Msg.joined(faults(first) ++ faults(second))
+    end
+  end
+
+  # Both values, or the faults of the first that failed.
+  pub fn then(first: T(a), second: T(b)) :: T({a, b}) do
+    with {:ok, a} <- first, {:ok, b} <- second do
+      {:ok, {a, b}}
+    end
+  end
+
+  pub fn faults(result: T(t)) :: [Msg.Fault] do
+    case result do
+      {:ok, _} -> []
+      {:error, at, message} -> Msg.faults(at, message)
+    end
+  end
+
+  pub fn done_faults(done: Done) :: [Msg.Fault] do
+    case done do
+      :ok -> []
+      {:error, at, message} -> Msg.faults(at, message)
+    end
+  end
+end

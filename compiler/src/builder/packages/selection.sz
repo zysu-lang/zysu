@@ -1,0 +1,161 @@
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from compiler.pipeline import { Compile }
+from builder.project import { Ask, Attempt, Dependency }
+from builder.versions import { Catalog, Solver, Version }
+
+mod Selection do
+  pub type Found = {String, Version}
+
+  pub fn picks(store: LibraryStore, asks: [Ask], old: [Lock], kept: [Lock]) :: Compile.Result([Pick]) do
+    let wanted = List.map(asks, fn ask -> ask.wanted end)
+    let in_registry = List.map(List.filter(wanted, &Dependency.from_registry?/1), fn one -> one.name end)
+
+    Addresses.noted(store, wanted)
+    with :ok <- Registry.gathered(store, in_registry),
+         {:ok, found} <- solved(store, asks, kept),
+         :ok <- one_origin(store, asks, found),
+         {:ok, addresses} <- addresses(store, asks, found) do
+      Attempt.map(found, fn one -> picked(store, one, addresses, old) end)
+    end
+  end
+
+  fn solved(store: LibraryStore, asks: [Ask], kept: [Lock]) :: Compile.Result([Found]) do
+    let catalog = %LibraryCatalog{store: store, locked: kept}
+    let preferred = preferred(kept)
+    let roots = List.map(asks, fn ask -> {ask.asker, LibraryCatalog.need(ask.wanted)} end)
+
+    case Solver.solve(roots, catalog, preferred) do
+      {:ok, found} -> {:ok, found}
+      {:error, why} -> {:error, why}
+      :too_hard -> {:error, Msg.text(:versions_too_hard, [])}
+      {:conflict, facts} -> {:error, ConflictText.of(facts, asks, catalog, preferred)}
+    end
+  end
+
+  fn preferred(kept: [Lock]) :: %{String => Version} do
+    Map.from_pairs(List.flat_map(List.filter(kept, fn entry -> entry.source != :commit end), fn entry ->
+      case Version.full(entry.version) do
+        nil -> []
+        version -> [{LibraryKey.text(LibraryKey.of(entry)), version}]
+      end
+    end))
+  end
+
+  fn one_origin(store: LibraryStore, asks: [Ask], found: [Found]) :: Shell.Done do
+    let twice = List.find(List.zip(found, List.drop(found, 1)), fn pair ->
+      let {{library, _}, {next, _}} = pair
+
+      LibraryKey.name(library) == LibraryKey.name(next)
+    end)
+
+    case twice do
+      nil ->
+        :ok
+
+      {{first, _}, {second, _}} ->
+        let places = List.flat_map([first, second], fn library ->
+          [ConflictText.origin(store, LibraryKey.read(library)), asker(store, asks, found, library)]
+        end)
+
+        {:error, Msg.text(:dependency_two_places, [LibraryKey.name(first) | places])}
+    end
+  end
+
+  fn asker(store: LibraryStore, asks: [Ask], found: [Found], library: String) :: String do
+    case List.find(asks, fn ask -> LibraryCatalog.need(ask.wanted).library == library end) do
+      nil -> asker_among(%LibraryCatalog{store: store, locked: []}, found, library)
+      ask -> ask.asker
+    end
+  end
+
+  fn asker_among(catalog: LibraryCatalog, found: [Found], library: String) :: String do
+    let asker = List.find(found, fn entry ->
+      let {other, version} = entry
+
+      case Catalog.needs(catalog, other, version) do
+        {:ok, needs} -> List.any?(needs, fn need -> need.library == library end)
+        {:error, _} -> false
+      end
+    end)
+
+    case asker do
+      nil -> "?"
+      {other, _} -> LibraryKey.name(other)
+    end
+  end
+
+  fn addresses(store: LibraryStore, asks: [Ask], found: [Found]) :: Compile.Result(%{String => String}) do
+    let {own, others} = List.partition(asks, &Ask.of_project?/1)
+
+    with {:ok, more} <- Attempt.flat_map(found, fn one -> wanted_by(store, one) end) do
+      let libraries = List.map(others, fn ask -> ask.wanted end) ++ more
+
+      {:ok, Addresses.by_origin(List.map(own, fn ask -> ask.wanted end), libraries)}
+    end
+  end
+
+  fn wanted_by(store: LibraryStore, found: Found) :: Compile.Result([Dependency]) do
+    let {library, version} = found
+
+    case LibraryKey.read(library).place do
+      :registry ->
+        {:ok, []}
+
+      _ ->
+        with {:ok, p} <- LibraryManifest.of(store, library, version) do
+          {:ok, p.dependencies}
+        end
+    end
+  end
+
+  fn picked(store: LibraryStore, found: Found, addresses: %{String => String}, old: [Lock]) :: Compile.Result(Pick) do
+    with {:ok, pick} <- complete(store, found, addresses) do
+      unmoved(pick, old)
+    end
+  end
+
+  fn complete(store: LibraryStore, found: Found, addresses: %{String => String}) :: Compile.Result(Pick) do
+    let {library, version} = found
+
+    with {:ok, pick} <- LibraryCatalog.pick(store, library, version) do
+      let address = Map.get_or(addresses, Git.origin(pick.revision.address), pick.revision.address)
+      let written = %Pick{pick | revision: %Revision{pick.revision | address: address}}
+
+      case pick.source do
+        :registry -> {:ok, pick}
+
+        :tag -> {:ok, written}
+
+        :commit ->
+          with {:ok, p} <- LibraryManifest.of(store, library, version) do
+            {:ok, %Pick{written | version: p.version}}
+          end
+      end
+    end
+  end
+
+  fn unmoved(pick: Pick, old: [Lock]) :: Compile.Result(Pick) do
+    let now = pick.revision
+
+    case List.find(old, fn entry -> same_version?(entry, pick) and entry.revision.commit != now.commit end) do
+      nil ->
+        {:ok, pick}
+
+      entry when pick.source == :registry ->
+        {:error, Msg.text(:registry_changed, [pick.name, pick.version, entry.revision.commit, now.commit])}
+
+      entry ->
+        let commits = [entry.revision.commit, now.commit]
+
+        {:error, Msg.text(:dependency_tag_moved, [pick.name, Revision.label(now), now.address] ++ commits)}
+    end
+  end
+
+  fn same_version?(entry: Lock, pick: Pick) :: Bool do
+    let same_place = pick.source == :registry or Git.same?(entry.revision.address, pick.revision.address)
+
+    entry.name == pick.name and entry.version == pick.version and entry.source == pick.source and
+      pick.source != :commit and same_place
+  end
+end

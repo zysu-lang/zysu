@@ -1,0 +1,38 @@
+# An incompatibility of PubGrub: its terms can never all be true.
+mod Rule do
+  pub type Cause = {:needs, String, [Version], Need} | {:no_version, String} | {:learned, Int, Int}
+
+  pub struct
+    terms: [Term],
+    cause: Cause
+
+  pub fn needed(asker: String, need: Need) :: Rule do
+    %Rule{terms: [Term.outside(need.library, need.accepted)], cause: {:needs, asker, [], need}}
+  end
+
+  pub fn needed(asker: String, version: Version, need: Need) :: Rule do
+    let terms = [Term.exactly(asker, version), Term.outside(need.library, need.accepted)]
+
+    %Rule{terms: merged(terms), cause: {:needs, asker, [version], need}}
+  end
+
+  pub fn no_version(term: Term) :: Rule, do: %Rule{terms: [term], cause: {:no_version, term.library}}
+
+  pub fn idle?(rule: Rule) :: Bool, do: List.any?(rule.terms, &Term.impossible?/1)
+
+  pub fn without(terms: [Term], library: String) :: [Term] do
+    List.filter(terms, fn term -> term.library != library end)
+  end
+
+  pub fn merged(terms: [Term]) :: [Term] do
+    case terms do
+      [] ->
+        []
+
+      [first | rest] ->
+        let {same, others} = List.partition(rest, fn term -> term.library == first.library end)
+
+        [List.fold(same, first, fn term, whole -> Term.both(whole, term) end) | merged(others)]
+    end
+  end
+end

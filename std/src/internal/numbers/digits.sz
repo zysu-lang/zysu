@@ -1,0 +1,34 @@
+mod Digits do
+  # -1 when a digit is missing, or for more than 18 digits, which may not fit in an Int.
+  pub fn number(text: String, at: Int, count: Int) :: Int do
+    let there = Int.between?(count, 1, 18) and at >= 0 and at + count <= String.byte_size(text)
+
+    if (there), do: read(text, at, at + count, 0), else: -1
+  end
+
+  fn read(text: String, at: Int, stop: Int, found: Int) :: Int do
+    if (at >= stop) do
+      found
+    else
+      let digit = String.byte_at(text, at) - 48
+
+      if (digit < 0 or digit > 9), do: -1, else: read(text, at + 1, stop, found * 10 + digit)
+    end
+  end
+
+  pub fn only?(text: String, at: Int) :: Bool do
+    if (at >= String.byte_size(text)) do
+      true
+    else
+      let byte = String.byte_at(text, at)
+
+      byte >= 48 and byte <= 57 and only?(text, at + 1)
+    end
+  end
+
+  pub fn padded(number: Int, width: Int) :: String, do: String.pad_start("#{number}", width, "0")
+
+  pub fn mark?(text: String, at: Int, byte: Int) :: Bool do
+    at >= 0 and at < String.byte_size(text) and String.byte_at(text, at) == byte
+  end
+end

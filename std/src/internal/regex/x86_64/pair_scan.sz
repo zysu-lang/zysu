@@ -1,0 +1,33 @@
+# Finds two bytes at a fixed distance, 16 positions at a time, with SSE2.
+mod PairScan do
+  # The first position with `first` in `at` and `second` in `next`, or `count`, which is a multiple of 16 and not zero.
+  pub asm(@x86_64.att) fn both(at: Pointer(UInt8), next: Pointer(UInt8), count: Int, first: Int, second: Int) :: Int do
+    movd %ecx, %xmm0
+    punpcklbw %xmm0, %xmm0
+    punpcklwd %xmm0, %xmm0
+    pshufd $0, %xmm0, %xmm0
+    movd %r8d, %xmm1
+    punpcklbw %xmm1, %xmm1
+    punpcklwd %xmm1, %xmm1
+    pshufd $0, %xmm1, %xmm1
+    xorl %eax, %eax
+    1:
+    movdqu (%rdi,%rax), %xmm2
+    movdqu (%rsi,%rax), %xmm3
+    pcmpeqb %xmm0, %xmm2
+    pcmpeqb %xmm1, %xmm3
+    pand %xmm3, %xmm2
+    pmovmskb %xmm2, %ecx
+    testl %ecx, %ecx
+    jnz 2f
+    addq $16, %rax
+    cmpq %rdx, %rax
+    jb 1b
+    movq %rdx, %rax
+    ret
+    2:
+    bsfl %ecx, %ecx
+    addq %rcx, %rax
+    ret
+  end
+end

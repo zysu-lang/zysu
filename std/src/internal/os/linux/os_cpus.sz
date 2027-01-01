@@ -1,0 +1,55 @@
+from std.internal.runtime import { CpuQuota, Intrinsics }
+
+mod OsCpus do
+  pub fn available() :: Int do
+    affinity_of(0)
+  end
+
+  pub fn host() :: Int do
+    let seen = affinity_of(1)
+
+    if (seen >= 1) do seen else available() end
+  end
+
+  pub fn current() :: Int, do: Affinity.current()
+
+  pub fn quota() :: Int, do: CpuQuota.limit("/proc/self/cgroup", "/sys/fs/cgroup")
+
+  fn affinity_of(pid: Int) :: Int do
+    let raw = OsMemory.allocate(128)
+
+    if (dead?(raw)) do
+      0
+    else
+      Intrinsics.fill(raw, 0, 128)
+      let counted = if (Affinity.read(pid, raw, 128)), do: popcount(raw, 0, 0), else: 0
+
+      OsMemory.release(raw)
+      counted
+    end
+  end
+
+  fn popcount(bytes: Pointer(UInt8), i: Int, acc: Int) :: Int do
+    if (i >= 128) do
+      acc
+    else
+      let byte: Int = bytes[i]
+
+      popcount(bytes, i + 1, acc + bits_set(byte))
+    end
+  end
+
+  fn bits_set(value: Int) :: Int do
+    if (value == 0) do
+      0
+    else
+      (value &&& 1) + bits_set(value >>> 1)
+    end
+  end
+
+  fn dead?(given: Pointer(t)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+end

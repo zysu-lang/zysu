@@ -1,0 +1,46 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.layout import { Shape }
+from compiler.llvm import { Constants }
+from compiler.program import { Fun, Program, Types }
+
+mod Assembly do
+  pub struct
+    symbol: String,
+    text: String
+
+  pub fn all(p: Program) :: [Assembly] do
+    List.flat_map(Program.modules(p, p.names), fn m ->
+      List.map(m.asms, fn pair ->
+        let {f, block} = pair
+
+        %Assembly{symbol: f.symbol, text: definition(p, m.file, f, block)}
+      end)
+    end)
+  end
+
+  fn definition(p: Program, file: String, f: Fun, block: Ast.Asm) :: String do
+    let {:asm, _, _, dialect, lines} = block
+    let places = String.join(List.map(lines, fn line -> "#{Pair.first(line)}" end), ",")
+    let source = String.join(List.map(lines, fn pair -> Pair.second(pair) end), "\n")
+    let body = Constants.escaped(String.replace(source, "$", "$$"))
+    let params = String.join(List.map(f.params, fn t -> parameter(p, t) end), ", ")
+    let flavor = if (dialect == "intel"), do: "asm sideeffect inteldialect", else: "asm sideeffect"
+
+    "; zysu.asm #{f.module}.#{f.name}\t#{file}\t#{places}\t#{dialect}\n" <>
+      "define #{returned(p, f.ret)} @#{f.symbol}(#{params}) naked noinline nounwind {\nentry:\n" <>
+      "  call void #{flavor} \"#{body}\", \"\"()\n  unreachable\n}\n\n"
+  end
+
+  fn returned(p: Program, t: Type.T) :: String do
+    let kind = Shape.of(p, t)
+
+    if (kind == "{}" or Types.head(p, t) == :atom), do: "void", else: kind
+  end
+
+  fn parameter(p: Program, t: Type.T) :: String do
+    let kind = Shape.of(p, t)
+
+    if (kind == "%zy.text"), do: "ptr, i64", else: kind
+  end
+end

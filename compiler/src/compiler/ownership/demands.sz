@@ -1,0 +1,147 @@
+from compiler.program import { Types }
+from compiler.layout import { Trivial }
+from compiler.check import { Tree, Typed }
+
+mod Demands do
+  type Path = {Ids.T, Bool}
+
+  pub fn of(context: Context, scope: Scope, e: Typed.E, role: Role.T) :: Ids.T do
+    let {_, t, x} = e
+
+    case x do
+      {:var, id} -> if (role == :take and not Trivial.by_value?(context.program, t)), do: Ids.one(id), else: Ids.none()
+
+      {:block, items} -> of_block(context, scope, items, role)
+
+      {:let, id, init} -> of_let(context, scope, id, init)
+
+      {:if, test, yes, no} ->
+        Ids.union(of(context, scope, test, :keep), of_paths(context, scope, [yes, Tree.or_unit(no)]))
+
+      {:case, subject, arms} -> of_case(context, scope, subject, arms)
+
+      {:again, args} -> of_jump(context, scope, args, 0)
+
+      {:store, _, _, value} -> of(context, scope, value, :take)
+
+      {:native, _, _} -> kept(context, scope, x)
+
+      {:cast, inner} -> of(context, scope, inner, Role.inside_cast(context, inner, t, role))
+
+      {:last_call, _, last} -> of(context, scope, last, role)
+
+      _ ->
+        let roles = Role.of_children(context, x)
+        let all_kept = roles == {:all, :keep}
+
+        if (all_kept), do: kept(context, scope, x), else: of_each(context, scope, Tree.children(x), roles)
+    end
+  end
+
+  pub fn jump_slot(i: Int) :: Int, do: -1 - i
+
+  fn kept(context: Context, scope: Scope, x: Typed.X) :: Ids.T do
+    Tree.fold_within(x, Ids.none(), context, scope, fn child, found, same_context, same_scope ->
+      Ids.union(of(same_context, same_scope, child, :keep), found)
+    end)
+  end
+
+  fn of_each(context: Context, scope: Scope, items: [Typed.E], roles: Role.Each) :: Ids.T do
+    case items do
+      [] ->
+        Ids.none()
+
+      [item | rest] ->
+        Ids.union(of(context, scope, item, Role.now(roles)), of_each(context, scope, rest, Role.next(roles)))
+    end
+  end
+
+  fn of_let(context: Context, scope: Scope, id: Int, init: Typed.E) :: Ids.T do
+    if (LentParts.lendable?(context, scope, id, init)) do
+      of_each(context, scope, Tree.parts(init), {:all, :keep})
+    else
+      of(context, scope, init, if (Borrow.borrowed?(context, scope, init)), do: :keep, else: :take)
+    end
+  end
+
+  fn of_block(context: Context, scope: Scope, items: [Typed.E], role: Role.T) :: Ids.T do
+    let found = of_each(context, scope, items, {:last, role, List.length(items)})
+
+    List.reduce(items, found, fn item, acc -> of_matched(item, acc) end)
+  end
+
+  fn of_matched(item: Typed.E, found: Ids.T) :: Ids.T do
+    case item do
+      {_, _, {:match, pat, value}} -> with_whole(found, FreeNames.bound(pat), value, found)
+      _ -> found
+    end
+  end
+
+  fn with_whole(found: Ids.T, bound: Ids.T, value: Typed.E, demanded: Ids.T) :: Ids.T do
+    case Borrow.whole_name(value) do
+      nil -> found
+      id -> if (Ids.empty?(Ids.common(bound, demanded))), do: found, else: Ids.added(found, id)
+    end
+  end
+
+  fn of_case(context: Context, scope: Scope, subject: Typed.E, arms: [Typed.Arm]) :: Ids.T do
+    let guards = List.reduce(Subject.guards(arms), Ids.none(), fn guard, acc ->
+      Ids.union(of(context, scope, guard, :keep), acc)
+    end)
+    let inside = Ids.union(guards, of_paths(context, scope, Tree.bodies(arms)))
+
+    List.reduce(Subject.parts(subject, arms), inside, fn part, acc ->
+      let {place, e} = part
+      let values = if (LentParts.lent_tuple?(context, scope, e)), do: Tree.parts(e), else: [e]
+      let here = of_each(context, scope, values, {:all, :keep})
+
+      Ids.union(with_whole(here, FreeNames.all_bound(Subject.arms_at(arms, place)), e, inside), acc)
+    end)
+  end
+
+  fn of_paths(context: Context, scope: Scope, bodies: [Typed.E]) :: Ids.T do
+    if (scope.every) do
+      let {found, _} = List.reduce(bodies, {Ids.none(), true}, fn body, acc ->
+        shared(acc, of_path(context, scope, body))
+      end)
+
+      found
+    else
+      List.reduce(bodies, Ids.none(), fn body, acc -> Ids.union(of(context, scope, body, :take), acc) end)
+    end
+  end
+
+  fn of_path(context: Context, scope: Scope, body: Typed.E) :: Path do
+    let found = of(context, scope, body, :take)
+    let never = Types.head(context.program, Typed.type_of(body)) == :never
+
+    {if (never), do: Ids.negatives(found), else: found, never}
+  end
+
+  fn shared(a: Path, b: Path) :: Path do
+    let {first, first_never} = a
+    let {second, second_never} = b
+
+    if (first_never or second_never) do
+      {Ids.union(first, second), first_never and second_never}
+    else
+      {Ids.union(Ids.union(Ids.common(first, second), Ids.negatives(first)), Ids.negatives(second)), false}
+    end
+  end
+
+  fn of_jump(context: Context, scope: Scope, args: [Typed.E], i: Int) :: Ids.T do
+    case args do
+      [] ->
+        Ids.none()
+
+      [arg | rest] ->
+        let here = if (Borrow.makes_value?(context, scope, arg)) do
+          Ids.added(of(context, scope, arg, :take), jump_slot(i))
+        else
+          of(context, scope, arg, :keep)
+        end
+
+        Ids.union(here, of_jump(context, scope, rest, i + 1))
+    end
+  end
+end

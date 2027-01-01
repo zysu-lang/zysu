@@ -1,0 +1,242 @@
+from std.os.Process import { env }
+
+mod Msg do
+  pub type Key =
+    | :compile_stop_depth | :impl_extra_pub | :impl_compile_mismatch | :derive_twice | :annotation_no_effect
+    | :call_keeps_name | :call_keeps_result | :derive_field_unheld | :derive_key_missing | :derive_key_stopped
+    | :note_required | :derive_no_type | :derive_unknown | :derive_too_many | :slot_mismatch | :slot_ambiguous
+    | :slot_no_owner | :slot_bad_fill | :slot_unfilled | :slot_unknown | :slot_filled_twice | :slot_twice
+    | :slot_name_bad | :expected_slot | :compile_stop_raise | :compile_stop_bounds | :compile_stop_zero
+    | :compile_stop_unsupported | :compile_stop_match | :compile_stop_missing | :compile_stop_memory
+    | :compile_stop_steps | :compile_reason_native | :compile_reason_global | :compile_reason_array
+    | :compile_reason_pointer | :compile_reason_asm | :compile_reason_io | :compile_reason_process
+    | :compile_reason_extern | :compile_reason_body | :compile_check_error | :compile_check_stopped
+    | :compile_check_signature | :compile_fn_subset | :annotation_paren_line | :expected_annotation_key
+    | :expected_annotation_option | :annotation_before | :expected_on_key | :expected_annotation_key_atom
+    | :expected_place | :annotation_bad_place | :annotation_no_places | :annotation_place_twice | :annotation_clash
+    | :annotation_field_constant | :annotation_key_lowercase | :annotation_unknown | :annotation_not_visible
+    | :annotation_not_visible_any | :annotation_none | :annotation_wrong_place | :annotation_goes_before
+    | :annotation_option_elsewhere | :annotation_no_field | :annotation_bare_option | :annotation_twice
+    | :annotation_ambiguous | :annotation_constant | :annotation_option_twice | :note_place_mod | :note_place_struct
+    | :note_place_type | :note_place_field | :note_place_variant | :invalid_utf8 | :module_name_underscore | :lone_colon
+    | :no_bang | :clean_options | :no_colon_assign | :no_update_assign | :no_slash_comment | :no_single_quote | :no_word
+    | :no_return | :no_bare_arrow | :no_else_if | :end_missing | :record_without_percent | :type_name_case
+    | :item_types_differ | :text_joined_with_plus | :let_changed | :module_in_package | :definition_takes
+    | :output_missing | :no_double_pipe | :no_double_amp | :no_shift_left | :no_shift_right | :no_caret
+    | :no_double_caret | :no_tilde | :no_double_tilde | :empty_map_type | :map_types_differ | :where_map_key
+    | :where_map_value | :map_in_pattern | :map_key_repeated | :annotation_word_unknown | :annotation_word_twice
+    | :annotation_word_option | :annotation_word_name | :expected_annotation_word | :annotation_first_missing
+    | :annotated_without_body | :annotated_private | :annotated_parameter | :option_module | :option_function
+    | :option_function_many | :annotation_word_place | :annotation_word_true | :annotation_word_module
+    | :annotation_library | :annotation_contract | :annotation_protocol | :entry_no_source | :entry_two_sources
+    | :entry_two_groups | :annotation_variables | :annotation_variable_unknown | :annotation_asks_type
+    | :annotation_keeps_type | :asked_cycle | :asked_without_keeps | :asked_type | :kept_reads | :kept_twice
+    | :kept_asks_run | :group_cycle | :group_twice | :shape_without_notes | :shape_endless | :reason_answer_parameters
+    | :reason_answer_twice | :reason_without_answer | :annotation_word_builds | :annotation_copy_type
+    | :copy_not_program | :copy_of_copy | :swap_not_asked | :swap_life | :swap_type | :swap_same | :constant_needs_type
+    | :constant_type_unknown | :constant_name_taken | :constant_calls_plain | :constant_calls_outside
+    | :constant_unknown | :constant_reads_name | :constant_stopped | :constant_type_held | :constant_cycle
+    | :constant_private | :expected_constant | :the_constant | :compile_stop_told | :constant_called | :constant_capture
+    | :constant_missing | :function_without_call | :constant_hidden | :constant_in_pattern | :compile_reason_clock
+    | :compile_reason_chance | :compile_reason_environment | :constraint_empty_list | :const_value_inside | :const_text
+    | :const_capture | :hidden_option | :self_option_record | :self_option_constant | :self_option_place
+    | :self_option_name | :note_place_fn | :note_place_param | :at_reserved | :unexpected_character
+    | :unclosed_interpolation | :nested_too_deep | :chain_too_long | :list_pattern_too_long | :malformed_number
+    | :integer_too_big | :unclosed_string | :unknown_escape | :hex_escape_digits | :unicode_escape_form
+    | :unicode_escape_digits | :invalid_code_point | :reserved_word | :expected_key | :expected_module_name
+    | :expected_rparen | :type_variable_bang | :type_empty_list | :type_empty_map | :expected_fat_arrow
+    | :expected_rbrace | :expected_type | :function_type_parens | :expected_arrow | :not_a_pattern
+    | :pattern_string_interpolation | :record_pattern_bar | :expected_lparen | :text_pattern_start | :text_pattern_rest
+    | :text_pattern_binary | :arm_never_reached | :expected_assign_value | :var_single_name | :expected_line_end_call
+    | :expected_interpolation | :expected_dot_function | :expected_function_name | :expected_call_parens | :expected_dot
+    | :expected_slash_arity | :expected_arity | :expected_field_key | :expected_bar | :expected_lbrace
+    | :expected_parameter_name | :expected_end | :expected_do | :expected_for_in | :expected_condition_parens
+    | :expected_condition_close | :expected_do_or_short | :expected_bind_or_assign | :guard_with_assign
+    | :expected_expression | :expected_rbracket | :bare_process_word | :expected_field_name | :no_method_on_value
+    | :copy_is_prefix | :pipe_needs_call | :expected_typed_parameter | :expected_constraint | :expected_return_type
+    | :expected_declared_function_name | :duplicate_function | :expected_type_variable | :expected_assign
+    | :expected_type_name | :expected_field_type | :expected_fn | :library_name_interpolation | :expected_library_name
+    | :expected_for_key | :alias_removed | :import_at_top | :expected_after_pub | :expected_module_item
+    | :one_struct_per_module | :expected_line_end | :expected_package_or_module | :expected_name_after_as
+    | :expected_import_item | :expected_import | :type_outside_module | :struct_outside_module | :expected_top_item
+    | :import_name_clash | :package_missing | :module_name_missing | :module_missing | :function_private
+    | :import_item_missing | :record_private | :record_file_private | :type_private | :type_variable_missing
+    | :record_type_variable | :type_endless | :type_recursion | :default_open | :struct_when | :record_field_instance
+    | :union_alternatives | :union_alternative_named | :sequence_needs_item_type | :map_string_keys | :type_missing
+    | :type_private_declare | :type_argument_count | :public_uses_private | :module_name_dot | :module_duplicate
+    | :module_lowercase | :module_missing_like | :prelude_import | :name_in_use | :missing_protocol | :impl_missing_fn
+    | :impl_overlap | :impl_mode | :mode_borrow | :constraint_protocol_missing | :constraint_var_missing
+    | :protocol_no_impl | :protocol_no_impl_atom | :protocol_no_impl_function | :constraint_unheld
+    | :constraint_type_unknown | :type_param_plain | :type_param_place | :type_arg_value | :type_arg_type
+    | :type_param_capture | :type_arg_where | :pipe_type_only | :feature_protocols | :parameter_needs_type
+    | :type_is_missing | :native_only_std | :native_static_word | :native_kernel_only | :overlapping_definition
+    | :return_mismatch | :inout_left_consumed | :function_without_body | :not_implemented | :expects_but_got
+    | :expression_without_value | :number_out_of_range | :feature_loose_text | :inout_outside_call | :item_without_value
+    | :name_missing | :used_after_consumed | :call_in_pattern | :operator_in_pattern | :float_in_pattern
+    | :used_after_sent | :used_after_answer | :hint_nil | :hint_process_call | :either_or | :hint_like
+    | :short_literal_mixed | :short_record_unknown | :short_record_elsewhere | :short_record_many | :empty_map_record
+    | :with_not_covered | :not_showable | :negate_unsigned | :where_minus | :where_not | :where_and | :where_or
+    | :where_concat | :cannot_compare | :cannot_compare_functions | :cannot_compare_inside | :cannot_compare_list
+    | :function_field | :function_inside | :expected_list | :where_item | :head_tail_only_list | :record_field_missing
+    | :field_twice | :where_field | :where_record_update | :not_a_record | :fields_missing | :field_of_non_record
+    | :lambda_parameter_type | :result_type_unknown | :lambda_without_value | :lambda_return_mismatch | :capture_missing
+    | :capture_types_unknown | :capture_ambiguous | :feature_with_optional_int | :parameter_mismatch | :where_parameter
+    | :argument_count | :call_of_non_function | :module_missing_here | :not_inout_parameter | :inout_needs_variable
+    | :inout_apart | :inout_in_lambda | :inout_twice | :inout_exact_type | :inout_parameter_needs_amp
+    | :borrowed_parameter_consumed | :branch_types_differ | :where_if_condition | :where_cond_condition | :where_guard
+    | :index_of_non_indexable | :assign_needs_variable | :not_assignable | :where_while_condition
+    | :pattern_name_repeated | :parameter_repeated | :for_needs_collection | :let_over_variable | :variable_duplicate
+    | :name_other_type | :lambda_assigns_outer | :missing_let | :where_variable | :nothing_to_bind
+    | :pattern_layouts_differ | :pattern_never_matches | :pattern_types_differ | :call_ambiguous
+    | :no_definition_accepts | :function_missing_in_module | :function_missing | :path_and_reason
+    | :unused_package_import | :unused_module_import | :unused_import | :unused_name | :unused_mark_read
+    | :internal_module_missing | :internal_function_without_body | :main_missing | :main_duplicate | :usage
+    | :cannot_read_file | :command_failed | :out_of_memory | :program_too_deep | :program_too_many_blocks | :toml_key
+    | :toml_value | :toml_digit | :toml_equals | :toml_list_open | :toml_text_open | :toml_table_open
+    | :toml_after_value | :toml_value_character | :toml_number_character | :toml_zeros | :toml_range | :toml_escape
+    | :toml_escape_digits | :toml_escape_scalar | :toml_key_twice | :toml_table_twice | :toml_not_a_table
+    | :toml_arrays_of_tables | :toml_dates | :toml_dotted_keys | :toml_floats | :toml_inline_tables | :toml_multi_line
+    | :toml_other_bases | :project_key_unknown | :project_missing | :project_wrong_type | :project_a_table
+    | :project_a_text | :project_a_text_list | :command_missing | :project_entry_form | :entry_missing
+    | :project_version_form | :dependency_name_std | :dependency_name_form | :dependency_version_form
+    | :dependency_origin_twice | :dependency_origin_missing | :dependency_path_alone | :dependency_git_form
+    | :dependency_git_choice | :dependency_rev_form | :project_a_version_or_table | :dependency_missing
+    | :library_not_here | :dependency_name_differs | :dependency_cycle | :dependency_two_places
+    | :dependency_local_in_git | :dependency_no_toml | :dependency_entry_outside | :dependency_tag_moved
+    | :dependency_rev_missing | :dependency_hash | :dependency_link | :dependency_path_bad | :dependency_path_case
+    | :library_turn | :lock_unsupported | :library_waiting | :git_missing | :git_failed | :lock_damaged | :lock_stale
+    | :lock_missing | :library_changed | :library_offline | :store_damaged | :output_folder | :cannot_write_file
+    | :versions_too_hard | :versions_conflict | :versions_and | :versions_project_needs | :versions_file_needs
+    | :versions_library_needs | :versions_none | :versions_only | :one_library | :many_libraries | :libraries_resolved
+    | :libraries_prepared | :libraries_installed | :libraries_audited | :project_absent | :checked_alone
+    | :registry_skipped | :publish_commit | :registry_unknown_old | :argument_one | :project_changed | :add_form
+    | :add_itself | :add_other_origin | :add_no_version | :add_password | :address_offline | :address_no_version
+    | :remove_absent | :remove_stays | :search_text | :search_nothing | :publish_step | :publish_name | :publish_field
+    | :publish_repository | :publish_origin | :publish_repository_here | :publish_dirty | :publish_taken
+    | :publish_not_higher | :publish_waiting | :publish_tag_exists | :publish_git | :publish_shown | :publish_question
+    | :publish_not_sent | :publish_no_terminal | :publish_push | :publish_elsewhere | :publish_done
+    | :publish_registry_refused | :from_registry | :downloading | :hint | :hint_or | :hint_raise | :hint_use
+    | :versions_withdrawn | :version_newer | :registry_address | :registry_offline | :registry_unread | :registry_old
+    | :registry_unknown | :registry_entry | :registry_changed | :registry_hash | :registry_differs | :library_withdrawn
+    | :library_not_locked | :edit_failed | :dependency_outside_name | :dependency_name_taken | :dependency_undeclared
+    | :cpu_unknown | :project_name_form | :dependency_reaches_out | :target_unknown | :target_runtime_missing
+    | :target_needs_libc | :target_without_libc | :target_needs_sdk | :target_needs_lld | :emit_unknown
+    | :profile_unknown | :jobs_invalid | :project_a_number | :emit_stdout_ll | :sanitizer_unknown
+    | :sanitizer_needs_libc | :sanitizer_runtime_missing | :toolchain_unknown | :toolchain_missing
+    | :toolchain_not_loaded | :toolchain_other_version | :toolchain_target | :toolchain_startup | :toolchain_sdk
+    | :toolchain_sysroot | :toolchain_link | :toolchain_refused | :option_unknown | :option_needs_value
+    | :argument_loose | :file_not_source | :format_needed | :format_unsafe | :notice_long_function
+    | :notice_many_parameters | :notice_deep_case | :notice_late_name | :notice_long_file | :notice_long_line
+    | :notices_counted | :system_replaced | :optional_twice | :case_not_covered | :pattern_not_covered | :error_ignored
+    | :result_arity | :expected_because | :expected_reason_text | :unsupported_call | :recursion_grows | :view_stored
+    | :view_changed | :text_view_changed | :instance_endless | :view_in_tuple | :view_in_record | :view_in_list
+    | :view_in_capture | :view_in_sink | :view_in_result | :receives_missing | :receives_other | :receives_in_lambda
+    | :receives_two | :receives_capture | :receives_unsaid | :receives_hint | :receives_way | :self_without_receives
+    | :self_in_lambda | :silent_address | :silent_in_lambda | :any_pid_closed | :unsaid_address | :raw_process
+    | :forged_address | :view_in_edit_result | :edit_inline | :receive_without_receives | :receive_not_covered
+    | :send_not_pid | :send_any_pid | :send_no_messages | :send_wrong_type | :send_arguments | :await_any_pid
+    | :await_no_messages | :spawn_arguments | :spawn_not_function | :spawn_returns_ok | :call_not_pid | :call_any_pid
+    | :call_no_messages | :call_no_reply | :call_ambiguous_reply | :call_arguments | :reply_not_reply
+    | :reply_wrong_type | :reply_arguments | :reply_copied | :exit_needs_atom | :raise_needs_atom
+    | :option_without_program | :option_twice | :tests_absent | :tests_memory | :tests_none | :test_outside
+    | :assert_outside | :test_name_empty | :test_twice | :test_name_fixed | :exception_only_case | :exception_not_raised
+    | :exception_taken | :notice_missing | :asm_header_form | :asm_header_do | :asm_unclosed | :asm_only_std
+    | :asm_dialect_unknown | :asm_error | :internal_import | :no_sources | :expected_found | :end_of_file | :end_of_line
+    | :where_operation | :where_comparison | :the_type | :the_record | :the_function | :type_unit | :type_never
+    | :method_not_supported | :uri_missing | :file_not_open | :editor_is_old | :file_has_syntax_error
+    | :type_needs_import | :pointer_only_std | :thread_var_only_std | :number_may_not_fit | :extern_reserved
+    | :extern_public_std | :extern_unknown | :extern_plain_types | :variadic_only_extern | :variadic_needs_fixed
+    | :variadic_argument | :positional_after_named | :named_unknown | :named_none | :named_twice | :named_only_by_name
+    | :named_order | :default_constant | :named_inout | :named_not_here | :named_fun_ref | :extern_library_only_std
+    | :extern_library_unknown | :library_archive_missing | :library_missing | :silent | :kind_error | :kind_warning
+    | :kind_syntax | :kind_declaration | :kind_name | :kind_type | :kind_ownership | :kind_pattern | :entry_receives
+    | :annotation_word_runs | :annotation_alternative | :option_alternative | :told_twice | :told_without_start
+    | :told_type | :told_unheard | :told_missing | :derive_beside | :and_more | :entry_forgotten | :entry_forgotten_in
+    | :impl_overlap_held | :impl_overlap_unknown | :impl_had | :and_also | :impl_asks | :protocol_impls_refuse
+    | :entry_forgotten_many | :definitions_take | :constraint_open | :constraint_nil | :hint_widen | :toml_nesting
+    | :entry_unsaid | :entry_unsaid_none | :annotation_implies | :implied_key | :implied_twice | :compile_reason_inexact
+    | :compile_stop_alternative | :option_package_one | :option_package_import | :option_package_many
+    | :option_package_library | :option_package_empty | :option_package_twice | :folder_not_package | :folder_unread
+    | :option_package_list | :argument_open | :item_not_covered | :word_never_name | :word_or_function | :import_word
+    | :process_call_hidden | :spawn_stack | :value_type_unknown | :check_program_signature | :reply_type_unknown
+    | :answer_type_unknown | :profile_twice
+
+  pub type Kind = :none | :warning | :syntax | :declaration | :name | :type | :ownership | :pattern
+
+  pub type Fault = {Int, Key, [String]}
+
+  pub type T = {Key, [String], [Fault]}
+
+  pub fn of(key: Key, args: [String]) :: T, do: {key, args, []}
+
+  pub fn text(key: Key, args: [String]) :: String do
+    fill(template(key), args, 0, 0, [])
+  end
+
+  pub fn silent(at: Int) :: {:error, Int, T}, do: {:error, at, {:silent, [], []}}
+
+  pub fn faults(at: Int, message: T) :: [Fault] do
+    let {key, args, more} = message
+
+    if (key == :silent), do: more, else: [{at, key, args} | more]
+  end
+
+  pub fn joined(found: [Fault]) :: {:error, Int, T} do
+    case found do
+      [] -> silent(0)
+      [{at, key, args} | more] -> {:error, at, {key, args, more}}
+    end
+  end
+
+  pub fn text(message: T) :: String do
+    let {key, args, _} = message
+
+    text(key, args)
+  end
+
+  pub fn shown(f: Fault) :: String do
+    let {_, key, args} = f
+
+    text(key, args)
+  end
+
+  pub fn kind_of(f: Fault) :: Kind do
+    let {_, key, _} = f
+
+    Kinds.of(key)
+  end
+
+  pub fn label(found: Kind) :: String do
+    template(Kinds.label(found))
+  end
+
+  fn template(key: Key) :: String, do: if (env("ZYSU_LANG") == "pt"), do: Portuguese.text(key), else: English.text(key)
+
+  fn fill(template: String, args: [String], start: Int, i: Int, acc: [String]) :: String do
+    cond do
+      i >= String.byte_size(template) ->
+        String.concat(List.reverse([String.slice(template, start, i - start) | acc]))
+
+      place?(template, i) ->
+        let before = String.slice(template, start, i - start)
+
+        fill(template, args, i + 3, i + 3, [nth(args, String.byte_at(template, i + 1) - 49), before | acc])
+
+      true ->
+        fill(template, args, start, i + 1, acc)
+    end
+  end
+
+  fn place?(template: String, i: Int) :: Bool do
+    i + 2 < String.byte_size(template) and String.byte_at(template, i) == 123 and
+      String.byte_at(template, i + 1) >= 49 and String.byte_at(template, i + 1) <= 57 and
+      String.byte_at(template, i + 2) == 125
+  end
+
+  fn nth(args: [String], index: Int) :: String do
+    case args do
+      [] -> ""
+      [arg | rest] -> if (index == 0), do: arg, else: nth(rest, index - 1)
+    end
+  end
+end

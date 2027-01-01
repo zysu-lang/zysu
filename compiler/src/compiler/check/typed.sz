@@ -1,0 +1,137 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Layout }
+
+mod Typed do
+  # Position, type and expression. Position 0 means that of the enclosing expression.
+  pub type E = {Int, Type.T, X}
+
+  pub type Native =
+    | :atomic_load | :atomic_load_acquire | :atomic_load_relaxed | :atomic_store_release | :atomic_store_relaxed
+    | :atomic_load_u32 | :atomic_store_release_u32 | :atomic_and | :atomic_or | :atomic_exchange
+    | :atomic_compare_exchange | :syscall0 | :syscall3 | :syscall_map | :syscall_unmap | :syscall6 | :syscall_protect
+    | :futex | :trap | :threads_possible | :sanitizing_threads | :sanitizing_address | :cold | :hot | :address_pointer
+    | :hole_root | :hole_cons | :hole_fill | :hole_take
+
+  # `:const` is a module const until `ConstantValues` replaces it. `:map_data` is a static map, with its keys and
+  # values.
+  pub type X =
+    | {:int, Bool, String}
+    | {:bool, Bool}
+    | {:atom, String}
+    | {:nothing}
+    | {:unit}
+    | {:text, String}
+    | {:concat, E, E}
+    | {:var, Int}
+    | {:let, Int, E}
+    | {:block, [E]}
+    | {:int_op, Ast.Op, E, E}
+    | {:int_cmp, Ast.Op, E, E}
+    | {:neg, E}
+    | {:convert, E}
+    | {:narrow, E}
+    | {:cast, E}
+    | {:load, E, E}
+    | {:store, E, E, E}
+    | {:offset, E, E}
+    | {:text_part, E, Int}
+    | {:text_make, E, E, E}
+    | {:array_part, E, Int}
+    | {:array_make, E, E, E}
+    | {:stride, E}
+    | {:global, String}
+    | {:const, String}
+    | {:global_address, String}
+    | {:list_concat, E, E}
+    | {:address, E}
+    | {:float_fn, String, E}
+    | {:float_pow, E, E}
+    | {:reinterpret, E}
+    | {:global_set, String, E}
+    | {:not, E}
+    | {:same, Bool, E, E}
+    | {:both, E, E}
+    | {:either, E, E}
+    | {:call, String, [E]}
+    | {:call_c, String, [E], [String], String}
+    | {:native, Native, [E]}
+    | {:again, [E]}
+    | {:last_call, Int, E}
+    | {:tail_call, String, [E], [Int]}
+    | {:if, E, E, E?}
+    | {:cond, [Test]}
+    | {:case, E, [Arm]}
+    | {:tuple, Int, [Placed]}
+    | {:match, Pat, E}
+    | {:list, [E], E?}
+    | {:map_data, E}
+    | {:array, [E]}
+    | {:record, String, Int, Int, [Placed]}
+    | {:update, E, Int, [Placed]}
+    | {:update_lent, E, Int, [Placed]}
+    | {:lambda_lent, [Int], [Int], E}
+    | {:field, E, Layout.Place}
+    | {:with, Int, [Step], E, E?}
+    | {:lambda, [Int], [Int], E}
+    | {:fun_ref, String, Int}
+    | {:apply, E, [E]}
+    | {:item, E, Layout.Place}
+    | {:float, String}
+    | {:float_op, Ast.Op, E, E}
+    | {:float_cmp, Ast.Op, E, E}
+    | {:float_neg, E}
+    | {:sized_op, Ast.Op, Int, Bool, E, E}
+    | {:sized_cmp, Ast.Op, Int, Bool, E, E}
+    | {:bit_op, Ast.Op, Int, Bool, E, E}
+    | {:bit_not, Int, Bool, E}
+    | {:call_io, String, [E], [Int]}
+    | {:while, E, E}
+    | {:for, Int, Bool, E, E}
+    | {:for_range, Int, E, E}
+    | {:drop, Int, Type.T}
+    | {:assign, Int, E}
+    | {:take_var, Int}
+    | {:take_field, Int, Type.T, Layout.Place}
+    | {:copy, E}
+    | {:release_rest, Int, Type.T, Pat}
+    # Caches the free names; only used inside the ownership walk.
+    | {:known, {Int, Int, [{Int, Int}]}, E}
+
+  pub type Test = {E, E}
+  pub type Arm = {Pat, E?, E}
+  pub type Slot = {Int, E}
+  pub type Step = {:try, Pat, E?, E} | {:set, Pat, E}
+  pub type PatSlot = {Int, Pat}
+  pub type Placed = {Layout.Place, E}
+  pub type PatPlaced = {Layout.Place, Pat}
+
+  pub type Pat =
+    | {:any}
+    | {:bind, Int, Type.T}
+    | {:word, E}
+    | {:tuple, Bool, Int, [PatPlaced]}
+    | {:list, [Pat], Pat?}
+    | {:record, Bool, Type.T, [PatPlaced]}
+    | {:text_is, E}
+    | {:text_starts, String, Pat}
+    | {:alternative, Type.T}
+
+  pub fn new(t: Type.T, x: X) :: E, do: {0, t, x}
+
+  pub fn variable(id: Int, t: Type.T) :: E, do: {0, t, {:var, id}}
+
+  pub fn text(written: String) :: E, do: {0, :string, {:text, written}}
+
+  pub fn placed(sink e: E, at: Int) :: E do
+    let {known, t, x} = e
+
+    if (known == 0), do: {at, t, x}, else: {known, t, x}
+  end
+
+  pub fn type_of(e: E) :: Type.T do
+    let {_, t, _} = e
+
+    t
+  end
+end

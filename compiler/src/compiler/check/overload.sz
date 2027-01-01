@@ -1,0 +1,270 @@
+from compiler.types import { Type }
+from compiler.syntax import { Decl }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Fun, Types }
+
+mod Overload do
+  pub type Picked = {:ok, Fun} | {:error, Msg.T}
+  pub type Hole = {:known, Type.T} | {:fields, [String]} | :seq | :map | :function | :number | :shape | :any
+
+  pub fn pick(context: Context, invocation: Invocation, args: [Hole]) :: Picked do
+    let fitting = List.filter(invocation.candidates, fn f -> fits?(context, f, args) end)
+    let own = invocation.module.name == context.module.name
+    let allowed = List.filter(fitting, fn f -> own or not (invocation.remote and f.private) end)
+
+    case allowed do
+      [f] -> {:ok, f}
+
+      [] ->
+        let present = List.map(args, fn hole -> present(context, hole) end)
+        let hinted = present != args and List.any?(invocation.candidates, fn f -> fits?(context, f, present) end)
+        let hint = cond do
+          hinted -> Msg.text(:hint_nil, [])
+          ProcessCall.meant?(context, invocation) -> Msg.text(:hint_process_call, [invocation.name])
+          true -> ""
+        end
+
+        case if (fitting == []), do: silent_address(context, invocation.candidates, args), else: nil do
+          nil -> {:error, missing(context, invocation, args, fitting != [], hint)}
+          why -> {:error, why}
+        end
+
+      _ ->
+        let closest = List.filter(allowed, fn f ->
+          plain_numbers?(context, f.params, args) and records_fit?(context, f.params, args)
+        end)
+
+        case closest do
+          [f] -> {:ok, f}
+          _ -> by_result(context, invocation, args, allowed)
+        end
+    end
+  end
+
+  fn silent_address(context: Context, candidates: [Fun], args: [Hole]) :: Msg.T? do
+    let pairs = case candidates do
+      [f] when List.length(f.params) == List.length(args) -> List.zip(f.params, args)
+      _ -> []
+    end
+
+    first_silent(context, pairs)
+  end
+
+  fn first_silent(context: Context, pairs: [{Type.T, Hole}]) :: Msg.T? do
+    case pairs do
+      [] -> nil
+
+      [{param, {:known, given}} | rest] ->
+        case silent(context, given, param) do
+          nil -> first_silent(context, rest)
+          why -> why
+        end
+
+      [_ | rest] -> first_silent(context, rest)
+    end
+  end
+
+  fn silent(context: Context, given: Type.T, param: Type.T) :: Msg.T? do
+    let fits = Assignable.assignable?(context.program, given, param)
+
+    case {Context.resolve(context, given), Context.resolve(context, param)} do
+      {{:pid, had}, {:pid, wanted}} when not fits -> Inbox.address(context, had, wanted)
+      _ -> nil
+    end
+  end
+
+  fn by_result(context: Context, invocation: Invocation, args: [Hole], allowed: [Fun]) :: Picked do
+    let returning = case context.want do
+      nil -> []
+      t -> List.filter(allowed, fn f -> accepts?(context, [f.ret], [{:known, t}], []) end)
+    end
+
+    case returning do
+      [f] -> {:ok, f}
+      _ -> {:error, undecided(context, invocation.name, args, allowed)}
+    end
+  end
+
+  fn undecided(context: Context, name: String, args: [Hole], allowed: [Fun]) :: Msg.T do
+    let records = List.map(List.with_index(args), fn pair ->
+      let {hole, index} = pair
+
+      case hole do
+        {:fields, _} ->
+          let params = List.flat_map(allowed, fn f -> List.take(List.drop(f.params, index), 1) end)
+
+          ShortRecord.choices(context, List.reverse(params))
+
+        _ -> []
+      end
+    end)
+
+    case List.find(records, fn names -> List.length(names) > 1 end) do
+      [first | others] ->
+        Msg.of(:short_record_many, [name, String.join([first | others], Msg.text(:either_or, [])), first])
+
+      _ -> Msg.of(:call_ambiguous, [name, shown(args)])
+    end
+  end
+
+  fn records_fit?(context: Context, params: [Type.T], args: [Hole]) :: Bool do
+    List.all?(List.zip(params, args), fn pair ->
+      let {param, hole} = pair
+
+      case hole do
+        {:fields, names} -> ShortRecord.fits?(context, param, names)
+        _ -> true
+      end
+    end)
+  end
+
+  fn present(context: Context, hole: Hole) :: Hole do
+    case hole do
+      {:known, t} -> {:known, Types.without_nil(context.program, t)}
+      _ -> hole
+    end
+  end
+
+  fn missing(context: Context, invocation: Invocation, args: [Hole], fitting: Bool, hint: String) :: Msg.T do
+    let name = invocation.name
+
+    cond do
+      fitting -> Msg.of(:function_private, [name, invocation.module.name])
+      invocation.candidates != [] -> refused(context, invocation, args, hint)
+      invocation.remote -> Msg.of(:function_missing_in_module, [name, invocation.module.name])
+      true -> Msg.of(:function_missing, [name])
+    end
+  end
+
+  fn refused(context: Context, invocation: Invocation, args: [Hole], hint: String) :: Msg.T do
+    case invocation.candidates do
+      [f] ->
+        let counted = List.length(Fun.positional(f)) == List.length(args)
+        let more = cond do
+          not counted -> Signature.explained(context.program, f)
+          hint == "" -> widening(context, f, args)
+          true -> hint
+        end
+
+        Msg.of(:definition_takes, [invocation.name, shown(args), Signature.positional(f), more])
+
+      _ ->
+        let taken = Msg.text(:definitions_take, [definitions(context, invocation, args)])
+
+        Msg.of(:no_definition_accepts, [invocation.name, shown(args), taken <> hint])
+    end
+  end
+
+  # Arguments are never widened in calls: adding an overload could silently change which one is called. If widening is
+  # all that is missing, suggests it.
+  fn widening(context: Context, f: Fun, args: [Hole]) :: String do
+    let {_, others} = List.partition(List.zip(Fun.positional(f), args), fn pair ->
+      let {param, hole} = pair
+
+      accepts?(context, [param], [hole], [])
+    end)
+    let wider = List.all?(others, fn pair ->
+      case pair do
+        {param, {:known, t}} -> Conversion.wider_integer?(context, t, param)
+        _ -> false
+      end
+    end)
+
+    case others do
+      # With `inout`, the result would have to be narrowed back.
+      [{param, _} | _] when wider and not Signature.changes?(f) -> Msg.text(:hint_widen, [Type.show(param)])
+
+      _ -> ""
+    end
+  end
+
+  fn definitions(context: Context, invocation: Invocation, args: [Hole]) :: String do
+    let own = invocation.module.name == context.module.name
+    let open = List.filter(invocation.candidates, fn f -> own or not (invocation.remote and f.private) end)
+    let present = List.map(args, fn hole -> present(context, hole) end)
+    let in_order = List.sort_by(open, fn f -> Decl.place(f.decl) end)
+    let closest = List.sort_by(in_order, fn f -> 0 - likeness(context, f, present) end)
+    let written = List.map(List.take(closest, 3), fn f -> "(#{Signature.positional(f)})" end)
+    let first = String.join(written, Msg.text(:either_or, []))
+    let others = List.length(closest) - List.length(written)
+
+    if (others > 0), do: Msg.text(:and_more, [first, "#{others}"]), else: first
+  end
+
+  fn likeness(context: Context, f: Fun, args: [Hole]) :: Int do
+    let params = Fun.positional(f)
+    let fitting = List.filter(List.zip(params, args), fn pair ->
+      let {param, hole} = pair
+
+      accepts?(context, [param], [hole], [])
+    end)
+
+    List.length(fitting) + (if (List.length(params) == List.length(args)), do: 1000, else: 0)
+  end
+
+  fn shown(args: [Hole]) :: String, do: String.join(List.map(args, fn hole -> shown(hole) end), ", ")
+
+  fn shown(hole: Hole) :: String do
+    case hole do
+      {:known, t} -> Type.show(t)
+      {:fields, names} -> "%{" <> String.join(List.map(names, fn name -> name <> ": ..." end), ", ") <> "}"
+      :seq -> "[...]"
+      :map -> "%{... => ...}"
+      :function -> "fn"
+      :number -> "Int"
+      :shape -> "{...}"
+      :any -> "_"
+    end
+  end
+
+  fn fits?(context: Context, f: Fun, args: [Hole]) :: Bool do
+    if (f.variadic) do
+      let fixed = List.length(f.params)
+
+      List.length(args) >= fixed and accepts?(context, f.params, List.take(args, fixed), [])
+    else
+      accepts?(context, Fun.positional(f), args, [])
+    end
+  end
+
+  fn accepts?(context: Context, params: [Type.T], args: [Hole], env: Unify.Env) :: Bool do
+    case {params, args} do
+      {[], []} -> true
+
+      {[param | more], [{:known, t} | others]} ->
+        case Unify.run(context.program, param, t, env) do
+          nil -> false
+          next -> accepts?(context, more, others, next)
+        end
+
+      {[param | more], [hole | others]} -> shaped?(context, param, hole) and accepts?(context, more, others, env)
+
+      _ -> false
+    end
+  end
+
+  fn shaped?(context: Context, param: Type.T, hole: Hole) :: Bool do
+    case {hole, Narrowing.plain(context.program, param)} do
+      {:any, _} -> true
+      {_, {:var, _}} -> true
+      {:seq, {:list, _}} -> true
+      {:seq, {:array, _}} -> true
+      {:map, {:map, _}} -> true
+      {{:fields, _}, {:record, _, _}} -> true
+      {:function, {:fn, _, _}} -> true
+      {:number, {:sized, _, _}} -> true
+      {:number, :int} -> true
+      {:shape, {:tuple, _}} -> true
+      {:shape, {:union, _}} -> true
+      _ -> false
+    end
+  end
+
+  fn plain_numbers?(context: Context, params: [Type.T], args: [Hole]) :: Bool do
+    List.all?(List.zip(params, args), fn pair ->
+      let {param, hole} = pair
+
+      hole != :number or Types.head(context.program, param) == :int
+    end)
+  end
+end

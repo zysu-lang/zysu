@@ -1,0 +1,6 @@
+# What the functions `seen`, `gives` and `stops` of a library said of an entry when the program starts.
+pub struct EntryTypes(p, g, s) do
+  reads: [p]
+  gives: g
+  stops: [s]
+end

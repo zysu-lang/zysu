@@ -1,0 +1,81 @@
+from compiler.syntax import { Ast }
+import std.collections.Slice as slices
+from compiler.syntax.lexer import { Lexer }
+from compiler.check import { AnnotationName }
+from compiler.program import { Mod, Program }
+
+mod Annotations do
+  # `@Web.get` is {"Web", "get"}.
+  pub type Use = {String?, String}
+
+  pub fn named(toks: Lexer.Tokens, i: Int, owner: String) :: Use? do
+    let start = if (owner == ""), do: i, else: i - 2 * List.length(String.split(owner, "."))
+
+    if (start > 0 and at_sign?(toks, start - 1)) do
+      case slices.at(toks, i) do
+        {:name, _, key} -> {if (owner == ""), do: nil, else: owner, key}
+        _ -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  fn at_sign?(toks: Lexer.Tokens, i: Int) :: Bool do
+    case slices.at(toks, i) do
+      {:sym, _, :at} -> true
+      _ -> false
+    end
+  end
+
+  pub fn around(toks: Lexer.Tokens, i: Int) :: Use?, do: around(toks, i - 1, 0)
+
+  fn around(toks: Lexer.Tokens, i: Int, depth: Int) :: Use? do
+    if (i < 1) do
+      nil
+    else
+      case slices.at(toks, i) do
+        {:sym, _, :rparen} -> around(toks, i - 1, depth + 1)
+        {:sym, _, :lparen} when depth > 0 -> around(toks, i - 1, depth - 1)
+        {:sym, _, :lparen} -> named(toks, i - 1, owner(toks, i - 1, []))
+        {:kw, _, _} -> nil
+        _ -> around(toks, i - 1, depth)
+      end
+    end
+  end
+
+  fn owner(toks: Lexer.Tokens, i: Int, found: [String]) :: String do
+    case if (i > 1), do: {slices.at(toks, i - 1), slices.at(toks, i - 2)}, else: nil do
+      {{:sym, _, :dot}, {:module, _, part}} -> owner(toks, i - 2, [part | found])
+      _ -> String.join(found, ".")
+    end
+  end
+
+  pub fn declared(p: Program, source: Mod, use: Use) :: [Mod] do
+    let {qualifier, key} = use
+    let all = List.filter(Program.modules(p, p.names), fn m -> m.annotation != nil end)
+
+    case AnnotationName.found(p, source, all, qualifier, key) do
+      {:ok, found} -> found
+      {:error, _} -> []
+    end
+  end
+
+  pub fn option(annotation: Mod, text: String, name: String) :: Int? do
+    case List.find(annotation.items, &Ast.struct?/1) do
+      {:struct, _, _, fields, _, _} -> option_at(fields, text, name)
+      _ -> nil
+    end
+  end
+
+  fn option_at(fields: [Ast.FieldDecl], text: String, name: String) :: Int? do
+    case fields do
+      [] -> nil
+
+      [{found, t} | rest] ->
+        let before = String.slice(text, 0, Ast.type_at(t))
+
+        if (found == name), do: String.last_index_of(before, name), else: option_at(rest, text, name)
+    end
+  end
+end

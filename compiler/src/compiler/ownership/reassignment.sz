@@ -1,0 +1,76 @@
+from compiler.check import { Tree, Typed }
+
+mod Reassignment do
+  pub fn marked(e: Typed.E, seen: Ids.T) :: Typed.E do
+    let {_, again} = redefined(e, {seen, false})
+
+    if (again) do
+      let {made, _, _} = assigned(e, seen)
+
+      made
+    else
+      e
+    end
+  end
+
+  fn redefined(e: Typed.E, acc: {Ids.T, Bool}) :: {Ids.T, Bool} do
+    let {seen, found} = acc
+    let {_, _, x} = e
+
+    if (found) do
+      acc
+    else
+      case x do
+        {:let, id, inner} ->
+          let {s1, f1} = redefined(inner, acc)
+
+          if (f1 or Ids.has?(s1, id)), do: {s1, true}, else: {Ids.added(s1, id), false}
+
+        {:lambda, ids, captured, code} ->
+          let {_, f1} = redefined(code, {Ids.from_list(ids ++ captured), false})
+
+          {seen, f1}
+
+        _ ->
+          Tree.fold_children(x, acc, fn child, inner -> redefined(child, inner) end)
+      end
+    end
+  end
+
+  fn assigned(e: Typed.E, seen: Ids.T) :: {Typed.E, Ids.T, Bool} do
+    let {at, t, x} = e
+
+    case x do
+      {:let, id, inner} ->
+        let {made, s1, changed} = assigned(inner, seen)
+
+        cond do
+          Ids.has?(s1, id) -> {{at, t, {:assign, id, made}}, s1, true}
+          changed -> {{at, t, {:let, id, made}}, Ids.added(s1, id), true}
+          true -> {e, Ids.added(s1, id), false}
+        end
+
+      {:lambda, ids, captured, code} ->
+        let {made, _, changed} = assigned(code, Ids.from_list(ids ++ captured))
+
+        if (changed), do: {{at, t, {:lambda, ids, captured, made}}, seen, true}, else: {e, seen, false}
+
+      _ ->
+        let {kids, s1, changed} = each_assigned(Tree.children(x), seen, [], false)
+
+        if (changed), do: {{at, t, Tree.rebuilt(x, kids)}, s1, true}, else: {e, s1, false}
+    end
+  end
+
+  fn each_assigned(items: [Typed.E], seen: Ids.T, sink acc: [Typed.E], changed: Bool) :: {[Typed.E], Ids.T, Bool} do
+    case items do
+      [] ->
+        {List.reverse(acc), seen, changed}
+
+      [item | rest] ->
+        let {made, s1, here} = assigned(item, seen)
+
+        each_assigned(rest, s1, [made | acc], changed or here)
+    end
+  end
+end

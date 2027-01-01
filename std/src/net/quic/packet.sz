@@ -1,0 +1,442 @@
+from std.internal.crypto import { QuicCrypto }
+
+mod QuicHeader do
+  pub struct
+    kind: Int,
+    version: Int,
+    dcid: Binary,
+    scid: Binary,
+    token: Binary,
+    start: Int,
+    number_at: Int,
+    stop: Int
+end
+
+mod QuicOpened do
+  pub struct
+    first: Int,
+    number: Int,
+    payload: Binary
+end
+
+mod QuicPacket do
+  pub fn initial() :: Int, do: 0
+  pub fn zero_rtt() :: Int, do: 1
+  pub fn handshake() :: Int, do: 2
+  pub fn retry() :: Int, do: 3
+  pub fn negotiation() :: Int, do: 4
+  pub fn short() :: Int, do: 5
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn bin(text: String) :: Binary do
+    let b: Binary = text
+
+    b
+  end
+
+  fn text_of(data: Binary) :: String do
+    let t: String = data
+
+    t
+  end
+
+  fn u32(data: Binary, i: Int) :: Int do
+    (byte(data, i) <<< 24) ||| (byte(data, i + 1) <<< 16) ||| (byte(data, i + 2) <<< 8) ||| byte(data, i + 3)
+  end
+
+  fn u32_text(n: Int) :: String do
+    QuicVarint.octets(n, 4, 0)
+  end
+
+  fn type_bits(version: Int, kind: Int) :: Int do
+    if (version == QuicKeys.version_2()), do: (kind + 1) &&& 3, else: kind
+  end
+
+  fn kind_of(version: Int, bits: Int) :: Int, do: if (version == QuicKeys.version_2()), do: (bits + 3) &&& 3, else: bits
+
+  pub fn header(datagram: Binary, at: Int, short_id: Int) :: QuicHeader? do
+    let size = Binary.size(datagram)
+
+    if (at < 0 or at >= size) do
+      nil
+    else
+      let first = byte(datagram, at)
+
+      if ((first &&& 128) == 0) do
+        if (at + 1 + short_id > size) do
+          nil
+        else
+          %QuicHeader{
+            kind: short(),
+            version: 0,
+            dcid: Binary.slice(datagram, at + 1, short_id),
+            scid: Binary.new(0),
+            token: Binary.new(0),
+            start: at,
+            number_at: at + 1 + short_id,
+            stop: size
+          }
+        end
+      else
+        long_header(datagram, at, first, size)
+      end
+    end
+  end
+
+  fn long_header(datagram: Binary, at: Int, first: Int, size: Int) :: QuicHeader? do
+    if (at + 7 > size) do
+      nil
+    else
+      let version = u32(datagram, at + 1)
+      let dcid_size = byte(datagram, at + 5)
+      let scid_at = at + 6 + dcid_size
+
+      if (scid_at >= size) do
+        nil
+      else
+        let scid_size = byte(datagram, scid_at)
+        let rest = scid_at + 1 + scid_size
+
+        cond do
+          rest > size -> nil
+
+          version == 0 ->
+            %QuicHeader{
+              kind: negotiation(),
+              version: 0,
+              dcid: Binary.slice(datagram, at + 6, dcid_size),
+              scid: Binary.slice(datagram, scid_at + 1, scid_size),
+              token: Binary.new(0),
+              start: at,
+              number_at: rest,
+              stop: size
+            }
+
+          QuicKeys.known_version?(version) and (dcid_size > 20 or scid_size > 20) -> nil
+
+          not QuicKeys.known_version?(version) ->
+            %QuicHeader{
+              kind: -1,
+              version: version,
+              dcid: Binary.slice(datagram, at + 6, dcid_size),
+              scid: Binary.slice(datagram, scid_at + 1, scid_size),
+              token: Binary.new(0),
+              start: at,
+              number_at: rest,
+              stop: size
+            }
+
+          true ->
+            let dcid = Binary.slice(datagram, at + 6, dcid_size)
+            let scid = Binary.slice(datagram, scid_at + 1, scid_size)
+            let kind = kind_of(version, (first >>> 4) &&& 3)
+
+            cond do
+              kind == retry() ->
+                if (size - rest < 16) do
+                  nil
+                else
+                  %QuicHeader{
+                    kind: kind,
+                    version: version,
+                    dcid: dcid,
+                    scid: scid,
+                    token: Binary.slice(datagram, rest, size - rest - 16),
+                    start: at,
+                    number_at: rest,
+                    stop: size
+                  }
+                end
+
+              kind == initial() ->
+                case QuicVarint.read(datagram, rest) do
+                  nil -> nil
+
+                  {token_size, token_at} ->
+                    if (token_size > size - token_at) do
+                      nil
+                    else
+                      lengthed(
+                        datagram,
+                        kind,
+                        version,
+                        dcid,
+                        scid,
+                        Binary.slice(datagram, token_at, token_size),
+                        at,
+                        token_at + token_size,
+                        size
+                      )
+                    end
+                end
+
+              true -> lengthed(datagram, kind, version, dcid, scid, Binary.new(0), at, rest, size)
+            end
+        end
+      end
+    end
+  end
+
+  fn lengthed(
+    datagram: Binary,
+    kind: Int,
+    version: Int,
+    dcid: Binary,
+    scid: Binary,
+    token: Binary,
+    at: Int,
+    length_at: Int,
+    size: Int
+  ) :: QuicHeader? do
+    case QuicVarint.read(datagram, length_at) do
+      nil -> nil
+
+      {length, number_at} ->
+        if (length > size - number_at) do
+          nil
+        else
+          %QuicHeader{
+            kind: kind,
+            version: version,
+            dcid: dcid,
+            scid: scid,
+            token: token,
+            start: at,
+            number_at: number_at,
+            stop: number_at + length
+          }
+        end
+    end
+  end
+
+  pub fn number_size(number: Int, largest_acked: Int) :: Int do
+    let unacked = if (largest_acked < 0), do: number + 1, else: number - largest_acked
+
+    cond do
+      unacked < 128 -> 1
+      unacked < 32768 -> 2
+      unacked < 8388608 -> 3
+      true -> 4
+    end
+  end
+
+  pub fn number_decoded(largest: Int, truncated: Int, size: Int) :: Int do
+    let expected = largest + 1
+    let window = 1 <<< (size * 8)
+    let half = window / 2
+    let mask = window - 1
+    let candidate = (expected &&& (0 - 1 - mask)) ||| truncated
+
+    cond do
+      candidate <= expected - half and candidate < 4611686018427387904 - window -> candidate + window
+      candidate > expected + half and candidate >= window -> candidate - window
+      true -> candidate
+    end
+  end
+
+  fn number_text(number: Int, size: Int) :: String, do: QuicVarint.octets(number, (if (size > 4), do: 4, else: size), 0)
+
+  pub fn opened(datagram: Binary, h: QuicHeader, keys: QuicKeys, largest: Int) :: QuicOpened? do
+    if (h.stop - h.number_at < 20) do
+      nil
+    else
+      let mask = QuicCrypto.mask(keys.suite, keys.hp, Binary.slice(datagram, h.number_at + 4, 16))
+
+      if (Binary.size(mask) < 5) do
+        nil
+      else
+        let long = h.kind != short()
+        let first = byte(datagram, h.start) ^^^ (byte(mask, 0) &&& (if (long), do: 15, else: 31))
+        let size = (first &&& 3) + 1
+        let truncated = unmasked(datagram, mask, h.number_at, size, 0, 0)
+        let number = number_decoded(largest, truncated, size)
+        let ad = String.concat(
+          [
+            String.from_byte(first),
+            String.slice(text_of(datagram), h.start + 1, h.number_at - h.start - 1),
+            number_text(truncated, size)
+          ]
+        )
+        let body_at = h.number_at + size
+
+        case QuicCrypto.opened(
+          keys.aead,
+          QuicKeys.nonce(keys.iv, number),
+          Binary.slice(datagram, body_at, h.stop - body_at),
+          bin(ad)
+        ) do
+          nil -> nil
+          payload -> %QuicOpened{first: first, number: number, payload: payload}
+        end
+      end
+    end
+  end
+
+  fn unmasked(datagram: Binary, mask: Binary, at: Int, size: Int, i: Int, value: Int) :: Int do
+    if (i >= size) do
+      value
+    else
+      unmasked(datagram, mask, at, size, i + 1, (value <<< 8) ||| (byte(datagram, at + i) ^^^ byte(mask, i + 1)))
+    end
+  end
+
+  pub fn long_sealed(
+    version: Int,
+    kind: Int,
+    dcid: Binary,
+    scid: Binary,
+    token: Binary,
+    number: Int,
+    number_size: Int,
+    payload: Binary,
+    keys: QuicKeys
+  ) :: Binary? do
+    let first = 192 ||| (type_bits(version, kind) <<< 4) ||| (number_size - 1)
+    let token_part = if (kind == initial()), do: QuicVarint.encoded(Binary.size(token)) <> text_of(token), else: ""
+    let before = String.concat(
+      [
+        u32_text(version),
+        String.from_byte(Binary.size(dcid)),
+        text_of(dcid),
+        String.from_byte(Binary.size(scid)),
+        text_of(scid),
+        token_part,
+        QuicVarint.sized(number_size + Binary.size(payload) + 16, 2)
+      ]
+    )
+
+    sealed(first, before, number, number_size, payload, keys, 15)
+  end
+
+  pub fn short_sealed(
+    dcid: Binary,
+    spin: Int,
+    key_phase: Int,
+    number: Int,
+    number_size: Int,
+    payload: Binary,
+    keys: QuicKeys
+  ) :: Binary? do
+    let first = 64 ||| (spin <<< 5) ||| (key_phase <<< 2) ||| (number_size - 1)
+
+    sealed(first, text_of(dcid), number, number_size, payload, keys, 31)
+  end
+
+  fn sealed(
+    first: Int,
+    before: String,
+    number: Int,
+    number_size: Int,
+    payload: Binary,
+    keys: QuicKeys,
+    first_mask: Int
+  ) :: Binary? do
+    if (number_size + Binary.size(payload) < 4) do
+      nil
+    else
+      let pn = number_text(number, number_size)
+      let ad = String.concat([String.from_byte(first), before, pn])
+
+      case QuicCrypto.sealed(keys.aead, QuicKeys.nonce(keys.iv, number), payload, bin(ad)) do
+        nil -> nil
+
+        body ->
+          let mask = QuicCrypto.mask(keys.suite, keys.hp, Binary.slice(body, 4 - number_size, 16))
+
+          if (Binary.size(mask) < 5) do
+            nil
+          else
+            let masked_pn = text_of(masked(Binary.copy(bin(pn)), mask, 0, number_size))
+
+            bin(
+              String.concat(
+                [String.from_byte(first ^^^ (byte(mask, 0) &&& first_mask)), before, masked_pn, text_of(body)]
+              )
+            )
+          end
+      end
+    end
+  end
+
+  fn masked(sink pn: Binary, mask: Binary, i: Int, size: Int) :: Binary do
+    if (i >= size) do
+      pn
+    else
+      let small: UInt8? = byte(pn, i) ^^^ byte(mask, i + 1)
+
+      case small do
+        nil -> pn
+        found -> masked(Binary.set(pn, i, found), mask, i + 1, size)
+      end
+    end
+  end
+
+  pub fn retry_packet(
+    version: Int,
+    dcid: Binary,
+    scid: Binary,
+    token: Binary,
+    original_dcid: Binary,
+    unused: Int
+  ) :: Binary do
+    let first = 192 ||| (type_bits(version, retry()) <<< 4) ||| (unused &&& 15)
+    let body = String.concat(
+      [
+        String.from_byte(first),
+        u32_text(version),
+        String.from_byte(Binary.size(dcid)),
+        text_of(dcid),
+        String.from_byte(Binary.size(scid)),
+        text_of(scid),
+        text_of(token)
+      ]
+    )
+
+    bin(body <> text_of(QuicKeys.retry_tag(version, original_dcid, bin(body))))
+  end
+
+  pub fn retry_valid?(datagram: Binary, h: QuicHeader, original_dcid: Binary) :: Bool do
+    let size = h.stop - h.start
+
+    if (h.kind != retry() or size < 16) do
+      false
+    else
+      let body = Binary.slice(datagram, h.start, size - 16)
+
+      text_of(QuicKeys.retry_tag(h.version, original_dcid, body)) == String.slice(text_of(datagram), h.stop - 16, 16)
+    end
+  end
+
+  pub fn negotiation_packet(dcid: Binary, scid: Binary, versions: [Int], unused: Int) :: Binary do
+    bin(
+      String.concat(
+        [
+          String.from_byte(128 ||| (unused &&& 127)),
+          u32_text(0),
+          String.from_byte(Binary.size(scid)),
+          text_of(scid),
+          String.from_byte(Binary.size(dcid)),
+          text_of(dcid)
+        ] ++ versions_text(versions)
+      )
+    )
+  end
+
+  fn versions_text(versions: [Int]) :: [String] do
+    case versions do
+      [] -> []
+      [v | rest] -> [u32_text(v) | versions_text(rest)]
+    end
+  end
+
+  pub fn negotiated_versions(datagram: Binary, h: QuicHeader) :: [Int], do: versions_from(datagram, h.number_at, h.stop)
+
+  fn versions_from(datagram: Binary, at: Int, stop: Int) :: [Int] do
+    if (at + 4 > stop), do: [], else: [u32(datagram, at) | versions_from(datagram, at + 4, stop)]
+  end
+end

@@ -1,0 +1,49 @@
+from std.io import { Console }
+from std.os import { Process }
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.versions import { Version }
+from compiler.pipeline import { DeepStack }
+
+mod Main do
+  pub fn main(args: [String]) :: :ok do
+    case DeepStack.run(fn -> run(args) end) do
+      {:ok, result} -> finish(result)
+      {:error, :stack_overflow} -> finish({:error, Msg.text(:program_too_deep, [])})
+      {:error, _} -> Process.exit(1)
+    end
+  end
+
+  fn run(args: [String]) :: Shell.Done do
+    case args do
+      ["help" | _] -> Help.run()
+      ["--help" | _] -> Help.run()
+      ["-h" | _] -> Help.run()
+      ["--version"] -> Console.print("zysu #{Version.of_zysu()}")
+      ["build" | rest] -> Build.run(rest)
+      ["run" | rest] -> Run.run(rest)
+      ["fetch" | rest] -> Fetch.run(rest)
+      ["tree" | rest] -> Tree.run(rest)
+      ["search" | rest] -> Search.run(rest)
+      ["add" | rest] -> Add.run(rest)
+      ["remove" | rest] -> Remove.run(rest)
+      ["update" | rest] -> Update.run(rest)
+      ["publish" | rest] -> Publish.run(rest)
+      ["clean"] -> Clean.project()
+      ["clean", "--cache"] -> Clean.cache()
+      ["clean" | _] -> {:error, Msg.text(:clean_options, [])}
+      ["test" | rest] -> Test.run(rest)
+      ["fmt" | rest] -> Fmt.run(rest)
+      ["--tokens", path] -> Inspect.tokens(path)
+      ["--ast", path] -> Inspect.tree(path)
+      options -> Files.run(options)
+    end
+  end
+
+  fn finish(result: Shell.Done) :: :ok do
+    with {:error, message} <- result do
+      Console.error(message)
+      Process.exit(1)
+    end
+  end
+end

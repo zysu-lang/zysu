@@ -1,0 +1,48 @@
+from builder.project import { Dependency }
+
+mod LibraryKey do
+  pub type Place = :registry | {:tags, String} | {:commit, String, String}
+
+  pub struct
+    name: String,
+    place: Place
+
+  pub fn of(wanted: Dependency) :: LibraryKey do
+    let place = case wanted.origin do
+      {:registry, _} -> :registry
+      {:version, address, _} -> {:tags, Git.origin(address)}
+      {:rev, address, commit} -> {:commit, Git.origin(address), commit}
+      {:path, path} -> {:tags, path}
+    end
+
+    %LibraryKey{name: wanted.name, place: place}
+  end
+
+  pub fn of(entry: Lock) :: LibraryKey do
+    let place = case entry.source do
+      :registry -> :registry
+      :tag -> {:tags, Git.origin(entry.revision.address)}
+      :commit -> {:commit, Git.origin(entry.revision.address), entry.revision.commit}
+    end
+
+    %LibraryKey{name: entry.name, place: place}
+  end
+
+  pub fn text(key: LibraryKey) :: String do
+    case key.place do
+      :registry -> key.name
+      {:tags, origin} -> "#{key.name}\n#{origin}"
+      {:commit, origin, commit} -> "#{key.name}\n#{origin}\n#{commit}"
+    end
+  end
+
+  pub fn read(text: String) :: LibraryKey do
+    case String.split(text, "\n") do
+      [name, origin, commit] -> %LibraryKey{name: name, place: {:commit, origin, commit}}
+      [name, origin] -> %LibraryKey{name: name, place: {:tags, origin}}
+      _ -> %LibraryKey{name: text, place: :registry}
+    end
+  end
+
+  pub fn name(text: String) :: String, do: read(text).name
+end

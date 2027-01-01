@@ -1,0 +1,152 @@
+mod CpuUnwind do
+  pub asm(@x86_64.att) fn image() :: Pointer(UInt8) do
+    leaq __ehdr_start(%rip), %rax
+    ret
+  end
+
+  # The line table. Empty here: the build replaces it.
+  pub asm(@x86_64.att) fn lines() :: Pointer(UInt8) do
+    .pushsection .rodata.zysu_lines,"a",@progbits
+    .weak zysu_lines
+    .hidden zysu_lines
+    .balign 8
+    zysu_lines:
+    .zero 56
+    .popsection
+    leaq zysu_lines(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn capture(registers: Pointer(Int)) :: :ok do
+    movq %rbx, 24(%rdi)
+    movq %rbp, 48(%rdi)
+    leaq 8(%rsp), %rax
+    movq %rax, 56(%rdi)
+    movq %r12, 96(%rdi)
+    movq %r13, 104(%rdi)
+    movq %r14, 112(%rdi)
+    movq %r15, 120(%rdi)
+    movq (%rsp), %rax
+    movq %rax, 128(%rdi)
+    ret
+  end
+
+  pub asm(@x86_64.att) fn resume(registers: Pointer(Int), target: Int, exception: Pointer(Int)) :: :ok do
+    movq %rdx, %rax
+    movq %rsi, %r11
+    movq 24(%rdi), %rbx
+    movq 48(%rdi), %rbp
+    movq 96(%rdi), %r12
+    movq 104(%rdi), %r13
+    movq 112(%rdi), %r14
+    movq 120(%rdi), %r15
+    movq 56(%rdi), %rsp
+    xorl %edx, %edx
+    jmp *%r11
+  end
+
+  pub asm(@x86_64.att) fn personality() :: Int as "zy_personality" do
+    xorl %eax, %eax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn boundary_personality() :: Int as "zy_boundary_personality" do
+    xorl %eax, %eax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn boundary_marker() :: Int do
+    leaq zy_boundary_personality(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn fault_entry() :: Int do
+    leaq zy_stack_fault(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn stop_entry() :: Int do
+    leaq zy_stop_signal(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn restorer_address() :: Int do
+    leaq zy_signal_return(%rip), %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn signal_return() :: :ok as "zy_signal_return" do
+    movl $15, %eax
+    syscall
+    ud2
+  end
+
+  pub asm(@x86_64.att) fn kernel(number: Int, a: Int, b: Int, c: Int, d: Int) :: Int do
+    movq %rdi, %rax
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8, %r10
+    syscall
+    ret
+  end
+
+  pub asm(@x86_64.att) fn stack_now() :: Int do
+    movq %rsp, %rax
+    ret
+  end
+
+  pub fn fault_signals() :: {Int, Int}, do: {11, 7}
+
+  pub fn alternate_set(base: Pointer(UInt8), size: Int, room: Pointer(Int)) :: Bool do
+    let at: Int = base
+
+    room[0] = at
+    room[1] = 0
+    room[2] = size
+    let raw: Int = room
+
+    kernel(131, raw, 0, 0, 0) == 0
+  end
+
+  pub fn handler_set(signal: Int, handler: Int, room: Pointer(Int)) :: Bool do
+    handled(signal, handler, 201326596, room)
+  end
+
+  # With SA_RESTART.
+  pub fn handler_restarting(signal: Int, handler: Int, room: Pointer(Int)) :: Bool do
+    handled(signal, handler, 469762052, room)
+  end
+
+  fn handled(signal: Int, handler: Int, flags: Int, room: Pointer(Int)) :: Bool do
+    room[0] = handler
+    room[1] = if (handler == 0), do: 67108864, else: flags
+    room[2] = restorer_address()
+    room[3] = 0
+    let raw: Int = room
+
+    kernel(13, signal, raw, 0, 8) == 0
+  end
+
+  fn registers(context: Pointer(UInt8)) :: Pointer(Int) do
+    let words: Pointer(Int) = context + 40
+
+    words
+  end
+
+  pub fn fault_address(info: Pointer(UInt8), _context: Pointer(UInt8)) :: Int do
+    let words: Pointer(Int) = info + 16
+
+    words[0]
+  end
+
+  pub fn context_stack(context: Pointer(UInt8)) :: Int, do: registers(context)[15]
+
+  pub fn pc_slot() :: Int, do: 16
+
+  pub fn stack_register() :: Int, do: 7
+
+  pub fn frame_register() :: Int, do: 6
+
+  pub fn vector_register(_number: Int) :: Int, do: 0
+end

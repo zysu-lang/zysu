@@ -1,0 +1,77 @@
+from builder.system import { Shell }
+from compiler.messages import { Msg }
+from builder.project import { Options }
+from builder.reporting import { Screen }
+from compiler.pipeline import { Compile }
+from builder.packages import { LibraryStore, Settings }
+from terminal.libraries import { Delivery, LockFile, Manifest, Publication, Publishable }
+
+mod Publish do
+  pub fn run(args: [String]) :: Shell.Done do
+    let options = List.filter(args, fn arg -> not List.member?(["--check", "--yes", "--offline"], arg) end)
+
+    with {:ok, o} <- Command.library_options(options),
+         :ok <- Command.in_project("publish"),
+         {:ok, step} <- step(o.files),
+         :ok <- online(args) do
+      if (List.member?(args, "--check")), do: check(o, step), else: publish(o, step, List.member?(args, "--yes"))
+    end
+  end
+
+  fn step(files: [String]) :: Compile.Result(Publication.Step?) do
+    case files do
+      [] -> {:ok, nil}
+      ["major"] -> {:ok, :major}
+      ["minor"] -> {:ok, :minor}
+      ["patch"] -> {:ok, :patch}
+      other -> {:error, Msg.text(:publish_step, [Screen.line(String.join(other, " "))])}
+    end
+  end
+
+  fn online(args: [String]) :: Shell.Done do
+    if (List.member?(args, "--offline")), do: {:error, Msg.text(:option_unknown, ["--offline"])}, else: :ok
+  end
+
+  fn check(o: Options, step: Publication.Step?) :: Shell.Done do
+    if (step != nil) do
+      {:error, Msg.text(:publish_step, [String.concat(o.files)])}
+    else
+      with {:ok, manifest} <- Manifest.read(), :ok <- Publishable.checked(manifest.project) do
+        let locked = LockFile.text()
+        let result = compiled(o)
+
+        LockFile.restored(locked)
+        result
+      end
+    end
+  end
+
+  fn compiled(o: Options) :: Shell.Done do
+    with {:ok, settled} <- Settings.settled(o), :ok <- Options.checked(settled) do
+      Build.library(settled)
+    end
+  end
+
+  fn publish(o: Options, step: Publication.Step?, sure: Bool) :: Shell.Done do
+    with {:ok, manifest} <- Manifest.read(), :ok <- Publishable.checked(manifest.project) do
+      let store = LibraryStore.opened(false, o.quiet, true)
+
+      with {:ok, publication} <- LibraryStore.used(store, fn -> Publication.ready(store, manifest, step) end),
+           :ok <- compiled_or_restored(o, publication.locked) do
+        case LibraryStore.used(store, fn -> Delivery.sent(publication, sure) end) do
+          {:ok, _} -> :ok
+          {:error, why} -> {:error, Screen.safe(why)}
+        end
+      end
+    end
+  end
+
+  fn compiled_or_restored(o: Options, locked: String?) :: Shell.Done do
+    let result = compiled(o)
+
+    if (result != :ok) do
+      LockFile.restored(locked)
+    end
+    result
+  end
+end

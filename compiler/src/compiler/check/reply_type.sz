@@ -1,0 +1,60 @@
+from compiler.types import { Type }
+from compiler.program import { Program, Types }
+
+mod ReplyType do
+  type Found = %{String => Type.T}
+
+  pub fn reply_typed?(context: Context, t: Type.T) :: Bool do
+    case Context.resolve(context, t) do
+      {:reply, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn of(program: Program, inbox: Type.T) :: {:one, Type.T} | :none | :many do
+    case all(program, inbox) do
+      [] -> :none
+      [only] -> {:one, only}
+      _ -> :many
+    end
+  end
+
+  pub fn all(program: Program, inbox: Type.T) :: [Type.T] do
+    List.sort(Map.values(replies(program, [inbox], Map.new(), Map.new())), fn a, b ->
+      String.before?(Type.show(a), Type.show(b))
+    end)
+  end
+
+  fn replies(program: Program, pending: [Type.T], sink seen: %{String => Bool}, sink found: Found) :: Found do
+    case pending do
+      [] -> found
+
+      [t | rest] ->
+        let key = Type.key(Types.canonical(program, t))
+
+        if (Map.has?(seen, key)) do
+          replies(program, rest, seen, found)
+        else
+          let next = Map.put(seen, key, true)
+
+          case Types.resolve(program, t) do
+            {:reply, item} -> replies(program, rest, next, Map.put(found, Type.key(item), item))
+            resolved -> replies(program, inside(program, resolved) ++ rest, next, found)
+          end
+        end
+    end
+  end
+
+  fn inside(program: Program, t: Type.T) :: [Type.T] do
+    case t do
+      {:tuple, items} -> items
+      {:union, alternatives} -> alternatives
+      {:opt, item} -> [item]
+      {:list, item} -> [item]
+      {:array, item} -> [item]
+      {:map, item} -> [item]
+      {:record, name, args} -> Types.record_types(program, name, args)
+      _ -> []
+    end
+  end
+end

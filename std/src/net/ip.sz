@@ -1,0 +1,322 @@
+from std.internal.runtime import { Runtime }
+
+mod Ip do
+  pub type Address = {:v4, Int, Int, Int, Int} | {:v6, Binary, Int}
+
+  pub fn parse(text: String) :: Ip.Address? do
+    if (String.contains?(text, ":")), do: parsed6(text), else: parsed4(text)
+  end
+
+  pub fn v4?(address: Ip.Address) :: Bool do
+    case address do
+      {:v4, _, _, _, _} -> true
+      _ -> false
+    end
+  end
+
+  pub fn address4(a: Int, b: Int, c: Int, d: Int) :: Ip.Address do
+    if (octet?(a) and octet?(b) and octet?(c) and octet?(d)), do: {:v4, a, b, c, d}, else: Runtime.bad_argument()
+  end
+
+  pub fn address6(text: String) :: Ip.Address do
+    case parsed6(text) do
+      nil -> Runtime.bad_argument()
+      address -> address
+    end
+  end
+
+  fn octet?(n: Int) :: Bool, do: n >= 0 and n <= 255
+
+  pub fn loopback() :: Ip.Address, do: {:v4, 127, 0, 0, 1}
+
+  pub fn any4() :: Ip.Address, do: {:v4, 0, 0, 0, 0}
+
+  pub fn any6() :: Ip.Address, do: {:v6, Binary.new(16), 0}
+
+  pub fn loopback6() :: Ip.Address, do: {:v6, Binary.set(Binary.new(16), 15, 1), 0}
+
+  pub fn bytes16(address: Ip.Address) :: Binary do
+    case address do
+      {:v6, raw, _} -> raw
+
+      {:v4, a, b, c, d} ->
+        Binary.from_string(
+          String.concat(
+            [
+              String.repeat(String.from_byte(0), 10),
+              String.from_byte(255),
+              String.from_byte(255),
+              String.from_byte(a),
+              String.from_byte(b),
+              String.from_byte(c),
+              String.from_byte(d)
+            ]
+          )
+        )
+    end
+  end
+
+  # Turns an IPv4-mapped address (::ffff:a.b.c.d) into IPv4.
+  pub fn unmapped(address: Ip.Address) :: Ip.Address do
+    case address do
+      {:v6, raw, _} when mapped?(raw) -> {:v4, byte(raw, 12), byte(raw, 13), byte(raw, 14), byte(raw, 15)}
+      _ -> address
+    end
+  end
+
+  pub fn within?(address: Ip.Address, base: Ip.Address, bits: Int) :: Bool do
+    if (v4?(address) != v4?(base)) do
+      false
+    else
+      let width = if (v4?(base)), do: 32, else: 128
+
+      prefix_equal?(address, base, Int.min(bits, width), 0)
+    end
+  end
+
+  fn octet(address: Ip.Address, i: Int) :: Int do
+    case address do
+      {:v6, raw, _} -> byte(raw, i)
+      {:v4, a, b, c, d} -> if (i < 2), do: if (i == 0), do: a, else: b, else: if (i == 2), do: c, else: d
+    end
+  end
+
+  fn prefix_equal?(a: Ip.Address, b: Ip.Address, bits: Int, i: Int) :: Bool do
+    if (bits <= 0) do
+      true
+    else
+      let x = octet(a, i)
+      let y = octet(b, i)
+
+      if (bits >= 8) do
+        x == y and prefix_equal?(a, b, bits - 8, i + 1)
+      else
+        (x >>> (8 - bits)) == (y >>> (8 - bits))
+      end
+    end
+  end
+
+  pub fn text(address: Ip.Address) :: String do
+    case address do
+      {:v4, a, b, c, d} -> "#{a}.#{b}.#{c}.#{d}"
+
+      {:v6, raw, scope} ->
+        let groups = groups_of(raw, 0, [])
+        let base = if (mapped?(raw)) do
+          "::ffff:#{byte(raw, 12)}.#{byte(raw, 13)}.#{byte(raw, 14)}.#{byte(raw, 15)}"
+        else
+          compressed(groups)
+        end
+
+        if (scope > 0), do: "#{base}%#{scope}", else: base
+    end
+  end
+
+  fn byte(data: Binary, i: Int) :: Int do
+    let b: Int = Binary.at(data, i)
+
+    b
+  end
+
+  fn mapped?(raw: Binary) :: Bool, do: zeros?(raw, 0, 10) and byte(raw, 10) == 255 and byte(raw, 11) == 255
+
+  fn zeros?(raw: Binary, i: Int, finish: Int) :: Bool do
+    i >= finish or (byte(raw, i) == 0 and zeros?(raw, i + 1, finish))
+  end
+
+  fn groups_of(raw: Binary, i: Int, sink acc: [Int]) :: [Int] do
+    if (i >= 16), do: List.reverse(acc), else: groups_of(raw, i + 2, [byte(raw, i) * 256 + byte(raw, i + 1) | acc])
+  end
+
+  fn compressed(groups: [Int]) :: String do
+    let {start, length} = longest_zero_run(groups, 0, -1, 0, -1, 0)
+
+    if (length < 2) do
+      String.join(List.map(groups, fn g -> hex(g) end), ":")
+    else
+      let head = List.map(List.take(groups, start), fn g -> hex(g) end)
+      let tail = List.map(List.drop(groups, start + length), fn g -> hex(g) end)
+
+      String.join(head, ":") <> "::" <> String.join(tail, ":")
+    end
+  end
+
+  fn longest_zero_run(
+    groups: [Int],
+    i: Int,
+    run_start: Int,
+    run_length: Int,
+    best_start: Int,
+    best_length: Int
+  ) :: {Int, Int} do
+    case groups do
+      [] -> if (run_length > best_length), do: {run_start, run_length}, else: {best_start, best_length}
+
+      [g | rest] ->
+        if (g == 0) do
+          let starting = if (run_length == 0), do: i, else: run_start
+
+          longest_zero_run(rest, i + 1, starting, run_length + 1, best_start, best_length)
+        else
+          if (run_length > best_length) do
+            longest_zero_run(rest, i + 1, -1, 0, run_start, run_length)
+          else
+            longest_zero_run(rest, i + 1, -1, 0, best_start, best_length)
+          end
+        end
+    end
+  end
+
+  fn hex(n: Int) :: String do
+    let digits = "0123456789abcdef"
+
+    if (n < 16), do: String.slice(digits, n, 1), else: hex(n / 16) <> String.slice(digits, n &&& 15, 1)
+  end
+
+  fn parsed4(text: String) :: Ip.Address? do
+    case octets_of(String.split(text, "."), []) do
+      [a, b, c, d] -> {:v4, a, b, c, d}
+      _ -> nil
+    end
+  end
+
+  fn octets_of(parts: [String], sink acc: [Int]) :: [Int] do
+    case parts do
+      [] -> List.reverse(acc)
+
+      [p | rest] ->
+        case decimal_octet(p) do
+          nil -> []
+          n -> octets_of(rest, [n | acc])
+        end
+    end
+  end
+
+  fn decimal_octet(p: String) :: Int? do
+    let size = String.byte_size(p)
+
+    if (size == 0 or size > 3 or not digits?(p, 0) or (size > 1 and String.byte_at(p, 0) == 48)) do
+      nil
+    else
+      case String.to_int(p) do
+        nil -> nil
+        n -> if (n > 255), do: nil, else: n
+      end
+    end
+  end
+
+  fn digits?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+      String.byte_at(text, i) >= 48 and String.byte_at(text, i) <= 57 -> digits?(text, i + 1)
+      true -> false
+    end
+  end
+
+  fn parsed6(full: String) :: Ip.Address? do
+    let {text, scope} = case String.index_of(full, "%") do
+      nil -> {full, 0}
+
+      at ->
+        let zone = String.slice(full, at + 1, String.byte_size(full) - at - 1)
+        let n = if (String.byte_size(zone) > 0 and digits?(zone, 0)), do: String.to_int(zone), else: nil
+
+        case n do
+          nil -> {"", -1}
+          z -> {String.slice(full, 0, at), z}
+        end
+    end
+
+    if (scope < 0) do
+      nil
+    else
+      case String.index_of(text, "::") do
+        nil ->
+          case groups_parsed(String.split(text, ":"), []) do
+            nil -> nil
+            groups -> if (List.length(groups) == 8), do: {:v6, bytes_of(groups), scope}, else: nil
+          end
+
+        at ->
+          let left = String.slice(text, 0, at)
+          let right = String.slice(text, at + 2, String.byte_size(text) - at - 2)
+
+          if (String.contains?(right, "::")) do
+            nil
+          else
+            let lg = if (left == ""), do: [], else: groups_parsed(String.split(left, ":"), [])
+            let rg = if (right == ""), do: [], else: groups_parsed(String.split(right, ":"), [])
+
+            case {lg, rg} do
+              {nil, _} -> nil
+              {_, nil} -> nil
+              _ -> joined6(lg, rg, scope)
+            end
+          end
+      end
+    end
+  end
+
+  fn joined6(left: [Int]?, right: [Int]?, scope: Int) :: Ip.Address? do
+    case left do
+      nil -> nil
+
+      l ->
+        case right do
+          nil -> nil
+
+          r ->
+            let missing = 8 - List.length(l) - List.length(r)
+
+            if (missing < 1), do: nil, else: {:v6, bytes_of(l ++ List.repeat(0, missing) ++ r), scope}
+        end
+    end
+  end
+
+  fn groups_parsed(parts: [String], sink acc: [Int]) :: [Int]? do
+    case parts do
+      [] -> List.reverse(acc)
+
+      [p] ->
+        if (String.contains?(p, ".")) do
+          case parsed4(p) do
+            {:v4, a, b, c, d} -> List.reverse([c * 256 + d, a * 256 + b | acc])
+            _ -> nil
+          end
+        else
+          case hex_group(p) do
+            nil -> nil
+            g -> List.reverse([g | acc])
+          end
+        end
+
+      [p | rest] ->
+        case hex_group(p) do
+          nil -> nil
+          g -> groups_parsed(rest, [g | acc])
+        end
+    end
+  end
+
+  fn hex_group(p: String) :: Int? do
+    let size = String.byte_size(p)
+
+    if (size == 0 or size > 4 or not hex_digits?(p, 0)), do: nil, else: String.parse_int(p, 16)
+  end
+
+  fn hex_digits?(text: String, i: Int) :: Bool do
+    cond do
+      i >= String.byte_size(text) -> true
+      hex_char?(String.byte_at(text, i)) -> hex_digits?(text, i + 1)
+      true -> false
+    end
+  end
+
+  fn hex_char?(c: Int) :: Bool, do: (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+
+  fn bytes_of(groups: [Int]) :: Binary do
+    Binary.from_string(
+      String.concat(List.map(groups, fn g -> String.from_byte(g / 256) <> String.from_byte(g &&& 255) end))
+    )
+  end
+end

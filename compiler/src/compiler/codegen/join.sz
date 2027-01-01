@@ -1,0 +1,64 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { ArmSlots, Code, Pad, Value }
+
+mod Join do
+  pub struct
+    destination: Destination?,
+    place: String,
+    kind: String,
+    done: String = ""
+
+  pub fn open(context: Context, inout code: Code, t: Type.T, destination: Destination?) :: Join do
+    let kind = Context.kind(context, t)
+    let place = if (destination != nil or kind == "{}"), do: "", else: Code.temporary(&code, kind)
+
+    %Join{destination: destination, place: place, kind: kind}
+  end
+
+  pub fn arm(context: Context, inout code: Code, join: Join, e: Typed.E) :: :ok do
+    let around = code.frame.arms
+
+    code.frame.arms = ArmSlots.entered(around)
+    case join.destination do
+      nil ->
+        let value = Expression.value(context, &code, e)
+
+        if (join.place != "" and not Value.unit?(value)) do
+          store(&code, join, Conversion.by_kind(&code, value, join.kind))
+        end
+        Handover.cleared(context, &code, [e])
+
+      destination ->
+        let value = Expression.value(context, &code, e, destination)
+
+        Placement.moved(context, &code, destination, value, Typed.type_of(e))
+    end
+    let ended = code.frame.ended
+
+    Code.jump(&code, join.done)
+    code.frame.pad = Pad.arm_done(code.frame.pad, ended)
+    code.frame.arms = ArmSlots.left(code.frame.arms, around)
+    :ok
+  end
+
+  pub fn branched(inout code: Code) :: :ok do
+    code.frame.arms = ArmSlots.opened(code.frame.arms)
+    code.frame.pad = Pad.branched(code.frame.pad)
+    :ok
+  end
+
+  pub fn result(inout code: Code, join: Join, skippable: Bool) :: Value do
+    code.frame.pad = Pad.merged(code.frame.pad, skippable)
+    code.frame.arms = ArmSlots.closed(code.frame.arms)
+    Code.start(&code, join.done)
+    case join.destination do
+      nil -> if (join.place == ""), do: Value.unit(), else: Code.loaded(&code, join.kind, join.place)
+      destination -> Value.pointer(destination.at)
+    end
+  end
+
+  fn store(inout code: Code, join: Join, value: Value) :: :ok do
+    if (value.kind == join.kind), do: Code.store(&code, value, join.place), else: :ok
+  end
+end

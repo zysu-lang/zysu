@@ -1,0 +1,156 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Assignable, Named, Program, Types, TypeVariables }
+
+# Infers the reply type in `fn asker -> {:one, asker} end`. Only the place where the message puts the address says it,
+# so each type that the process may reply with is tried.
+mod AskedReply do
+  pub type Written = {Int, [Ast.Param], Ast.Expr}
+
+  # Binds variables that only appear in a `Reply(t)`. `wanted` is what the expected result says of them.
+  pub fn known(
+    context: Context,
+    scope: Scope,
+    asked: {Type.T, Written?},
+    env: Unify.Env,
+    wanted: Unify.Env
+  ) :: Unify.Env do
+    let {param, _} = asked
+
+    case Narrowing.plain(context.program, param) do
+      {:fn, taken, returned} ->
+        List.fold(List.flat_map(taken, fn t -> open(context.program, t, env, 0) end), env, fn name, bound ->
+          let found = case answers(context, returned, bound) do
+            [only] -> [only]
+            many -> List.filter(many, fn t -> fits?(context, scope, asked, [{name, t} | bound]) end)
+          end
+
+          case {found, Named.find(wanted, name)} do
+            {[t], _} -> [{name, t} | bound]
+            {_, t} when t != nil and not Assignable.unsaid?(t) -> [{name, t} | bound]
+            _ -> bound
+          end
+        end)
+
+      _ -> env
+    end
+  end
+
+  # The possible reply types for this message. Empty types are skipped: they come from this same inference.
+  fn answers(context: Context, message: Type.T, env: Unify.Env) :: [Type.T] do
+    List.filter(ReplyType.all(context.program, Unify.subst(message, env)), fn t -> not Unify.empty?(t) end)
+  end
+
+  fn open(program: Program, t: Type.T, env: Unify.Env, depth: Int) :: [String] do
+    case t do
+      _ when depth > most_depth() or not TypeVariables.open?(t) -> []
+
+      {:reply, item} -> List.filter(TypeVariables.vars_of([item], []), fn name -> not Named.has?(env, name) end)
+
+      {:record, name, args} ->
+        List.uniq(List.flat_map(Types.record_types(program, name, args), fn part ->
+          open(program, part, env, depth + 1)
+        end))
+
+      _ ->
+        let parts = if (Types.head(program, t) == :record), do: [Types.resolve(program, t)], else: TypeParts.of(t)
+
+        List.uniq(List.flat_map(parts, fn part -> open(program, part, env, depth + 1) end))
+    end
+  end
+
+  fn most_depth() :: Int, do: 6
+
+  fn fits?(context: Context, scope: Scope, asked: {Type.T, Written?}, env: Unify.Env) :: Bool do
+    let {param, written} = asked
+
+    case {written, made(context, scope, asked, env)} do
+      {nil, _} -> true
+      {_, nil} -> false
+      {_, t} -> Assignable.assignable?(context.program, t, Unify.subst(param, env))
+    end
+  end
+
+  fn made(context: Context, scope: Scope, asked: {Type.T, Written?}, env: Unify.Env) :: Type.T? do
+    case asked do
+      {_, nil} -> nil
+
+      {param, {at, params, code}} ->
+        let shape = Lambda.shape(Narrowing.plain(context.program, param), env)
+
+        case Lambda.lambda(context, scope, at, {params, code}, shape) do
+          {:ok, value, _} -> Typed.type_of(value)
+          _ -> nil
+        end
+    end
+  end
+
+  fn unused?(context: Context, scope: Scope, asked: {Type.T, Written?}, env: Unify.Env, name: String) :: Bool do
+    let with_silent = [{name, silent()} | env]
+
+    case made(context, scope, asked, with_silent) do
+      {:fn, _, returned} -> not mentions?(returned, silent()) and fits?(context, scope, asked, with_silent)
+      _ -> false
+    end
+  end
+
+  fn mentions?(t: Type.T, part: Type.T) :: Bool do
+    t == part or List.any?(TypeParts.of(t), fn inner -> mentions?(inner, part) end)
+  end
+
+  pub fn fault(context: Context, scope: Scope, asked: {Type.T, Written?}, env: Unify.Env) :: {Int, Msg.T}? do
+    case asked do
+      {_, nil} -> nil
+
+      # In a generic instance, the error was already reported at the generic call.
+      _ when told?(context.env) -> nil
+
+      {param, {at, params, _}} ->
+        let {taken, _} = case Lambda.shape(Narrowing.plain(context.program, param)) do
+          nil -> {[], nil}
+          shape -> shape
+        end
+
+        case List.flat_map(List.zip(taken, params), fn one -> unsaid(context.program, one, env) end) do
+          [] -> nil
+
+          [{name, written} | _] ->
+            if (unused?(context, scope, asked, env, name)) do
+              nil
+            else
+              {at, Msg.of(:reply_type_unknown, [written, choices(context, param, env)])}
+            end
+        end
+    end
+  end
+
+  fn told?(env: Unify.Env) :: Bool do
+    List.any?(env, fn known ->
+      let {_, t} = known
+
+      Unify.empty?(t)
+    end)
+  end
+
+  fn unsaid(program: Program, one: {Type.T, Ast.Param}, env: Unify.Env) :: [{String, String}] do
+    let {t, {:param, _, name, _, annotation}} = one
+
+    if (annotation != nil), do: [], else: List.map(open(program, t, env, 0), fn found -> {found, name} end)
+  end
+
+  # No program can write this atom, so no message accepts such an address.
+  fn silent() :: Type.T, do: {:atom, "an answer that nothing says"}
+
+  # `Reply(Int) or Reply(String)`, or `Reply(Type)` when the process is unknown.
+  fn choices(context: Context, param: Type.T, env: Unify.Env) :: String do
+    let found = case Narrowing.plain(context.program, param) do
+      {:fn, _, returned} -> answers(context, returned, env)
+      _ -> []
+    end
+
+    if (found == []), do: "Reply(Type)", else: String.join(List.map(found, fn t ->
+      Type.show({:reply, t})
+    end), Msg.text(:either_or, []))
+  end
+end

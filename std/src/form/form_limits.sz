@@ -1,0 +1,9 @@
+# `header_bytes` is for each field, `field_bytes` for each field kept in memory, and `whole_bytes` for the whole form,
+# with the files.
+mod FormLimits do
+  pub struct
+    fields: Int = 1000,
+    header_bytes: Int = 8192,
+    field_bytes: Int = 1048576,
+    whole_bytes: Int = 33554432
+end

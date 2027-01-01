@@ -1,0 +1,46 @@
+from compiler.messages import { Msg }
+from std.codec import { DecodeError }
+
+mod ProjectText do
+  pub struct
+    path: String,
+    text: String
+
+  pub fn refused(file: ProjectText, name: [String], why: Msg.Key, args: [String]) :: {:error, String} do
+    {:error, Msg.text(why, [TomlError.place(file.path, line_of(file, name)) | args])}
+  end
+
+  pub fn misread(file: ProjectText, why: DecodeError) :: {:error, String} do
+    let {key, args} = message(why)
+
+    {:error, Msg.text(key, [TomlError.place(file.path, why.line) | args])}
+  end
+
+  fn message(why: DecodeError) :: {Msg.Key, [String]} do
+    let place = DecodeError.place(why)
+
+    case why.reason do
+      :unknown_key -> {:project_key_unknown, [place]}
+      {:missing, key} -> {:project_missing, [key]}
+      {:expected, wanted, _} -> {:project_wrong_type, [place, Msg.text(kind(wanted), [])]}
+      _ -> {:path_and_reason, [TomlError.text(why)]}
+    end
+  end
+
+  fn kind(wanted: String) :: Msg.Key do
+    case wanted do
+      "a string" -> :project_a_text
+      "an integer" -> :project_a_number
+      "an array" -> :project_a_text_list
+      "a version or a table" -> :project_a_version_or_table
+      _ -> :project_a_table
+    end
+  end
+
+  fn line_of(file: ProjectText, name: [String]) :: Int? do
+    case TomlPiece.named(TomlPiece.all(file.text), name) do
+      nil -> nil
+      piece -> List.length(String.split(Cursor.until(file.text, piece.start), "\n"))
+    end
+  end
+end

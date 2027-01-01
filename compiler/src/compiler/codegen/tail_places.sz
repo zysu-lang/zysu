@@ -1,0 +1,70 @@
+from compiler.types import { Type }
+from compiler.ownership import { LastCalls }
+from compiler.check import { Body, Tree, Typed }
+
+# The tail calls that become jumps: nothing but releases may follow them.
+mod TailPlaces do
+  pub struct
+    context: Context,
+    body: Body,
+    # `inout` parameters, which can only be passed on.
+    inouts: [Int],
+    # True for only the calls within the cycle; false for all possible jumps.
+    inside: Bool
+
+  pub fn marked(context: Context, b: Body) :: Typed.E do
+    if (TailGroups.cyclic?(context.tails, b.fun.symbol)) do
+      placed(%TailPlaces{context: context, body: b, inouts: LastCalls.inouts(b), inside: true}, b.code)
+    else
+      b.code
+    end
+  end
+
+  pub fn possible(context: Context, b: Body) :: Typed.E do
+    if (LastCalls.jumpable?(b.fun) and not Map.has?(context.thread_modules, b.fun.module)) do
+      placed(%TailPlaces{context: context, body: b, inouts: LastCalls.inouts(b), inside: false}, b.code)
+    else
+      b.code
+    end
+  end
+
+  fn placed(places: TailPlaces, e: Typed.E) :: Typed.E do
+    let {code, _} = LastCalls.changed(e, 0, fn last, _ -> jump(places, last) end)
+
+    code
+  end
+
+  fn jump(places: TailPlaces, last: Typed.E) :: Typed.E do
+    let {at, t, x} = last
+
+    case x do
+      {:call, symbol, args} when wanted?(places, symbol) and jumps?(places, symbol, t) ->
+        {at, :never, {:tail_call, symbol, args, []}}
+
+      {:call_io, symbol, args, outs} when wanted?(places, symbol) and jumps?(places, symbol, t) ->
+        if (LastCalls.handed_on?(outs, places.inouts)), do: {at, :never, {:tail_call, symbol, args, outs}}, else: last
+
+      _ -> last
+    end
+  end
+
+  fn wanted?(places: TailPlaces, symbol: String) :: Bool do
+    not places.inside or TailGroups.together?(places.context.tails, symbol, places.body.fun.symbol)
+  end
+
+  fn jumps?(places: TailPlaces, symbol: String, t: Type.T) :: Bool do
+    let p = places.context.program
+    let f = Map.get(places.context.functions, symbol)
+
+    LastCalls.jumps?(p, f, t) and LastCalls.jumps?(p, f, places.body.fun.ret)
+  end
+
+  pub fn targets(e: Typed.E) :: [String] do
+    List.flat_map(Tree.tails(e), fn last ->
+      case last do
+        {_, _, {:tail_call, symbol, _, _}} -> [symbol]
+        _ -> []
+      end
+    end)
+  end
+end

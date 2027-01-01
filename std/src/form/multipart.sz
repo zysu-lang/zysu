@@ -1,0 +1,213 @@
+from std.internal.runtime import { Memory }
+
+# Reads multipart/form-data (RFC 7578; RFC 2046, section 5.1) from chunks that may be cut anywhere.
+mod Multipart do
+  pub type Event = {:field, FormPart} | {:bytes, Binary} | :end
+
+  pub type Stage = :before | :boundary | :headers | :empty_line | :bytes | :done
+
+  # `mark` is "\r\n--" and the boundary. `rest` was read, but its meaning is not known yet.
+  pub struct
+    mark: Binary,
+    limits: FormLimits,
+    rest: Binary,
+    stage: Stage = :before,
+    fields: Int = 0,
+    size: Int = 0,
+    fault: FormError? = nil
+
+  pub fn new(content_type: String, limits: FormLimits? = nil) :: Result(Multipart, FormError) do
+    case HeaderValue.read(content_type) do
+      {:ok, {"multipart/form-data", options}} ->
+        case HeaderValue.option(options, "boundary") do
+          nil -> {:error, :not_a_form}
+          boundary -> if (good?(boundary)), do: {:ok, start(boundary, limits)}, else: {:error, :not_a_form}
+        end
+
+      _ -> {:error, :not_a_form}
+    end
+  end
+
+  fn start(boundary: String, limits: FormLimits?) :: Multipart do
+    let allowed = case limits do
+      nil -> %FormLimits{}
+      given -> given
+    end
+
+    # The first boundary may open the form with no line before it, so a line end is put there.
+    %Multipart{mark: Binary.from_string("\r\n--" <> boundary), limits: allowed, rest: Binary.from_string("\r\n")}
+  end
+
+  # RFC 2046, section 5.1.1: 1 to 70 of these characters, and no space at the end.
+  fn good?(boundary: String) :: Bool do
+    let letters = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=? "
+    let size = String.byte_size(boundary)
+
+    size > 0 and size <= 70 and not String.ends_with?(boundary, " ") and
+      List.all?(String.chars(boundary), fn letter -> String.contains?(letters, letter) end)
+  end
+
+  pub fn add(inout m: Multipart, part: Binary) :: Result([Event], FormError) do
+    case m.fault do
+      nil -> added(&m, part)
+      why -> {:error, why}
+    end
+  end
+
+  fn added(inout m: Multipart, part: Binary) :: Result([Event], FormError) do
+    m.size = m.size + part.size
+    let all = if (m.rest.size == 0), do: part, else: Binary.concat(m.rest, part)
+
+    m.rest = Binary.new(0)
+    let found = if (m.size > m.limits.whole_bytes), do: {:error, {:too_large, :whole}}, else: read(&m, all, 0, [])
+
+    case found do
+      {:ok, events} ->
+        {:ok, List.reverse(events)}
+
+      {:error, why} ->
+        m.fault = why
+        {:error, why}
+    end
+  end
+
+  pub fn finish(m: Multipart) :: Result(:ok, FormError) do
+    case m.fault do
+      nil -> if (done?(m)), do: {:ok, :ok}, else: {:error, :truncated}
+      why -> {:error, why}
+    end
+  end
+
+  pub fn done?(m: Multipart) :: Bool, do: m.stage == :done
+
+  fn read(inout m: Multipart, all: Binary, at: Int, sink events: [Event]) :: Result([Event], FormError) do
+    case m.stage do
+      :before -> before(&m, all, at, events)
+      :boundary -> boundary(&m, all, at, events)
+      :headers -> headers(&m, all, at, events)
+      :empty_line -> empty_line(&m, all, at, events)
+      :bytes -> bytes(&m, all, at, events)
+      :done -> {:ok, events}
+    end
+  end
+
+  fn waiting(inout m: Multipart, all: Binary, at: Int, sink events: [Event]) :: Result([Event], FormError) do
+    m.rest = Binary.copy(Binary.slice(all, at, all.size - at))
+    {:ok, events}
+  end
+
+  fn before(inout m: Multipart, all: Binary, at: Int, sink events: [Event]) :: Result([Event], FormError) do
+    let {place, whole} = marked(all, at, m.mark)
+
+    if (whole) do
+      m.stage = :boundary
+      read(&m, all, place + m.mark.size, events)
+    else
+      waiting(&m, all, place, events)
+    end
+  end
+
+  fn boundary(inout m: Multipart, all: Binary, at: Int, sink events: [Event]) :: Result([Event], FormError) do
+    let stop = spaces_end(all, at)
+
+    cond do
+      all.size - at < 2 or all.size - stop < 2 ->
+        if (all.size - at > m.limits.header_bytes) do
+          {:error, {:too_large, :headers}}
+        else
+          waiting(&m, all, at, events)
+        end
+
+      byte(all, at) == 45 and byte(all, at + 1) == 45 ->
+        m.stage = :done
+        {:ok, events}
+
+      byte(all, stop) != 13 or byte(all, stop + 1) != 10 ->
+        {:error, {:damaged, "something after a boundary"}}
+
+      m.fields >= m.limits.fields ->
+        {:error, :too_many_fields}
+
+      true ->
+        m.stage = :headers
+        m.fields = m.fields + 1
+        read(&m, all, stop, events)
+    end
+  end
+
+  fn byte(all: Binary, at: Int) :: Int, do: UInt8.to_int(Binary.at(all, at))
+
+  fn spaces_end(all: Binary, at: Int) :: Int do
+    if (at < all.size and (byte(all, at) == 32 or byte(all, at) == 9)), do: spaces_end(all, at + 1), else: at
+  end
+
+  fn headers(inout m: Multipart, all: Binary, at: Int, sink events: [Event]) :: Result([Event], FormError) do
+    let {stop, whole} = marked(all, at, Binary.from_string("\r\n\r\n"))
+
+    cond do
+      stop - at - 2 > m.limits.header_bytes ->
+        {:error, {:too_large, :headers}}
+
+      not whole ->
+        waiting(&m, all, at, events)
+
+      true ->
+        case Binary.to_string(Binary.slice(all, Int.min(at + 2, stop), Int.max(0, stop - at - 2))) do
+          nil ->
+            {:error, {:damaged, "a header that is not UTF-8"}}
+
+          text ->
+            with {:ok, part} <- FormPart.read(text) do
+              m.stage = :empty_line
+              read(&m, all, stop + 2, [{:field, part} | events])
+            end
+        end
+    end
+  end
+
+  # A field may have no body and no line for it: then this is already the next boundary (RFC 2046, section 5.1.1).
+  fn empty_line(inout m: Multipart, all: Binary, at: Int, sink events: [Event]) :: Result([Event], FormError) do
+    let here = Int.min(m.mark.size, all.size - at)
+    let same = Memory.same?(all.bytes + at, m.mark.bytes, here)
+
+    if (same and here < m.mark.size) do
+      waiting(&m, all, at, events)
+    else
+      m.stage = :bytes
+      read(&m, all, if (same), do: at, else: at + 2, events)
+    end
+  end
+
+  fn bytes(inout m: Multipart, all: Binary, at: Int, sink events: [Event]) :: Result([Event], FormError) do
+    let {place, whole} = marked(all, at, m.mark)
+    let more = if (place > at), do: [{:bytes, Binary.copy(Binary.slice(all, at, place - at))} | events], else: events
+
+    if (whole) do
+      m.stage = :boundary
+      read(&m, all, place + m.mark.size, [:end | more])
+    else
+      waiting(&m, all, place, more)
+    end
+  end
+
+  # {place, true} where `mark` is, or {place, false} where a cut one may start.
+  fn marked(all: Binary, at: Int, mark: Binary) :: {Int, Bool} do
+    let bytes = all.bytes
+    var place = line_end(all, at)
+
+    while (not Memory.same?(bytes + place, mark.bytes, Int.min(mark.size, all.size - place))) do
+      place = line_end(all, place + 1)
+    end
+    {place, all.size - place >= mark.size}
+  end
+
+  fn line_end(all: Binary, at: Int) :: Int do
+    let bytes = all.bytes
+    var place = at
+
+    while (place < all.size and bytes[place] != 13) do
+      place = place + 1
+    end
+    place
+  end
+end

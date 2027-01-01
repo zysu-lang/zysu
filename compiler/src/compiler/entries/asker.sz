@@ -1,0 +1,10 @@
+from compiler.program import { Mod }
+
+# A function that needs provider values: an entry, or another provider, whose value has a lifetime of its own.
+mod Asker do
+  pub struct
+    name: String,
+    module: Mod,
+    sources: [ParameterSource],
+    provider: Provider? = nil
+end

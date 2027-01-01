@@ -1,0 +1,9 @@
+from builder.system import { Shell }
+
+mod Fetch do
+  pub fn run(args: [String]) :: Shell.Done do
+    with {:ok, _} <- Command.libraries(args, "fetch", true) do
+      :ok
+    end
+  end
+end

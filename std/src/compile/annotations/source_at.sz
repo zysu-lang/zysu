@@ -1,0 +1,5 @@
+mod SourceAt do
+  pub struct
+    file: Int,
+    offset: Int
+end

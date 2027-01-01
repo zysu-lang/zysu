@@ -1,0 +1,40 @@
+mod Recovery do
+  pub fn item(tokens: Tokens) :: Tokens do
+    case tokens do
+      [] -> tokens
+      [{:eof, _} | _] -> tokens
+      [{:nl, _} | rest] when starts_item?(rest) -> rest
+      [_ | rest] -> item(rest)
+    end
+  end
+
+  fn starts_item?(tokens: Tokens) :: Bool do
+    case tokens do
+      [{:kw, _, :fn}, {:name, _, _}, {:sym, _, :lparen} | _] -> true
+
+      [{:kw, _, word} | _] ->
+        word == :pub or word == :type or word == :struct or word == :extern or word == :mod or word == :protocol or
+          word == :impl
+
+      [{:sym, _, :at} | _] -> true
+
+      [{:name, _, "const"}, {:key, _, _} | _] -> true
+
+      _ -> ended?(tokens)
+    end
+  end
+
+  pub fn top(tokens: Tokens) :: Tokens do
+    if (outside?(tokens) or Tokens.at?(tokens, :at)), do: tokens, else: top(Tokens.drop(tokens))
+  end
+
+  pub fn outside?(tokens: Tokens) :: Bool, do: Tokens.at?(tokens, :mod) or ended?(tokens)
+
+  fn ended?(tokens: Tokens) :: Bool do
+    case tokens do
+      [] -> true
+      [{:eof, _} | _] -> true
+      _ -> false
+    end
+  end
+end

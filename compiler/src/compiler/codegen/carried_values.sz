@@ -1,0 +1,69 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+from compiler.llvm import { Code, Value, Variable }
+
+# Large values assigned in a loop. The variable points to the slot where the expression wrote the value, and the next
+# turn writes there again, so each turn first moves the value to a slot of the variable.
+mod CarriedValues do
+  pub struct
+    variable: Variable,
+    home: String,
+    content: Value
+
+  pub fn settled(context: Context, inout code: Code, turn: [Typed.E]) :: :ok do
+    let ids = List.uniq(List.reduce(turn, [], fn e, acc -> ParameterHomes.assigned(e, acc) end))
+
+    # Load all before storing any: a variable may point to another's slot.
+    var carried: [CarriedValues] = []
+
+    for (id in ids) do
+      for (variable in large(context, code, id)) do
+        let kind = Context.held(context, Code.bound_type(code, id, :never))
+
+        carried = [read(&code, variable, kind) | carried]
+      end
+    end
+    for (value in carried) do
+      written(&code, value)
+    end
+    :ok
+  end
+
+  fn read(inout code: Code, variable: Variable, kind: String) :: CarriedValues do
+    let home = Code.slot(&code, kind)
+    let at = Code.load(&code, "ptr", variable.place)
+    let empty = Code.set(&code, "icmp eq ptr #{at}, null")
+    let held = Code.set(&code, "select i1 #{empty}, ptr #{home}, ptr #{at}")
+    let content = Code.loaded(&code, kind, held)
+
+    %CarriedValues{variable: variable, home: home, content: content}
+  end
+
+  fn written(inout code: Code, value: CarriedValues) :: :ok do
+    let place = value.variable.place
+    let at = Code.load(&code, "ptr", place)
+
+    Code.store(&code, value.content, value.home)
+    let empty = Code.set(&code, "icmp eq ptr #{at}, null")
+
+    Code.store(&code, Code.value(&code, "ptr", "select i1 #{empty}, ptr null, ptr #{value.home}"), place)
+  end
+
+  fn large(context: Context, code: Code, id: Int) :: [Variable] do
+    case Code.lookup(code, id) do
+      nil -> []
+
+      variable ->
+        let owned = variable.kind == "ptr" and not Variable.lent?(variable)
+
+        if (owned and by_address?(context, Code.bound_type(code, id))), do: [variable], else: []
+    end
+  end
+
+  fn by_address?(context: Context, t: Type.T?) :: Bool do
+    case t do
+      nil -> false
+      known -> Context.by_address?(context, known)
+    end
+  end
+end

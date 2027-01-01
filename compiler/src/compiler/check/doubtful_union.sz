@@ -1,0 +1,142 @@
+from compiler.types import { Type }
+from compiler.layout import { Alternatives }
+from compiler.program import { Named, Program, Types }
+
+# A union whose values do not show their alternative, as `{:a, UInt8} | {:a, Int}`. At compile time such a value must
+# carry it (`Value.T`, `:chosen`).
+mod DoubtfulUnion do
+  pub fn is?(program: Program, t: Type.T) :: Bool do
+    case Types.resolve(program, t) do
+      {:union, _} -> repeated?(program, tuples(program, t), Map.new(), [])
+      _ -> false
+    end
+  end
+
+  pub fn inside?(program: Program, t: Type.T) :: Bool, do: any?(program, [t], Map.new())
+
+  fn any?(program: Program, pending: [Type.T], sink seen: %{String => Bool}) :: Bool do
+    case pending do
+      [] -> false
+
+      [t | rest] ->
+        case parts(program, t) do
+          [] -> any?(program, rest, seen)
+
+          found ->
+            let key = Type.key(Types.canonical(program, t))
+
+            cond do
+              Map.has?(seen, key) -> any?(program, rest, seen)
+              is?(program, t) -> true
+              true -> any?(program, found ++ rest, Map.put(seen, key, true))
+            end
+        end
+    end
+  end
+
+  fn parts(program: Program, t: Type.T) :: [Type.T] do
+    case Types.resolve(program, t) do
+      {:union, types} -> types
+      {:tuple, types} -> types
+      {:opt, inner} -> [inner]
+      {:list, item} -> [item]
+      {:array, item} -> [item]
+      {:map, item} -> [item]
+      {:fn, params, returned} -> [returned | params]
+      {:record, name, args} -> record_types(program, name, args)
+      _ -> []
+    end
+  end
+
+  pub fn record_types(program: Program, name: String, args: [Type.T]) :: [Type.T] do
+    case RecordFields.of(program, name) do
+      nil -> []
+      {owner, declared} -> Named.values(Types.instance_fields(owner, declared, args))
+    end
+  end
+
+  fn tuples(program: Program, t: Type.T) :: [[Type.T]] do
+    List.flat_map(Alternatives.of(program, t), fn one ->
+      case Types.resolve(program, one) do
+        {:tuple, types} -> [types]
+        _ -> []
+      end
+    end)
+  end
+
+  # Alternatives with different atoms are distinct, so only those with the same atom are compared. `loose` are those
+  # that do not start with an atom.
+  fn repeated?(program: Program, left: [[Type.T]], sink named: %{String => [[Type.T]]}, loose: [[Type.T]]) :: Bool do
+    case left do
+      [] -> false
+
+      [types | rest] ->
+        case first_atom(program, types) do
+          nil ->
+            let others = loose ++ List.flatten(Map.values(named)) ++ rest
+
+            alike_any?(program, types, others) or repeated?(program, rest, named, [types | loose])
+
+          name ->
+            let others = Map.get_or(named, name, [])
+
+            alike_any?(program, types, others) or
+              repeated?(program, rest, Map.put(named, name, [types | others]), loose)
+        end
+    end
+  end
+
+  fn first_atom(program: Program, types: [Type.T]) :: String? do
+    case types do
+      [] -> nil
+
+      [first | _] ->
+        case Types.resolve(program, first) do
+          {:atom, name} -> name
+          _ -> nil
+        end
+    end
+  end
+
+  fn alike_any?(program: Program, types: [Type.T], others: [[Type.T]]) :: Bool do
+    List.any?(others, fn other -> all_alike?(program, types, other, 0) end)
+  end
+
+  fn all_alike?(program: Program, xs: [Type.T], ys: [Type.T], depth: Int) :: Bool do
+    case {xs, ys} do
+      {[], []} -> true
+      {[x | more], [y | others]} -> alike?(program, x, y, depth) and all_alike?(program, more, others, depth)
+      _ -> false
+    end
+  end
+
+  # Whether a compile-time value could have both types. When in doubt, yes.
+  fn alike?(program: Program, x: Type.T, y: Type.T, depth: Int) :: Bool do
+    case {Types.resolve(program, x), Types.resolve(program, y)} do
+      _ when depth > 16 -> true
+      {{:union, types}, _} -> List.any?(types, fn one -> alike?(program, one, y, depth + 1) end)
+      {_, {:union, types}} -> List.any?(types, fn one -> alike?(program, x, one, depth + 1) end)
+      {{:opt, _}, {:opt, _}} -> true
+      {{:opt, inner}, other} -> other == :nothing or alike?(program, inner, y, depth + 1)
+      {other, {:opt, inner}} -> other == :nothing or alike?(program, x, inner, depth + 1)
+      {{:tuple, xs}, {:tuple, ys}} -> all_alike?(program, xs, ys, depth + 1)
+      {{:atom, name}, {:atom, other}} -> name == other
+      {a, b} -> a == b or form(a) == form(b)
+    end
+  end
+
+  fn form(t: Type.T) :: String do
+    case t do
+      :int -> "number"
+      {:sized, _, _} -> "number"
+      :string -> "text"
+      :binary -> "text"
+      {:list, _} -> "list"
+      {:array, _} -> "list"
+      {:map, _} -> "map"
+      {:fn, _, _} -> "function"
+      {:record, name, _} -> "record " <> name
+      _ -> Type.key(t)
+    end
+  end
+end

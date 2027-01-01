@@ -1,0 +1,101 @@
+mod BracketForm do
+  # Breaks at `<>`, `++`, `and` and `or`, filling each line.
+  pub fn parts(pieces: [Piece], indent: Int) :: [Line]? do
+    case filled(Division.by(pieces, &Piece.adds?/1), indent + 2) do
+      [first, second | rest] ->
+        [Line.at(indent, first) | List.map([second | rest], fn row -> Line.at(indent + 2, row) end)]
+
+      _ -> nil
+    end
+  end
+
+  pub fn short_parts(pieces: [Piece], indent: Int) :: [Line]? do
+    case parts(pieces, indent) do
+      nil -> nil
+      lines -> if (List.all?(lines, fn line -> Pieces.fits?(line.pieces, line.indent) end)), do: lines, else: nil
+    end
+  end
+
+  pub fn filled(parts: [[Piece]], indent: Int) :: [[Piece]] do
+    case parts do
+      [first, second | rest] ->
+        let row = first ++ second
+
+        if (Pieces.fits?(row, indent)) do
+          filled([row | rest], indent)
+        else
+          [first | filled([second | rest], indent)]
+        end
+
+      _ -> parts
+    end
+  end
+
+  pub fn items(pieces: [Piece], indent: Int) :: [Line]? do
+    let places = List.filter(Pieces.groups(pieces), fn place -> opens?(pieces, place) end)
+    let signature = Pieces.starts?(Pieces.unmarked(pieces), :fn)
+    let chosen = if (signature), do: List.first(places), else: List.max_by(places, fn place -> width(pieces, place) end)
+
+    case chosen do
+      nil -> nil
+
+      {start, stop} ->
+        let {before, tail} = List.split_at(pieces, stop)
+        let {head, content} = List.split_at(before, start + 1)
+
+        with_last_function(head, items(content), tail, indent)
+    end
+  end
+
+  # Empty brackets and the type `%{K => V}` are never opened.
+  fn opens?(pieces: [Piece], place: {Int, Int}) :: Bool do
+    let {start, stop} = place
+
+    stop > start + 1 and not map_type?(List.drop(pieces, start))
+  end
+
+  # A map type has a type as key; a map literal has an expression.
+  fn map_type?(pieces: [Piece]) :: Bool do
+    case pieces do
+      [mark, key, arrow | _] -> Piece.is?(mark, :map_open) and Piece.is?(arrow, :fat_arrow) and Piece.module?(key)
+      _ -> false
+    end
+  end
+
+  fn width(pieces: [Piece], place: {Int, Int}) :: Int do
+    let {start, stop} = place
+
+    Pieces.width(List.take(List.drop(pieces, start), stop - start))
+  end
+
+  fn items(content: [Piece]) :: [[Piece]] do
+    case Division.values(content) do
+      [only] -> Division.by(only, &Piece.joins?/1)
+      values -> values
+    end
+  end
+
+  # A lambda as last argument starts on the line of the call.
+  fn with_last_function(head: [Piece], items: [[Piece]], tail: [Piece], indent: Int) :: [Line] do
+    let {others, last} = List.split_at(items, List.length(items) - 1)
+
+    case BlockForm.work(List.flatten(last)) do
+      nil -> on_their_lines(head, items, tail, indent)
+
+      {takes, body} ->
+        let first = head ++ List.flatten(others) ++ takes
+
+        if (Pieces.fits?(first, indent)) do
+          [Line.at(indent, first)] ++ Opening.opened(body, indent + 2) ++ [Line.at(indent, [Piece.of(:end) | tail])]
+        else
+          on_their_lines(head, items, tail, indent)
+        end
+    end
+  end
+
+  fn on_their_lines(head: [Piece], items: [[Piece]], tail: [Piece], indent: Int) :: [Line] do
+    let inside = List.flat_map(items, fn item -> Opening.opened(item, indent + 2) end)
+
+    [Line.at(indent, head)] ++ inside ++ Opening.opened(tail, indent)
+  end
+end

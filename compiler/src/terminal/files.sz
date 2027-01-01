@@ -1,0 +1,33 @@
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from builder.project import { Options }
+from builder.system import { Home, Shell, Target }
+from builder.driver import { Artifact, Frontend, Sources }
+
+mod Files do
+  pub fn run(args: [String]) :: Shell.Done do
+    let o = Options.parsed(args, Options.blank())
+
+    with :ok <- Options.checked(o), :ok <- Options.sources_only(o.files) do
+      cond do
+        o.ownership -> ownership(o.files)
+        o.files == [] -> {:error, Msg.text(:usage, [])}
+        o.out == nil and o.emit == "bin" -> {:error, Msg.text(:output_missing, [String.join(o.files, " ")])}
+        true -> made(o)
+      end
+    end
+  end
+
+  fn made(o: Options) :: Shell.Done do
+    Parallel.limited(o.jobs)
+    with {:ok, loaded} <- Sources.given(o.files) do
+      Artifact.made(o, loaded)
+    end
+  end
+
+  fn ownership(paths: [String]) :: Shell.Done do
+    with {:ok, loaded} <- Sources.given(paths) do
+      Frontend.ownership_shown(%Frontend{loaded: loaded, target: Target.host(), home: Home.usual()})
+    end
+  end
+end

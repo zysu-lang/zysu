@@ -1,0 +1,179 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Assignable, Fun, Mod, StandardLibrary, Try, Types }
+
+mod ArgumentPassing do
+  fn mode(f: Fun, index: Int) :: Ast.Mode do
+    case f.decl do
+      nil -> if (index == 0 and changes_first?(f)), do: :sink, else: :borrow
+      decl -> mode(decl.params, index)
+    end
+  end
+
+  fn mode(params: [Ast.Param], index: Int) :: Ast.Mode do
+    case List.at(params, index) do
+      nil -> :borrow
+      {:param, _, _, found, _} -> found
+    end
+  end
+
+  fn library?(f: Fun) :: Bool, do: StandardLibrary.in_std?(f.module)
+
+  fn unit(f: Fun) :: String, do: if (library?(f)), do: Mod.short_of(f.module), else: f.module
+
+  fn changes_first?(f: Fun) :: Bool do
+    let changing = ["Array.push", "Array.set", "Map.put", "Binary.set"]
+
+    library?(f) and List.member?(changing, unit(f) <> "." <> f.name)
+  end
+
+  pub fn outs(scope: Scope, args: [Ast.Expr]) :: [Int] do
+    List.map(args, fn arg ->
+      case arg do
+        {:inout, _, name} ->
+          case Scope.find(scope, name) do
+            nil -> -1
+            {_, id, _} -> id
+          end
+
+        _ -> -1
+      end
+    end)
+  end
+
+  pub fn lent_out(context: Context, scope: Scope, f: Fun, args: [Ast.Expr], types: [Type.T]) :: Scope.Passed do
+    let results = List.map_with_index(args, fn arg, index ->
+      case {arg, mode(f, index)} do
+        {{:inout, at, name}, found} ->
+          let accepted = found == :inout or (index == 0 and changes_first?(f))
+
+          if (accepted) do
+            refused(at, refusal(context, scope, args, name, List.at(types, index)), name)
+          else
+            {:error, at, Msg.of(:not_inout_parameter, [f.name, name])}
+          end
+
+        {_, :inout} -> {:error, Ast.at(arg), Msg.of(:inout_parameter_needs_amp, [f.name])}
+
+        _ -> :ok
+      end
+    end)
+
+    first_error(results)
+  end
+
+  fn refused(at: Int, reason: Msg.Key?, name: String) :: Scope.Passed do
+    case reason do
+      nil -> :ok
+      key -> {:error, at, Msg.of(key, [name])}
+    end
+  end
+
+  fn first_error(results: [Scope.Passed]) :: Scope.Passed do
+    case results do
+      [] -> :ok
+      [:ok | rest] -> first_error(rest)
+      [{:error, at, message} | _] -> {:error, at, message}
+    end
+  end
+
+  fn refusal(context: Context, scope: Scope, args: [Ast.Expr], name: String, t: Type.T?) :: Msg.Key? do
+    case Scope.find(scope, name) do
+      nil -> :inout_needs_variable
+
+      {_, id, found} ->
+        cond do
+          Scope.variable?(scope, id) and Scope.vague?(scope, id) -> nil
+          not Scope.variable?(scope, id) -> :inout_needs_variable
+          id < scope.floor and context.apart -> :inout_apart
+          id < scope.floor -> :inout_in_lambda
+          List.count(args, fn arg -> named?(arg, name) end) > 1 -> :inout_twice
+          not same?(context, found, t) -> :inout_exact_type
+          true -> nil
+        end
+    end
+  end
+
+  fn named?(arg: Ast.Expr, name: String) :: Bool do
+    case arg do
+      {:inout, _, found} -> found == name
+      {:name, _, found} -> found == name
+      _ -> false
+    end
+  end
+
+  fn same?(context: Context, found: Type.T, t: Type.T?) :: Bool do
+    case t do
+      nil -> true
+      wanted -> Assignable.same?(context.program, found, wanted)
+    end
+  end
+
+  pub fn with_outs(scope: Scope, f: Fun, node: Typed.E, ids: [Int]) :: {Typed.E, Scope} do
+    let {_, t, x} = node
+
+    case {x, ids} do
+      {{:call, symbol, passed}, [first | _]} ->
+        if (f.decl == nil or changes_first?(f)) do
+          {Typed.new(t, {:let, first, node}), Scope.revive(scope, first)}
+        else
+          {Typed.new(t, {:call_io, symbol, passed, ids}), scope}
+        end
+
+      _ -> {node, scope}
+    end
+  end
+
+  pub fn taken(context: Context, scope: Scope, f: Fun, args: [{Ast.Expr, Int}]) :: Try.T(Scope) do
+    case args do
+      [] -> {:ok, scope}
+
+      [{arg, index} | rest] ->
+        if (mode(f, index) == :sink) do
+          with {:ok, next} <- given_away(context, scope, {:function, unit(f) <> "." <> f.name}, arg) do
+            taken(context, next, f, rest)
+          end
+        else
+          taken(context, scope, f, rest)
+        end
+    end
+  end
+
+  pub fn stays?(context: Context, t: Type.T) :: Bool do
+    let plain = Narrowing.plain(context.program, t)
+    let head = Types.head(context.program, plain)
+
+    head == :pid or Types.word?(context.program, plain) or Types.raw?(context.program, plain)
+  end
+
+  pub fn given_away(context: Context, scope: Scope, by: Scope.Taker, arg: Ast.Expr) :: Try.T(Scope) do
+    case arg do
+      {:field, _, target, _} -> given_away(context, scope, by, target)
+
+      {:name, at, name} ->
+        case Scope.find(scope, name) do
+          nil -> {:ok, scope}
+
+          {_, id, t} ->
+            let {_, taker} = by
+
+            cond do
+              stays?(context, t) or Scope.constant?(scope, id) -> {:ok, scope}
+              borrowed?(context, id) -> {:error, at, Msg.of(:borrowed_parameter_consumed, [name, taker, name, name])}
+              Types.head(context.program, t) == :reply -> {:ok, Scope.consume(scope, id, {:only_one, taker})}
+              true -> {:ok, Scope.consume(scope, id, by)}
+            end
+        end
+
+      _ -> {:ok, scope}
+    end
+  end
+
+  fn borrowed?(context: Context, id: Int) :: Bool do
+    case context.function.decl do
+      nil -> false
+      decl -> id < List.length(decl.params) and not List.member?([:sink, :inout], mode(decl.params, id))
+    end
+  end
+end

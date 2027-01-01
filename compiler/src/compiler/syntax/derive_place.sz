@@ -1,0 +1,46 @@
+# Which type each `derive` is for. In a module that is a type, it is that type; otherwise it is the type right above.
+mod DerivePlace do
+  pub struct
+    item: Ast.Item,
+    type_name: String,
+    # Ambiguous: it is right after another type, in a module that is itself a type.
+    beside: Bool
+
+  pub fn all(name: String, items: [Ast.Item]) :: [DerivePlace] do
+    let own = List.any?(items, &Ast.struct?/1) or Ast.type_named(items, name) != nil
+
+    found(items, name, own, nil)
+  end
+
+  fn found(items: [Ast.Item], name: String, own: Bool, above: String?) :: [DerivePlace] do
+    case items do
+      [] -> []
+
+      [{:type, _, _, type_name, _, _, _} | rest] -> found(rest, name, own, type_name)
+
+      [{:derive, at, names} | rest] ->
+        let item = {:derive, at, names}
+        let place = case above do
+          other when other != nil and other != name -> %DerivePlace{item: item, type_name: other, beside: own}
+          _ -> %DerivePlace{item: item, type_name: name, beside: false}
+        end
+
+        [place | found(rest, name, own, above)]
+
+      [_ | rest] -> found(rest, name, own, nil)
+    end
+  end
+
+  pub fn protocols(name: String, items: [Ast.Item], type_name: String) :: [String] do
+    List.flat_map(all(name, items), fn place ->
+      case place.item do
+        {:derive, _, written} when place.type_name == type_name ->
+          let {_, names} = List.unzip(written)
+
+          names
+
+        _ -> []
+      end
+    end)
+  end
+end

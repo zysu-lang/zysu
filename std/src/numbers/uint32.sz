@@ -1,0 +1,19 @@
+mod UInt32 do
+  pub fn from_int(number: Int) :: UInt32? do
+    let small: UInt32? = number
+
+    small
+  end
+
+  pub fn wrap(number: Int) :: UInt32 do
+    let cut: UInt32 = number
+
+    cut
+  end
+
+  pub fn to_int(number: UInt32) :: Int do
+    let wide: Int = number
+
+    wide
+  end
+end

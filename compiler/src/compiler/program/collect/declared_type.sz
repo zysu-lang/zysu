@@ -1,0 +1,159 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Mod, Program, Try, TypeDef }
+
+mod DeclaredType do
+  pub fn all(p: Program, m: Mod) :: Collect.Marked, do: declared(p, copy m, m.items, [])
+
+  fn declared(p: Program, sink m: Mod, items: [Ast.Item], faults: [Msg.Fault]) :: Collect.Marked do
+    case items do
+      [] -> {m, faults}
+
+      [{:type, at, _, name, _, _, _} | rest] when Map.has?(m.types, name) ->
+        declared(p, m, rest, faults ++ Msg.faults(at, Msg.of(:name_in_use, [Mod.full(m.name, name)])))
+
+      [{:type, at, private, name, vars, body, _} | rest] ->
+        let {def, more} = definition(p, m, {at, private, name}, vars, body)
+
+        declared(p, %Mod{m | types: Map.put(m.types, name, def)}, rest, faults ++ more)
+
+      [{:struct, at, private, decls, defaults, _} | rest] ->
+        let {types, more} = record(p, m, {at, private}, decls, defaults)
+        let {names, _} = List.unzip(decls)
+
+        declared(p, %Mod{m | fields: List.zip(names, types), field_types: types}, rest, faults ++ more)
+
+      [_ | rest] -> declared(p, m, rest, faults)
+    end
+  end
+
+  # Checks unions again, now that all types are known: `all` may have read one before the types it names. Types that
+  # could not be read already have an error.
+  pub fn unions(p: Program, m: Mod) :: [Msg.Fault] do
+    List.flat_map(m.items, fn item ->
+      case item do
+        {:type, _, _, name, vars, body, _} -> if (read?(m, name)), do: faults(p, m, vars, body), else: []
+
+        {:struct, _, _, decls, _, _} ->
+          List.flat_map(List.zip(decls, m.field_types), fn field ->
+            let {{_, written}, t} = field
+
+            if (t == :never), do: [], else: faults(p, m, m.vars, written)
+          end)
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn read?(m: Mod, name: String) :: Bool do
+    case Map.get(m.types, name) do
+      nil -> false
+      found -> found.body != :never
+    end
+  end
+
+  fn faults(p: Program, m: Mod, vars: [String], written: Ast.Type) :: [Msg.Fault] do
+    Try.faults(TypeReference.type_of(p, m, vars, written))
+  end
+
+  fn definition(
+    p: Program,
+    m: Mod,
+    declared: {Int, Bool, String},
+    vars: [String],
+    body: Ast.Type
+  ) :: {TypeDef, [Msg.Fault]} do
+    case body_of(p, m, declared, vars, body) do
+      {:error, where, message} -> {%TypeDef{vars: vars, body: :never}, Msg.faults(where, message)}
+
+      {:ok, t} ->
+        let {at, _, name} = declared
+
+        {%TypeDef{vars: vars, body: t}, recursion(at, {:named, m.name, name, variables(vars)}, [t])}
+    end
+  end
+
+  fn body_of(p: Program, m: Mod, declared: {Int, Bool, String}, vars: [String], body: Ast.Type) :: Try.T(Type.T) do
+    let {at, private, name} = declared
+
+    with {:ok, t} <- TypeReference.type_of(p, m, vars, body),
+         :ok <- Exposure.kept(p, m, at, Msg.text(:the_type, [name]), if (private), do: [], else: [t]) do
+      {:ok, t}
+    end
+  end
+
+  fn variables(vars: [String]) :: [Type.T], do: List.map(vars, fn name -> {:var, name} end)
+
+  fn record(
+    p: Program,
+    m: Mod,
+    declared: {Int, Bool},
+    decls: [Ast.FieldDecl],
+    defaults: [Ast.Field]
+  ) :: {[Type.T], [Msg.Fault]} do
+    let {at, private} = declared
+    let {names, _} = List.unzip(decls)
+    let {types, unread} = field_types(p, m, decls, [], [])
+    let looped = recursion(at, {:record, m.name, variables(m.vars)}, types)
+    let narrow = DefaultValue.too_narrow(m, List.zip(names, types), defaults)
+    let shown = Exposure.kept(p, m, at, Msg.text(:the_record, [m.name]), if (private), do: [], else: types)
+
+    {types, unread ++ DefaultValue.changing(defaults) ++ looped ++ narrow ++ Try.done_faults(shown)}
+  end
+
+  fn field_types(
+    p: Program,
+    m: Mod,
+    decls: [Ast.FieldDecl],
+    found: [Type.T],
+    faults: [Msg.Fault]
+  ) :: {[Type.T], [Msg.Fault]} do
+    case decls do
+      [] -> {List.reverse(found), faults}
+
+      [{_, written} | rest] ->
+        case TypeReference.type_of(p, m, m.vars, written) do
+          {:ok, t} -> field_types(p, m, rest, [t | found], faults)
+
+          {:error, at, message} ->
+            field_types(p, m, rest, [:never | found], faults ++ Msg.faults(at, without_variables(m, message)))
+        end
+    end
+  end
+
+  fn without_variables(m: Mod, message: Msg.T) :: Msg.T do
+    case message do
+      {:type_variable_missing, [name], _} when m.vars == [] -> Msg.of(:record_type_variable, [name, m.short])
+      _ -> message
+    end
+  end
+
+  # A generic type that contains itself with other arguments has infinite size.
+  fn recursion(at: Int, own: Type.T, items: [Type.T]) :: [Msg.Fault] do
+    case irregular(own, items) do
+      nil -> []
+      found -> Msg.faults(at, Msg.of(:type_recursion, [Type.show(own), Type.show(found)]))
+    end
+  end
+
+  fn irregular(own: Type.T, items: [Type.T]) :: Type.T? do
+    case items do
+      [] -> nil
+
+      [t | rest] ->
+        let found = if (same_name?(own, t) and t != own), do: t, else: irregular(own, TypeParts.of(t))
+
+        if (found == nil), do: irregular(own, rest), else: found
+    end
+  end
+
+  fn same_name?(own: Type.T, t: Type.T) :: Bool do
+    case {own, t} do
+      {{:named, module, name, _}, {:named, other, short, _}} -> module == other and name == short
+      {{:record, name, _}, {:record, other, _}} -> name == other
+      _ -> false
+    end
+  end
+end

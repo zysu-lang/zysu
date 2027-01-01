@@ -1,0 +1,228 @@
+from compiler.check import { Tree, Typed }
+from compiler.program import { StandardLibrary }
+from compiler.layout import { LayoutChange, Trivial }
+
+mod Borrow do
+  pub type Operation = :take | :discard | :forget | :lent | :view
+
+  pub fn owners(context: Context, scope: Scope, e: Typed.E) :: Ids.T do
+    case root(context, e) do
+      nil -> Ids.none()
+      id -> Scope.owners(scope, id)
+    end
+  end
+
+  pub fn root(context: Context, e: Typed.E) :: Int? do
+    let {_, _, x} = e
+
+    case x do
+      {:var, id} -> id
+      {:field, inner, _} -> root(context, inner)
+      {:item, inner, _} -> root(context, inner)
+      {:cast, inner} -> root(context, inner)
+      {:call, symbol, args} -> lender_root(context, symbol, args)
+      {:call_io, symbol, args, _} -> lender_root(context, symbol, args)
+      _ -> nil
+    end
+  end
+
+  pub fn lenders(context: Context, scope: Scope, e: Typed.E) :: Ids.T do
+    let found = owners(context, scope, e)
+
+    case root(context, e) do
+      nil -> found
+      id -> if (whole_name(e) == nil and view_root?(context, scope, id)), do: Ids.added(found, id), else: found
+    end
+  end
+
+  pub fn changing_root(context: Context, scope: Scope, e: Typed.E) :: Int? do
+    let found = root(context, e)
+
+    if (borrowed?(context, scope, e) and not steady_root?(context, scope, found, true)), do: found, else: nil
+  end
+
+  # The parameter that the result is a part of, or nil.
+  pub fn lent_index(context: Context, symbol: String) :: Int? do
+    let operation = memory_operation(context, symbol)
+
+    if (operation == :lent or operation == :view), do: 0, else: Map.get(context.lends, symbol)
+  end
+
+  pub fn result_role(context: Context, symbol: String) :: Role.T do
+    if (lent_index(context, symbol) == nil), do: :take, else: :keep
+  end
+
+  pub fn whole_name(e: Typed.E) :: Int? do
+    let {_, _, x} = e
+
+    case x do
+      {:var, id} -> id
+      {:cast, inner} -> whole_name(inner)
+      _ -> nil
+    end
+  end
+
+  pub fn whole_id(e: Typed.E) :: Int do
+    case whole_name(e) do
+      nil -> -1
+      id -> id
+    end
+  end
+
+  pub fn borrowed?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    let {_, t, x} = e
+
+    case x do
+      {:var, _} -> true
+
+      {:field, inner, _} -> borrowed?(context, scope, inner)
+
+      {:item, inner, _} -> borrowed?(context, scope, inner)
+
+      {:load, _, _} -> true
+
+      {:global, _} -> true
+
+      {:cast, inner} ->
+        borrowed?(context, scope, inner) and not LayoutChange.fresh?(context.program, Typed.type_of(inner), t)
+
+      {:call, symbol, args} -> lending_call?(context, scope, symbol, args)
+
+      {:call_io, symbol, args, _} -> lending_call?(context, scope, symbol, args)
+
+      _ -> false
+    end
+  end
+
+  pub fn loaded?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:load, _, _} -> true
+      {:global, _} -> true
+      {:field, inner, _} -> loaded?(inner)
+      {:item, inner, _} -> loaded?(inner)
+      {:cast, inner} -> loaded?(inner)
+      _ -> false
+    end
+  end
+
+  pub fn runs?(e: Typed.E) :: Bool do
+    let {_, _, x} = e
+
+    case x do
+      {:call, _, _} -> true
+      {:call_io, _, _, _} -> true
+      _ -> Tree.fold_children(x, false, fn child, found -> found or runs?(child) end)
+    end
+  end
+
+  pub fn steady?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    borrowed?(context, scope, e) and steady_root?(context, scope, root(context, e), true)
+  end
+
+  pub fn lends?(context: Context, symbol: String) :: Bool, do: lent_index(context, symbol) != nil
+
+  pub fn lending_call?(context: Context, scope: Scope, symbol: String, args: [Typed.E]) :: Bool do
+    case lent_index(context, symbol) do
+      nil -> false
+
+      slot ->
+        let arg = Tree.nth(args, slot)
+
+        steady_root?(context, scope, root(context, arg), false) and borrowed?(context, scope, arg)
+    end
+  end
+
+  pub fn owners_of_all(context: Context, scope: Scope, items: [Typed.E]) :: Ids.T do
+    List.reduce(items, Ids.none(), fn item, acc -> Ids.union(owners(context, scope, item), acc) end)
+  end
+
+  pub fn adopted?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    case root(context, e) do
+      nil -> false
+      id -> Scope.by_value?(context, scope, id)
+    end
+  end
+
+  pub fn memory_operation(context: Context, symbol: String) :: Operation? do
+    case Map.get(context.functions, symbol) do
+      nil ->
+        nil
+
+      f ->
+        let operation = operation_named(f.name)
+
+        if (operation != nil and memory_module?(f.module)), do: operation, else: nil
+    end
+  end
+
+  pub fn makes_value?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    not nothing_to_release?(context, e) and not borrowed?(context, scope, e)
+  end
+
+  pub fn nothing_to_release?(context: Context, e: Typed.E) :: Bool do
+    Trivial.type?(context.program, Typed.type_of(e)) or literal?(context, e)
+  end
+
+  pub fn fixed_part?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    literal?(context, e) or (steady?(context, scope, e) and not loaded?(e))
+  end
+
+  pub fn plain_part?(context: Context, scope: Scope, e: Typed.E) :: Bool do
+    steady?(context, scope, e) or literal?(context, e) or Trivial.by_value?(context.program, Typed.type_of(e))
+  end
+
+  fn literal?(context: Context, e: Typed.E) :: Bool do
+    let {_, t, x} = e
+
+    case x do
+      {:text, _} -> true
+      {:atom, _} -> true
+      {:int, _, _} -> true
+      {:float, _} -> true
+      {:bool, _} -> true
+      {:nothing} -> true
+      {:unit} -> true
+      {:list, [], nil} -> true
+      {:cast, inner} -> literal?(context, inner) and not LayoutChange.fresh?(context.program, Typed.type_of(inner), t)
+      _ -> false
+    end
+  end
+
+  fn lender_root(context: Context, symbol: String, args: [Typed.E]) :: Int? do
+    case lent_index(context, symbol) do
+      nil -> nil
+      slot -> root(context, Tree.nth(args, slot))
+    end
+  end
+
+  fn steady_root?(context: Context, scope: Scope, root: Int?, rootless: Bool) :: Bool do
+    case root do
+      nil -> rootless
+      id -> view_root?(context, scope, id) or Scope.steady?(scope, id)
+    end
+  end
+
+  fn view_root?(context: Context, scope: Scope, id: Int) :: Bool do
+    case Scope.type_of(scope, id) do
+      nil -> false
+      t -> View.batch?(context.program, t)
+    end
+  end
+
+  fn operation_named(name: String) :: Operation? do
+    case name do
+      "take" -> :take
+      "discard" -> :discard
+      "forget" -> :forget
+      "lent" -> :lent
+      "view" -> :view
+      _ -> nil
+    end
+  end
+
+  fn memory_module?(module: String) :: Bool do
+    StandardLibrary.in_std?(module) and (String.ends_with?(module, ".memory") or String.ends_with?(module, ".Memory"))
+  end
+end

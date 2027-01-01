@@ -1,0 +1,30 @@
+from std.internal.runtime import { Descriptor, Descriptors, Memory, ProcessCore }
+
+# A number that many processes change without locks. Copies share it, and it lives as long as one of them.
+mod Counter do
+  pub struct held: Descriptor
+
+  pub fn new(start: Int = 0) :: Counter do
+    let word: Pointer(Int) = Memory.allocate(8)
+    let freed: Descriptors.Drop = fn at -> Memory.release(ProcessCore.pointer_of(at), 8) end
+
+    word[0] = start
+    # Another process may drop the last copy, and then it runs this function.
+    Memory.share(freed)
+    let at: Int = word
+
+    %Counter{held: Descriptors.holding(at, freed)}
+  end
+
+  pub fn value(shared counter: Counter) :: Int, do: ProcessCore.load(word_of(counter))
+
+  # Adds `more`, which may be negative, and gives the number from before.
+  pub fn add(shared counter: Counter, more: Int) :: Int do
+    let word = word_of(counter)
+    let seen = ProcessCore.load_relaxed(word)
+
+    if (ProcessCore.compare(word, seen, seen + more) == seen), do: seen, else: add(counter, more)
+  end
+
+  fn word_of(shared counter: Counter) :: Pointer(Int), do: ProcessCore.word_at(Descriptors.value(counter.held))
+end

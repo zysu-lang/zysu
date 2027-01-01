@@ -1,0 +1,48 @@
+from std.io import { File }
+from std.os import { Clock }
+from builder.system import { Shell }
+from builder.project import { GitName }
+
+mod RegistryStamp do
+  pub struct
+    time: Int,
+    commit: String
+
+  pub fn read(path: String) :: RegistryStamp? do
+    case File.read(path) do
+      {:ok, text} -> parsed(String.split(text, " "))
+      {:error, _} -> nil
+    end
+  end
+
+  fn parsed(parts: [String]) :: RegistryStamp? do
+    case parts do
+      [time, commit] when GitName.commit?(commit) ->
+        case String.to_int(time) do
+          nil -> nil
+          number -> %RegistryStamp{time: number, commit: commit}
+        end
+
+      _ -> nil
+    end
+  end
+
+  pub fn write(path: String, commit: String) :: :ok do
+    let _ = Shell.replaced(path, "#{Clock.now()} #{commit}")
+
+    :ok
+  end
+
+  pub fn minutes(stamp: RegistryStamp?) :: Int do
+    case stamp do
+      nil -> 0
+      found -> (Clock.now() - found.time) / 60
+    end
+  end
+
+  pub fn recent?(stamp: RegistryStamp) :: Bool do
+    stamp.time <= Clock.now() and stamp.time > Clock.now() - seconds_in_use()
+  end
+
+  fn seconds_in_use() :: Int, do: 600
+end

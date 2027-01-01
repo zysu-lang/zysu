@@ -1,0 +1,8 @@
+from compiler.types import { Type }
+from compiler.check import { Typed }
+
+mod PatternShape do
+  pub struct
+    alternative: Type.T,
+    parts: [Typed.PatPlaced]
+end

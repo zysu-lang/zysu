@@ -1,0 +1,79 @@
+from compiler.syntax import { Ast, Decl }
+
+mod UnionDecoder do
+  pub fn functions(c: Codec, name: String, variants: [Variant]) :: [Decl] do
+    let enum = Variant.enum?(variants)
+    let begin = if (enum), do: "begin_enum", else: "begin_variant"
+    let begun = Node.helped(c, begin, [Node.changed(c, "d"), Node.text(c, name), Node.name(c, "u")])
+    let bodies = List.map(variants, fn variant ->
+      if (enum), do: Node.ok(c, value(c, variant)), else: decoded(c, variant)
+    end)
+    let read = FunctionNode.chosen(c, "which", bodies, FunctionNode.unknown_variant(c, name))
+
+    [
+      FunctionNode.decode(c, [Node.bound(c, "u", Node.note(c, name, {"type", -1})), Node.then(c, begun, [read])]),
+      FunctionNode.which(c, "which", name, "variant", List.length(variants))
+    ] ++ List.flat_map(variants, fn variant -> inline_decoders(c, name, variant) end)
+  end
+
+  fn inline(variant: Variant, payload: Int) :: String, do: "inline_v#{variant.index}_#{payload}"
+
+  fn inline_decoders(c: Codec, name: String, variant: Variant) :: [Decl] do
+    List.flatten(List.map_with_index(variant.payloads, fn t, index ->
+      let place = Variant.place(variant, name, index)
+
+      AtomCodec.decoders(c, place, inline(variant, index), name <> "." <> variant.tag, t)
+    end))
+  end
+
+  fn value(c: Codec, variant: Variant) :: Ast.Expr do
+    let tag = Node.atom(c, variant.tag)
+    let names = List.map(Variant.names(variant, "v"), fn name -> Node.name(c, name) end)
+
+    if (names == []), do: tag, else: {:tuple, c.at, [tag | names]}
+  end
+
+  fn decoded(c: Codec, variant: Variant) :: Ast.Expr do
+    let d = Node.changed(c, "d")
+    let form = Node.atom(c, Variant.form_text(variant))
+    let count = Node.int(c, List.length(variant.payloads))
+    let ended = Node.helped(c, "end_variant", [d, form, Node.name(c, "u")])
+    let whole = Node.then(c, ended, [Node.ok(c, value(c, variant))])
+    let payload = Node.helped(c, "payload", [d, form, count, Node.name(c, "u")])
+
+    Node.then(c, payload, [values(c, variant, variant.payloads, 0, whole)])
+  end
+
+  fn values(c: Codec, variant: Variant, payloads: [Ast.Type], index: Int, whole: Ast.Expr) :: Ast.Expr do
+    case payloads do
+      [] -> whole
+
+      [t | rest] ->
+        let read = {
+          :case,
+          c.at,
+          AtomCodec.decoded(c, inline(variant, index), t),
+          [
+            Node.clause(c, Node.ok_pattern(c, Node.named(c, "v#{index}")), values(c, variant, rest, index + 1, whole)),
+            Node.clause(c, Node.error_pattern(c), Node.failed(c, misread(c, variant, index)))
+          ]
+        }
+
+        if (variant.form == :many) do
+          let count = List.length(variant.payloads)
+          let short = Node.refused(c, "expected", [Node.text(c, "#{count} values for #{variant.tag}"), Node.nothing(c)])
+
+          Node.then(c, Node.helped(c, "next_element", [Node.changed(c, "d")]), short, read)
+        else
+          read
+        end
+    end
+  end
+
+  fn misread(c: Codec, variant: Variant, index: Int) :: Ast.Expr do
+    let error = Node.name(c, "e")
+    let at_index = if (variant.form == :many), do: Node.under(c, error, "index", Node.int(c, index)), else: error
+
+    Node.under(c, at_index, "variant", Node.text(c, variant.tag))
+  end
+end

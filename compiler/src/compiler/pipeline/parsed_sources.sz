@@ -1,0 +1,87 @@
+from std.collections import { Slice }
+from compiler.work import { Parallel }
+from compiler.syntax.lexer import { Lexer }
+from compiler.syntax.parser import { Parser }
+from compiler.program.collect import { Collect }
+from compiler.syntax import { Asserted, Lines, Token }
+
+mod ParsedSources do
+  pub fn all(sources: [Compile.Source]) :: [Compile.Parsed] do
+    Parallel.map(sources, files_of_a_task(), fn source ->
+      let {path, src} = source
+
+      {path, parse(path, src, Lexer.run(src))}
+    end)
+  end
+
+  pub fn program(sources: [Compile.Source], known: [Compile.Parsed]) :: [Compile.Parsed] do
+    let table = Map.from_pairs(known)
+
+    Parallel.map(sources, 256, fn source ->
+      let {path, src} = source
+
+      case Map.get(table, path) do
+        nil -> {path, parse(path, src, Lexer.run(src))}
+        found -> {path, found}
+      end
+    end)
+  end
+
+  pub fn library(sources: [Compile.Source]) :: {[Compile.Parsed], [String]} do
+    let {parsed, atoms} = List.unzip(Parallel.map(sources, files_of_a_task(), fn source ->
+      let {path, src} = source
+      let tokens = Lexer.run(src)
+
+      {{path, parse(path, src, tokens)}, Map.keys(with_atoms(Map.new(), tokens))}
+    end))
+    let known = List.reduce(List.flatten(atoms), Map.new(), fn name, all -> Map.put(all, name, true) end)
+
+    {parsed, List.sort(Map.keys(known), fn a, b -> String.before?(a, b) end)}
+  end
+
+  fn files_of_a_task() :: Int, do: 8
+
+  pub fn files(parsed: [Compile.Parsed], package: (String) -> String) :: Collect.Files do
+    List.flat_map(parsed, fn file ->
+      case file do
+        {path, {:ok, items, _}} -> [{path, package(path), items}]
+        _ -> []
+      end
+    end)
+  end
+
+  pub fn problems(parsed: [Compile.Parsed]) :: [Compile.Problem] do
+    List.flat_map(parsed, fn file ->
+      case file do
+        {path, {:error, at, message}} -> Diagnostics.problems(path, at, message)
+        {path, {:ok, _, faults}} -> List.map(faults, fn fault -> {path, fault} end)
+      end
+    end)
+  end
+
+  fn parse(path: String, src: String, tokens: Lexer.Checked(Lexer.Tokens)) :: Compile.Parse do
+    case tokens do
+      {:error, at, message} ->
+        {:error, at, message}
+
+      {:ok, found} ->
+        let {items, faults} = Parser.run(Lines.new(src), Asserted.placed(found, path, src))
+
+        {:ok, items, if (Asserted.of_tests?(path)), do: faults, else: faults ++ TestPlace.wrong(items)}
+    end
+  end
+
+  fn with_atoms(sink atoms: %{String => Bool}, tokens: Lexer.Checked(Lexer.Tokens)) :: %{String => Bool} do
+    case tokens do
+      {:error, _, _} -> atoms
+      {:ok, found} -> Slice.reduce(found, atoms, fn token, known -> with_atom(known, token) end)
+    end
+  end
+
+  fn with_atom(sink atoms: %{String => Bool}, token: Token.T) :: %{String => Bool} do
+    case token do
+      {:atom, _, name} -> Map.put(atoms, name, true)
+      _ -> atoms
+    end
+  end
+end

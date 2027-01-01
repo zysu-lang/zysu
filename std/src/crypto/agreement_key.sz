@@ -1,0 +1,54 @@
+from std.internal.crypto import { CurveCrypto }
+from std.internal.runtime import { Descriptor, Descriptors }
+
+# ECDH over P-256: two sides exchange public keys and get the same secret.
+#
+#   with {:ok, secret} <- AgreementKey.shared(mine, theirs) do
+#     {:ok, Hkdf.key(secret, 32, info: both_public_keys)}
+#   end
+#
+# It does not prove who the other side is, unless its public key is signed or already known. To encrypt for a public
+# key, use `Hpke`. Never printed, and zeroed when its last copy is freed.
+mod AgreementKey do
+  pub type Failure = EcdsaKey.Failure
+
+  pub struct held: Descriptor
+
+  # A random key. `:unsupported` without a C library, as BoringSSL is missing.
+  pub fn generate() :: {:ok, AgreementKey} | {:error, :unsupported} do
+    if (CurveCrypto.available?()), do: {:ok, kept(CurveCrypto.drawn())}, else: {:error, :unsupported}
+  end
+
+  pub fn from_bytes(octets: Binary) :: Result(AgreementKey, Failure) do
+    if (not CurveCrypto.available?()) do
+      {:error, :unsupported}
+    else
+      case CurveCrypto.private_of(octets) do
+        0 -> {:error, :bad_key}
+        key -> {:ok, kept(key)}
+      end
+    end
+  end
+
+  pub fn public(key: AgreementKey) :: Binary, do: CurveCrypto.point(Descriptors.value(key.held))
+
+  # The 32 bytes that both sides get: derive keys from them with `Hkdf.key`. `:bad_key`: `other` is not valid.
+  pub fn shared(key: AgreementKey, other: Binary) :: {:ok, Binary} | {:error, :bad_key} do
+    case CurveCrypto.public_of(other) do
+      0 ->
+        {:error, :bad_key}
+
+      point ->
+        let secret = CurveCrypto.agreed(Descriptors.value(key.held), point)
+
+        CurveCrypto.released(point)
+        if (secret == nil), do: {:error, :bad_key}, else: {:ok, secret}
+    end
+  end
+
+  pub fn reveal(key: AgreementKey) :: Binary, do: CurveCrypto.scalar(Descriptors.value(key.held))
+
+  fn kept(key: Int) :: AgreementKey do
+    %AgreementKey{held: Descriptors.holding(key, fn made -> CurveCrypto.released(made) end)}
+  end
+end

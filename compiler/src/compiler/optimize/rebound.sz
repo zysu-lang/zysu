@@ -1,0 +1,35 @@
+from compiler.check import { Body, BoundNames, Tree, Typed }
+
+mod Rebound do
+  pub fn names(b: Body) :: [Int], do: repeated(bound(b.code, copy b.params), [])
+
+  fn repeated(ids: [Int], sink acc: [Int]) :: [Int] do
+    case ids do
+      [] ->
+        acc
+
+      [id | rest] ->
+        let again = List.member?(rest, id) and not List.member?(acc, id)
+
+        repeated(rest, if (again), do: [id | acc], else: acc)
+    end
+  end
+
+  fn bound(e: Typed.E, sink acc: [Int]) :: [Int] do
+    let {_, _, x} = e
+    let here = case x do
+      {:let, id, _} -> [id | acc]
+      {:assign, id, _} -> [id, id | acc]
+      {:call_io, _, _, outs} -> outs ++ outs ++ acc
+      {:for, id, _, _, _} -> [id | acc]
+      {:for_range, id, _, _} -> [id | acc]
+      {:match, pat, _} -> BoundNames.of(pat) ++ acc
+      {:case, _, arms} -> BoundNames.of_arms(arms) ++ acc
+      {:with, holder, steps, _, _} -> [holder | List.flat_map(steps, fn step -> BoundNames.of_step(step) end) ++ acc]
+      {:lambda, ids, _, code} -> bound(code, ids ++ acc)
+      _ -> acc
+    end
+
+    Tree.fold_children(x, here, fn child, inner -> bound(child, inner) end)
+  end
+end

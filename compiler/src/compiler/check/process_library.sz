@@ -1,0 +1,27 @@
+from compiler.types import { Type }
+from compiler.program import { Fun, StandardLibrary }
+
+mod ProcessLibrary do
+  pub fn module(context: Context) :: String, do: StandardLibrary.std_full(context.program, "Processes")
+
+  pub fn type_named(context: Context, name: String, args: [Type.T]) :: Type.T do
+    {:named, module(context), name, args}
+  end
+
+  pub fn called(context: Context, scope: Scope, name: String, ret: Type.T, args: [Typed.E]) :: {Typed.E, Scope} do
+    let {made, needs} = Need.library(context.program, module(context), name, ret, args)
+
+    {made, Scope.need(scope, needs)}
+  end
+
+  pub fn inbox(f: Fun) :: Type.T do
+    case f.inbox do
+      nil -> :never
+      found -> found
+    end
+  end
+
+  pub fn own_pid(context: Context, scope: Scope) :: {Typed.E, Scope} do
+    called(context, scope, "self_handle", {:pid, inbox(context.function)}, [])
+  end
+end

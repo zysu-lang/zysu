@@ -1,0 +1,63 @@
+mod CpuTls do
+  pub asm(@x86_64.att) fn heap_current() :: Pointer(Pointer(UInt8)) do
+    movq %fs:0, %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn heap_set(heap: Pointer(Pointer(UInt8))) :: :ok do
+    movq %rdi, %fs:0
+    xorl %eax, %eax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn task_current() :: Pointer(Int) do
+    movq %fs:8, %rax
+    ret
+  end
+
+  pub asm(@x86_64.att) fn task_set(task: Pointer(Int)) :: :ok do
+    movq %rdi, %fs:8
+    testq %rdi, %rdi
+    jz .Ltask_set_none
+    movq 120(%rdi), %rax
+    movq %rax, %fs:16
+    ret
+    .Ltask_set_none:
+    movq %fs:24, %rax
+    movq %rax, %fs:16
+    ret
+  end
+
+  pub fn limit_key_made() :: :ok, do: :ok
+
+  pub fn sanitizer_bounds_set(_bottom: Int, _size: Int) :: :ok do
+    :ok
+  end
+
+  pub fn sanitizer_bottom() :: Int, do: 0
+
+  pub fn sanitizer_size() :: Int, do: 0
+
+  pub asm(@x86_64.att) fn thread_limit_set(limit: Int) :: :ok do
+    movq %rdi, %fs:24
+    movq %rdi, %fs:16
+    ret
+  end
+
+  # Stack bytes left, as the function entry check computes it. Huge when checks are off, because the limit is then 0.
+  pub asm(@x86_64.att) fn room() :: Int as "zy_stack_room" do
+    movq %rsp, %rax
+    subq %fs:16, %rax
+    retq
+  end
+
+  pub asm(@x86_64.att) fn limit_off() :: :ok do
+    movq %fs:8, %rax
+    testq %rax, %rax
+    jz .Llimit_off_none
+    movq $0, 120(%rax)
+    .Llimit_off_none:
+    movq $0, %fs:16
+    ret
+  end
+end

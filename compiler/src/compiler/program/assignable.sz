@@ -1,0 +1,174 @@
+from compiler.types import { Type, TypeParts }
+
+mod Assignable do
+  # Where a number may be boxed as an optional: `:whole` only as the whole value, `:any` also in its parts, which needs
+  # the value to be rebuilt.
+  type Boxes = :whole | :none | :any
+
+  pub fn assignable?(p: Program, source: Type.T, to: Type.T) :: Bool, do: fits?(p, source, to, 0, :whole)
+
+  pub fn same?(p: Program, first: Type.T, second: Type.T) :: Bool do
+    first == second or (assignable?(p, first, second) and assignable?(p, second, first))
+  end
+
+  # Whether the value can be rebuilt as the other type, as for an argument of a generic function whose variables became
+  # wider. Messages in a mailbox cannot.
+  pub fn made_again?(p: Program, source: Type.T, to: Type.T) :: Bool, do: fits?(p, source, to, 0, :any)
+
+  fn fits?(p: Program, source: Type.T, to: Type.T, depth: Int, boxes: Boxes) :: Bool do
+    if (TypeParts.too_deep?(depth) or same_named?(p, {source, to}, depth + 1, inside(boxes))) do
+      true
+    else
+      resolved_fits?(p, {source, to}, {Types.resolve(p, source), Types.resolve(p, to)}, depth + 1, boxes)
+    end
+  end
+
+  fn inside(boxes: Boxes) :: Boxes, do: if (boxes == :any), do: :any, else: :none
+
+  fn resolved_fits?(
+    p: Program,
+    written: {Type.T, Type.T},
+    shapes: {Type.T, Type.T},
+    depth: Int,
+    boxes: Boxes
+  ) :: Bool do
+    let {source, to} = written
+
+    case shapes do
+      {:never, _} -> true
+
+      {{:union, alts}, _} -> List.all?(alts, fn alt -> fits?(p, alt, to, depth, boxes) end)
+
+      {_, {:union, alts}} -> List.any?(alts, fn alt -> fits?(p, source, alt, depth, boxes) end)
+
+      {:nothing, {:opt, _}} -> true
+
+      {{:opt, given}, {:opt, wanted}} -> fits?(p, given, wanted, depth, inside(boxes))
+
+      {given, {:opt, wanted}} ->
+        (boxes != :none or not Types.raw?(p, given)) and fits?(p, source, wanted, depth, boxes)
+
+      {given, wanted} -> same_shape?(p, {given, wanted}, depth, inside(boxes)) or handle?(given, wanted)
+    end
+  end
+
+  fn same_named?(p: Program, written: {Type.T, Type.T}, depth: Int, boxes: Boxes) :: Bool do
+    case written do
+      {{:named, module, name, xs}, {:named, other, short, ys}} ->
+        let {source, _} = written
+
+        module == other and name == short and
+          (xs == ys or (pairwise?(p, {xs, ys}, depth, boxes) and not mailbox?(p, source, [])))
+
+      _ -> false
+    end
+  end
+
+  fn mailbox?(p: Program, t: Type.T, seen: [Type.T]) :: Bool do
+    case t do
+      {:pid, message} -> message != :nothing
+
+      {:reply, _} -> true
+
+      {:named, _, _, _} ->
+        let body = Types.resolve(p, t)
+
+        body != t and not List.member?(seen, t) and mailbox?(p, body, [t | seen])
+
+      _ -> List.any?(TypeParts.of(t), fn part -> mailbox?(p, part, seen) end)
+    end
+  end
+
+  fn pairwise?(p: Program, pairs: {[Type.T], [Type.T]}, depth: Int, boxes: Boxes) :: Bool do
+    case pairs do
+      {[], []} -> true
+      {[x | more], [y | others]} -> fits?(p, x, y, depth, boxes) and pairwise?(p, {more, others}, depth, boxes)
+      _ -> false
+    end
+  end
+
+  fn handle?(given: Type.T, wanted: Type.T) :: Bool do
+    case {given, wanted} do
+      {:nothing, {:pointer, _}} -> true
+      {:nothing, {:pid, _}} -> true
+      {:nothing, {:reply, _}} -> true
+      {{:pid, _}, {:pointer, _}} -> true
+      {{:reply, _}, {:pointer, _}} -> true
+      {{:pointer, _}, {:pid, _}} -> true
+      {{:pointer, _}, {:reply, _}} -> true
+      _ -> false
+    end
+  end
+
+  fn same_shape?(p: Program, shapes: {Type.T, Type.T}, depth: Int, boxes: Boxes) :: Bool do
+    case shapes do
+      {:unit, _} -> false
+
+      {{:tuple, xs}, {:tuple, ys}} -> pairwise?(p, {xs, ys}, depth, boxes)
+
+      {{:list, x}, {:list, y}} -> fits?(p, x, y, depth, boxes)
+
+      {{:array, x}, {:array, y}} -> fits?(p, x, y, depth, boxes)
+
+      {{:map, x}, {:map, y}} -> fits?(p, x, y, depth, boxes)
+
+      {{:pointer, x}, {:pointer, y}} -> fits?(p, x, y, depth, boxes)
+
+      {{:pid, x}, {:pid, y}} -> y == :nothing or x == y or x == own_message() or address?(p, x, y, depth)
+
+      {{:reply, x}, {:reply, y}} -> same_message?(p, x, y, depth)
+
+      {{:fn, params, ret}, {:fn, wanted_params, wanted_ret}} ->
+        fits?(p, ret, wanted_ret, depth, boxes) and pairwise?(p, {wanted_params, params}, depth, boxes)
+
+      {{:record, name, xs}, {:record, other, ys}} ->
+        name == other and (xs == ys or (pairwise?(p, {xs, ys}, depth, boxes) and pairwise?(p, {ys, xs}, depth, boxes)))
+
+      {given, wanted} -> given == wanted
+    end
+  end
+
+  # A Pid whose message type is unknown cannot be used as a Pid of any type.
+  fn address?(p: Program, sent: Type.T, read: Type.T, depth: Int) :: Bool do
+    sent != :nothing and not unsaid?(sent) and same_message?(p, sent, read, depth)
+  end
+
+  pub fn unsaid?(t: Type.T) :: Bool do
+    t == :never or List.any?(TypeParts.of(t), fn part -> unsaid?(part) end)
+  end
+
+  # Stands for the message type of `self()` while it is inferred. No program can write this atom.
+  pub fn own_message() :: Type.T, do: {:atom, "the message of this process"}
+
+  # Messages in a mailbox cannot be converted, so both ends need the same alternatives in the same order.
+  fn same_message?(p: Program, sent: Type.T, read: Type.T, depth: Int) :: Bool do
+    case {sent, read} do
+      {:never, _} -> true
+
+      {{:named, module, name, xs}, {:named, other, short, ys}} when module == other and name == short ->
+        same_messages?(p, xs, ys, depth)
+
+      _ ->
+        sent == read or TypeParts.too_deep?(depth) or
+          same_parts?(p, Types.resolve(p, sent), Types.resolve(p, read), depth + 1)
+    end
+  end
+
+  fn same_parts?(p: Program, sent: Type.T, read: Type.T, depth: Int) :: Bool do
+    let {first, second} = {TypeParts.mapped(sent, fn _ -> :never end), TypeParts.mapped(read, fn _ -> :never end)}
+
+    sent == read or (
+      first == second and
+      TypeParts.of(sent) != [] and
+      same_messages?(p, TypeParts.of(sent), TypeParts.of(read), depth)
+    )
+  end
+
+  fn same_messages?(p: Program, sent: [Type.T], read: [Type.T], depth: Int) :: Bool do
+    List.all?(List.zip(sent, read), fn pair ->
+      let {x, y} = pair
+
+      same_message?(p, x, y, depth)
+    end)
+  end
+end

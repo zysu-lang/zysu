@@ -1,0 +1,79 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Token }
+from compiler.syntax.lexer import { WordName }
+
+mod Import do
+  type Origin = {:ok, String, String?, Tokens} | {:error, Int, Msg.T}
+
+  pub fn whole(at: Int, tokens: Tokens) :: Parsed(Ast.Item) do
+    with {:ok, package, module, rest} <- origin(tokens, []), {:ok, local, rest} <- renamed(rest) do
+      {:ok, {:load, at, package, module, local}, rest}
+    end
+  end
+
+  pub fn picked(at: Int, tokens: Tokens) :: Parsed(Ast.Item) do
+    with {:ok, package, module, rest} <- origin(tokens, []),
+         {:ok, rest} <- Parsed.expect(rest, :import, :expected_import),
+         {:ok, rest} <- Parsed.expect(rest, :lbrace, :expected_lbrace),
+         {:ok, picks, rest} <- Parsed.ended(Parsed.separated(rest, &pick/1), :rbrace, :expected_rbrace),
+         {:ok, space, rest} <- renamed(rest) do
+      {:ok, {:pick, at, package, module, spaced(picks, space)}, rest}
+    end
+  end
+
+  fn origin(tokens: Tokens, parts: [String]) :: Origin do
+    case tokens do
+      [{:name, _, part}, {:sym, _, :dot} | rest] -> origin(rest, [part | parts])
+      [{:name, _, part} | rest] -> {:ok, String.join(List.reverse([part | parts]), "."), nil, rest}
+      [{:module, _, name} | rest] -> {:ok, String.join(List.reverse(parts), "."), name, rest}
+      _ -> Parsed.unexpected(tokens, :expected_package_or_module)
+    end
+  end
+
+  fn renamed(tokens: Tokens) :: Parsed(String?) do
+    case tokens do
+      [{:kw, _, :as}, {:module, _, name} | rest] -> {:ok, name, rest}
+      [{:kw, _, :as}, {:name, _, name} | rest] -> {:ok, name, rest}
+      [{:kw, _, :as} | rest] -> Parsed.unexpected(rest, :expected_name_after_as)
+      _ -> {:ok, nil, tokens}
+    end
+  end
+
+  fn pick(tokens: Tokens) :: Parsed(Ast.Pick) do
+    case tokens do
+      [{:module, at, name} | rest] -> pick(at, name, rest)
+
+      [{:name, at, name} | rest] -> pick(at, name, rest)
+
+      # A keyword can be imported under another name.
+      [{:kw, at, word}, {:kw, _, :as}, {:name, _, local} | rest] when WordName.nameable?(word) ->
+        {:ok, {at, Token.show(word), local}, rest}
+
+      [{:kw, at, word} | _] when WordName.nameable?(word) -> {:error, at, Msg.of(:import_word, [Token.show(word)])}
+
+      _ -> Parsed.unexpected(tokens, :expected_import_item)
+    end
+  end
+
+  fn pick(at: Int, name: String, tokens: Tokens) :: Parsed(Ast.Pick) do
+    with {:ok, local, rest} <- renamed(tokens) do
+      case local do
+        nil -> {:ok, {at, name, name}, rest}
+        chosen -> {:ok, {at, name, chosen}, rest}
+      end
+    end
+  end
+
+  fn spaced(picks: [Ast.Pick], space: String?) :: [Ast.Pick] do
+    case space do
+      nil -> picks
+
+      prefix ->
+        List.map(picks, fn pick ->
+          let {at, name, local} = pick
+
+          {at, name, prefix <> "." <> local}
+        end)
+    end
+  end
+end

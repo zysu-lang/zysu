@@ -1,0 +1,1040 @@
+from std.internal.runtime import { Memory }
+from std.codec import { Decoder, DecodeError, JsonFault }
+
+mod JsonDecoder do
+  pub struct
+    input: String,
+    at: Int,
+    key_at: Int,
+    key_size: Int,
+    escaped: Bool,
+    scratch: String,
+    depth: Int,
+    fresh: Bool,
+    # An alternative that holds a record is open, its value not read yet. A record has its fields next to the tag, and a
+    # custom `impl` that writes anything else has it in "value".
+    merge: Bool,
+    boxed: Bool,
+    union: String,
+    # `apart` is the depth of each open "value", and `absent` the error when "value" is missing.
+    apart: [Int] = [],
+    absent: DecodeError? = nil
+
+  pub fn new(text: String) :: JsonDecoder do
+    %JsonDecoder{
+      input: text,
+      at: 0,
+      key_at: 0,
+      key_size: 0,
+      escaped: false,
+      scratch: "",
+      depth: 0,
+      fresh: false,
+      merge: false,
+      boxed: false,
+      union: ""
+    }
+  end
+
+  pub fn ended?(inout d: JsonDecoder) :: Bool do
+    blank(&d)
+    d.at == d.input.size
+  end
+
+  pub fn byte(d: JsonDecoder) :: Int do
+    if (d.at < d.input.size) do
+      let b: Int = d.input.bytes[d.at]
+
+      b
+    else
+      -1
+    end
+  end
+
+  pub fn byte_at(d: JsonDecoder, index: Int) :: Int do
+    if (index < d.input.size) do
+      let b: Int = d.input.bytes[index]
+
+      b
+    else
+      -1
+    end
+  end
+
+  pub fn blank(inout d: JsonDecoder) :: :ok do
+    let bytes = d.input.bytes
+    let size = d.input.size
+    var i = d.at
+    var going = true
+
+    while (going and i < size) do
+      let b = bytes[i]
+
+      if (b == 32 or b == 10 or b == 13 or b == 9) do
+        i = i + 1
+        :ok
+      else
+        going = false
+        :ok
+      end
+    end
+    d.at = i
+    :ok
+  end
+
+  pub fn syntax(d: JsonDecoder, fault: JsonFault) :: DecodeError do
+    %DecodeError{reason: {:json, fault}, at: d.at, kind: :syntax}
+  end
+
+  pub fn data(d: JsonDecoder, message: String) :: DecodeError, do: data(d, {:message, message})
+
+  pub fn data(d: JsonDecoder, reason: DecodeError.Reason) :: DecodeError, do: %DecodeError{reason: reason, at: d.at}
+
+  pub fn expected(d: JsonDecoder, what: String) :: DecodeError do
+    let b = byte(d)
+    let absent = d.absent
+
+    cond do
+      absent != nil -> absent
+
+      b == 34 -> data(d, {:expected, what, "a string"})
+
+      b == 123 -> data(d, {:expected, what, "an object"})
+
+      b == 91 -> data(d, {:expected, what, "an array"})
+
+      literal?(d, "true") -> data(d, {:expected, what, "true"})
+
+      literal?(d, "false") -> data(d, {:expected, what, "false"})
+
+      literal?(d, "null") -> data(d, {:expected, what, "null"})
+
+      b == 45 or digit?(b) ->
+        let past = number_end(d, d.at)
+
+        if (past < 0) do
+          syntax(d, :number)
+        else
+          data(d, {:expected, what, String.slice(d.input, d.at, past - d.at)})
+        end
+
+      b < 0 -> syntax(d, :text_ended)
+
+      true -> syntax(d, :value_expected)
+    end
+  end
+
+  pub fn literal?(d: JsonDecoder, word: String) :: Bool, do: String.matches_at?(d.input, d.at, word)
+
+  pub fn digit?(b: Int) :: Bool, do: JsonScan.digit?(b)
+
+  pub fn number_end(d: JsonDecoder, index: Int) :: Int, do: JsonScan.number_end(d.input.bytes, index, d.input.size)
+
+  pub fn opened(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    if (d.depth >= 256) do
+      {:error, syntax(d, :nesting_limit)}
+    else
+      d.depth = d.depth + 1
+      d.at = d.at + 1
+      d.fresh = true
+      {:ok, :ok}
+    end
+  end
+
+  pub fn closed(inout d: JsonDecoder) :: :ok do
+    d.depth = d.depth - 1
+    d.at = d.at + 1
+    d.fresh = false
+    :ok
+  end
+
+  pub fn scan(d: JsonDecoder, start: Int) :: Int do
+    let bytes = d.input.bytes
+    let size = d.input.size
+    var i = start
+    var going = true
+
+    while (going) do
+      i = i + JsonScan.plain(bytes + i, size - i)
+      if (i < size and bytes[i] >= 128) do
+        let first: Int = bytes[i]
+        let width = JsonScan.utf8_width(bytes, i, size, first)
+
+        if (width == 0) do
+          going = false
+          i = -2 - i
+          :ok
+        else
+          i = i + width
+          :ok
+        end
+      else
+        going = false
+        :ok
+      end
+    end
+    i
+  end
+
+  pub fn held(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    let start = d.at + 1
+    let stop = scan(d, start)
+
+    cond do
+      stop >= 0 and byte_at(d, stop) == 34 ->
+        d.key_at = start
+        d.key_size = stop - start
+        d.escaped = false
+        d.at = stop + 1
+        {:ok, :ok}
+
+      true ->
+        case built(&d, start, stop) do
+          {:ok, text} ->
+            d.scratch = text
+            d.escaped = true
+            {:ok, :ok}
+
+          {:error, e} -> {:error, e}
+        end
+    end
+  end
+
+  pub fn text(inout d: JsonDecoder) :: Result(String, DecodeError) do
+    let start = d.at + 1
+    let stop = scan(d, start)
+
+    if (stop >= 0 and byte_at(d, stop) == 34) do
+      d.at = stop + 1
+      d.fresh = false
+      {:ok, String.slice(d.input, start, stop - start)}
+    else
+      d.fresh = false
+      built(&d, start, stop)
+    end
+  end
+
+  fn built(inout d: JsonDecoder, start: Int, stop: Int) :: Result(String, DecodeError) do
+    if (stop < 0) do
+      d.at = -2 - stop
+      {:error, syntax(d, :utf8)}
+    else
+      pieces(&d, stop, String.slice(d.input, start, stop - start))
+    end
+  end
+
+  fn pieces(inout d: JsonDecoder, stop: Int, sink acc: String) :: Result(String, DecodeError) do
+    let b = byte_at(d, stop)
+
+    d.at = stop
+    cond do
+      b == 34 ->
+        d.at = stop + 1
+        {:ok, acc}
+
+      b < 0 -> {:error, syntax(d, :string_open)}
+
+      b < 32 -> {:error, syntax(d, :control_character)}
+
+      b == 92 ->
+        case escape(&d, stop + 1) do
+          {:error, e} -> {:error, e}
+
+          {:ok, {part, past}} ->
+            let next = scan(d, past)
+
+            if (next < 0) do
+              d.at = -2 - next
+              {:error, syntax(d, :utf8)}
+            else
+              let joined = String.appended(String.appended(acc, part), String.slice(d.input, past, next - past))
+
+              pieces(&d, next, joined)
+            end
+        end
+
+      true -> {:error, syntax(d, :string_character)}
+    end
+  end
+
+  fn escape(inout d: JsonDecoder, index: Int) :: Result({String, Int}, DecodeError) do
+    let b = byte_at(d, index)
+
+    d.at = index
+    cond do
+      b == 34 or b == 47 or b == 92 -> {:ok, {String.from_byte(b), index + 1}}
+      b == 98 -> {:ok, {String.from_byte(8), index + 1}}
+      b == 102 -> {:ok, {String.from_byte(12), index + 1}}
+      b == 110 -> {:ok, {"\n", index + 1}}
+      b == 114 -> {:ok, {"\r", index + 1}}
+      b == 116 -> {:ok, {"\t", index + 1}}
+      b == 117 -> unicode(&d, index + 1)
+      true -> {:error, syntax(d, :escape_unknown)}
+    end
+  end
+
+  fn four(d: JsonDecoder, index: Int) :: Int, do: JsonScan.four(d.input.bytes, index, d.input.size)
+
+  fn unicode(inout d: JsonDecoder, index: Int) :: Result({String, Int}, DecodeError) do
+    let high = four(d, index)
+
+    d.at = index
+    cond do
+      high < 0 -> {:error, syntax(d, :escape_digits)}
+
+      high < 55296 or high >= 57344 -> {:ok, {JsonScan.codepoint(high), index + 4}}
+
+      high >= 56320 -> {:error, syntax(d, :low_surrogate_alone)}
+
+      byte_at(d, index + 4) != 92 or byte_at(d, index + 5) != 117 ->
+        d.at = index + 4
+        {:error, syntax(d, :low_surrogate_expected)}
+
+      true ->
+        let low = four(d, index + 6)
+
+        if (low >= 56320 and low < 57344) do
+          {:ok, {JsonScan.codepoint(65536 + (high - 55296) * 1024 + low - 56320), index + 10}}
+        else
+          d.at = index + 6
+          {:error, syntax(d, :low_surrogate_expected)}
+        end
+    end
+  end
+
+  pub fn member(inout d: JsonDecoder) :: Result(Bool, DecodeError) do
+    blank(&d)
+    let b = byte(d)
+
+    cond do
+      b == 125 ->
+        closed(&d)
+        {:ok, false}
+
+      d.fresh -> keyed(&d)
+
+      b == 44 ->
+        d.at = d.at + 1
+        blank(&d)
+        keyed(&d)
+
+      b < 0 -> {:error, syntax(d, :text_ended)}
+
+      true -> {:error, syntax(d, :object_open)}
+    end
+  end
+
+  fn keyed(inout d: JsonDecoder) :: Result(Bool, DecodeError) do
+    if (byte(d) != 34) do
+      {:error, syntax(d, :key_expected)}
+    else
+      case held(&d) do
+        {:error, e} -> {:error, e}
+
+        {:ok, _} ->
+          blank(&d)
+          if (byte(d) != 58) do
+            {:error, syntax(d, :colon_expected)}
+          else
+            d.at = d.at + 1
+            d.fresh = false
+            {:ok, true}
+          end
+      end
+    end
+  end
+
+  pub fn key_is?(d: JsonDecoder, key: String) :: Bool do
+    if (d.escaped) do
+      d.scratch == key
+    else
+      d.key_size == key.size and Memory.same?(d.input.bytes + d.key_at, key.bytes, key.size)
+    end
+  end
+
+  pub fn key_string(d: JsonDecoder) :: String do
+    if (d.escaped), do: d.scratch, else: String.slice(d.input, d.key_at, d.key_size)
+  end
+
+  pub fn skip(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    blank(&d)
+    let b = byte(d)
+
+    cond do
+      b == 34 ->
+        case text(&d) do
+          {:ok, _} -> {:ok, :ok}
+          {:error, e} -> {:error, e}
+        end
+
+      b == 123 ->
+        case opened(&d) do
+          {:error, e} -> {:error, e}
+          {:ok, _} -> skip_members(&d)
+        end
+
+      b == 91 ->
+        case opened(&d) do
+          {:error, e} -> {:error, e}
+          {:ok, _} -> skip_elements(&d)
+        end
+
+      b == 45 or digit?(b) ->
+        let past = number_end(d, d.at)
+
+        if (past < 0) do
+          {:error, syntax(d, :number)}
+        else
+          d.at = past
+          d.fresh = false
+          {:ok, :ok}
+        end
+
+      literal?(d, "true") -> word(&d, 4)
+
+      literal?(d, "null") -> word(&d, 4)
+
+      literal?(d, "false") -> word(&d, 5)
+
+      b < 0 -> {:error, syntax(d, :text_ended)}
+
+      true -> {:error, syntax(d, :value_expected)}
+    end
+  end
+
+  fn word(inout d: JsonDecoder, size: Int) :: Result(:ok, DecodeError) do
+    d.at = d.at + size
+    d.fresh = false
+    {:ok, :ok}
+  end
+
+  pub fn skip_members(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    case member(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:ok, :ok}
+
+      {:ok, true} ->
+        case skip(&d) do
+          {:error, e} -> {:error, e}
+          {:ok, _} -> skip_members(&d)
+        end
+    end
+  end
+
+  fn skip_elements(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    case element(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:ok, :ok}
+
+      {:ok, true} ->
+        case skip(&d) do
+          {:error, e} -> {:error, e}
+          {:ok, _} -> skip_elements(&d)
+        end
+    end
+  end
+
+  pub fn element(inout d: JsonDecoder) :: Result(Bool, DecodeError) do
+    blank(&d)
+    let b = byte(d)
+
+    cond do
+      b == 93 ->
+        closed(&d)
+        {:ok, false}
+
+      d.fresh ->
+        d.fresh = false
+        {:ok, true}
+
+      b == 44 ->
+        d.at = d.at + 1
+        blank(&d)
+        if (byte(d) == 93), do: {:error, syntax(d, :value_expected)}, else: {:ok, true}
+
+      b < 0 -> {:error, syntax(d, :text_ended)}
+
+      true -> {:error, syntax(d, :array_open)}
+    end
+  end
+
+  pub fn tagged(inout d: JsonDecoder, tag: String) :: Result(:ok, DecodeError) do
+    let start = d.at
+
+    blank(&d)
+    if (byte(d) == 34) do
+      case keyed(&d) do
+        {:error, e} -> {:error, e}
+
+        {:ok, _} ->
+          if (key_is?(d, tag)) do
+            tag_value(&d)
+          else
+            ahead(&d, tag, start)
+          end
+      end
+    else
+      d.fresh = true
+      ahead(&d, tag, start)
+    end
+  end
+
+  fn tag_value(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    blank(&d)
+    if (byte(d) != 34) do
+      {:error, expected(d, "a string for the tag of " <> d.union)}
+    else
+      case held(&d) do
+        {:error, e} -> {:error, e}
+
+        {:ok, _} ->
+          d.fresh = false
+          {:ok, :ok}
+      end
+    end
+  end
+
+  fn ahead(inout d: JsonDecoder, tag: String, start: Int) :: Result(:ok, DecodeError) do
+    d.at = start
+    d.fresh = true
+    let depth = d.depth
+
+    case found(&d, tag) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} ->
+        d.depth = depth
+        {:error, data(d, "missing \"#{tag}\" of #{d.union}")}
+
+      {:ok, true} ->
+        case tag_value(&d) do
+          {:error, e} -> {:error, e}
+
+          {:ok, _} ->
+            d.at = start
+            d.fresh = true
+            d.depth = depth
+            {:ok, :ok}
+        end
+    end
+  end
+
+  fn found(inout d: JsonDecoder, tag: String) :: Result(Bool, DecodeError) do
+    case member(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:ok, false}
+
+      {:ok, true} ->
+        if (key_is?(d, tag)) do
+          {:ok, true}
+        else
+          case skip(&d) do
+            {:error, e} -> {:error, e}
+            {:ok, _} -> found(&d, tag)
+          end
+        end
+    end
+  end
+
+  pub fn seek(inout d: JsonDecoder, name: String) :: Result(:ok, DecodeError) do
+    case member(&d) do
+      {:error, e} -> {:error, e}
+
+      {:ok, false} -> {:error, data(d, "missing \"#{name}\" of #{d.union}")}
+
+      {:ok, true} ->
+        if (key_is?(d, name)) do
+          {:ok, :ok}
+        else
+          case skip(&d) do
+            {:error, e} -> {:error, e}
+            {:ok, _} -> seek(&d, name)
+          end
+        end
+    end
+  end
+
+  # Call it before any value that is not a record.
+  pub fn ready(inout d: JsonDecoder) :: :ok do
+    if (d.merge), do: set_apart(&d)
+    blank(&d)
+  end
+
+  # Without a "value" it stays after the object, where no value can start, so the next read fails.
+  fn set_apart(inout d: JsonDecoder) :: :ok do
+    d.merge = false
+    case found(&d, "value") do
+      {:ok, true} -> d.apart = [d.depth | d.apart]
+      {:ok, false} -> d.absent = data(d, "missing \"value\" of #{d.union}")
+      {:error, e} -> d.absent = e
+    end
+    :ok
+  end
+
+  # The check for nil comes before the type is known, which may be a record: move to "value" only for a null.
+  pub fn ready_for_nil(inout d: JsonDecoder) :: :ok do
+    let {at, fresh, depth} = {d.at, d.fresh, d.depth}
+    let there = found(&d, "value")
+
+    blank(&d)
+    if (there == {:ok, true} and literal?(d, "null")) do
+      d.merge = false
+      d.apart = [d.depth | d.apart]
+    else
+      d.at = at
+      d.fresh = fresh
+      d.depth = depth
+    end
+    :ok
+  end
+
+  # The object is already closed when the value was next to the tag.
+  pub fn unboxed(inout d: JsonDecoder) :: Result(:ok, DecodeError) do
+    let absent = d.absent
+
+    case d.apart do
+      _ when absent != nil -> {:error, absent}
+
+      _ when d.merge ->
+        d.merge = false
+        skip_members(&d)
+
+      [depth | outer] when depth == d.depth ->
+        d.apart = outer
+        skip_members(&d)
+
+      _ -> {:ok, :ok}
+    end
+  end
+
+  pub fn int_of(inout d: JsonDecoder) :: Result(Int, DecodeError) do
+    ready(&d)
+    let start = d.at
+    let negative = byte(d) == 45
+    let first = if (negative), do: start + 1, else: start
+    let lead = byte_at(d, first)
+
+    if (not digit?(lead)) do
+      {:error, expected(d, "an integer")}
+    else
+      let bytes = d.input.bytes
+      let size = d.input.size
+      var i = first
+      var acc = 0
+      var over = false
+      var going = true
+
+      while (going and i < size) do
+        let b: Int = bytes[i]
+
+        if (b >= 48 and b <= 57) do
+          let digit = b - 48
+
+          if (acc < -922337203685477580 or (acc == -922337203685477580 and digit > 8)) do
+            over = true
+            :ok
+          else
+            acc = acc * 10 - digit
+            :ok
+          end
+          i = i + 1
+          :ok
+        else
+          going = false
+          :ok
+        end
+      end
+      let next = byte_at(d, i)
+
+      cond do
+        lead == 48 and i > first + 1 -> {:error, syntax(d, :number)}
+
+        next == 46 or next == 101 or next == 69 -> {:error, expected(d, "an integer")}
+
+        over or (not negative and acc == -9223372036854775807 - 1) ->
+          {:error, data(d, {:out_of_range, String.slice(d.input, start, i - start), "Int"})}
+
+        true ->
+          d.at = i
+          d.fresh = false
+          {:ok, if (negative), do: acc, else: 0 - acc}
+      end
+    end
+  end
+
+  pub fn uint64_of(inout d: JsonDecoder) :: Result(UInt64, DecodeError) do
+    ready(&d)
+    let start = d.at
+    let lead = byte(d)
+
+    if (not digit?(lead)) do
+      {:error, expected(d, "an unsigned integer")}
+    else
+      let bytes = d.input.bytes
+      let size = d.input.size
+      let limit = UInt64.wrap(1844674407370955161)
+      var i = start
+      var acc = UInt64.wrap(0)
+      var over = false
+      var going = true
+
+      while (going and i < size) do
+        let b: Int = bytes[i]
+
+        if (b >= 48 and b <= 57) do
+          let digit = UInt64.wrap(b - 48)
+
+          if (acc > limit or (acc == limit and digit > UInt64.wrap(5))) do
+            over = true
+            :ok
+          else
+            acc = acc * UInt64.wrap(10) + digit
+            :ok
+          end
+          i = i + 1
+          :ok
+        else
+          going = false
+          :ok
+        end
+      end
+      let next = byte_at(d, i)
+
+      cond do
+        lead == 48 and i > start + 1 -> {:error, syntax(d, :number)}
+
+        next == 46 or next == 101 or next == 69 -> {:error, expected(d, "an unsigned integer")}
+
+        over -> {:error, data(d, {:out_of_range, String.slice(d.input, start, i - start), "UInt64"})}
+
+        true ->
+          d.at = i
+          d.fresh = false
+          {:ok, acc}
+      end
+    end
+  end
+
+  pub fn number_of(inout d: JsonDecoder, what: String) :: Result(String, DecodeError) do
+    ready(&d)
+    let b = byte(d)
+
+    if (b != 45 and not digit?(b)) do
+      {:error, expected(d, what)}
+    else
+      let past = number_end(d, d.at)
+
+      if (past < 0) do
+        {:error, syntax(d, :number)}
+      else
+        let spelled = String.slice(d.input, d.at, past - d.at)
+
+        d.at = past
+        d.fresh = false
+        {:ok, spelled}
+      end
+    end
+  end
+
+  pub fn base64(d: JsonDecoder, text: String) :: Result(Binary, DecodeError) do
+    case Base64.decode(text) do
+      nil -> {:error, data(d, "invalid base64")}
+      made -> {:ok, made}
+    end
+  end
+end
+
+impl Decoder, for: JsonDecoder do
+  annotations struct_note: Json.StructOptions, type_note: Json.UnionOptions,
+              field_note: Json.FieldOptions, variant_note: Json.VariantOptions
+
+  compile fn field_key(record, field, note), do: if (note.skip), do: nil, else: Json.wire_name(record, field, note)
+
+  compile fn variant_key(union, variant, note), do: Json.variant_name(union, variant, note)
+
+  fn null?(inout d) do
+    if (d.merge), do: JsonDecoder.ready_for_nil(&d), else: JsonDecoder.blank(&d)
+    if (JsonDecoder.literal?(d, "null")) do
+      d.at = d.at + 4
+      d.fresh = false
+      true
+    else
+      false
+    end
+  end
+
+  fn bool(inout d) do
+    JsonDecoder.ready(&d)
+    cond do
+      JsonDecoder.literal?(d, "true") ->
+        d.at = d.at + 4
+        d.fresh = false
+        {:ok, true}
+
+      JsonDecoder.literal?(d, "false") ->
+        d.at = d.at + 5
+        d.fresh = false
+        {:ok, false}
+
+      true -> {:error, JsonDecoder.expected(d, "a boolean")}
+    end
+  end
+
+  fn int(inout d), do: JsonDecoder.int_of(&d)
+
+  fn uint64(inout d), do: JsonDecoder.uint64_of(&d)
+
+  fn float(inout d) do
+    case JsonDecoder.number_of(&d, "a number") do
+      {:error, e} -> {:error, e}
+
+      {:ok, spelled} ->
+        case Float.parse(spelled) do
+          nil -> {:error, JsonDecoder.data(d, "number out of range for Float")}
+          x -> if (Float.finite?(x)), do: {:ok, x}, else: {:error, JsonDecoder.data(d, "number out of range for Float")}
+        end
+    end
+  end
+
+  fn string(inout d) do
+    JsonDecoder.ready(&d)
+    if (JsonDecoder.byte(d) == 34), do: JsonDecoder.text(&d), else: {:error, JsonDecoder.expected(d, "a string")}
+  end
+
+  fn binary(inout d) do
+    JsonDecoder.ready(&d)
+    if (JsonDecoder.byte(d) == 34) do
+      case JsonDecoder.text(&d) do
+        {:error, e} -> {:error, e}
+        {:ok, text} -> JsonDecoder.base64(d, text)
+      end
+    else
+      {:error, JsonDecoder.expected(d, "a base64 string")}
+    end
+  end
+
+  fn begin_list(inout d) do
+    JsonDecoder.ready(&d)
+    if (JsonDecoder.byte(d) == 91) do
+      case JsonDecoder.opened(&d) do
+        {:error, e} -> {:error, e}
+        {:ok, _} -> {:ok, nil}
+      end
+    else
+      {:error, JsonDecoder.expected(d, "an array")}
+    end
+  end
+
+  fn next_element(inout d), do: JsonDecoder.element(&d)
+
+  fn begin_map(inout d) do
+    JsonDecoder.ready(&d)
+    if (JsonDecoder.byte(d) == 123) do
+      case JsonDecoder.opened(&d) do
+        {:error, e} -> {:error, e}
+        {:ok, _} -> {:ok, nil}
+      end
+    else
+      {:error, JsonDecoder.expected(d, "an object")}
+    end
+  end
+
+  fn next_key(inout d) do
+    case JsonDecoder.member(&d) do
+      {:error, e} -> {:error, e}
+      {:ok, false} -> {:ok, nil}
+      {:ok, true} -> {:ok, JsonDecoder.key_string(d)}
+    end
+  end
+
+  fn begin_record(inout d, name, note) do
+    if (d.merge) do
+      d.merge = false
+      {:ok, :ok}
+    else
+      JsonDecoder.blank(&d)
+      if (JsonDecoder.byte(d) == 123) do
+        JsonDecoder.opened(&d)
+      else
+        {:error, JsonDecoder.expected(d, "an object for " <> name)}
+      end
+    end
+  end
+
+  fn next_field(inout d), do: JsonDecoder.member(&d)
+
+  fn key_length(d), do: if (d.escaped), do: d.scratch.size, else: d.key_size
+
+  fn key_equals?(d, key), do: JsonDecoder.key_is?(d, key)
+
+  fn key_text(d), do: JsonDecoder.key_string(d)
+
+  fn skip_value(inout d), do: JsonDecoder.skip(&d)
+
+  fn end_record(inout d), do: {:ok, :ok}
+
+  fn begin_variant(inout d, union, note) do
+    JsonDecoder.ready(&d)
+    d.union = union
+    let b = JsonDecoder.byte(d)
+
+    cond do
+      b == 34 and note.tag == nil ->
+        d.boxed = false
+        case JsonDecoder.held(&d) do
+          {:error, e} -> {:error, e}
+
+          {:ok, _} ->
+            d.fresh = false
+            {:ok, :ok}
+        end
+
+      b == 123 ->
+        d.boxed = true
+        case JsonDecoder.opened(&d) do
+          {:error, e} -> {:error, e}
+          {:ok, _} -> JsonDecoder.tagged(&d, Json.tag_name(note))
+        end
+
+      note.tag == nil -> {:error, JsonDecoder.expected(d, "a string or an object for " <> union)}
+
+      true -> {:error, JsonDecoder.expected(d, "an object for " <> union)}
+    end
+  end
+
+  fn payload(inout d, shape, payloads, note) do
+    case shape do
+      :bare ->
+        if (d.boxed and note.tag == nil) do
+          {:error, JsonDecoder.data(d, {:expected, "the string \"#{JsonDecoder.key_string(d)}\"", nil})}
+        else
+          {:ok, :ok}
+        end
+
+      _ ->
+        if (not d.boxed) do
+          {:error, JsonDecoder.data(d, {:expected, "an object for #{JsonDecoder.key_string(d)} of #{d.union}", nil})}
+        else
+          case shape do
+            :record ->
+              d.merge = true
+              {:ok, :ok}
+
+            :one -> JsonDecoder.seek(&d, "value")
+
+            _ ->
+              case JsonDecoder.seek(&d, "values") do
+                {:error, e} -> {:error, e}
+
+                {:ok, _} ->
+                  JsonDecoder.blank(&d)
+                  if (JsonDecoder.byte(d) == 91) do
+                    JsonDecoder.opened(&d)
+                  else
+                    {:error, JsonDecoder.expected(d, "an array")}
+                  end
+              end
+          end
+        end
+    end
+  end
+
+  fn end_variant(inout d, shape, note) do
+    case shape do
+      :record -> JsonDecoder.unboxed(&d)
+
+      :bare -> if (d.boxed), do: JsonDecoder.skip_members(&d), else: {:ok, :ok}
+
+      :one -> JsonDecoder.skip_members(&d)
+
+      :many ->
+        JsonDecoder.blank(&d)
+        if (JsonDecoder.byte(d) == 93) do
+          JsonDecoder.closed(&d)
+          JsonDecoder.skip_members(&d)
+        else
+          {:error, JsonDecoder.data(d, "too many values for #{d.union}")}
+        end
+    end
+  end
+
+  fn begin_enum(inout d, union, note) do
+    JsonDecoder.ready(&d)
+    d.union = union
+    let b = JsonDecoder.byte(d)
+
+    cond do
+      b == 34 and note.tag == nil ->
+        case JsonDecoder.held(&d) do
+          {:error, e} -> {:error, e}
+
+          {:ok, _} ->
+            d.fresh = false
+            {:ok, :ok}
+        end
+
+      b == 123 and note.tag != nil ->
+        case JsonDecoder.opened(&d) do
+          {:error, e} -> {:error, e}
+
+          {:ok, _} ->
+            case JsonDecoder.tagged(&d, Json.tag_name(note)) do
+              {:error, e} -> {:error, e}
+
+              {:ok, _} ->
+                let key_at = d.key_at
+                let key_size = d.key_size
+                let escaped = d.escaped
+                let scratch = d.scratch
+
+                case JsonDecoder.skip_members(&d) do
+                  {:error, e} -> {:error, e}
+
+                  {:ok, _} ->
+                    d.key_at = key_at
+                    d.key_size = key_size
+                    d.escaped = escaped
+                    d.scratch = scratch
+                    {:ok, :ok}
+                end
+            end
+        end
+
+      note.tag == nil -> {:error, JsonDecoder.expected(d, "a string for " <> union)}
+
+      true -> {:error, JsonDecoder.expected(d, "an object for " <> union)}
+    end
+  end
+
+  fn kind(d) do
+    let bytes = d.input.bytes
+    let size = d.input.size
+    var i = d.at
+
+    while (i < size and (bytes[i] == 32 or bytes[i] == 10 or bytes[i] == 13 or bytes[i] == 9)) do
+      i = i + 1
+    end
+    let b = JsonDecoder.byte_at(d, i)
+
+    cond do
+      b == 34 -> :string
+      b == 123 -> :map
+      b == 91 -> :list
+      b == 116 or b == 102 -> :bool
+      b == 110 -> :null
+      b == 45 or JsonDecoder.digit?(b) -> :number
+      true -> :unknown
+    end
+  end
+
+  fn uncommon?(d), do: false
+
+  fn number_text(inout d), do: JsonDecoder.number_of(&d, "a number")
+
+  fn error(d, message), do: JsonDecoder.data(d, message)
+
+  fn error_for(d, reason), do: JsonDecoder.data(d, reason)
+end

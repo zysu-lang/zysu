@@ -1,0 +1,92 @@
+from compiler.program import { Mod, Program }
+
+# The files that the code of some modules may depend on, directly or not. Consts, defaults and types are not reached by
+# calls, so every module named in a file counts: maybe too many, never too few.
+mod ReadFiles do
+  struct
+    program: Program,
+    named: %{String => [Mod]},
+    inside: %{String => [Mod]}
+
+  pub fn of(p: Program, modules: [String]) :: [String] do
+    let all = Program.modules(p, p.names)
+    let read = %ReadFiles{
+      program: p,
+      named: List.group_by(all, fn m -> Mod.short_of(m.short) end),
+      inside: List.group_by(all, fn m -> m.file end)
+    }
+
+    Map.keys(followed(read, Program.modules(p, List.uniq(modules)), Map.new()))
+  end
+
+  fn followed(read: ReadFiles, left: [Mod], sink done: %{String => Bool}) :: %{String => Bool} do
+    case left do
+      [] -> done
+
+      [m | rest] ->
+        if (Map.has?(done, m.file)) do
+          followed(read, rest, done)
+        else
+          let text = Map.get_or(read.program.texts, m.file, "")
+          let words = words(text)
+
+          let brought = List.flat_map(Map.get_or(read.inside, m.file, []), fn one ->
+            imported(read.program, one, words)
+          end)
+
+          followed(read, brought ++ written(read, m, text, words) ++ rest, Map.put(done, m.file, true))
+        end
+    end
+  end
+
+  # A name may be a module of the same package, or follow its package. The text is searched once for each package.
+  fn written(read: ReadFiles, m: Mod, text: String, words: %{String => Bool}) :: [Mod] do
+    let meant = List.flat_map(Map.keys(words), fn word -> Map.get_or(read.named, word, []) end)
+    let packages = List.reduce(meant, Map.new(), fn one, known ->
+      if (Map.has?(known, one.package)) do
+        known
+      else
+        let seen = one.package == m.package or (one.package != "" and String.contains?(text, one.package <> "."))
+
+        Map.put(known, one.package, seen)
+      end
+    end)
+
+    List.filter(meant, fn one -> Map.get_or(packages, one.package, false) end)
+  end
+
+  fn imported(p: Program, m: Mod, words: %{String => Bool}) :: [Mod] do
+    let renamed = List.flat_map(Map.pairs(m.aliases), fn pair ->
+      let {name, full} = pair
+
+      if (Map.has?(words, Mod.short_of(name))), do: [full], else: []
+    end)
+    let picked = List.flat_map(m.picks, fn pick ->
+      let {_, module, _} = pick
+
+      [module]
+    end)
+
+    Program.modules(p, renamed ++ picked)
+  end
+
+  # All the words, even in comments.
+  fn words(text: String) :: %{String => Bool} do
+    var known: %{String => Bool} = Map.new()
+    var start = 0
+
+    for (at in 0..String.byte_size(text)) do
+      if (at == String.byte_size(text) or not letter?(String.byte_at(text, at))) do
+        if (at > start) do
+          known = Map.put(known, String.slice(text, start, at - start), true)
+        end
+        start = at + 1
+      end
+    end
+    known
+  end
+
+  fn letter?(byte: Int) :: Bool do
+    Int.between?(byte, 97, 122) or Int.between?(byte, 65, 90) or Int.between?(byte, 48, 57) or byte == 95
+  end
+end

@@ -1,0 +1,51 @@
+from std.internal.os import { AddressLimit }
+
+# The usual stack size, chosen once at start: 1 MiB, or with an address space limit 1/16384 of it, from 256 KiB to 1
+# MiB. Stacks take memory only as they are used. `stack: N` overrides it for a process.
+mod StackSize do
+  var chosen: Int = 0
+  var limit: Int = 0
+
+  # Two stacks of this size share one page table.
+  fn largest() :: Int, do: 1048576
+
+  fn least() :: Int, do: 262144
+
+  fn share() :: Int, do: 16384
+
+  # Sanitizers make frames larger.
+  fn least_watched() :: Int, do: 1048576
+
+  pub fn prepared() :: :ok do
+    let found = AddressLimit.bytes()
+
+    limit = found
+    chosen = usual_for(found)
+    :ok
+  end
+
+  pub fn usual_bytes() :: Int do
+    if (chosen == 0) do
+      prepared()
+    end
+    chosen
+  end
+
+  pub fn limited?() :: Bool, do: usual_bytes() > 0 and limit != AddressLimit.none()
+
+  pub fn address_limit() :: Int do
+    if (chosen == 0) do
+      prepared()
+    end
+    limit
+  end
+
+  fn usual_for(limit: Int) :: Int do
+    let part = (limit / share()) &&& ~~~16383
+    let fitted = if (part > largest()), do: largest(), else: part
+    let size = if (fitted < least()), do: least(), else: fitted
+    let watched = sanitizing_threads?() or sanitizing_address?()
+
+    if (watched and size < least_watched()), do: least_watched(), else: size
+  end
+end

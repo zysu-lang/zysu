@@ -1,0 +1,24 @@
+from std.internal.runtime import { Runtime }
+
+# There is no BoringSSL without a C library. No key can be made, so nothing that takes one is called.
+mod CurveCrypto do
+  pub fn available?() :: Bool, do: false
+
+  pub fn drawn() :: Int, do: Runtime.no_match()
+
+  pub fn private_of(_octets: Binary) :: Int, do: 0
+
+  pub fn public_of(_octets: Binary) :: Int, do: 0
+
+  pub fn released(_key: Int) :: :ok, do: :ok
+
+  pub fn scalar(_key: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn point(_key: Int) :: Binary, do: Runtime.no_match()
+
+  pub fn signed(_key: Int, _message: Binary, _raw: Bool) :: Binary, do: Runtime.no_match()
+
+  pub fn valid?(_key: Int, _message: Binary, _signature: Binary, _raw: Bool) :: Bool, do: false
+
+  pub fn agreed(_key: Int, _other: Int) :: Binary?, do: nil
+end

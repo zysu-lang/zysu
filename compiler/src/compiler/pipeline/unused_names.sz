@@ -1,0 +1,378 @@
+from compiler.messages import { Msg }
+from compiler.work import { Parallel }
+from compiler.program.collect import { Collect }
+from compiler.syntax import { Ast, Bound, Children, Decl }
+
+# Names that are never read, and names starting with _ that are. Scopes are walked backwards, so all uses are known when
+# the walk reaches the binding. There they are forgotten, because earlier code refers to another name.
+mod UnusedNames do
+  # `:changed` was only assigned. `:repeated` was only passed again as the same parameter, in a recursive call.
+  type Use = :none | :changed | :repeated | :read
+
+  struct
+    uses: %{String => Use},
+    # The function's own name and parameters, to recognize recursive calls.
+    itself: {String, [String]} = {"", []},
+    # Whether the function's name is rebound, so that a call may be to something else.
+    renamed: Bool = false,
+    found: [Bound.Named] = []
+
+  pub fn found(files: Collect.Files) :: [Warnings.Warning] do
+    List.flatten(Parallel.map(files, 32, fn file ->
+      let {path, _, items} = file
+
+      List.map(of_items(items), fn unused ->
+        let {at, name} = unused
+
+        {path, at, text(name)}
+      end)
+    end))
+  end
+
+  pub fn of_items(items: [Ast.Item]) :: [Bound.Named], do: List.sort_by(in_items(items, []), &place/1)
+
+  pub fn text(name: String) :: String do
+    if (Bound.marked?(name)) do
+      Msg.text(:unused_mark_read, [name, Bound.plain(name)])
+    else
+      Msg.text(:unused_name, [name])
+    end
+  end
+
+  fn place(named: Bound.Named) :: Int do
+    let {at, _} = named
+
+    at
+  end
+
+  fn in_items(items: [Ast.Item], sink acc: [Bound.Named]) :: [Bound.Named] do
+    let times = List.reduce(Ast.functions(items), Map.new(), fn d, known ->
+      Map.put(known, d.name, Map.get_or(known, d.name, 0) + 1)
+    end)
+
+    List.reduce(items, acc, fn item, found ->
+      case item do
+        {:function, d} -> in_function(d, Map.get_or(times, d.name, 0) == 1, found)
+        {:protocol, _, _, decls, _} -> in_contract(decls, found)
+        {:impl, _, _, _, _, decls, _, inner} -> in_items(inner, in_contract(decls, found))
+        {:module, _, _, inner, _} -> in_items(inner, found)
+        {:struct, _, _, _, defaults, _} -> in_values(defaults, found)
+        {:named_struct, _, _, _, _, _, defaults, _, inner} -> in_items(inner, in_values(defaults, found))
+        {:global, _, _, _, value, _} -> in_values([{"", value}], found)
+        _ -> found
+      end
+    end)
+  end
+
+  # The protocol chose these parameters, so they may be unused.
+  fn in_contract(decls: [Decl], sink acc: [Bound.Named]) :: [Bound.Named] do
+    List.reduce(decls, acc, fn d, found ->
+      case d.body do
+        nil -> found
+        body -> in_expression(started({"", []}, found), body).found
+      end
+    end)
+  end
+
+  fn in_values(fields: [Ast.Field], sink acc: [Bound.Named]) :: [Bound.Named] do
+    List.reduce(fields, acc, fn field, found ->
+      let {_, value} = field
+
+      in_expression(started({"", []}, found), value).found
+    end)
+  end
+
+  fn in_function(d: Decl, alone: Bool, sink acc: [Bound.Named]) :: [Bound.Named] do
+    let {_, names} = List.unzip(List.map(d.params, &named/1))
+    let inside = in_values(d.defaults, acc)
+
+    case d.body do
+      nil -> inside
+
+      body ->
+        let done = in_expression(started(if (alone), do: {d.name, names}, else: {"", []}, inside), body)
+
+        # `main` always receives its arguments.
+        if (d.name == "main"), do: done.found, else: given_by_caller(done, d.params).found
+    end
+  end
+
+  fn started(itself: {String, [String]}, sink found: [Bound.Named]) :: UnusedNames do
+    %UnusedNames{uses: Map.new(), itself: itself, found: found}
+  end
+
+  fn given_by_caller(sink walk: UnusedNames, params: [Ast.Param]) :: UnusedNames do
+    let renamed = walk.renamed or gives?(walk, List.map(params, &named/1))
+    let unused = List.filter(params, fn param ->
+      let {:param, _, name, mode, _} = param
+      let use = use_of(walk, name)
+
+      case mode do
+        :type -> false
+
+        # Assigning an `inout` counts as use: the caller sees it.
+        :inout -> use == :none
+
+        _ -> use != :read and not (use == :repeated and renamed)
+      end
+    end)
+
+    told(marks_read(walk, List.map(params, &named/1)), List.map(unused, &named/1))
+  end
+
+  fn marks_read(sink walk: UnusedNames, names: [Bound.Named]) :: UnusedNames do
+    let wrong = List.filter(names, fn named ->
+      Bound.marked?(name_of(named)) and Bound.plain(name_of(named)) != "" and use_of(walk, name_of(named)) == :read
+    end)
+
+    %UnusedNames{walk | found: wrong ++ walk.found}
+  end
+
+  fn named(param: Ast.Param) :: Bound.Named do
+    let {:param, at, name, _, _} = param
+
+    {at, name}
+  end
+
+  fn use_of(walk: UnusedNames, name: String) :: Use, do: Map.get_or(walk.uses, name, :none)
+
+  fn told(sink walk: UnusedNames, unused: [Bound.Named]) :: UnusedNames do
+    List.reduce(unused, walk, fn one, all ->
+      let {_, name} = one
+      let twice = List.any?(unused, fn other -> name_of(other) == name and place(other) > place(one) end)
+
+      if (twice or String.starts_with?(name, "_")) do
+        all
+      else
+        %UnusedNames{all | found: [one | all.found]}
+      end
+    end)
+  end
+
+  fn name_of(named: Bound.Named) :: String do
+    let {_, name} = named
+
+    name
+  end
+
+  # Binds names: the walk is backwards, so their uses were already seen.
+  fn given(sink walk: UnusedNames, names: [Bound.Named]) :: UnusedNames do
+    let unused = List.filter(names, fn named ->
+      let use = use_of(walk, name_of(named))
+
+      use == :none or use == :changed
+    end)
+
+    let renamed = walk.renamed or gives?(walk, names)
+
+    forgotten(told(marks_read(%UnusedNames{walk | renamed: renamed}, names), unused), names)
+  end
+
+  fn gives?(walk: UnusedNames, names: [Bound.Named]) :: Bool do
+    let {own, _} = walk.itself
+
+    List.any?(names, fn named -> name_of(named) == own end)
+  end
+
+  fn forgotten(sink walk: UnusedNames, names: [Bound.Named]) :: UnusedNames do
+    List.reduce(names, walk, fn named, all ->
+      %UnusedNames{all | uses: Map.delete(all.uses, name_of(named))}
+    end)
+  end
+
+  fn used(sink walk: UnusedNames, name: String, use: Use) :: UnusedNames do
+    if (stronger?(use, use_of(walk, name))) do
+      %UnusedNames{walk | uses: Map.put(walk.uses, name, use)}
+    else
+      walk
+    end
+  end
+
+  fn stronger?(use: Use, known: Use) :: Bool do
+    case known do
+      :none -> use != :none
+      :changed -> use == :repeated or use == :read
+      :repeated -> use == :read
+      :read -> false
+    end
+  end
+
+  # Names local to `inside` may hide outer ones, whose uses are saved and restored.
+  fn in_scope(sink walk: UnusedNames, names: [Bound.Named], inside: (UnusedNames) -> UnusedNames) :: UnusedNames do
+    let hidden = List.map(names, fn named -> {name_of(named), use_of(walk, name_of(named))} end)
+
+    List.reduce(hidden, inside(forgotten(walk, names)), fn one, all ->
+      let {name, use} = one
+
+      used(all, name, use)
+    end)
+  end
+
+  fn in_expressions(sink walk: UnusedNames, items: [Ast.Expr]) :: UnusedNames do
+    List.reduce(items, walk, fn item, all -> in_expression(all, item) end)
+  end
+
+  fn in_expression(sink walk: UnusedNames, e: Ast.Expr) :: UnusedNames do
+    case e do
+      {:name, _, name} ->
+        used(walk, name, :read)
+
+      {:inout, _, name} ->
+        used(walk, name, :read)
+
+      {:call, _, {:name, _, name}, args} ->
+        in_call(used(walk, name, :read), name, args)
+
+      {:block, _, items} ->
+        in_block(walk, items)
+
+      {:bind, _, _, _, _} ->
+        in_block(walk, [e])
+
+      {:assign, _, target, value} ->
+        in_assignment(walk, target, value)
+
+      {:lambda, _, params, body} ->
+        let names = List.map(params, &named/1)
+
+        in_scope(walk, names, fn inside -> given(in_expression(inside, body), names) end)
+
+      {:for, at, name, source, body} ->
+        let turns = in_scope(walk, [{at, name}], fn inside -> given(in_expression(inside, body), [{at, name}]) end)
+
+        in_expression(turns, source)
+
+      _ ->
+        in_arms(walk, e)
+    end
+  end
+
+  fn in_arms(sink walk: UnusedNames, e: Ast.Expr) :: UnusedNames do
+    case e do
+      {:case, _, subject, clauses} -> in_expression(in_clauses(walk, clauses), subject)
+
+      {:receive, _, clauses, nil} -> in_clauses(walk, clauses)
+
+      {:receive, _, clauses, {:timeout, wait, late}} -> in_expression(in_block(in_clauses(walk, clauses), late), wait)
+
+      {:cond, _, tests} ->
+        List.reduce(tests, walk, fn test, all ->
+          let {:test, condition, body} = test
+
+          in_expression(in_block(all, body), condition)
+        end)
+
+      {:with, _, steps, body, otherwise} ->
+        let refused = if (otherwise == nil), do: walk, else: in_clauses(walk, otherwise)
+
+        in_scope(refused, List.flat_map(steps, &step_names/1), fn inside ->
+          List.reduce(List.reverse(steps), in_expression(inside, body), &in_step/2)
+        end)
+
+      _ -> in_expressions(walk, Children.of(e))
+    end
+  end
+
+  fn in_clauses(sink walk: UnusedNames, clauses: [Ast.Clause]) :: UnusedNames do
+    List.reduce(clauses, walk, fn clause, all ->
+      let {:clause, _, pattern, guard, body} = clause
+      let names = Bound.names(pattern)
+
+      in_scope(all, names, fn inside -> given(guarded(in_block(inside, body), guard), names) end)
+    end)
+  end
+
+  fn guarded(sink walk: UnusedNames, guard: Ast.Expr?) :: UnusedNames do
+    if (guard == nil), do: walk, else: in_expression(walk, guard)
+  end
+
+  fn step_names(step: Ast.Step) :: [Bound.Named] do
+    case step do
+      {:match, pattern, _, _} -> Bound.names(pattern)
+      {:let, pattern, _} -> Bound.names(pattern)
+    end
+  end
+
+  fn in_step(step: Ast.Step, sink walk: UnusedNames) :: UnusedNames do
+    case step do
+      {:match, _, guard, value} -> in_expression(given(guarded(walk, guard), step_names(step)), value)
+      {:let, _, value} -> in_expression(given(walk, step_names(step)), value)
+    end
+  end
+
+  fn in_block(sink walk: UnusedNames, items: [Ast.Expr]) :: UnusedNames do
+    in_scope(walk, List.flat_map(items, &new_names/1), fn inside ->
+      List.reduce(List.reverse(items), inside, &in_statement/2)
+    end)
+  end
+
+  fn new_names(item: Ast.Expr) :: [Bound.Named] do
+    case item do
+      {:bind, _, :plain, {:p_name, _, _}, _} -> []
+      {:bind, _, _, pattern, _} -> Bound.names(pattern)
+      _ -> []
+    end
+  end
+
+  fn in_statement(item: Ast.Expr, sink walk: UnusedNames) :: UnusedNames do
+    case item do
+      {:bind, _, :plain, {:p_name, at, name}, value} -> in_assignment(walk, {:name, at, name}, value)
+      {:bind, _, _, _, value} -> in_expression(given(walk, new_names(item)), value)
+      _ -> in_expression(walk, item)
+    end
+  end
+
+  # In `n = n + 1` only `n` itself reads `n`. Calls and other assignments count as real reads.
+  fn in_assignment(sink walk: UnusedNames, target: Ast.Expr, value: Ast.Expr) :: UnusedNames do
+    case owner(target) do
+      nil ->
+        in_expressions(walk, [target, value])
+
+      name ->
+        let before = use_of(walk, name)
+        let read = in_expression(walk, value)
+
+        if (before != :read and use_of(read, name) == :read and computes?(value)) do
+          used(forgotten(read, [{0, name}]), name, if (before == :repeated), do: before, else: :changed)
+        else
+          used(read, name, :changed)
+        end
+    end
+  end
+
+  # `a.b = c` changes `a`. `a[i] = c` may write to memory that others read, so there `a` counts as read.
+  fn owner(target: Ast.Expr) :: String? do
+    case target do
+      {:name, _, name} -> name
+      {:field, _, inner, _} -> owner(inner)
+      _ -> nil
+    end
+  end
+
+  fn computes?(e: Ast.Expr) :: Bool do
+    case e do
+      {:call, _, _, _} -> false
+      {:remote, _, _, _, _} -> false
+      {:binary, _, :pipe, _, _} -> false
+      {:receive, _, _, _} -> false
+      {:assign, _, _, _} -> false
+      {:bind, _, :plain, _, _} -> false
+      _ -> List.all?(Children.of(e), &computes?/1)
+    end
+  end
+
+  fn in_call(sink walk: UnusedNames, name: String, args: [Ast.Expr]) :: UnusedNames do
+    let {own, params} = walk.itself
+
+    if (own == name and List.length(params) == List.length(args)) do
+      List.reduce(List.zip(params, args), walk, fn pair, all ->
+        case pair do
+          {param, {:name, _, given}} when given == param -> used(all, given, :repeated)
+          {_, arg} -> in_expression(all, arg)
+        end
+      end)
+    else
+      in_expressions(walk, args)
+    end
+  end
+end

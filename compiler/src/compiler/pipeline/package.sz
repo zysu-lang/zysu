@@ -1,0 +1,73 @@
+mod Package do
+  pub fn tag?(name: String) :: Bool do
+    List.member?(["linux", "darwin", "libc", "native", "posix", "x86_64", "aarch64"], name)
+  end
+
+  pub fn among(path: String, roots: [String]) :: String do
+    let holding = List.filter(roots, fn root -> root != "" and String.starts_with?(path, root <> "/") end)
+
+    case List.max_by(holding, fn root -> String.byte_size(root) end) do
+      nil -> ""
+      root -> of(path, root)
+    end
+  end
+
+  pub fn head(package: String) :: String do
+    case String.split_once(package, ".") do
+      nil -> package
+      {first, _} -> first
+    end
+  end
+
+  pub fn joined(dir: String, path: String) :: String do
+    let whole = if (dir == "" or String.starts_with?(path, "/")), do: path, else: dir <> "/" <> path
+    let absolute = String.starts_with?(whole, "/")
+    let steps = List.reduce(String.split(whole, "/"), [], fn step, acc -> stepped(acc, step, absolute) end)
+    let parts = String.join(List.reverse(steps), "/")
+
+    cond do
+      absolute -> "/" <> parts
+      parts == "" -> "."
+      true -> parts
+    end
+  end
+
+  pub fn library(path: String) :: String do
+    case String.last_index_of(path, "/std/") do
+      nil -> "std"
+      at -> std_at(path, String.slice(path, 0, at + 4))
+    end
+  end
+
+  pub fn std_at(path: String, root: String) :: String do
+    let own = List.filter(String.split(of(path, root), "."), fn part -> not tag?(part) end)
+    let package = String.join(own, ".")
+
+    if (package == ""), do: "std", else: "std." <> package
+  end
+
+  fn stepped(done: [String], step: String, absolute: Bool) :: [String] do
+    case {step, done} do
+      {"", _} -> done
+      {".", _} -> done
+      {"..", []} -> if (absolute), do: [], else: [".."]
+      {"..", [".." | _]} -> [".." | done]
+      {"..", [_ | rest]} -> rest
+      _ -> [step | done]
+    end
+  end
+
+  fn of(path: String, root: String) :: String do
+    let start = String.byte_size(root) + 1
+    let inside = if (root == "" or String.byte_size(path) <= start) do
+      ""
+    else
+      String.slice(path, start, String.byte_size(path) - start)
+    end
+
+    case String.last_index_of(inside, "/") do
+      nil -> ""
+      cut -> String.replace(String.slice(inside, 0, cut), "/", ".")
+    end
+  end
+end

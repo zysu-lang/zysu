@@ -1,0 +1,13 @@
+mod LibraryFile do
+  pub struct
+    path: String,
+    text: String
+
+  pub fn folders(path: String) :: [String] do
+    let parts = String.split(path, "/")
+
+    List.map(List.range(1, List.length(parts)), fn count -> String.join(List.take(parts, count), "/") end)
+  end
+
+  pub fn ignored?(path: String) :: Bool, do: path == ".DS_Store" or String.ends_with?(path, "/.DS_Store")
+end

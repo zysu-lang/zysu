@@ -1,0 +1,89 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.program import { Mod, Named, Program }
+
+mod Declaration do
+  pub fn short_name(program: Program, module: String) :: String do
+    case Program.get(program, module) do
+      nil -> module
+      m -> m.short
+    end
+  end
+
+  pub fn fields(m: Mod) :: [Mod.Field] do
+    case m.fields do
+      nil -> []
+      found -> found
+    end
+  end
+
+  pub fn struct_fields(m: Mod) :: [Ast.FieldDecl] do
+    case item(m, "") do
+      {:struct, _, _, found, _, _} -> found
+      _ -> []
+    end
+  end
+
+  pub fn hidden(m: Mod) :: [String] do
+    case item(m, "") do
+      {:struct, _, _, _, _, {_, _, found}} -> found
+      _ -> []
+    end
+  end
+
+  pub fn defaults(m: Mod) :: [Ast.Field] do
+    case item(m, "") do
+      {:struct, _, _, _, found, _} -> found
+      _ -> []
+    end
+  end
+
+  pub fn unset(m: Mod, given: [Ast.Field]) :: [String] do
+    let defaults = defaults(m)
+
+    List.filter(Named.names(fields(m)), fn name -> not Named.has?(given, name) and not Named.has?(defaults, name) end)
+  end
+
+  pub fn alternatives(m: Mod, type_name: String) :: [Ast.Type] do
+    case item(m, type_name) do
+      {:type, _, _, _, _, {:t_union, _, items}, _} -> items
+      {:type, _, _, _, _, one, _} -> [one]
+      _ -> []
+    end
+  end
+
+  pub fn alternative(m: Mod, type_name: String, index: Int) :: Type.T do
+    let found = case Map.get(m.types, type_name) do
+      nil -> nil
+
+      definition ->
+        case definition.body do
+          {:union, items} -> List.at(items, index)
+          one -> if (index == 0), do: one, else: nil
+        end
+    end
+
+    case found do
+      nil -> :never
+      t -> t
+    end
+  end
+
+  pub fn position(m: Mod, type_name: String) :: Int do
+    case item(m, type_name) do
+      {:struct, at, _, _, _, _} -> at
+      {:type, at, _, _, _, _, _} -> at
+      _ -> 0
+    end
+  end
+
+  fn item(m: Mod, type_name: String) :: Ast.Item? do
+    List.find(m.items, fn item ->
+      case item do
+        {:struct, _, _, _, _, _} -> type_name == ""
+        {:type, _, _, name, _, _, _} -> name == type_name
+        _ -> false
+      end
+    end)
+  end
+end

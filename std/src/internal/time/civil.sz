@@ -1,0 +1,72 @@
+from std.internal.numbers import { Digits }
+
+# Converts between days since 1970-01-01 and dates, for any year. Year 0 is 1 BC.
+mod Civil do
+  pub fn date(days: Int) :: {Int, Int, Int} do
+    let z = days + 719468
+    let era = (if (z >= 0), do: z, else: z - 146096) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if (mp < 10), do: mp + 3, else: mp - 9
+    let y = yoe + era * 400 + (if (m <= 2), do: 1, else: 0)
+
+    {y, m, d}
+  end
+
+  # Days past the end of the month continue into the next.
+  pub fn days(y0: Int, m: Int, d: Int) :: Int do
+    let y = if (m <= 2), do: y0 - 1, else: y0
+    let era = (if (y >= 0), do: y, else: y - 399) / 400
+    let yoe = y - era * 400
+    let mp = if (m > 2), do: m - 3, else: m + 9
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+
+    era * 146097 + doe - 719468
+  end
+
+  # Clamps to the last day of a shorter month.
+  pub fn months_later(start: Int, months: Int) :: Int do
+    let {year, month, day} = date(start)
+    let all = year * 12 + month - 1 + months
+    let m = Int.modulo(all, 12)
+    let y = (all - m) / 12
+
+    Int.min(days(y, m + 1, day), days(y, m + 2, 1) - 1)
+  end
+
+  # The date, and a suffix (" BC" or "") that goes after the rest of the text.
+  pub fn text(days: Int) :: {String, String} do
+    let {year, month, day} = date(days)
+    let shown = if (year < 1), do: 1 - year, else: year
+
+    {
+      "#{Digits.padded(shown, 4)}-#{Digits.padded(month, 2)}-#{Digits.padded(day, 2)}",
+      if (year < 1), do: " BC", else: ""
+    }
+  end
+
+  pub fn read(text: String, before: Bool) :: Int? do
+    let size = String.byte_size(text)
+    let year = Digits.number(text, 0, size - 6)
+    let month = Digits.number(text, size - 5, 2)
+    let day = Digits.number(text, size - 2, 2)
+    let marked = Digits.mark?(text, size - 6, 45) and Digits.mark?(text, size - 3, 45)
+
+    if (size < 10 or size > 16 or not marked or year < 1) do
+      nil
+    else
+      known(if (before), do: 1 - year, else: year, month, day)
+    end
+  end
+
+  pub fn known(year: Int, month: Int, day: Int) :: Int? do
+    let whole = Int.between?(month, 1, 12) and Int.between?(day, 1, 31)
+    let days = if (whole), do: days(year, month, day), else: 0
+
+    if (whole and date(days) == {year, month, day}), do: days, else: nil
+  end
+end

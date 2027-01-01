@@ -1,0 +1,854 @@
+from std.internal.os import { CpuTls, IoUring, OsMemory, OsThreads, Sockets, Syscalls }
+
+mod ProcessIo do
+  pub fn io_read(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int do
+    case SchedulerCore.ring_op(1, fd, buffer, count, SchedulerCore.fd_deadline_of(fd, false), signal_word()) do
+      nil ->
+        let at: Int = buffer
+
+        Blocking.perform(fn -> Syscalls.invoke_kernel(:read, fd, at, count, 0, 0) end)
+
+      result ->
+        ring_result(result)
+    end
+  end
+
+  pub fn io_accept(fd: Int) :: Int, do: io_accept_until(fd, 0)
+
+  pub fn io_accept_until(fd: Int, limit: Int) :: Int do
+    case SchedulerCore.ring_op(2, fd, nil, 0, SchedulerCore.wait_deadline(fd, false, limit), signal_word()) do
+      nil ->
+        if (Sockets.accept_parks()) do
+          parked_accept(fd, limit)
+        else
+          Blocking.perform(fn -> Syscalls.invoke_kernel(:accept, fd, 0, 0, 0, 0) end)
+        end
+
+      result ->
+        ring_closed(fd, ring_result(result))
+    end
+  end
+
+  fn parked_accept(fd: Int, limit: Int) :: Int do
+    let heard = SchedulerCore.events_heard(fd)
+    let accepted = cond do
+      closing?(fd) -> closed_code()
+      Sockets.nonblocking?() -> Syscalls.invoke_kernel(:accept, fd, 0, 0, 0, 0)
+      Sockets.accept_ready?(fd) -> Blocking.perform(fn -> Syscalls.invoke_kernel(:accept, fd, 0, 0, 0, 0) end)
+      true -> Sockets.again()
+    end
+
+    if (accepted != Sockets.again()) do
+      accepted
+    else
+      let waited = ready_wait(fd, false, limit, heard)
+
+      cond do
+        waited > 0 -> parked_accept(fd, limit)
+        waited < 0 -> Sockets.timed_out()
+        true -> pooled(fd, false, limit, fn -> Syscalls.invoke_kernel(:accept, fd, 0, 0, 0, 0) end)
+      end
+    end
+  end
+
+  pub fn io_connect(fd: Int, address: Pointer(UInt8), size: Int) :: Int, do: io_connect_until(fd, address, size, 0)
+
+  pub fn io_connect_until(fd: Int, address: Pointer(UInt8), size: Int, limit: Int) :: Int do
+    case SchedulerCore.ring_op(3, fd, address, size, SchedulerCore.wait_deadline(fd, true, limit), signal_word()) do
+      nil ->
+        let at: Int = address
+
+        if (Sockets.connect_starts?()) do
+          connect_started(fd, at, size, limit)
+        else
+          Blocking.perform(fn -> Syscalls.invoke_kernel(:connect, fd, at, size, 0, 0) end)
+        end
+
+      result ->
+        ring_closed(fd, ring_result(result))
+    end
+  end
+
+  fn connect_started(fd: Int, at: Int, size: Int, limit: Int) :: Int do
+    let flags = Sockets.nonblocking(fd)
+
+    if (flags < 0) do
+      Blocking.perform(fn -> Syscalls.invoke_kernel(:connect, fd, at, size, 0, 0) end)
+    else
+      let heard = SchedulerCore.events_heard(fd)
+      let started = Syscalls.invoke_kernel(:connect, fd, at, size, 0, 0)
+      let outcome = if (started == Sockets.in_progress()) do
+        connect_finished(fd, at, size, limit, heard)
+      else
+        started
+      end
+      let _ = Sockets.flags_restored(fd, flags)
+
+      outcome
+    end
+  end
+
+  fn connect_finished(fd: Int, at: Int, size: Int, limit: Int, heard: Int) :: Int do
+    let parked = ready_wait(fd, true, limit, heard)
+    let waited = if (parked == 0), do: fd_waited(fd, true, SchedulerCore.wait_deadline(fd, true, limit)), else: parked
+    let error = cond do
+      closing?(fd) -> closed_code()
+      waited < 0 -> Sockets.timed_out()
+      true -> Sockets.connect_error(fd)
+    end
+
+    if (error != 0) do
+      error
+    else
+      let now = SchedulerCore.events_heard(fd)
+      let again = Syscalls.invoke_kernel(:connect, fd, at, size, 0, 0)
+
+      cond do
+        again == 0 or again == Sockets.connected_already() -> 0
+
+        again == Sockets.connecting_already() or again == Sockets.in_progress() ->
+          connect_finished(fd, at, size, limit, now)
+
+        true -> again
+      end
+    end
+  end
+
+  pub fn io_send(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int, do: io_send_until(fd, buffer, count, 0)
+
+  pub fn io_send_until(fd: Int, buffer: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    sent_until(fd, buffer, count, limit)
+  end
+
+  # Never waits. Without room it returns the timeout code.
+  pub fn io_send_now(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int do
+    let at: Int = buffer
+    let direct = if (closing?(fd)) do
+      closed_code()
+    else
+      Syscalls.invoke_kernel(:send_to, fd, at, count, Sockets.send_now(), 0)
+    end
+
+    if (direct == Sockets.again()), do: Sockets.timed_out(), else: direct
+  end
+
+  fn sent_until(fd: Int, buffer: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    let at: Int = buffer
+    let heard = SchedulerCore.events_heard(fd)
+    let direct = if (closing?(fd)) do
+      closed_code()
+    else
+      Syscalls.invoke_kernel(:send_to, fd, at, count, Sockets.send_now(), 0)
+    end
+
+    if (direct != Sockets.again()) do
+      direct
+    else
+      let waited = ready_wait(fd, true, limit, heard)
+
+      cond do
+        waited > 0 -> sent_until(fd, buffer, count, limit)
+
+        waited < 0 -> Sockets.timed_out()
+
+        true ->
+          case SchedulerCore.ring_op(
+            4,
+            fd,
+            buffer,
+            count,
+            SchedulerCore.wait_deadline(fd, true, limit),
+            signal_word()
+          ) do
+            nil ->
+              pooled(fd, true, limit, fn -> Syscalls.invoke_kernel(:send_to, fd, at, count, Sockets.send_wait(), 0) end)
+            result -> ring_closed(fd, ring_result(result))
+          end
+      end
+    end
+  end
+
+  pub fn io_within(_fd: Int, ms: Int, op: (Int) -> Int) :: Int do
+    op(io_limit(ms))
+  end
+
+  pub fn io_deadline_started(fd: Int, writing: Bool, ms: Int) :: Bool do
+    SchedulerCore.fd_fired_cleared(fd, writing)
+    SchedulerCore.fd_deadline(fd, writing, io_limit(ms))
+  end
+
+  pub fn io_deadline_ended(fd: Int, writing: Bool) :: Bool do
+    let fired = SchedulerCore.fd_fired?(fd, writing)
+    let _ = SchedulerCore.fd_deadline(fd, writing, 0)
+
+    fired
+  end
+
+  pub fn io_recv(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int, do: io_recv_until(fd, buffer, count, 0)
+
+  pub fn io_recv_until(fd: Int, buffer: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    received_until(fd, buffer, count, limit)
+  end
+
+  # To wait without a buffer: call `io_heard`, try `io_recv_now`, and wait here if there was nothing. Positive: try
+  # again. Negative: timeout. 0: this poller only waits with a buffer, so use `io_recv_until`.
+  pub fn io_arrived(fd: Int, limit: Int, heard: Int) :: Int, do: ready_wait(fd, false, limit, heard)
+
+  pub fn io_heard(fd: Int) :: Int, do: SchedulerCore.events_heard(fd)
+
+  pub fn io_limit(ms: Int) :: Int, do: SchedulerCore.limit_in(Int.max(1, ms))
+
+  pub fn io_recv_now(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int do
+    let direct = received_now(fd, buffer, count)
+
+    if (direct == Sockets.again()), do: Sockets.timed_out(), else: direct
+  end
+
+  fn received_now(fd: Int, buffer: Pointer(UInt8), count: Int) :: Int do
+    let at: Int = buffer
+
+    if (closing?(fd)) do
+      closed_code()
+    else
+      Syscalls.invoke_kernel(:recv_from, fd, at, count, Sockets.no_wait(), 0)
+    end
+  end
+
+  fn received_until(fd: Int, buffer: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    let at: Int = buffer
+    let heard = SchedulerCore.events_heard(fd)
+    let direct = received_now(fd, buffer, count)
+
+    if (direct != Sockets.again()) do
+      direct
+    else
+      let waited = ready_wait(fd, false, limit, heard)
+
+      cond do
+        waited > 0 -> received_until(fd, buffer, count, limit)
+
+        waited < 0 -> Sockets.timed_out()
+
+        true ->
+          case SchedulerCore.ring_op(
+            5,
+            fd,
+            buffer,
+            count,
+            SchedulerCore.wait_deadline(fd, false, limit),
+            signal_word()
+          ) do
+            nil -> pooled(fd, false, limit, fn -> Syscalls.invoke_kernel(:recv_from, fd, at, count, 0, 0) end)
+            result -> ring_closed(fd, ring_result(result))
+          end
+      end
+    end
+  end
+
+  pub fn io_send_message(fd: Int, message: Pointer(UInt8)) :: Int, do: io_send_message_until(fd, message, 0)
+
+  pub fn io_send_message_until(fd: Int, message: Pointer(UInt8), limit: Int) :: Int do
+    message_sent_until(fd, message, limit)
+  end
+
+  fn message_sent_until(fd: Int, message: Pointer(UInt8), limit: Int) :: Int do
+    let at: Int = message
+    let heard = SchedulerCore.events_heard(fd)
+    let direct = if (closing?(fd)) do
+      closed_code()
+    else
+      Syscalls.invoke_kernel(:send_message, fd, at, Sockets.no_wait(), 0, 0)
+    end
+
+    if (direct != Sockets.again()) do
+      direct
+    else
+      let waited = ready_wait(fd, true, limit, heard)
+
+      cond do
+        waited > 0 -> message_sent_until(fd, message, limit)
+
+        waited < 0 -> Sockets.timed_out()
+
+        true ->
+          case SchedulerCore.ring_op(6, fd, message, 1, SchedulerCore.wait_deadline(fd, true, limit), signal_word()) do
+            nil ->
+              pooled(fd, true, limit, fn ->
+                Syscalls.invoke_kernel(:send_message, fd, at, Sockets.send_wait(), 0, 0)
+              end)
+
+            result -> ring_closed(fd, ring_result(result))
+          end
+      end
+    end
+  end
+
+  pub fn io_recv_message(fd: Int, message: Pointer(UInt8)) :: Int, do: io_recv_message_until(fd, message, 0)
+
+  pub fn io_recv_message_until(fd: Int, message: Pointer(UInt8), limit: Int) :: Int do
+    message_received_until(fd, message, limit)
+  end
+
+  fn message_received_until(fd: Int, message: Pointer(UInt8), limit: Int) :: Int do
+    let at: Int = message
+    let heard = SchedulerCore.events_heard(fd)
+    let direct = if (closing?(fd)) do
+      closed_code()
+    else
+      Syscalls.invoke_kernel(:recv_message, fd, at, Sockets.no_wait(), 0, 0)
+    end
+
+    if (direct != Sockets.again()) do
+      direct
+    else
+      let waited = ready_wait(fd, false, limit, heard)
+
+      cond do
+        waited > 0 -> message_received_until(fd, message, limit)
+
+        waited < 0 -> Sockets.timed_out()
+
+        true ->
+          case SchedulerCore.ring_op(7, fd, message, 1, SchedulerCore.wait_deadline(fd, false, limit), signal_word()) do
+            nil -> pooled(fd, false, limit, fn -> Syscalls.invoke_kernel(:recv_message, fd, at, 0, 0, 0) end)
+            result -> ring_closed(fd, ring_result(result))
+          end
+      end
+    end
+  end
+
+  pub fn io_send_many(fd: Int, headers: Pointer(UInt8), count: Int) :: Int do
+    io_send_many_until(fd, headers, count, 0)
+  end
+
+  pub fn io_send_many_until(fd: Int, headers: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    many_sent_until(fd, headers, count, limit)
+  end
+
+  fn many_sent_until(fd: Int, headers: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    let heard = SchedulerCore.events_heard(fd)
+    let direct = if (closing?(fd)), do: closed_code(), else: Sockets.send_many(fd, headers, count, false)
+
+    if (direct != Sockets.again()) do
+      direct
+    else
+      let waited = ready_wait(fd, true, limit, heard)
+
+      cond do
+        waited > 0 -> many_sent_until(fd, headers, count, limit)
+        waited < 0 -> Sockets.timed_out()
+        true -> pooled(fd, true, limit, fn -> Sockets.send_many(fd, headers, count, true) end)
+      end
+    end
+  end
+
+  pub fn io_recv_many_until(fd: Int, headers: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    many_received_until(fd, headers, count, limit)
+  end
+
+  fn many_received_until(fd: Int, headers: Pointer(UInt8), count: Int, limit: Int) :: Int do
+    let heard = SchedulerCore.events_heard(fd)
+    let direct = if (closing?(fd)), do: closed_code(), else: Sockets.recv_many(fd, headers, count, false)
+
+    if (direct != Sockets.again()) do
+      direct
+    else
+      let waited = ready_wait(fd, false, limit, heard)
+
+      cond do
+        waited > 0 -> many_received_until(fd, headers, count, limit)
+
+        waited < 0 -> Sockets.timed_out()
+
+        true ->
+          case SchedulerCore.ring_op(7, fd, headers, 1, SchedulerCore.wait_deadline(fd, false, limit), signal_word()) do
+            nil -> pooled(fd, false, limit, fn -> Sockets.recv_many(fd, headers, count, true) end)
+            result -> rest_taken(fd, headers, count, ring_closed(fd, ring_result(result)))
+          end
+      end
+    end
+  end
+
+  fn rest_taken(fd: Int, headers: Pointer(UInt8), count: Int, first: Int) :: Int do
+    if (first < 0) do
+      first
+    else
+      let length: Pointer(UInt32) = headers + 56
+
+      length[0] = UInt32.wrap(first)
+      let more = if (count > 1), do: Sockets.recv_many(fd, headers + 64, count - 1, false), else: 0
+
+      if (more > 0), do: 1 + more, else: 1
+    end
+  end
+
+  pub fn io_recv_ringed(
+    fd: Int,
+    cell: Pointer(Int),
+    slots: Int,
+    max: Int,
+    headers: Pointer(UInt8),
+    limit: Int
+  ) :: Int? do
+    if (not multishot or not SchedulerCore.ring_attached?() or empty?(CpuTls.task_current())) do
+      nil
+    else
+      let rec = RingBatch.of(cell, slots, max)
+
+      if (empty?(rec)) do
+        nil
+      else
+        let got = RingBatch.read(rec, fd, headers, slots, limit)
+
+        if (got == RingBatch.fallback()), do: nil, else: ring_result(got)
+      end
+    end
+  end
+
+  pub fn ring_start(sched: Pointer(Int)) :: :ok do
+    let at: Int = sched
+
+    processes = at
+    multishot = multishot_asked()
+    if (not pooled_only() and SchedulerCore.poller_enable(sched) and ring_wanted) do
+      case IoUring.create(256) do
+        nil -> :ok
+        ring -> if (SchedulerCore.ring_attach(sched, ring)), do: :ok, else: IoUring.close(ring)
+      end
+    end
+    :ok
+  end
+
+  pub fn ring_stop() :: :ok do
+    processes = 0
+    case SchedulerCore.ring_detach() do
+      nil -> :ok
+      ring -> IoUring.close(ring)
+    end
+  end
+
+  fn empty?(given: Pointer(t)) :: Bool do
+    let raw: Int = given
+
+    raw == 0
+  end
+
+  fn pooled_only() :: Bool do
+    let text = Runtime.c_text("ZYSU_POLLER")
+    let found = OsMemory.env(text)
+
+    Runtime.c_done(text, "ZYSU_POLLER")
+    if (empty?(found)) do
+      false
+    else
+      let bytes: Pointer(UInt8) = found
+      let first: Int = bytes[0]
+      let third: Int = bytes[2]
+
+      poll_level = first == 112 and third == 108
+      ring_wanted = first == 117
+      ring_first = first == 117
+      first == 112
+    end
+  end
+
+  fn multishot_asked() :: Bool do
+    let text = Runtime.c_text("ZYSU_UDP_MULTISHOT")
+    let found = OsMemory.env(text)
+
+    Runtime.c_done(text, "ZYSU_UDP_MULTISHOT")
+    if (empty?(found)) do
+      false
+    else
+      let bytes: Pointer(UInt8) = found
+      let first: Int = bytes[0]
+
+      first == 49
+    end
+  end
+
+  fn ring_result(result: Int) :: Int do
+    if (result == -125) do
+      pending_exit()
+    end
+    result
+  end
+
+  fn pooled(fd: Int, writing: Bool, limit: Int, shared op: () -> Int) :: Int do
+    let result = if (closing?(fd)), do: closed_code(), else: Blocking.perform(op)
+
+    if (result == Sockets.again() and Sockets.nonblocking?()) do
+      let waited = fd_waited(fd, writing, SchedulerCore.wait_deadline(fd, writing, limit))
+
+      if (waited < 0), do: Sockets.timed_out(), else: pooled(fd, writing, limit, op)
+    else
+      result
+    end
+  end
+
+  # Waits for data or the end. Negative: timeout or closed here. Asks the system, as old data is not reported again.
+  pub fn io_readable(fd: Int) :: Int do
+    pending_exit()
+    let heard = SchedulerCore.events_heard(fd)
+
+    cond do
+      closing?(fd) ->
+        closed_code()
+
+      Sockets.accept_ready?(fd) ->
+        1
+
+      true ->
+        let waited = ready_wait(fd, false, 0, heard)
+        let found = if (waited == 0), do: fd_waited(fd, false, SchedulerCore.wait_deadline(fd, false, 0)), else: waited
+
+        if (found < 0), do: found, else: io_readable(fd)
+    end
+  end
+
+  # For long sleeps. Returns 0 at once if this poller only waits with a buffer, so as not to hold a thread.
+  pub fn io_rested(fd: Int) :: Int do
+    pending_exit()
+    let heard = SchedulerCore.events_heard(fd)
+
+    cond do
+      closing?(fd) ->
+        closed_code()
+
+      Sockets.accept_ready?(fd) ->
+        1
+
+      true ->
+        let waited = ready_wait(fd, false, 0, heard)
+
+        if (waited > 0), do: io_rested(fd), else: waited
+    end
+  end
+
+  # Writers check for room first: a UDP socket can refuse a write and never be reported writable again. Readers need
+  # not: new data is always reported. `heard` is `events_heard` from before the caller tried.
+  fn ready_wait(fd: Int, writing: Bool, limit: Int, heard: Int) :: Int do
+    pending_exit()
+    let deadline = SchedulerCore.wait_deadline(fd, writing, limit)
+    let outside = empty?(CpuTls.task_current())
+
+    if (writing and Sockets.nonblocking?() and Sockets.ready_now?(fd, writing)) do
+      if (deadline != 0 and deadline <= SchedulerCore.now_ms()) do
+        SchedulerCore.deadline_passed(fd, deadline)
+        -1
+      else
+        Tasks.yield()
+        1
+      end
+    else
+      parked_wait(fd, writing, deadline, outside, heard)
+    end
+  end
+
+  fn parked_wait(fd: Int, writing: Bool, deadline: Int, outside: Bool, heard: Int) :: Int do
+    if (ring_first and not outside and SchedulerCore.ring_attached?()) do
+      0
+    else
+      let parked = SchedulerCore.poll_ready(fd, writing, deadline, heard, signal_word())
+
+      cond do
+        parked != 0 -> parked
+        poll_level and not outside -> fd_waited(fd, writing, deadline)
+        outside or not SchedulerCore.ring_attached?() -> fd_waited(fd, writing, deadline)
+        true -> 0
+      end
+    end
+  end
+
+  # For descriptors that are not sockets. It may return early when another process is told to end: check and wait again.
+  pub fn readable(fd: Int) :: :ok do
+    let _ = fd_waited(fd, false, 0)
+
+    pending_exit()
+  end
+
+  # Waits until either side closes a TCP connection, without reading: data only makes it check the state again.
+  pub fn until_left(fd: Int) :: :ok do
+    pending_exit()
+    let heard = SchedulerCore.events_heard(fd)
+
+    if (closing?(fd) or Sockets.left?(fd)) do
+      :ok
+    else
+      if (SchedulerCore.poll_ready(fd, false, 0, heard, signal_word()) == 0) do
+        let _ = events_waited(fd, Sockets.end_events(), 0)
+      end
+      until_left(fd)
+    end
+  end
+
+  fn fd_waited(fd: Int, writing: Bool, deadline: Int) :: Int do
+    events_waited(fd, if (writing), do: 4, else: 1, deadline)
+  end
+
+  fn events_waited(fd: Int, events: Int, deadline: Int) :: Int do
+    let left = if (deadline == 0), do: -1, else: deadline - SchedulerCore.now_ms()
+
+    if (deadline != 0 and left <= 0) do
+      SchedulerCore.deadline_passed(fd, deadline)
+      -1
+    else
+      let wake = wake_reader()
+      let _ = closes_waiting(fd, 1)
+      let entered = wake_entered()
+
+      if (exit_pending?() or closing?(fd)) do
+        wake_left(entered)
+        let _ = closes_waiting(fd, -1)
+
+        1
+      else
+        let raw = Memory.allocate(16)
+        let words: Pointer(Int) = raw
+
+        words[0] = fd ||| (events <<< 32)
+        words[1] = wake ||| (1 <<< 32)
+        let behind = wake_dirty
+        let brief = if (left < 0 or left > 1), do: 1, else: left
+        let result = cond do
+          wake < 0 -> Blocking.perform(fn -> if (closing?(fd)), do: 0, else: Syscalls.fd_wait_for(raw, left) end)
+          behind -> Blocking.perform(fn -> if (closing?(fd)), do: 0, else: Syscalls.fd_wait_for(raw, brief) end)
+          true -> Blocking.perform(fn -> if (closing?(fd)), do: 0, else: Syscalls.fd_wait_pair(raw, left) end)
+        end
+        let mine = (words[0] >>> 48) &&& 65535
+
+        Memory.release(raw, 16)
+        Counters.pool_wait_returned()
+        wake_left(entered)
+        let _ = closes_waiting(fd, -1)
+
+        cond do
+          closing?(fd) -> 1
+
+          result < 0 -> 0
+
+          mine != 0 -> 1
+
+          result == 0 and deadline != 0 and deadline <= SchedulerCore.now_ms() ->
+            SchedulerCore.deadline_passed(fd, deadline)
+            -1
+
+          true -> 1
+        end
+      end
+    end
+  end
+
+  fn closes_words(fd: Int, made: Bool) :: Pointer(Int) do
+    let known = atomic_load(static_word_address(closes_table))
+    let base = if (known != 0 or not made), do: known, else: FdTable.made_once(static_word_address(closes_table), 16)
+    let words: Pointer(Int) = address_pointer(if (FdTable.has?(fd)), do: base, else: 0)
+
+    if (empty?(words)), do: words, else: words + fd * 2
+  end
+
+  pub fn closing?(fd: Int) :: Bool do
+    let words = closes_words(fd, false)
+
+    not empty?(words) and atomic_load(words) != 0
+  end
+
+  fn closes_waiting(fd: Int, delta: Int) :: :ok do
+    let words = closes_words(fd, true)
+
+    if (not empty?(words)) do
+      let _ = counted(words + 1, delta)
+    end
+    :ok
+  end
+
+  fn counted(word: Pointer(Int), delta: Int) :: Int do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, seen + delta) != seen), do: counted(word, delta), else: seen + delta
+  end
+
+  pub fn fd_marked_closing(fd: Int) :: :ok do
+    let words = closes_words(fd, true)
+
+    if (not empty?(words)) do
+      atomic_exchange(words, 1)
+      if (atomic_load(words + 1) > 0) do
+        pool_wake()
+      end
+    end
+    :ok
+  end
+
+  pub fn fd_closing(fd: Int) :: :ok do
+    let words = closes_words(fd, false)
+
+    if (not empty?(words)) do
+      atomic_exchange(words, 0)
+      if (atomic_load(words + 1) > 0) do
+        pool_wake()
+      end
+    end
+    :ok
+  end
+
+  fn ring_closed(fd: Int, result: Int) :: Int, do: if (result <= 0 and closing?(fd)), do: closed_code(), else: result
+
+  fn closed_code() :: Int, do: -9
+
+  # The last word of the slot laid out in `Processes`: 0, the note of `raise`, or 1 if somebody waits with `exception`.
+  pub fn words_cell(home: Pointer(Pointer(Int))) :: Pointer(Int) do
+    let layout: Pointer(() -> :ok) = nil
+    let slot: Pointer(UInt8) = home[4]
+    let cell: Pointer(Int) = slot + layout.stride * 2 + 224
+
+    cell
+  end
+
+  pub fn listened?() :: Bool do
+    let words = home()
+
+    not empty?(words) and words_cell(home_of(CpuTls.task_current()))[0] == 1
+  end
+
+  pub fn home_of(task: Pointer(Int)) :: Pointer(Pointer(Int)) do
+    let words: Pointer(Pointer(Int)) = task
+    let argument = words[11]
+    let slot: Pointer(Pointer(Int)) = argument
+    let home: Pointer(Pointer(Int)) = slot[2]
+
+    home
+  end
+
+  # nil outside of a process. Tasks of `Scheduler.run` have no process state; only the scheduler tells them apart.
+  pub fn home() :: Pointer(Int) do
+    let task = CpuTls.task_current()
+
+    if (empty?(task) or task[8] != processes) do
+      nil
+    else
+      let found: Pointer(Int) = home_of(task)
+
+      found
+    end
+  end
+
+  pub fn signal_word() :: Pointer(Int) do
+    let words = home()
+
+    if (empty?(words)), do: nil, else: words + 9
+  end
+
+  fn exit_pending?() :: Bool do
+    let words = home()
+
+    not empty?(words) and ProcessCore.load(words + 9) != 0
+  end
+
+  pub fn pending_exit() :: :ok do
+    if (exit_pending?()) do
+      Runtime.ended()
+    end
+    :ok
+  end
+
+  fn wake_reader() :: Int do
+    if (wake_ends == 0) do
+      wake_locked()
+      if (wake_ends == 0) do
+        let room = OsMemory.allocate(72)
+        let one: Pointer(Int) = room
+        let made = if (empty?(one)), do: -1, else: Syscalls.wake_open()
+
+        if (made >= 0) do
+          one[0] = 1
+        end
+        wake_room = room
+        wake_ends = if (made < 0), do: -1, else: made
+      end
+      wake_unlocked()
+    end
+    if (wake_ends < 0), do: -1, else: wake_ends &&& 4294967295
+  end
+
+  fn wake_entered() :: Int do
+    wake_locked()
+    let seen = wake_generation
+
+    wake_waiting = wake_waiting + 1
+    wake_current = wake_current + 1
+    wake_unlocked()
+    seen
+  end
+
+  fn wake_left(entered: Int) :: :ok do
+    wake_locked()
+    wake_waiting = wake_waiting - 1
+    if (entered == wake_generation) do
+      wake_current = wake_current - 1
+    end
+    if (wake_dirty and wake_waiting == wake_current) do
+      Syscalls.wake_drain(wake_ends &&& 4294967295, wake_room + 8)
+      wake_dirty = false
+    end
+    wake_unlocked()
+  end
+
+  pub fn pool_wake() :: :ok do
+    wake_locked()
+    wake_generation = wake_generation + 1
+    wake_current = 0
+    if (wake_ends > 0 and wake_waiting > 0 and not wake_dirty) do
+      Syscalls.wake_raise(wake_ends >>> 32, wake_room)
+      wake_dirty = true
+    end
+    wake_unlocked()
+  end
+
+  pub fn wake_closed() :: :ok do
+    if (wake_ends > 0) do
+      let reader = wake_ends &&& 4294967295
+      let writer = wake_ends >>> 32
+      let _ = Syscalls.invoke_kernel(:close, reader, 0, 0, 0, 0)
+
+      if (writer != reader) do
+        let _ = Syscalls.invoke_kernel(:close, writer, 0, 0, 0, 0)
+      end
+    end
+    if (not empty?(wake_room)) do
+      OsMemory.release(wake_room)
+    end
+    wake_room = nil
+    wake_ends = 0
+    wake_dirty = false
+    :ok
+  end
+
+  fn wake_locked() :: :ok do
+    if (ProcessCore.compare(static_word_address(wake_lock), 0, 1) != 0) do
+      OsThreads.relax()
+      wake_locked()
+    end
+    :ok
+  end
+
+  fn wake_unlocked() :: :ok do
+    let _ = ProcessCore.swap(static_word_address(wake_lock), 0)
+
+    :ok
+  end
+
+  var poll_level: Bool = false
+  var ring_wanted: Bool = true
+  var ring_first: Bool = false
+  var multishot: Bool = false
+  var wake_lock: Int = 0
+  var wake_ends: Int = 0
+  var wake_room: Pointer(UInt8) = nil
+  var wake_generation: Int = 0
+  var wake_waiting: Int = 0
+  var wake_current: Int = 0
+  var wake_dirty: Bool = false
+  var closes_table: Int = 0
+  var processes: Int = 0
+end

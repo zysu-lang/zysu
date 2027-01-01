@@ -1,0 +1,145 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Fun, Mod, Program, Types }
+
+mod ProgramSignature do
+  pub type Notes = [{String, String?}]
+
+  pub struct
+    function: Fun,
+    shape: Type.T,
+    programs: Notes,
+    modules: Notes,
+    functions: Notes,
+    params: Notes
+
+  pub fn of(p: Program, library: Mod) :: ProgramSignature? do
+    case function(library) do
+      nil -> nil
+
+      f ->
+        case read(p, library, f) do
+          {:ok, found} -> found
+          _ -> nil
+        end
+    end
+  end
+
+  pub fn problems(p: Program) :: [Problem.T] do
+    List.flat_map(Program.modules(p, p.names), fn m ->
+      case function(m) do
+        nil -> []
+
+        f ->
+          case read(p, m, f) do
+            {:ok, _} -> []
+            {:error, wrong} -> Problem.of(m.file, position(f), Msg.of(:check_program_signature, [m.short, wrong]))
+          end
+      end
+    end)
+  end
+
+  fn function(m: Mod) :: Fun? do
+    List.find(m.funs, fn f ->
+      let compiled = case f.decl do
+        nil -> false
+        d -> d.compile
+      end
+
+      f.name == "check_program" and compiled and not f.private
+    end)
+  end
+
+  fn position(f: Fun) :: Int do
+    case f.decl do
+      nil -> 0
+      d -> d.at
+    end
+  end
+
+  fn read(p: Program, library: Mod, f: Fun) :: {:ok, ProgramSignature} | {:error, String} do
+    let shown = "(#{String.join(List.map(f.params, &Type.show/1), ", ")}) :: #{Type.show(f.ret)}"
+    let wanted: Type.T = {:list, {:record, AnnotationValue.full_name("CompileError"), []}}
+
+    case List.map(f.params, fn t -> Types.canonical(p, Types.resolve(p, t)) end) do
+      [{:record, name, [own, modules, functions, params]}] when Types.canonical(p, f.ret) == wanted ->
+        if (name != AnnotationValue.full_name("ProgramShape")) do
+          {:error, shown}
+        else
+          with {:ok, programs} <- notes(p, library, own, "mod"),
+               :ok <- all_programs(p, library, programs),
+               {:ok, on_modules} <- notes(p, library, modules, "mod"),
+               {:ok, on_functions} <- notes(p, library, functions, "fn"),
+               {:ok, on_params} <- notes(p, library, params, "param") do
+            {
+              :ok,
+              %ProgramSignature{
+                function: f,
+                shape: {:record, name, List.map([own, modules, functions, params], &held/1)},
+                programs: programs,
+                modules: on_modules,
+                functions: on_functions,
+                params: on_params
+              }
+            }
+          end
+        end
+
+      _ -> {:error, shown}
+    end
+  end
+
+  # Empty lists still need an item type.
+  fn held(t: Type.T) :: Type.T, do: if (t == :never), do: :int, else: t
+
+  fn notes(p: Program, library: Mod, t: Type.T, place: String) :: {:ok, Notes} | {:error, String} do
+    let found = case Types.resolve(p, t) do
+      {:union, items} -> List.map(items, fn item -> tagged(Types.resolve(p, item)) end)
+      :never -> []
+      {:record, name, _} -> [{name, nil}]
+      one -> [tagged(one)]
+    end
+    let fits = List.all?(found, fn note -> note != nil and fits?(p, library, note, place) end)
+
+    if (fits) do
+      {:ok, List.flat_map(found, fn note -> if (note == nil), do: [], else: [note] end)}
+    else
+      {:error, Type.show(t)}
+    end
+  end
+
+  fn tagged(t: Type.T) :: {String, String?}? do
+    case t do
+      {:tuple, [{:atom, key}, {:record, name, _}]} -> {name, key}
+      _ -> nil
+    end
+  end
+
+  fn fits?(p: Program, library: Mod, note: {String, String?}, place: String) :: Bool do
+    let {name, key} = note
+
+    case Program.get(p, name) do
+      nil -> false
+
+      annotation ->
+        annotation.annotation != nil and annotation.scope == library.name and
+          List.member?(Annotation.places(annotation), place) and (key == nil or key == Annotation.key(annotation))
+    end
+  end
+
+  # A program annotation that the function does not handle is an error at the function.
+  fn all_programs(p: Program, library: Mod, given: Notes) :: :ok | {:error, String} do
+    let {names, _} = List.unzip(given)
+    let building = List.filter(Annotation.all(p), fn m ->
+      m.scope == library.name and AnnotationWord.builds(m) != nil
+    end)
+    let left = List.find(building, fn m -> not List.member?(names, m.name) end)
+    let other = List.find(names, fn name -> not List.any?(building, fn m -> m.name == name end) end)
+
+    case {left, other} do
+      {nil, nil} -> if (names == []), do: {:error, "Never"}, else: :ok
+      {nil, name} -> {:error, "#{name}"}
+      {m, _} -> {:error, m.short}
+    end
+  end
+end

@@ -1,0 +1,108 @@
+# What is open at the start of a line: a bracket, a block, the arms of a `case` or the steps of a `with`.
+
+mod Open do
+  # `:checked` is the body of a `with`, whose `else` has arms. `:rows` are bracket items that start on the next line,
+  # `:listed` the same after a comma. `:field` is a struct field after its name.
+  pub type Kind = :block | :arms | :arm | :checked | :brackets | :rows | :listed | :steps | :fields | :field | :type
+
+  # What the next `do` or arrow opens, and the indentation of its keyword.
+  pub type Head = {:arms | :block | :function, Int}
+
+  # `fresh` until something comes inside; `names` when the statement binds a name; `was` is the indentation of the
+  # opening line in the source, if known.
+  pub struct
+    kind: Kind,
+    closer: Int,
+    inside: Int,
+    heads: [Head] = [],
+    fresh: Bool = true,
+    names: Bool = false,
+    was: Int? = nil
+
+  pub fn at(kind: Kind, closer: Int) :: Open do
+    %Open{kind: kind, closer: closer, inside: closer + 2}
+  end
+
+  pub fn file() :: Open, do: %Open{kind: :block, closer: 0, inside: 0, was: 0}
+
+  pub fn found_at(open: [Open], was: Int) :: [Open] do
+    case open do
+      [first | rest] when first.was == nil -> [%Open{first | was: was} | found_at(rest, was)]
+      _ -> open
+    end
+  end
+
+  pub fn top(open: [Open]) :: Open do
+    case open do
+      [first | _] -> first
+      [] -> file()
+    end
+  end
+
+  pub fn on_top?(open: [Open], kind: Kind) :: Bool, do: top(open).kind == kind
+
+  pub fn with_head(open: [Open], head: Head) :: [Open] do
+    case open do
+      [first | rest] -> [%Open{first | heads: [head | first.heads]} | rest]
+      [] -> []
+    end
+  end
+
+  # A `do` without a keyword belongs to a declaration, at the indentation of its block.
+  pub fn head(open: [Open], base: Int) :: Head do
+    let around = top(open)
+
+    case around.heads do
+      [head | _] -> head
+      [] -> {:block, Int.min(base, around.inside)}
+    end
+  end
+
+  pub fn without_head(open: [Open]) :: [Open] do
+    case open do
+      [first | rest] -> [%Open{first | heads: List.drop(first.heads, 1)} | rest]
+      [] -> []
+    end
+  end
+
+  pub fn used(open: [Open]) :: [Open] do
+    case open do
+      [first | rest] when first.fresh -> [%Open{first | fresh: false} | rest]
+      _ -> open
+    end
+  end
+
+  pub fn naming(open: [Open], names: Bool) :: [Open] do
+    case open do
+      [first | rest] when first.names != names -> [%Open{first | names: names} | rest]
+      _ -> open
+    end
+  end
+
+  pub fn now(open: [Open], kind: Kind) :: [Open] do
+    case open do
+      [first | rest] -> [%Open{first | kind: kind, fresh: false} | rest]
+      [] -> []
+    end
+  end
+
+  pub fn turned(open: [Open], kind: Kind) :: [Open] do
+    case open do
+      [first | rest] -> [%Open{first | kind: kind, heads: [], fresh: true} | rest]
+      [] -> []
+    end
+  end
+
+  fn ended_with_block?(kind: Kind) :: Bool do
+    kind == :arm or kind == :fields or kind == :field or kind == :type
+  end
+
+  pub fn list?(kind: Kind) :: Bool, do: kind == :brackets or kind == :rows or kind == :listed
+
+  pub fn block(open: [Open]) :: [Open] do
+    case open do
+      [first | rest] when ended_with_block?(first.kind) -> block(rest)
+      _ -> open
+    end
+  end
+end

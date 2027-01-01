@@ -1,0 +1,81 @@
+from compiler.syntax import { Ast }
+from compiler.check import { Tree, Typed }
+
+mod Unchecked do
+  pub fn rewritten(context: RangeContext, e: Typed.E, facts: Facts.T) :: Typed.E do
+    let {at, t, x} = e
+
+    case x do
+      {:block, items} -> {at, t, {:block, block(context, items, facts, [])}}
+
+      {:cond, given} -> {at, t, {:cond, tests(context, given, facts, [])}}
+
+      {:if, test, yes, no} ->
+        let other = case no do
+          nil -> nil
+          found -> after_test(context, test, false, found, facts)
+        end
+
+        {at, t, {:if, rewritten(context, test, facts), after_test(context, test, true, yes, facts), other}}
+
+      {:both, a, b} -> {at, t, {:both, rewritten(context, a, facts), after_test(context, a, true, b, facts)}}
+
+      {:either, a, b} -> {at, t, {:either, rewritten(context, a, facts), after_test(context, a, false, b, facts)}}
+
+      {:int_op, _, _, _} ->
+        let {made, _} = operation(context, e, facts)
+
+        made
+
+      _ -> {at, t, Tree.mapped(x, fn child -> rewritten(context, child, facts) end)}
+    end
+  end
+
+  # Returns the range of the result with it, so that a long sum is not walked again at each level.
+  fn operation(context: RangeContext, e: Typed.E, facts: Facts.T) :: {Typed.E, Interval.T} do
+    case e do
+      {at, t, {:int_op, op, a, b}} ->
+        let {left, first} = operation(context, a, facts)
+        let {right, second} = operation(context, b, facts)
+        let fits = Interval.operated(op, first, second) != nil
+        let x = if (fits), do: {:bit_op, wrapping(op), 64, true, left, right}, else: {:int_op, op, left, right}
+
+        {{at, t, x}, Span.arithmetic(op, first, second)}
+
+      _ -> {rewritten(context, e, facts), Span.of(context, e, facts)}
+    end
+  end
+
+  fn after_test(context: RangeContext, test: Typed.E, truth: Bool, e: Typed.E, facts: Facts.T) :: Typed.E do
+    rewritten(context, e, RangeContext.learned(context, test, truth, facts))
+  end
+
+  fn wrapping(op: Ast.Op) :: Ast.Op do
+    case op do
+      :add -> :wadd
+      :sub -> :wsub
+      _ -> :wmul
+    end
+  end
+
+  fn block(context: RangeContext, items: [Typed.E], facts: Facts.T, sink acc: [Typed.E]) :: [Typed.E] do
+    case items do
+      [] -> List.reverse(acc)
+
+      [item | rest] ->
+        block(context, rest, Span.bound_by(context, item, facts), [rewritten(context, item, facts) | acc])
+    end
+  end
+
+  fn tests(context: RangeContext, given: [Typed.Test], facts: Facts.T, sink acc: [Typed.Test]) :: [Typed.Test] do
+    case given do
+      [] ->
+        List.reverse(acc)
+
+      [{test, body} | rest] ->
+        let made = {rewritten(context, test, facts), after_test(context, test, true, body, facts)}
+
+        tests(context, rest, RangeContext.learned(context, test, false, facts), [made | acc])
+    end
+  end
+end

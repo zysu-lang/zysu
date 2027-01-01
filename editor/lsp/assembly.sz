@@ -1,0 +1,194 @@
+import std.collections.Slice as slices
+from compiler.syntax.lexer import { Lexer }
+
+mod Assembly do
+  pub fn marks(toks: Lexer.Tokens) :: [Names.Mark], do: each_token(toks, 0, slices.length(toks), "", [])
+
+  fn each_token(toks: Lexer.Tokens, i: Int, count: Int, arch: String, sink acc: [Names.Mark]) :: [Names.Mark] do
+    if (i >= count) do
+      List.reverse(acc)
+    else
+      case slices.at(toks, i) do
+        {:asm, _, found, _} -> each_token(toks, i + 1, count, found, acc)
+        {:asm_line, at, text} -> each_token(toks, i + 1, count, arch, line(text, at, 0, true, arch, acc))
+        _ -> each_token(toks, i + 1, count, arch, acc)
+      end
+    end
+  end
+
+  fn line(text: String, base: Int, i: Int, head: Bool, arch: String, sink acc: [Names.Mark]) :: [Names.Mark] do
+    let size = String.byte_size(text)
+
+    if (i >= size) do
+      acc
+    else
+      let b = String.byte_at(text, i)
+
+      cond do
+        comment?(text, i, arch) -> [mark(base, i, size, :asm_comment) | acc]
+
+        b == 34 ->
+          let stop = string_end(text, i + 1, size)
+
+          line(text, base, stop, head, arch, [mark(base, i, stop, :asm_text) | acc])
+
+        b == 37 or b == 64 ->
+          let stop = word_end(text, i + 1, size)
+
+          if (stop == i + 1) do
+            line(text, base, stop, head, arch, acc)
+          else
+            line(
+              text,
+              base,
+              stop,
+              head,
+              arch,
+              [mark(base, i, stop, if (b == 37), do: :asm_register, else: :asm_directive) | acc]
+            )
+          end
+
+        number?(text, i, size) ->
+          let stop = word_end(text, number_start(text, i, size), size)
+
+          line(text, base, stop, false, arch, [mark(base, i, stop, :asm_number) | acc])
+
+        word_byte?(b) ->
+          let stop = word_end(text, i, size)
+          let word = String.slice(text, i, stop - i)
+
+          cond do
+            head and stop < size and String.byte_at(text, stop) == 58 ->
+              line(text, base, stop + 1, true, arch, [mark(base, i, stop, :asm_symbol) | acc])
+
+            head -> line(text, base, stop, prefix?(word), arch, [mark(base, i, stop, operation(word)) | acc])
+
+            true -> line(text, base, stop, false, arch, [mark(base, i, stop, operand(word, arch)) | acc])
+          end
+
+        true -> line(text, base, i + 1, head, arch, acc)
+      end
+    end
+  end
+
+  fn mark(base: Int, start: Int, stop: Int, kind: Names.Kind) :: Names.Mark, do: {base + start, stop - start, kind, nil}
+
+  fn comment?(text: String, i: Int, arch: String) :: Bool do
+    String.matches_at?(text, i, "//") or (String.byte_at(text, i) == 35 and (arch == "x86_64" or i == 0))
+  end
+
+  fn string_end(text: String, i: Int, size: Int) :: Int do
+    cond do
+      i >= size -> size
+      String.byte_at(text, i) == 92 -> string_end(text, i + 2, size)
+      String.byte_at(text, i) == 34 -> i + 1
+      true -> string_end(text, i + 1, size)
+    end
+  end
+
+  fn number_start(text: String, i: Int, size: Int) :: Int do
+    if (i >= size) do
+      i
+    else
+      let b = String.byte_at(text, i)
+
+      if (b == 35 or b == 36 or b == 45), do: number_start(text, i + 1, size), else: i
+    end
+  end
+
+  fn number?(text: String, i: Int, size: Int) :: Bool do
+    let at = number_start(text, i, size)
+
+    at < size and digit?(String.byte_at(text, at))
+  end
+
+  fn digit?(b: Int) :: Bool, do: b >= 48 and b <= 57
+
+  fn word_byte?(b: Int) :: Bool, do: digit?(b) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 46
+
+  fn word_end(text: String, i: Int, size: Int) :: Int do
+    if (i < size and word_byte?(String.byte_at(text, i))), do: word_end(text, i + 1, size), else: i
+  end
+
+  fn prefix?(word: String) :: Bool, do: List.member?(["lock", "rep", "repe", "repne"], word)
+
+  fn operation(word: String) :: Names.Kind do
+    cond do
+      String.starts_with?(word, ".") -> :asm_directive
+      system?(word) -> :asm_system
+      flow?(word) -> :asm_flow
+      memory?(word) -> :asm_memory
+      true -> :asm_arithmetic
+    end
+  end
+
+  fn system?(word: String) :: Bool do
+    prefix?(word) or List.member?(
+      [
+        "mrs",
+        "msr",
+        "dmb",
+        "dsb",
+        "isb",
+        "yield",
+        "wfe",
+        "wfi",
+        "sev",
+        "nop",
+        "hint",
+        "pause",
+        "mfence",
+        "lfence",
+        "sfence",
+        "endbr64",
+        "cpuid",
+        "cld",
+        "stmxcsr",
+        "ldmxcsr",
+        "fnstcw",
+        "fldcw",
+        "rdtsc",
+        "xgetbv"
+      ],
+      word
+    )
+  end
+
+  fn flow?(word: String) :: Bool do
+    String.starts_with?(word, "b.") or String.starts_with?(word, "j") or String.starts_with?(word, "call") or String.starts_with?(word, "ret") or List.member?(
+      ["b", "bl", "br", "blr", "cbz", "cbnz", "tbz", "tbnz", "svc", "brk", "syscall", "hlt", "ud2", "int3", "leave"],
+      word
+    )
+  end
+
+  fn memory?(word: String) :: Bool do
+    List.any?(["ld", "st", "mov", "lea", "adr", "push", "pop", "xchg", "cmpxchg", "swp", "cas"], fn start ->
+      String.starts_with?(word, start)
+    end)
+  end
+
+  fn operand(word: String, arch: String) :: Names.Kind do
+    cond do
+      arch == "aarch64" and register?(word) -> :asm_register
+
+      arch == "aarch64" and List.member?(["lsl", "lsr", "asr", "ror", "sxtw", "uxtw", "sxtx", "uxtx"], word) ->
+        :asm_arithmetic
+
+      arch == "aarch64" and
+        List.member?(["eq", "ne", "cs", "cc", "hs", "lo", "mi", "pl", "hi", "ls", "ge", "lt", "gt", "le"], word) ->
+        :asm_flow
+
+      true -> :asm_symbol
+    end
+  end
+
+  fn register?(word: String) :: Bool do
+    let size = String.byte_size(word)
+
+    List.member?(["sp", "wsp", "xzr", "wzr", "lr", "fp", "fpcr", "fpsr", "nzcv"], word) or String.contains?(word, "_el") or (
+      size >= 2 and
+      List.member?(["x", "w", "v", "q", "d", "s", "h", "b"], String.slice(word, 0, 1)) and
+      digit?(String.byte_at(word, 1))
+    )
+  end
+end

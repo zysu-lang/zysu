@@ -1,0 +1,227 @@
+from compiler.text import { Text }
+from std.io import { Console, File }
+from compiler.messages import { Msg }
+from std.os import { Clock, Process }
+from builder.project import { GitName }
+from builder.reporting import { Screen }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from builder.system import { Blake3, Environment, FileLock, Shell, Turn }
+
+# The registry is a git repository kept in the machine's store. One command reads all of it from the same commit.
+mod Registry do
+  pub type Everything = {[RegistryEntry], [String]}
+
+  pub fn home() :: String do
+    case Environment.value("ZYSU_REGISTRY") do
+      nil -> "https://github.com/zysu-lang/registry"
+      address -> address
+    end
+  end
+
+  pub fn repository?(address: String) :: Bool do
+    let public = not List.any?(["@", "?", "#"], fn mark -> String.contains?(address, mark) end)
+    let shown = Screen.line(address) == address
+    let reachable = if (scheme(address) == :https), do: public, else: shown and scheme(address) == scheme(home())
+
+    GitName.address?(address) and reachable
+  end
+
+  fn scheme(address: String) :: :https | :file | :ssh do
+    cond do
+      String.starts_with?(address, "https://") -> :https
+      String.starts_with?(address, "file://") -> :file
+      true -> :ssh
+    end
+  end
+
+  pub fn place(store: LibraryStore) :: String do
+    "#{store.place}/deps/registry/#{Blake3.hex(Git.origin(home()))}.git"
+  end
+
+  fn stamp_path(store: LibraryStore) :: String, do: place(store) <> "/zysu-refreshed"
+
+  fn stamp(store: LibraryStore) :: RegistryStamp?, do: RegistryStamp.read(stamp_path(store))
+
+  fn commit_path(store: LibraryStore) :: String, do: store.scratch <> "/registry"
+
+  pub fn commit(store: LibraryStore) :: Compile.Result(String) do
+    case File.read(commit_path(store)) do
+      {:ok, commit} -> {:ok, commit}
+
+      {:error, _} ->
+        with {:ok, commit} <- current(store, Clock.now()) do
+          let _ = File.write(commit_path(store), commit)
+
+          {:ok, commit}
+        end
+    end
+  end
+
+  fn current(store: LibraryStore, now: Int) :: Compile.Result(String) do
+    let stamp = stamp(store)
+
+    cond do
+      not GitName.address?(home()) -> {:error, Msg.text(:registry_address, [Screen.line(home())])}
+      store.offline or usable?(store, stamp, now) -> commit_in(stamp)
+      not Git.here?() -> {:error, Msg.text(:git_missing, [Screen.line(home())])}
+      true -> in_turn(store, now)
+    end
+  end
+
+  fn commit_in(stamp: RegistryStamp?) :: Compile.Result(String) do
+    case stamp do
+      nil -> {:error, Msg.text(:registry_offline, [Screen.line(home())])}
+      found -> {:ok, found.commit}
+    end
+  end
+
+  fn usable?(store: LibraryStore, stamp: RegistryStamp?, now: Int) :: Bool do
+    case stamp do
+      nil -> false
+      found -> if (store.fresh), do: found.time > now, else: RegistryStamp.recent?(found)
+    end
+  end
+
+  # Another zysu may have refreshed it while this one waited for the lock.
+  fn in_turn(store: LibraryStore, now: Int) :: Compile.Result(String) do
+    with {:ok, turn} <- Turn.taken(place(store) <> ".lock", :alone, store.quiet) do
+      let stamp = stamp(store)
+      let result = if (usable?(store, stamp, now)), do: commit_in(stamp), else: refreshed(store, stamp)
+
+      FileLock.released(turn)
+      result
+    end
+  end
+
+  fn refreshed(store: LibraryStore, stamp: RegistryStamp?) :: Compile.Result(String) do
+    case {fetched(store), stamp} do
+      {{:ok, commit}, _} ->
+        RegistryStamp.write(stamp_path(store), commit)
+        {:ok, commit}
+
+      {{:error, why}, nil} ->
+        {:error, Msg.text(:registry_unread, [Screen.line(home()), why])}
+
+      {{:error, why}, _} ->
+        let line = Text.or_empty(List.first(String.split(why, "\n")))
+
+        if (not store.quiet) do
+          Console.error(Msg.text(:registry_old, ["#{RegistryStamp.minutes(stamp)}", line]))
+        end
+        commit_in(stamp)
+    end
+  end
+
+  fn fetched(store: LibraryStore) :: Compile.Result(String) do
+    let place = place(store)
+    let fetch = "fetch -q --depth=1 --no-tags --no-recurse-submodules -- #{Shell.quoted(home())}"
+
+    without_left_locks(place)
+    with {:ok, _} <- Git.asked("init -q --bare --template= -- #{Shell.quoted(place)}", store.scratch),
+         {:ok, _} <- Git.asked_in(place, "#{fetch} '+HEAD:refs/zysu/registry'", store.scratch),
+         {:ok, said} <- Git.asked_in(place, "rev-parse --verify -q 'refs/zysu/registry^{commit}'", store.scratch) do
+      {:ok, String.trim(said)}
+    end
+  end
+
+  # We hold the lock, so any git lock here is from a command that was killed.
+  fn without_left_locks(place: String) :: :ok do
+    let names = ["config", "HEAD", "shallow", "refs/zysu/registry"]
+
+    Process.run("rm -f #{Shell.quoted(List.map(names, fn name -> "#{place}/#{name}.lock" end))}")
+    :ok
+  end
+
+  fn entry_path(store: LibraryStore, name: String) :: String, do: "#{store.scratch}/entry-#{name}"
+
+  pub fn gathered(store: LibraryStore, names: [String]) :: Shell.Done do
+    let missing = List.filter(List.uniq(names), fn name -> not File.exists?(entry_path(store, name)) end)
+
+    if (missing == []) do
+      :ok
+    else
+      with {:ok, texts} <- texts(store, List.map(missing, &RegistryEntry.file/1)) do
+        let needed = List.flat_map(List.zip(missing, texts), fn both ->
+          let {name, text} = both
+          let _ = File.write(entry_path(store, name), text)
+
+          needed_by(name, text)
+        end)
+
+        gathered(store, needed)
+      end
+    end
+  end
+
+  fn texts(store: LibraryStore, paths: [String]) :: Compile.Result([String]) do
+    with {:ok, commit} <- commit(store), {:ok, texts} <- GitFiles.texts(place(store), commit, paths, store.scratch) do
+      {:ok, List.map(texts, &Text.or_empty/1)}
+    end
+  end
+
+  fn needed_by(name: String, text: String) :: [String] do
+    case RegistryEntry.parsed(name, text) do
+      {:ok, entry} -> List.flat_map(entry.releases, fn release -> List.map(release.needs, fn need -> need.name end) end)
+      {:error, _} -> []
+    end
+  end
+
+  pub fn entry(store: LibraryStore, name: String) :: Compile.Result(RegistryEntry) do
+    with :ok <- gathered(store, [name]) do
+      case File.read(entry_path(store, name)) do
+        {:ok, ""} -> {:error, absent(store, name)}
+        {:ok, text} -> RegistryEntry.parsed(name, text)
+        {:error, _} -> {:error, Msg.text(:registry_unknown, [name])}
+      end
+    end
+  end
+
+  fn absent(store: LibraryStore, name: String) :: String do
+    case RegistryStamp.minutes(stamp(store)) do
+      minutes when minutes < 1 -> Msg.text(:registry_unknown, [name])
+      minutes -> Msg.text(:registry_unknown_old, [name, "#{minutes}"])
+    end
+  end
+
+  pub fn everything(store: LibraryStore) :: Compile.Result(Everything) do
+    with {:ok, commit} <- commit(store),
+         {:ok, said} <- Git.asked_in(place(store), "ls-tree --name-only -z #{commit} packages/", store.scratch) do
+      let paths = List.filter(String.split(said, String.from_byte(0)), fn path -> String.ends_with?(path, ".toml") end)
+      let {named, misnamed} = List.partition(paths, fn path -> RegistryEntry.library_in(path) != nil end)
+
+      with {:ok, texts} <- texts(store, named) do
+        let entries = List.zip_with(named, texts, &entry_in/2)
+        let malformed = List.zip_with(named, entries, fn path, entry -> if (entry == []), do: [path], else: [] end)
+
+        {:ok, {List.flatten(entries), List.sort(misnamed ++ List.flatten(malformed), &String.before?/2)}}
+      end
+    end
+  end
+
+  fn entry_in(path: String, text: String) :: [RegistryEntry] do
+    case RegistryEntry.parsed(Text.or_empty(RegistryEntry.library_in(path)), text) do
+      {:ok, entry} -> [entry]
+      {:error, _} -> []
+    end
+  end
+
+  pub fn withdrawals(store: LibraryStore, entries: [Lock]) :: [String] do
+    let mine = List.filter(entries, fn entry -> entry.source == :registry end)
+    let known = File.exists?(commit_path(store)) or stamp(store) != nil
+    let without_asking = %LibraryStore{store | offline: true}
+
+    if (known), do: List.flat_map(mine, fn entry -> withdrawal(without_asking, entry) end), else: []
+  end
+
+  fn withdrawal(store: LibraryStore, locked: Lock) :: [String] do
+    case entry(store, locked.name) do
+      {:error, _} -> []
+
+      {:ok, entry} ->
+        entry.releases
+        |> List.filter(fn release -> release.withdrawn != "" and Version.show(release.version) == locked.version end)
+        |> List.map(fn release -> Msg.text(:library_withdrawn, [locked.name, locked.version, release.withdrawn]) end)
+    end
+  end
+end

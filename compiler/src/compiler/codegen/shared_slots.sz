@@ -1,0 +1,66 @@
+from compiler.text import { Text }
+from compiler.llvm import { Value }
+
+mod SharedSlots do
+  pub struct
+    kinds: [String],
+    places: [Int]
+
+  pub fn of(kinds: [String], wanted: [String]) :: SharedSlots do
+    %SharedSlots{kinds: kinds, places: places(kinds, wanted, [])}
+  end
+
+  pub fn widened(slots: [String], wanted: [String]) :: [String], do: widened(slots, wanted, [])
+
+  pub fn passed_at(slots: SharedSlots, passed: [Value], slot: Int) :: Value? do
+    case List.index_of(slots.places, slot) do
+      nil -> nil
+      index -> List.at(passed, index)
+    end
+  end
+
+  pub fn filled(slots: SharedSlots, refs: [String], usual: (Int) -> String) :: [Value] do
+    List.map_with_index(slots.kinds, fn kind, slot ->
+      let ref = case List.index_of(slots.places, slot) do
+        nil -> usual(slot)
+        index -> Text.or_empty(List.at(refs, index))
+      end
+
+      %Value{kind: kind, ref: ref}
+    end)
+  end
+
+  fn widened(slots: [String], wanted: [String], before: [String]) :: [String] do
+    case wanted do
+      [] ->
+        slots
+
+      [kind | rest] ->
+        let missing = times(slots, kind) <= times(before, kind)
+
+        widened(if (missing), do: slots ++ [kind], else: slots, rest, [kind | before])
+    end
+  end
+
+  fn places(slots: [String], wanted: [String], before: [String]) :: [Int] do
+    case wanted do
+      [] -> []
+      [kind | rest] -> [place(slots, kind, times(before, kind)) | places(slots, rest, [kind | before])]
+    end
+  end
+
+  fn place(slots: [String], kind: String, skipped: Int) :: Int do
+    let same = List.filter(List.with_index(slots), fn pair ->
+      let {slot, _} = pair
+
+      slot == kind
+    end)
+
+    case List.at(same, skipped) do
+      nil -> List.length(slots)
+      {_, index} -> index
+    end
+  end
+
+  fn times(kinds: [String], kind: String) :: Int, do: List.count(kinds, fn other -> other == kind end)
+end

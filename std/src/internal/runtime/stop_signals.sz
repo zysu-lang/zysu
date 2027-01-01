@@ -1,0 +1,110 @@
+from std.internal.os import { CpuUnwind, Syscalls, TraceIo }
+
+# Lets a program handle SIGTERM and SIGINT, and separately SIGHUP. Until asked, the system default applies.
+mod StopSignals do
+  # Whether somebody listens; the signal; both ends of the wake-up; and memory for the handler, which cannot allocate.
+  var taken: Int = 0
+  var came: Int = 0
+  var ends: Int = 0
+  var room: Int = 0
+
+  # The same for SIGHUP. `hangup_came` is 1 from its arrival until somebody takes it.
+  var hangup_taken: Int = 0
+  var hangup_came: Int = 0
+  var hangup_ends: Int = 0
+  var hangup_room: Int = 0
+
+  pub fn interrupt() :: Int, do: 2
+
+  pub fn terminate() :: Int, do: 15
+
+  pub fn hangup() :: Int, do: 1
+
+  pub fn listened() :: Bool do
+    if (atomic_compare_exchange(static_word_address(taken), 0, 1) != 0) do
+      false
+    else
+      let page: Pointer(Int) = TraceIo.map_scratch(4096)
+      let made = Syscalls.wake_open()
+      let at: Int = page
+
+      if (made < 0 or at == 0) do
+        false
+      else
+        page[0] = 1
+        let _ = atomic_exchange(static_word_address(ends), made)
+        let _ = atomic_exchange(static_word_address(room), at)
+        let first = CpuUnwind.handler_restarting(terminate(), CpuUnwind.stop_entry(), page + 16)
+
+        CpuUnwind.handler_restarting(interrupt(), CpuUnwind.stop_entry(), page + 32) and first
+      end
+    end
+  end
+
+  pub fn awaited() :: Int do
+    let signal = atomic_load(static_word_address(came))
+
+    if (signal != 0) do
+      signal
+    else
+      ProcessIo.readable(atomic_load(static_word_address(ends)) &&& 4294967295)
+      awaited()
+    end
+  end
+
+  pub fn hearing_hangups() :: Bool do
+    if (atomic_compare_exchange(static_word_address(hangup_taken), 0, 1) != 0) do
+      false
+    else
+      let page: Pointer(Int) = TraceIo.map_scratch(4096)
+      let made = Syscalls.wake_open()
+      let at: Int = page
+
+      if (made < 0 or at == 0) do
+        false
+      else
+        page[0] = 1
+        let _ = atomic_exchange(static_word_address(hangup_ends), made)
+        let _ = atomic_exchange(static_word_address(hangup_room), at)
+
+        CpuUnwind.handler_restarting(hangup(), CpuUnwind.stop_entry(), page + 16)
+      end
+    end
+  end
+
+  # Waits for the next SIGHUP; earlier unread ones count as one. The wait may return early, so `hangup_came` decides. It
+  # is read after draining the descriptor, so a later signal is not lost.
+  pub fn hangup_awaited() :: :ok do
+    let reader = atomic_load(static_word_address(hangup_ends)) &&& 4294967295
+    let page: Pointer(UInt8) = address_pointer(atomic_load(static_word_address(hangup_room)))
+
+    ProcessIo.readable(reader)
+    Syscalls.wake_drain(reader, page + 512)
+    if (atomic_exchange(static_word_address(hangup_came), 0) == 0), do: hangup_awaited(), else: :ok
+  end
+
+  fn hangup_arrived() :: :ok do
+    let page: Pointer(UInt8) = address_pointer(atomic_load(static_word_address(hangup_room)))
+    let _ = atomic_exchange(static_word_address(hangup_came), 1)
+
+    Syscalls.wake_raise(atomic_load(static_word_address(hangup_ends)) >>> 32, page)
+  end
+
+  # Signal handler: only async-signal-safe calls.
+  fn arrived(signal: Int32, _info: Pointer(UInt8), _context: Pointer(UInt8)) :: :ok as "zy_stop_signal" do
+    let number: Int = signal
+
+    if (number == hangup()), do: hangup_arrived(), else: stop_arrived(number)
+  end
+
+  # Restores the default action, so a second signal ends the program.
+  fn stop_arrived(number: Int) :: :ok do
+    let page: Pointer(Int) = address_pointer(atomic_load(static_word_address(room)))
+    let one: Pointer(UInt8) = page
+    let _ = CpuUnwind.handler_set(terminate(), 0, page + 48)
+    let _ = CpuUnwind.handler_set(interrupt(), 0, page + 64)
+    let _ = atomic_compare_exchange(static_word_address(came), 0, number)
+
+    Syscalls.wake_raise(atomic_load(static_word_address(ends)) >>> 32, one)
+  end
+end

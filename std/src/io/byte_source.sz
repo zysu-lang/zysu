@@ -1,0 +1,3 @@
+protocol ByteSource do
+  fn read_into(inout s: self, inout buffer: Binary, at: Int, room: Int) :: Result(Int, ReadError)
+end

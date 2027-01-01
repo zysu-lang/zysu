@@ -1,0 +1,131 @@
+from compiler.types import { Type }
+from compiler.program import { Layout, Types }
+from compiler.layout import { Alternatives, Shape }
+from compiler.llvm import { Code, Flow, Value, Variable }
+
+mod Fields do
+  pub fn index_of(context: Context, t: Type.T, place: Layout.Place) :: Int do
+    case List.index_of(places(context, t), place) do
+      nil -> 0
+      index -> index
+    end
+  end
+
+  pub fn place(context: Context, inout code: Code, whole: Place, index: Int) :: Place do
+    Place.field(&code, whole, index, Shape.nth(Context.items(context, whole.holds), index))
+  end
+
+  pub fn read(context: Context, inout code: Code, field: Place) :: Value do
+    if (Context.by_address?(context, field.holds)) do
+      Value.pointer(field.at)
+    else
+      Code.loaded(&code, field.kind, field.at)
+    end
+  end
+
+  pub fn part(context: Context, inout code: Code, whole: Operand, index: Int) :: Value do
+    if (Value.pointer?(whole.value) and Context.by_address?(context, whole.holds)) do
+      let whole_place = %Place{at: whole.value.ref, holds: whole.holds, kind: Context.open(context, whole.holds)}
+
+      read(context, &code, place(context, &code, whole_place, index))
+    else
+      Code.part(&code, whole.value, index)
+    end
+  end
+
+  pub fn value(context: Context, inout code: Code, whole: Operand, index: Int) :: Value do
+    let found = part(context, &code, whole, index)
+    let kind = Context.kind(context, Shape.nth(Context.items(context, whole.holds), index))
+
+    if (kind == "ptr"), do: copy found, else: Address.inline(&code, found, kind)
+  end
+
+  pub fn field(context: Context, inout code: Code, whole: Operand, place: Layout.Place) :: Value do
+    if (Alternatives.enum?(context.program, whole.holds)) do
+      let alt = holding(context, whole.holds, place)
+      let payload = UnionConversion.payload(context, &code, whole.value, alt)
+
+      value(context, &code, %Operand{value: payload, holds: alt}, index_of(context, alt, place))
+    else
+      value(context, &code, whole, index_of(context, whole.holds, place))
+    end
+  end
+
+  pub fn taken(context: Context, inout code: Code, id: Int, origin: {Type.T, Layout.Place}, t: Type.T) :: Value do
+    let {whole, place} = origin
+
+    case Code.lookup(code, id) do
+      nil ->
+        Value.unit()
+
+      variable ->
+        if (variable.kind == "ptr" or variable.kind == Context.open(context, whole)) do
+          moved(context, &code, variable, origin, t)
+        else
+          let content = %Operand{value: Variables.shaped(context, &code, id, whole), holds: whole}
+
+          Copy.copy(context, &code, field(context, &code, content, place), t)
+        end
+    end
+  end
+
+  fn moved(
+    context: Context,
+    inout code: Code,
+    variable: Variable,
+    origin: {Type.T, Layout.Place},
+    t: Type.T
+  ) :: Value do
+    let {whole, wanted} = origin
+    let layout = Context.open(context, whole)
+    let direct = variable.kind == layout
+    let base = if (direct), do: copy variable.place, else: Code.load(&code, "ptr", variable.place)
+    let content = %Place{at: base, holds: whole, kind: layout}
+    let field = place(context, &code, content, index_of(context, whole, wanted))
+    let found = Code.loaded(&code, field.kind, field.at)
+
+    if (direct or Context.by_address?(context, whole)) do
+      Code.store(&code, Code.zero(field.kind), field.at)
+    else
+      let fork = HeapBlock.alone(&code, base)
+
+      Code.store(&code, Code.zero(field.kind), field.at)
+      Flow.otherwise(&code, fork)
+      Copy.copy(context, &code, found, field.holds)
+      Flow.meet(&code, fork)
+    end
+    Conversion.converted(context, &code, out_of_box(context, &code, found, field.holds), field.holds, t)
+  end
+
+  fn out_of_box(context: Context, inout code: Code, found: Value, t: Type.T) :: Value do
+    let kind = Context.kind(context, t)
+
+    if (Value.pointer?(found) and kind != "ptr") do
+      let content = Address.inline(&code, found, kind)
+
+      Boxing.emptied(context, &code, found.ref, t)
+      content
+    else
+      copy found
+    end
+  end
+
+  fn holding(context: Context, union: Type.T, place: Layout.Place) :: Type.T do
+    let alts = Alternatives.of(context.program, union)
+
+    case List.find(alts, fn alt -> List.member?(places(context, alt), place) end) do
+      nil -> :never
+      alt -> alt
+    end
+  end
+
+  fn places(context: Context, t: Type.T) :: [Layout.Place] do
+    let items = Context.items(context, t)
+    let {places, _} = case Types.resolve(context.program, t) do
+      {:record, _, _} -> Layout.record(context.program, items)
+      _ -> Layout.tuple(context.program, items)
+    end
+
+    places
+  end
+end

@@ -1,0 +1,261 @@
+from compiler.syntax import { Ast }
+from compiler.messages import { Msg }
+from compiler.types import { Numbers, Type }
+from compiler.program import { Layout, StandardLibrary, Try, Types }
+
+mod Operator do
+  pub type Side = {Int, Typed.E}
+  pub type Operands = {Ast.Expr, Ast.Expr}
+
+  pub fn unary(context: Context, scope: Scope, at: Int, op: Ast.Op, operand: Ast.Expr) :: Scope.Value do
+    case op do
+      :bnot -> BitOperator.flipped(context, scope, at, operand)
+
+      :neg -> negated(context, scope, at, operand)
+
+      _ ->
+        with {:ok, value, next} <- Expression.check(context, scope, operand, nil),
+             :ok <- Conversion.wants(context, Ast.at(operand), value, :bool, :where_not) do
+          {:ok, Typed.new(:bool, {:not, value}), next}
+        end
+    end
+  end
+
+  fn negated(context: Context, scope: Scope, at: Int, operand: Ast.Expr) :: Scope.Value do
+    with {:ok, value, next} <- Expression.check(context, scope, operand, nil) do
+      case Context.resolve(context, value) do
+        :never -> {:ok, Ending.of(value), next}
+
+        :float -> {:ok, Typed.new(:float, {:float_neg, value}), next}
+
+        {:sized, _, false} -> {:error, at, Msg.of(:negate_unsigned, [])}
+
+        {:sized, bits, true} ->
+          let t = {:sized, bits, true}
+
+          {:ok, Typed.new(t, {:sized_op, :sub, bits, true, Typed.new(t, {:int, false, "0"}), value}), next}
+
+        _ ->
+          with :ok <- Conversion.wants(context, Ast.at(operand), value, :int, :where_minus) do
+            {:ok, Typed.new(:int, {:neg, value}), next}
+          end
+      end
+    end
+  end
+
+  pub fn binary(context: Context, scope: Scope, at: Int, op: Ast.Op, operands: Operands) :: Scope.Value do
+    case op do
+      :pipe -> piped(context, scope, operands)
+      :pow -> powered(context, scope, operands)
+      :range -> ranged(context, scope, op, operands)
+      :range_open -> ranged(context, scope, op, operands)
+      _ when BitOperator.name(op) != nil -> BitOperator.bits(context, scope, at, op, operands)
+      _ -> valued(context, scope, at, op, operands)
+    end
+  end
+
+  fn piped(context: Context, scope: Scope, operands: Operands) :: Scope.Value do
+    let {left, right} = operands
+    let unwanted = %Context{context | want: nil}
+    let first = {:piped, Ast.at(left), left}
+
+    case right do
+      {:call, at, {:name, where, name}, args} ->
+        let given = if (Scope.find(scope, name) == nil), do: first, else: left
+
+        Call.local_call(unwanted, scope, at, {:name, where, name}, [given | args])
+
+      {:call, at, target, args} -> Call.local_call(unwanted, scope, at, target, [left | args])
+
+      {:remote, at, module, name, args} -> Call.remote_call(unwanted, scope, at, {module, name}, [first | args])
+
+      _ -> {:error, Ast.at(right), Msg.of(:pipe_needs_call, [])}
+    end
+  end
+
+  fn ranged(context: Context, scope: Scope, op: Ast.Op, operands: Operands) :: Scope.Value do
+    let {left, right} = operands
+
+    with {:ok, first, s1} <- Expression.fitting(context, scope, left, :int, :where_operation),
+         {:ok, end_value, s2} <- Expression.fitting(context, s1, right, :int, :where_operation) do
+      let one = Typed.new(:int, {:int, false, "1"})
+      let last = if (op == :range_open), do: Typed.new(:int, {:int_op, :sub, end_value, one}), else: end_value
+      let {places, size} = Layout.tuple(context.program, [:int, :int])
+
+      {:ok, Typed.new(:range, {:tuple, size, List.zip(places, [first, last])}), s2}
+    end
+  end
+
+  fn powered(context: Context, scope: Scope, operands: Operands) :: Scope.Value do
+    let {left, right} = operands
+
+    with {:ok, base, s1} <- Expression.check(context, scope, left, nil),
+         {:ok, exponent, s2} <- Expression.check(context, s1, right, Typed.type_of(base)) do
+      case {Context.resolve(context, base), Context.resolve(context, exponent)} do
+        {:never, _} -> {:ok, Ending.of(base), s2}
+
+        {t, :never} when t == :int or t == :float -> {:ok, Tree.block(:never, [base, Ending.of(exponent)]), s2}
+
+        {:int, :int} ->
+          let symbol = StandardLibrary.std_symbol(context.program, "Int", "pow")
+
+          {:ok, Typed.new(:int, {:call, symbol, [base, exponent]}), s2}
+
+        # The last digit depends on the platform, so consts cannot use it.
+        {:float, :float} when context.constant ->
+          {:error, Ast.at(left), Msg.of(:constant_calls_plain, ["Float.pow"])}
+
+        {:float, :float} -> {:ok, Typed.new(:float, {:float_pow, base, exponent}), s2}
+
+        {:int, other} -> Conversion.expected(Ast.at(right), :where_operation, :int, other)
+
+        {:float, other} -> Conversion.expected(Ast.at(right), :where_operation, :float, other)
+
+        {other, _} -> Conversion.expected(Ast.at(left), :where_operation, :int, other)
+      end
+    end
+  end
+
+  fn valued(context: Context, given: Scope, at: Int, op: Ast.Op, operands: Operands) :: Scope.Value do
+    let scope = in_doubt(given, op, operands)
+
+    with {:ok, value, next} <- compared(context, scope, at, op, operands) do
+      {:ok, value, Scope.kept(next, given)}
+    end
+  end
+
+  fn in_doubt(scope: Scope, op: Ast.Op, operands: Operands) :: Scope do
+    case operands do
+      {left, {:nothing, _}} when op == :eq or op == :ne -> Presence.doubting(scope, left)
+      {{:nothing, _}, right} when op == :eq or op == :ne -> Presence.doubting(scope, right)
+      _ -> scope
+    end
+  end
+
+  fn after_left(checked: Scope, scope: Scope, op: Ast.Op, left: Ast.Expr) :: Scope do
+    if (op == :and or op == :or), do: Presence.learned(checked, scope, left, op == :and), else: checked
+  end
+
+  fn compared(context: Context, scope: Scope, at: Int, op: Ast.Op, operands: Operands) :: Scope.Value do
+    let {left, right} = operands
+    let equality = op == :eq or op == :ne
+
+    with {:ok, first, s1} <- Expression.check(context, scope, left, only_type(left)) do
+      let t = Typed.type_of(first)
+      let hint = if (equality or Types.sized?(context.program, t)), do: t, else: nil
+
+      with {:ok, b, s2} <- Expression.check(context, after_left(s1, scope, op, left), right, hint),
+           {:ok, a, _} <- written_as(context, scope, left, first, Typed.type_of(b)) do
+        if (equality) do
+          case Ending.either(context, a, b) do
+            nil -> Equality.equality(context, s2, at, op, {a, b})
+            ended -> {:ok, ended, s2}
+          end
+        else
+          with {:ok, value} <- operation(context, at, op, {Ast.at(left), a}, {Ast.at(right), b}) do
+            {:ok, value, s2}
+          end
+        end
+      end
+    end
+  end
+
+  fn only_type(e: Ast.Expr) :: Type.T? do
+    case e do
+      {:int, _, false, digits} when not Numbers.fits?(false, digits, 64, true) -> {:sized, 64, false}
+      _ -> nil
+    end
+  end
+
+  fn written_as(context: Context, scope: Scope, left: Ast.Expr, value: Typed.E, other: Type.T) :: Scope.Value do
+    case {left, Types.sized?(context.program, other)} do
+      {{:int, _, _, _}, true} -> Expression.check(context, scope, left, other)
+      _ -> {:ok, value, scope}
+    end
+  end
+
+  fn operation(context: Context, at: Int, op: Ast.Op, left: Side, right: Side) :: Try.T(Typed.E) do
+    let {_, a} = left
+    let {_, b} = right
+
+    case op do
+      :and -> both(context, {left, right}, :bool, :where_and, Typed.new(:bool, {:both, a, b}))
+
+      :or -> both(context, {left, right}, :bool, :where_or, Typed.new(:bool, {:either, a, b}))
+
+      :scat ->
+        both(context, {left, right}, :string, :where_concat, done(context, a, b, Typed.new(:string, {:concat, a, b})))
+
+      :concat -> ListValue.appended(context, at, left, right)
+
+      _ ->
+        case Context.resolve(context, a) do
+          :never -> {:ok, Ending.of(a)}
+          {:pointer, item} -> moved_pointer(context, op, a, right, {:pointer, item})
+          :string when op == :add -> {:error, at, Msg.of(:text_joined_with_plus, [])}
+          _ -> numbers(context, op, left, right)
+        end
+    end
+  end
+
+  fn both(context: Context, sides: {Side, Side}, t: Type.T, where: Msg.Key, made: Typed.E) :: Try.T(Typed.E) do
+    let {{left_at, a}, {right_at, b}} = sides
+
+    with :ok <- Conversion.wants(context, left_at, a, t, where),
+         :ok <- Conversion.wants(context, right_at, b, t, where) do
+      {:ok, made}
+    end
+  end
+
+  fn moved_pointer(context: Context, op: Ast.Op, pointer: Typed.E, right: Side, t: Type.T) :: Try.T(Typed.E) do
+    let {at, distance} = right
+
+    cond do
+      op != :add and op != :sub -> Conversion.expected(at, :where_operation, :int, t)
+
+      Types.head(context.program, Typed.type_of(distance)) != :int ->
+        Conversion.expected(at, :where_operation, :int, Typed.type_of(distance))
+
+      op == :sub -> {:ok, Typed.new(t, {:offset, pointer, Typed.new(:int, {:neg, distance})})}
+
+      true -> {:ok, Typed.new(t, {:offset, pointer, distance})}
+    end
+  end
+
+  fn numbers(context: Context, op: Ast.Op, left: Side, right: Side) :: Try.T(Typed.E) do
+    let {_, a} = left
+    let {_, b} = right
+    let counts = op == :add or op == :sub or op == :mul or op == :div
+    let where = if (counts), do: :where_operation, else: :where_comparison
+    let t = number_type(Context.resolve(context, a), Context.resolve(context, b))
+    let shape = case {t, counts} do
+      {{:sized, bits, signed}, true} -> {:sized_op, op, bits, signed, a, b}
+      {{:sized, bits, signed}, false} -> {:sized_cmp, op, bits, signed, a, b}
+      {:float, true} -> {:float_op, op, a, b}
+      {:float, false} -> {:float_cmp, op, a, b}
+      {_, true} -> {:int_op, op, a, b}
+      {_, false} -> {:int_cmp, op, a, b}
+    end
+
+    let made = Typed.new(if (counts), do: t, else: :bool, shape)
+
+    both(context, {left, right}, t, where, done(context, a, b, made))
+  end
+
+  fn done(context: Context, a: Typed.E, b: Typed.E, made: Typed.E) :: Typed.E do
+    case Ending.either(context, a, b) do
+      nil -> made
+      ended -> ended
+    end
+  end
+
+  fn number_type(a: Type.T, b: Type.T) :: Type.T do
+    case {a, b} do
+      {{:sized, _, _}, _} -> a
+      {_, {:sized, _, _}} -> b
+      {:float, _} -> :float
+      {_, :float} -> :float
+      _ -> :int
+    end
+  end
+end

@@ -1,0 +1,85 @@
+# Runs `code(record)` on the stack at `top`. The frame record stays on the old stack, so that stack walks can cross.
+
+mod CpuStack do
+  pub asm(@aarch64.gnu) fn run(code: Pointer(Int), record: Pointer(Int), top: Pointer(Int)) :: :ok as "zy_stack_run" do
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset w29, -16
+    .cfi_offset w30, -8
+    mov x29, sp
+    .cfi_def_cfa w29, 16
+    mov sp, x2
+    mov x9, x0
+    mov x0, x1
+    blr x9
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    ret
+    .cfi_endproc
+  end
+
+  pub asm(@aarch64.gnu) fn run_start() :: Int do
+    adrp x0, _zy_stack_run@PAGE
+    add x0, x0, _zy_stack_run@PAGEOFF
+    ret
+  end
+
+  pub fn run_bytes() :: Int, do: 36
+
+  # Runs `code(record)` and returns 0. A failure stops here: it continues at `caught_pad`, which returns its record
+  # (FrameWalk.pad_found). The unwinder restores only the integer registers, so d8 to d15 are saved here.
+  pub asm(@aarch64.gnu) fn caught(code: Pointer(Int), record: Pointer(Int)) :: Int as "zy_caught_run" do
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    .cfi_def_cfa_offset 16
+    .cfi_offset w29, -16
+    .cfi_offset w30, -8
+    mov x29, sp
+    .cfi_def_cfa w29, 16
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    mov x9, x0
+    mov x0, x1
+    blr x9
+    mov x0, #0
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+    ldp x29, x30, [sp], #16
+    ret
+    .cfi_endproc
+  end
+
+  pub asm(@aarch64.gnu) fn caught_landing() :: Int as "zy_caught_pad" do
+    sub sp, x29, #64
+    ldp d10, d11, [sp, #16]
+    ldp d12, d13, [sp, #32]
+    ldp d14, d15, [sp, #48]
+    ldp d8, d9, [sp], #64
+    ldp x29, x30, [sp], #16
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn caught_start() :: Int do
+    adrp x0, _zy_caught_run@PAGE
+    add x0, x0, _zy_caught_run@PAGEOFF
+    ret
+  end
+
+  pub asm(@aarch64.gnu) fn caught_pad() :: Int do
+    adrp x0, _zy_caught_pad@PAGE
+    add x0, x0, _zy_caught_pad@PAGEOFF
+    ret
+  end
+
+  pub fn caught_bytes() :: Int, do: 64
+
+  pub asm(@aarch64.gnu) fn pointer() :: Int do
+    mov x0, sp
+    ret
+  end
+end

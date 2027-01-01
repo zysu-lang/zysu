@@ -1,0 +1,104 @@
+from compiler.types import { Type }
+from compiler.program import { Types }
+from compiler.layout import { Trivial }
+from compiler.llvm import { CellLoop, Code, Flow, Value }
+
+mod Share do
+  pub fn share(context: Context, inout code: Code, place: Place) :: :ok do
+    if (not Place.trivial?(context, place)) do
+      Code.line(&code, "call void @\"#{HelperFunction.name(&code, :share, place)}\"(ptr #{place.at})")
+    end
+    :ok
+  end
+
+  pub fn share(context: Context, inout code: Code, value: Value, t: Type.T) :: :ok do
+    case Place.of(context, &code, value, t) do
+      nil -> :ok
+      place -> share(context, &code, place)
+    end
+  end
+
+  pub fn text(inout code: Code, at: String) :: :ok do
+    let buffer = OwnedBuffer.of_text(&code, at)
+
+    left(&code, entered(&code, buffer.data))
+    Flow.meet(&code, buffer.borrowed)
+  end
+
+  fn entered(inout code: Code, block: String) :: {String, String} do
+    let absent = Flow.present(&code, block)
+
+    {HeapBlock.if_newly_shared(&code, block), absent}
+  end
+
+  fn left(inout code: Code, doors: {String, String}) :: :ok do
+    let {seen, absent} = doors
+
+    Flow.meet(&code, seen)
+    Flow.meet(&code, absent)
+  end
+
+  pub fn contents(context: Context, inout code: Code, place: Place) :: :ok do
+    case BlockGraph.cycle(context.blocks, context.program, place) do
+      nil -> alone(context, &code, place)
+      group -> PendingList.share(context, &code, place, group)
+    end
+  end
+
+  fn alone(context: Context, inout code: Code, place: Place) :: :ok do
+    let open = Context.open(context, place.holds)
+
+    case Types.resolve(context.program, place.holds) do
+      _ when place.kind == "ptr" and open != "ptr" ->
+        let box = Code.load(&code, "ptr", place.at)
+        let doors = entered(&code, box)
+
+        share(context, &code, %Place{place | at: box, kind: open})
+        left(&code, doors)
+
+      :string -> text(&code, place.at)
+
+      :binary -> text(&code, place.at)
+
+      {:list, item} -> list(context, &code, place.at, item)
+
+      {:array, item} -> array(context, &code, place.at, item)
+
+      {:map, item} -> map(context, &code, place.at, item)
+
+      {:record, name, _} when Trivial.resource_unit(name) != "" -> :ok
+
+      _ -> Contents.each(context, &code, :share, place)
+    end
+  end
+
+  fn list(context: Context, inout code: Code, at: String, item: Type.T) :: :ok do
+    let node = Lists.node(context, item)
+    let cursor = Code.slot(&code, "ptr")
+
+    Code.store(&code, Code.loaded(&code, "ptr", at), cursor)
+    let loop = CellLoop.open(&code, cursor)
+
+    Flow.required(&code, HeapBlock.newly_shared(&code, loop.cell), loop.done)
+    share(context, &code, Lists.head_place(context, &code, loop.cell, item))
+    CellLoop.next(&code, loop, node)
+    CellLoop.close(&code, loop)
+  end
+
+  fn array(context: Context, inout code: Code, at: String, item: Type.T) :: :ok do
+    let buffer = OwnedBuffer.of_array(&code, at)
+    let doors = entered(&code, buffer.data)
+
+    Contents.items(context, &code, :share, buffer, item)
+    left(&code, doors)
+    Flow.meet(&code, buffer.borrowed)
+  end
+
+  fn map(context: Context, inout code: Code, at: String, item: Type.T) :: :ok do
+    let header = Code.load(&code, "ptr", at)
+    let doors = entered(&code, header)
+
+    Contents.entries(context, &code, :share, MapParts.of(&code, header), item)
+    left(&code, doors)
+  end
+end

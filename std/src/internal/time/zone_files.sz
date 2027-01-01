@@ -1,0 +1,36 @@
+from std.io import { File, IoError }
+
+mod ZoneFiles do
+  pub type Fault = :unknown_zone | :no_folder | :outside_folder | {:os_error, Int}
+
+  fn missing?(why: IoError) :: Bool, do: why == {:os_error, 2} or why == {:os_error, 20} or why == :invalid_path
+
+  # `name` must be valid for ZoneName. Reads `most` bytes and one more at most.
+  pub fn read(folder: String, name: String, most: Int) :: {:ok, Binary} | {:error, Fault} do
+    let read = File.open_inside(folder, name, fn file ->
+      with {:ok, info} <- File.info(file) do
+        if (info.kind == :file), do: File.read_at(file, 0, room(info.size, most)), else: {:error, {:os_error, 2}}
+      end
+    end)
+
+    case read do
+      {:error, why} when missing?(why) -> {:error, if (folder?(folder)), do: :unknown_zone, else: :no_folder}
+      _ when not ZoneCase.same?(folder, name) -> {:error, :unknown_zone}
+      {:ok, bytes} -> {:ok, bytes}
+      {:error, {:os_error, code}} -> {:error, {:os_error, code}}
+      {:error, :outside_folder} -> {:error, :outside_folder}
+      {:error, _} -> {:error, {:os_error, 22}}
+    end
+  end
+
+  # Uses stat, because a folder may allow access without allowing to list it.
+  fn folder?(path: String) :: Bool do
+    case File.info(path) do
+      {:ok, info} -> info.kind == :directory
+      {:error, _} -> false
+    end
+  end
+
+  # Sized by the file and not by `most`, which may be huge. Small files may grow meanwhile.
+  fn room(size: Int, most: Int) :: Int, do: Int.clamp(most, 0, Int.max(size, 65536)) + 1
+end

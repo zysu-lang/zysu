@@ -1,0 +1,6 @@
+mod FusedMember do
+  pub struct
+    index: Int,
+    params: [Int],
+    group: [String]
+end

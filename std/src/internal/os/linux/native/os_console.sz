@@ -1,0 +1,13 @@
+mod OsConsole do
+  pub fn read(file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let got = Syscalls.read(file, bytes, count)
+
+    if (got == -4), do: read(file, bytes, count), else: got
+  end
+
+  pub fn write(file: Int, bytes: Pointer(UInt8), count: Int) :: Int do
+    let sent = Syscalls.write(file, bytes, count)
+
+    if (sent == -4), do: write(file, bytes, count), else: sent
+  end
+end

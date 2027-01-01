@@ -1,0 +1,6 @@
+mod QpackDecoder do
+  pub struct
+    table: QpackTable,
+    max_capacity: Int,
+    pending: Binary
+end

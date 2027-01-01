@@ -1,0 +1,3273 @@
+from std.internal.os import { CpuContext, CpuTls, IoUring, OsClock, OsMemory, OsPoller, OsThreads, OsWait, Ring }
+
+mod SchedulerCore do
+  var attached: Ring? = nil
+  var ring_lock: Int = 0
+  var poll_owner: Pointer(Int) = nil
+  var deadline_table: Int = 0
+  var timer_hook: Pointer(Int) = nil
+  var exit_cell: Pointer(Int) = nil
+  var refusal_cell: Pointer(Int) = nil
+
+  pub type TimerHook = (Pointer(Int), Pointer(Int)) -> Int
+  pub type ExitHook = (Pointer(Int)) -> :ok
+
+  pub fn hook_exits(cell: Pointer(Int)) :: :ok do
+    exit_cell = cell
+    :ok
+  end
+
+  pub fn hook_refusals(cell: Pointer(Int)) :: :ok do
+    refusal_cell = cell
+    :ok
+  end
+
+  pub fn hook_timers(cell: Pointer(Int)) :: :ok do
+    timer_hook = cell
+    :ok
+  end
+
+  # Deadlines are TimerWheel records stored by their owner, a process or a descriptor, so a wait never allocates.
+  # Callers of the next functions hold the lock of the owner. Only the wheel pass, which takes out expired records, runs
+  # concurrently.
+  #
+  # Moves the record to `deadline` in the wheel of this worker. false only before any worker has a wheel.
+  pub fn timer_set(record: Pointer(Int), deadline: Int) :: Bool do
+    let leader = timer_leader()
+
+    if (null?(leader)) do
+      false
+    else
+      timer_set_in(leader, record, deadline)
+      true
+    end
+  end
+
+  pub fn timer_set_in(leader: Pointer(Int), record: Pointer(Int), deadline: Int) :: :ok do
+    timer_clear(record)
+    let now = now_ms()
+
+    timer_locked(leader)
+    put(record, 3, leader)
+    TimerWheel.put(leader + slot_wheel(), record, deadline, now)
+    let sooner = earliest_kept(leader)
+
+    timer_unlocked(leader)
+    if (sooner and atomic_load(leader + slot_guard()) == 2) do
+      OsPoller.signal_add(leader[slot_gpoller()] - 1, leader[slot_gsignal()])
+    end
+    :ok
+  end
+
+  pub fn timer_clear(record: Pointer(Int)) :: :ok do
+    if (TimerWheel.time(record) != 0) do
+      let home = get(record, 3)
+
+      timer_locked(home)
+      if (record[2] != 0) do
+        TimerWheel.out(home + slot_wheel(), record)
+        let _ = earliest_kept(home)
+      end
+      timer_unlocked(home)
+    end
+    :ok
+  end
+
+  pub fn timers_live(scheduler: Pointer(Int)) :: Int, do: timers_counted(get(scheduler, 22), 0, 0)
+
+  fn timers_counted(table: Pointer(Int), i: Int, total: Int) :: Int do
+    if (null?(table) or i >= 63) do
+      total
+    else
+      let block = slot_at(table, i)
+
+      if (null?(block)) do
+        total
+      else
+        timer_locked(block)
+        let held = TimerWheel.count(block + slot_wheel())
+
+        timer_unlocked(block)
+        timers_counted(table, i + 1, total + held)
+      end
+    end
+  end
+
+  fn timer_leader() :: Pointer(Int) do
+    let task = CpuTls.task_current()
+
+    if (null?(task)) do
+      nil
+    else
+      let worker = get(task, 9)
+      let mine = if (null?(worker)), do: nil, else: get(worker, worker_slot())
+      let table = if (null?(mine)), do: get(get(task, 8), 22), else: nil
+      let any = if (null?(mine) and not null?(table)), do: slot_at(table, 0), else: mine
+
+      if (null?(any)), do: nil, else: leader_of(any)
+    end
+  end
+
+  # Updates the next wake-up time, which sleeping workers read without the lock. true when it became sooner.
+  fn earliest_kept(leader: Pointer(Int)) :: Bool do
+    let before = leader[slot_earliest()]
+    let next = TimerWheel.next(leader + slot_wheel())
+
+    if (next != before) do
+      atomic_exchange(leader + slot_earliest(), next)
+    end
+    next != 0 and (before == 0 or next < before)
+  end
+
+  fn key_expired(leader: Pointer(Int), record: Pointer(Int)) :: Int do
+    let cell = timer_hook
+
+    if (null?(cell)) do
+      0
+    else
+      let hooks: Pointer(TimerHook) = cell
+      let hook = hooks[0]
+      let running = CpuTls.task_current()
+
+      CpuTls.task_set(nil)
+      let woken = hook(record, leader)
+
+      CpuTls.task_set(running)
+      woken
+    end
+  end
+
+  fn null?(address: Pointer(Int)) :: Bool do
+    let value: Int = address
+
+    value == 0
+  end
+
+  fn get(base: Pointer(Int), index: Int) :: Pointer(Int) do
+    let words: Pointer(Pointer(Int)) = base
+
+    words[index]
+  end
+
+  fn slot_at(table: Pointer(Int), i: Int) :: Pointer(Int) do
+    let slot: Pointer(Int) = address_pointer(atomic_load_acquire(table + i))
+
+    slot
+  end
+
+  fn put(base: Pointer(Int), index: Int, value: Pointer(Int)) :: :ok do
+    let words: Pointer(Pointer(Int)) = base
+
+    words[index] = value
+  end
+
+  fn lock(scheduler: Pointer(Int)) :: :ok do
+    if (atomic_compare_exchange(scheduler, 0, 1) != 0) do
+      while (atomic_exchange(scheduler, 2) != 0) do
+        OsWait.wait_word(scheduler, 2)
+      end
+    end
+    :ok
+  end
+
+  fn unlock(scheduler: Pointer(Int)) :: :ok do
+    if (atomic_exchange(scheduler, 0) == 2) do
+      OsWait.wake_word(scheduler, 1)
+    end
+    :ok
+  end
+
+  fn push(queue: Pointer(Int), task: Pointer(Int)) :: :ok do
+    put(task, 12, nil)
+    let tail = get(queue, 1)
+
+    if (null?(tail)) do
+      put(queue, 0, task)
+    else
+      put(tail, 12, task)
+    end
+    put(queue, 1, task)
+  end
+
+  fn pop(queue: Pointer(Int)) :: Pointer(Int) do
+    let head = get(queue, 0)
+
+    if (not null?(head)) do
+      let next = get(head, 12)
+
+      put(queue, 0, next)
+      if (null?(next)) do
+        put(queue, 1, nil)
+      end
+    end
+    head
+  end
+
+  fn added(word: Pointer(Int), delta: Int) :: Int do
+    let seen = atomic_load(word)
+
+    if (atomic_compare_exchange(word, seen, seen + delta) != seen), do: added(word, delta), else: seen + delta
+  end
+
+  fn slot_park() :: Int, do: 260
+
+  fn slot_index() :: Int, do: 261
+
+  fn slot_searching() :: Int, do: 262
+
+  fn slot_poller() :: Int, do: 263
+
+  fn slot_signal() :: Int, do: 264
+
+  fn slot_guard() :: Int, do: 265
+
+  fn slot_events() :: Int, do: 266
+
+  fn slot_watched() :: Int, do: 268
+
+  fn slot_inpoll() :: Int, do: 267
+
+  fn slot_leader() :: Int, do: 269
+
+  fn slot_gpoller() :: Int, do: 270
+
+  fn slot_gsignal() :: Int, do: 271
+
+  fn slot_waiters() :: Int, do: 272
+
+  fn slot_rose() :: Int, do: 273
+
+  fn slot_nap() :: Int, do: 274
+
+  fn slot_called() :: Int, do: 275
+
+  fn slot_timer_lock() :: Int, do: 278
+
+  fn slot_earliest() :: Int, do: 279
+
+  fn slot_next() :: Int, do: 280
+
+  fn slot_handoffs() :: Int, do: 281
+
+  fn slot_looked() :: Int, do: 282
+
+  fn slot_printed() :: Int, do: 283
+
+  fn slot_prints() :: Int, do: 284
+
+  # Stacks of this worker, of ended processes and to lend: the first one, linked through its first word, and a count.
+  fn slot_ended() :: Int, do: 285
+
+  fn slot_lendable() :: Int, do: 287
+
+  fn slot_lent() :: Int, do: 289
+
+  fn slot_heap() :: Int, do: 290
+
+  fn slot_wheel() :: Int, do: 291
+
+  fn slot_bytes() :: Int, do: (291 + TimerWheel.words()) * 8
+
+  pub fn now_ms() :: Int, do: OsClock.monotonic_ns() / 1000000
+
+  # Rounded up, so that no wait ends early.
+  pub fn limit_in(ms: Int) :: Int, do: limit_at(OsClock.monotonic_ns()) + ms
+
+  pub fn limit_at(time: Int) :: Int, do: (time + 999999) / 1000000
+
+  # Per descriptor: read and write deadlines, record lock, expired bits (read, write), and the 4 words of its record.
+  fn deadline_words(fd: Int) :: Pointer(Int) do
+    let known = atomic_load(static_word_address(deadline_table))
+    let base = if (known != 0), do: known, else: FdTable.made_once(static_word_address(deadline_table), 64)
+    let words: Pointer(Int) = address_pointer(base)
+
+    if (base == 0), do: words, else: words + fd * 8
+  end
+
+  fn deadline_known?() :: Bool, do: atomic_load(static_word_address(deadline_table)) != 0
+
+  fn way(writing: Bool) :: Int, do: if (writing), do: 1, else: 0
+
+  pub fn fd_deadline(fd: Int, writing: Bool, deadline: Int) :: Bool do
+    if (not FdTable.has?(fd)) do
+      false
+    else
+      let words = deadline_words(fd)
+
+      if (null?(words)) do
+        false
+      else
+        atomic_exchange(words + way(writing), deadline)
+        true
+      end
+    end
+  end
+
+  pub fn fd_fired_cleared(fd: Int, writing: Bool) :: :ok do
+    if (FdTable.has?(fd) and deadline_known?()) do
+      bits_changed(deadline_words(fd) + 3, 1 <<< way(writing), false)
+    end
+    :ok
+  end
+
+  fn bits_changed(word: Pointer(Int), bits: Int, on: Bool) :: :ok do
+    let seen = atomic_load(word)
+    let wanted = if (on), do: seen ||| bits, else: seen &&& ~~~bits
+
+    if (atomic_compare_exchange(word, seen, wanted) != seen), do: bits_changed(word, bits, on), else: :ok
+  end
+
+  pub fn ring_attached?() :: Bool do
+    case attached do
+      nil -> false
+      _ -> true
+    end
+  end
+
+  pub fn fd_deadline_of(fd: Int, writing: Bool) :: Int do
+    if (not FdTable.has?(fd) or not deadline_known?()) do
+      0
+    else
+      atomic_load(deadline_words(fd) + way(writing))
+    end
+  end
+
+  pub fn fd_fired?(fd: Int, writing: Bool) :: Bool do
+    if (not FdTable.has?(fd) or not deadline_known?()) do
+      false
+    else
+      (atomic_load(deadline_words(fd) + 3) &&& (1 <<< way(writing))) != 0
+    end
+  end
+
+  fn fd_fire(fd: Int, writing: Bool) :: :ok do
+    if (FdTable.has?(fd) and deadline_known?()) do
+      bits_changed(deadline_words(fd) + 3, 1 <<< way(writing), true)
+    end
+    :ok
+  end
+
+  pub fn wait_deadline(fd: Int, writing: Bool, limit: Int) :: Int do
+    let own = fd_deadline_of(fd, writing)
+
+    cond do
+      own == 0 -> limit
+      limit == 0 or own < limit -> own
+      true -> limit
+    end
+  end
+
+  pub fn deadline_passed(fd: Int, deadline: Int) :: :ok do
+    if (deadline != 0 and fd_deadline_of(fd, false) == deadline) do
+      fd_fire(fd, false)
+    end
+    if (deadline != 0 and fd_deadline_of(fd, true) == deadline) do
+      fd_fire(fd, true)
+    end
+    :ok
+  end
+
+  fn timer_locked(leader: Pointer(Int)) :: :ok do
+    while (atomic_compare_exchange(leader + slot_timer_lock(), 0, 1) != 0) do
+      OsThreads.relax()
+    end
+    :ok
+  end
+
+  fn timer_unlocked(leader: Pointer(Int)) :: :ok do
+    atomic_exchange(leader + slot_timer_lock(), 0)
+    :ok
+  end
+
+  # The reader and the writer of a descriptor may wait at once and share the record.
+  fn record_locked(word: Pointer(Int)) :: :ok do
+    while (atomic_compare_exchange(word, 0, 1) != 0) do
+      OsThreads.relax()
+    end
+    :ok
+  end
+
+  fn record_unlocked(word: Pointer(Int)) :: :ok do
+    atomic_exchange(word, 0)
+    :ok
+  end
+
+  # Puts the record in the wheel unless it is already there for an earlier time; then the waiter wakes early and waits
+  # again. The wait is stored before reading the record, and the wheel removes the record before reading the waits, so
+  # one of them always sees the other.
+  fn timer_armed(leader: Pointer(Int), fd: Int, deadline: Int) :: :ok do
+    let words = deadline_words(fd)
+    let record = words + 4
+
+    if (null?(words)) do
+      Runtime.out_of_memory()
+    end
+    let queued = TimerWheel.time(record)
+
+    if (queued == 0 or deadline < queued) do
+      record_locked(words + 2)
+      let seen = TimerWheel.time(record)
+
+      if (seen == 0 or deadline < seen) do
+        timer_set_in(leader, record, deadline)
+      end
+      record_unlocked(words + 2)
+    end
+    :ok
+  end
+
+  fn record_fd(record: Pointer(Int)) :: Int do
+    let base = atomic_load(static_word_address(deadline_table))
+    let at: Int = record
+
+    if (base != 0 and at >= base and at < base + FdTable.places() * 64), do: (at - base) / 64, else: -1
+  end
+
+  fn timer_wait(leader: Pointer(Int), limit: Int) :: Int do
+    let earliest = atomic_load(leader + slot_earliest())
+
+    if (earliest == 0 or limit == 0) do
+      limit
+    else
+      let left = earliest - now_ms()
+      let due = Int.max(left, 0)
+
+      if (limit < 0 or due < limit), do: due, else: limit
+    end
+  end
+
+  fn timers_expired(scheduler: Pointer(Int), leader: Pointer(Int), mine: Pointer(Int)) :: Int do
+    let earliest = atomic_load(leader + slot_earliest())
+
+    if (earliest == 0) do
+      0
+    else
+      let now = now_ms()
+
+      if (earliest > now), do: 0, else: expired_until(scheduler, leader, mine, now)
+    end
+  end
+
+  # The lock is not held to notify an owner, who may set the record again. Skips a wheel that another worker holds.
+  fn expired_until(scheduler: Pointer(Int), leader: Pointer(Int), mine: Pointer(Int), now: Int) :: Int do
+    var woken = 0
+    var more = true
+
+    while (more) do
+      let record = due_taken(leader, now)
+
+      more = not null?(record)
+      if (more) do
+        woken = woken + record_expired(scheduler, leader, mine, record, now)
+      end
+    end
+    woken
+  end
+
+  fn due_taken(leader: Pointer(Int), now: Int) :: Pointer(Int) do
+    if (atomic_compare_exchange(leader + slot_timer_lock(), 0, 1) != 0) do
+      nil
+    else
+      let record = TimerWheel.due(leader + slot_wheel(), now)
+      let _ = earliest_kept(leader)
+
+      timer_unlocked(leader)
+      record
+    end
+  end
+
+  fn record_expired(
+    scheduler: Pointer(Int),
+    leader: Pointer(Int),
+    mine: Pointer(Int),
+    record: Pointer(Int),
+    now: Int
+  ) :: Int do
+    let fd = record_fd(record)
+
+    if (fd < 0), do: key_expired(leader, record), else: fd_expired(scheduler, fd, mine, now)
+  end
+
+  fn fd_expired(scheduler: Pointer(Int), fd: Int, mine: Pointer(Int), now: Int) :: Int do
+    if (not sockets?(scheduler)) do
+      0
+    else
+      let described = get(scheduler, 19) + fd * 4
+
+      slot_expired(described + 1, fd, mine, now) + slot_expired(described + 2, fd, mine, now)
+    end
+  end
+
+  fn slot_expired(slot: Pointer(Int), fd: Int, mine: Pointer(Int), now: Int) :: Int do
+    let seen = atomic_load(slot)
+
+    if (seen == 0 or atomic_compare_exchange(slot, seen, 0) != seen) do
+      0
+    else
+      let record = address_pointer(seen)
+      let slots: Pointer(Pointer(Int)) = record
+      let numbers: Pointer(Int) = record
+      let token: Pointer(Int) = record + 8
+      let due = numbers[4]
+
+      if (due != 0 and due <= now) do
+        numbers[3] = 1
+        deadline_passed(fd, due)
+      end
+      if (completed_quietly(slots[0], token, mine)), do: 1, else: 0
+    end
+  end
+
+  var poller_groups: Int = 0
+
+  pub fn set_groups(count: Int) :: :ok do
+    poller_groups = count
+    :ok
+  end
+
+  fn leader_of(slot: Pointer(Int)) :: Pointer(Int), do: get(slot, slot_leader())
+
+  fn group_fd(slot: Pointer(Int)) :: Int, do: leader_of(slot)[slot_gpoller()] - 1
+
+  fn unparked(slot: Pointer(Int)) :: :ok do
+    if (atomic_exchange(slot + slot_park(), 2) == 1) do
+      Counters.wake_called(true)
+      if (atomic_load(slot + slot_inpoll()) == 1) do
+        let leader = leader_of(slot)
+
+        OsPoller.signal_add(leader[slot_gpoller()] - 1, leader[slot_gsignal()])
+      else
+        OsPoller.signal_add(slot[slot_poller()] - 1, slot[slot_signal()])
+      end
+    end
+    :ok
+  end
+
+  fn idle_taken(scheduler: Pointer(Int)) :: Pointer(Int) do
+    let seen = atomic_load(scheduler + 18)
+
+    if (seen == 0) do
+      nil
+    else
+      let index = Intrinsics.trailing_zeros_nonzero(seen)
+
+      if (atomic_compare_exchange(scheduler + 18, seen, seen ^^^ (1 <<< index)) == seen) do
+        slot_at(get(scheduler, 22), index)
+      else
+        idle_taken(scheduler)
+      end
+    end
+  end
+
+  fn idle_marked(scheduler: Pointer(Int), bit: Int) :: :ok do
+    let seen = atomic_load(scheduler + 18)
+
+    if (atomic_compare_exchange(scheduler + 18, seen, seen ||| bit) != seen), do: idle_marked(scheduler, bit), else: :ok
+  end
+
+  fn idle_cleared(scheduler: Pointer(Int), bit: Int) :: Bool do
+    let seen = atomic_load(scheduler + 18)
+
+    cond do
+      (seen &&& bit) == 0 -> false
+      atomic_compare_exchange(scheduler + 18, seen, seen ^^^ bit) == seen -> true
+      true -> idle_cleared(scheduler, bit)
+    end
+  end
+
+  var seats_known: Int = 0
+
+  pub fn set_seats(count: Int) :: :ok do
+    atomic_exchange(static_word_address(seats_known), if (count < 1), do: 1, else: count)
+    :ok
+  end
+
+  fn seats() :: Int do
+    let known = atomic_load(static_word_address(seats_known))
+
+    if (known > 0), do: known, else: 1
+  end
+
+  fn crowded?(scheduler: Pointer(Int)) :: Bool do
+    if (atomic_load(scheduler + 20) == 0) do
+      false
+    else
+      let free = seats() - 1
+      let limit = if (free < 1), do: 1, else: free
+
+      atomic_load(scheduler + 21) - atomic_load(scheduler + 5) >= limit
+    end
+  end
+
+  fn over_limit?(scheduler: Pointer(Int)) :: Bool do
+    if (atomic_load(scheduler + 20) == 0) do
+      false
+    else
+      let free = seats() - 1
+      let limit = if (free < 1), do: 1, else: free
+
+      atomic_load(scheduler + 21) - atomic_load(scheduler + 5) > limit
+    end
+  end
+
+  pub fn producer_busy(scheduler: Pointer(Int), busy: Bool) :: :ok do
+    atomic_exchange(scheduler + 20, if (busy), do: 1, else: 0)
+    if (not busy) do
+      notify(scheduler)
+    end
+    :ok
+  end
+
+  fn notify(scheduler: Pointer(Int)) :: :ok do
+    Counters.wake_requested()
+    notified(scheduler, 64)
+  end
+
+  fn notified(scheduler: Pointer(Int), tries: Int) :: :ok do
+    if (
+      tries > 0 and
+      atomic_load(scheduler + 13) == 0 and
+      atomic_load(scheduler + 18) != 0 and
+      not crowded?(scheduler) and
+      atomic_compare_exchange(scheduler + 13, 0, 1) == 0
+    ) do
+      let slot = idle_taken(scheduler)
+
+      if (null?(slot)) do
+        let _ = added(scheduler + 13, -1)
+
+        :ok
+      else
+        if (atomic_compare_exchange(slot + slot_searching(), 0, 1) != 0) do
+          let _ = added(scheduler + 13, -1)
+        end
+        if (not woken?(slot)) do
+          if (atomic_exchange(slot + slot_searching(), 0) != 0) do
+            let _ = added(scheduler + 13, -1)
+          end
+          notified(scheduler, tries - 1)
+        end
+      end
+    end
+    :ok
+  end
+
+  fn woken?(slot: Pointer(Int)) :: Bool do
+    if (atomic_exchange(slot + slot_park(), 2) == 1) do
+      Counters.wake_called(true)
+      if (atomic_load(slot + slot_inpoll()) == 1) do
+        let leader = leader_of(slot)
+
+        OsPoller.signal_add(leader[slot_gpoller()] - 1, leader[slot_gsignal()])
+      else
+        OsPoller.signal_add(slot[slot_poller()] - 1, slot[slot_signal()])
+      end
+      true
+    else
+      false
+    end
+  end
+
+  fn notify_all(scheduler: Pointer(Int)) :: :ok do
+    let slot = idle_taken(scheduler)
+
+    if (not null?(slot)) do
+      unparked(slot)
+      notify_all(scheduler)
+    end
+    :ok
+  end
+
+  fn searching?(mine: Pointer(Int)) :: Bool, do: not null?(mine) and atomic_load(mine + slot_searching()) != 0
+
+  fn search_ended(scheduler: Pointer(Int), mine: Pointer(Int)) :: :ok do
+    if (searching?(mine) and atomic_exchange(mine + slot_searching(), 0) != 0) do
+      if (added(scheduler + 13, -1) == 0 and work_ready?(scheduler)) do
+        notify(scheduler)
+      end
+    end
+    :ok
+  end
+
+  fn search_dropped(scheduler: Pointer(Int), mine: Pointer(Int)) :: :ok do
+    if (searching?(mine) and atomic_exchange(mine + slot_searching(), 0) != 0) do
+      let _ = added(scheduler + 13, -1)
+    end
+    :ok
+  end
+
+  fn search_begun?(scheduler: Pointer(Int), mine: Pointer(Int)) :: Bool do
+    cond do
+      null?(mine) -> false
+
+      searching?(mine) -> true
+
+      true ->
+        let claimed = atomic_load(scheduler + 21)
+        let searchers = atomic_load(scheduler + 13)
+        let busy = claimed - atomic_load(scheduler + 5)
+
+        if (
+          (claimed == 1 or searchers * 2 < busy) and
+          atomic_compare_exchange(scheduler + 13, searchers, searchers + 1) == searchers
+        ) do
+          if (atomic_compare_exchange(mine + slot_searching(), 0, 1) != 0) do
+            let _ = added(scheduler + 13, -1)
+          end
+          true
+        else
+          false
+        end
+    end
+  end
+
+  pub fn park(scheduler: Pointer(Int), mine: Pointer(Int), closable: Bool) :: :ok do
+    let bit = 1 <<< mine[slot_index()]
+
+    atomic_exchange(mine + slot_park(), 1)
+    idle_marked(scheduler, bit)
+    search_dropped(scheduler, mine)
+    added(scheduler + 5, 1)
+    if (not closable) do
+      let _ = added(scheduler + 17, 1)
+    end
+    let ended = if (closable), do: atomic_load(scheduler + 11) != 0, else: atomic_load(scheduler + 6) == 0
+    let pending = ended or (work_ready?(scheduler) and not crowded?(scheduler))
+
+    if (not pending) do
+      Counters.parked()
+      if (atomic_load(mine + slot_park()) == 1) do
+        let leader = leader_of(mine)
+        let taken = if (guarded?(leader)) do
+          held_poll(scheduler, leader, mine)
+        else
+          member_wait(scheduler, leader, mine)
+        end
+
+        if (taken > 1) do
+          notify(scheduler)
+        end
+      end
+    end
+    atomic_exchange(mine + slot_park(), 0)
+    let _ = idle_cleared(scheduler, bit)
+
+    mine[slot_rose()] = 1
+    added(scheduler + 5, -1)
+    if (not closable) do
+      let _ = added(scheduler + 17, -1)
+    end
+    :ok
+  end
+
+  fn guarded?(leader: Pointer(Int)) :: Bool do
+    let seen = atomic_load(leader + slot_guard())
+
+    cond do
+      seen == 0 and atomic_compare_exchange(leader + slot_guard(), 0, 2) == 0 -> true
+
+      seen == 2 -> false
+
+      true ->
+        OsThreads.relax()
+        guarded?(leader)
+    end
+  end
+
+  fn park_limit(scheduler: Pointer(Int), mine: Pointer(Int)) :: Int do
+    cond do
+      atomic_load(mine + slot_park()) != 1 -> 0
+      atomic_load(mine + slot_called()) != 0 and atomic_exchange(mine + slot_called(), 0) != 0 -> watch_interval()
+      atomic_load(scheduler + 5) < atomic_load(scheduler + 21) -> watch_interval()
+      true -> -1
+    end
+  end
+
+  fn napping(mine: Pointer(Int), limit: Int) :: Int do
+    let nap = mine[slot_nap()]
+
+    if (nap > 0 and (limit < 0 or nap < limit)), do: nap, else: limit
+  end
+
+  # Sleeps until there is work, or while it has empty memory to return, until the next time.
+  pub fn rested(scheduler: Pointer(Int), mine: Pointer(Int)) :: :ok do
+    let more = Memory.unused_returned(now_ms())
+
+    let heap: Int = Memory.heap_here()
+
+    atomic_store_release(mine + slot_nap(), if (more > 0), do: more, else: 0)
+    atomic_store_release(mine + slot_heap(), heap)
+    if (more < 0) do
+      sleepers_called(get(scheduler, 22), mine, 0)
+    end
+    park(scheduler, mine, true)
+  end
+
+  # A sleeping worker does not collect blocks freed by others, so the last one to sleep wakes those that have some.
+  fn sleepers_called(table: Pointer(Int), mine: Pointer(Int), i: Int) :: :ok do
+    let slot = if (i < 63), do: slot_at(table, i), else: nil
+
+    if (not null?(slot)) do
+      let asleep = atomic_load(slot + slot_park()) == 1 and atomic_load(slot + slot_nap()) == 0
+      let heap: Pointer(Int) = address_pointer(atomic_load_acquire(slot + slot_heap()))
+
+      if (asleep and not same?(slot, mine) and Memory.given_from_afar?(heap)) do
+        unparked(slot)
+      end
+      sleepers_called(table, mine, i + 1)
+    end
+    :ok
+  end
+
+  fn watching(scheduler: Pointer(Int), limit: Int, delta: Int) :: :ok do
+    if (limit > 0) do
+      let _ = added(scheduler + 1, delta)
+    end
+    :ok
+  end
+
+  fn held_poll(scheduler: Pointer(Int), leader: Pointer(Int), mine: Pointer(Int)) :: Int do
+    atomic_exchange(mine + slot_inpoll(), 1)
+    let limit = park_limit(scheduler, mine)
+
+    watching(scheduler, limit, 1)
+    let polled = polled_fd(scheduler, leader[slot_gpoller()] - 1, mine, timer_wait(leader, napping(mine, limit)))
+
+    watching(scheduler, limit, -1)
+    let woken = polled + timers_expired(scheduler, leader, mine)
+
+    atomic_exchange(mine + slot_inpoll(), 0)
+    atomic_exchange(leader + slot_guard(), 0)
+    if (woken == 0 and limit > 0), do: borrowed_from(scheduler, mine, 0, 0), else: woken
+  end
+
+  fn member_wait(scheduler: Pointer(Int), leader: Pointer(Int), mine: Pointer(Int)) :: Int do
+    let _ = added(leader + slot_waiters(), 1)
+
+    if (atomic_load(leader + slot_guard()) == 0) do
+      let _ = added(leader + slot_waiters(), -1)
+
+      if (guarded?(leader)), do: held_poll(scheduler, leader, mine), else: member_wait(scheduler, leader, mine)
+    else
+      let limit = park_limit(scheduler, mine)
+
+      watching(scheduler, limit, 1)
+      let woken = polled_fd(scheduler, mine[slot_poller()] - 1, mine, napping(mine, limit))
+
+      watching(scheduler, limit, -1)
+      let _ = added(leader + slot_waiters(), -1)
+
+      if (woken == 0 and limit > 0), do: borrowed_from(scheduler, mine, 0, 0), else: woken
+    end
+  end
+
+  fn worker_next() :: Int, do: CpuContext.frame_words()
+
+  fn worker_held() :: Int, do: CpuContext.frame_words() + 1
+
+  fn worker_again() :: Int, do: CpuContext.frame_words() + 2
+
+  fn worker_slot() :: Int, do: CpuContext.frame_words() + 3
+
+  fn worker_fiber() :: Int, do: CpuContext.frame_words() + 4
+
+  fn worker_asan_fake() :: Int, do: CpuContext.frame_words() + 5
+
+  fn worker_asan_bottom() :: Int, do: CpuContext.frame_words() + 6
+
+  fn worker_asan_size() :: Int, do: CpuContext.frame_words() + 7
+
+  fn task_fiber() :: Int, do: 16
+
+  fn task_asan_fake() :: Int, do: 16
+
+  fn task_asan_bottom() :: Int, do: 17
+
+  fn task_asan_size() :: Int, do: 18
+
+  fn task_large() :: Int, do: 19
+
+  extern "C", library: "tsan" do
+    fn switch_to_fiber(fiber: Pointer(Int), flags: UInt32) :: :ok as "__tsan_switch_to_fiber"
+  end
+
+  extern "C", library: "asan" do
+    fn start_switch_fiber(
+      fake_stack_save: Pointer(Int),
+      bottom: Pointer(UInt8),
+      size: Int
+    ) :: :ok as "__sanitizer_start_switch_fiber"
+    fn finish_switch_fiber(
+      fake_stack_save: Pointer(Int),
+      bottom_old: Pointer(Int),
+      size_old: Pointer(Int)
+    ) :: :ok as "__sanitizer_finish_switch_fiber"
+    fn handle_no_return() :: :ok as "__asan_handle_no_return"
+  end
+
+  # Clears the ASan state of frames that never return, before the stack is reused.
+  pub fn frames_left() :: :ok, do: handle_no_return()
+
+  pub fn worker_stack_set(top: Pointer(Int)) :: :ok do
+    if (sanitizing_address?()) do
+      let limit = OsThreads.stack_limit(top, 32)
+      let bottom = limit - OsThreads.margin_bytes()
+      let at: Int = top
+
+      CpuTls.sanitizer_bounds_set(bottom, at - bottom)
+    end
+    :ok
+  end
+
+  # For ThreadSanitizer: sets the fiber of the task and returns the old one. The caller must switch to it.
+  pub fn fiber_given(fiber: Pointer(Int)) :: Pointer(Int) do
+    let task = CpuTls.task_current()
+    let before = fiber_of(task)
+
+    fiber_set(task, fiber)
+    before
+  end
+
+  fn fiber_of(task: Pointer(Int)) :: Pointer(Int) do
+    if (sanitizing_threads?()), do: get(task, task_fiber()), else: nil
+  end
+
+  fn fiber_set(task: Pointer(Int), fiber: Pointer(Int)) :: :ok do
+    if (sanitizing_threads?()) do
+      put(task, task_fiber(), fiber)
+    end
+    :ok
+  end
+
+  fn sockets?(scheduler: Pointer(Int)) :: Bool, do: atomic_load(scheduler + 16) != 0
+
+  pub fn poller_enable(scheduler: Pointer(Int)) :: Bool do
+    let table = FdTable.made(32)
+
+    if (table == 0) do
+      false
+    else
+      let described: Pointer(Int) = address_pointer(table)
+
+      put(scheduler, 19, described)
+      poll_owner = scheduler
+      atomic_exchange(scheduler + 16, 1)
+      true
+    end
+  end
+
+  fn null_bytes?(bytes: Pointer(UInt8)) :: Bool do
+    let value: Int = bytes
+
+    value == 0
+  end
+
+  fn poller_closed(scheduler: Pointer(Int)) :: :ok do
+    if (same?(poll_owner, scheduler)) do
+      poll_owner = nil
+    end
+    if (sockets?(scheduler)) do
+      let table: Int = get(scheduler, 19)
+
+      FdTable.released(table, 32)
+    end
+    :ok
+  end
+
+  fn polled_fd(scheduler: Pointer(Int), fd: Int, mine: Pointer(Int), timeout: Int) :: Int do
+    let events: Pointer(UInt8) = get(mine, slot_events())
+    let count = OsPoller.poll(fd, events, timeout)
+
+    Counters.polled(timeout != 0, count)
+    dispatched_events(scheduler, mine, events, 0, count, 0)
+  end
+
+  fn dispatched_events(
+    scheduler: Pointer(Int),
+    mine: Pointer(Int),
+    events: Pointer(UInt8),
+    i: Int,
+    count: Int,
+    woken: Int
+  ) :: Int do
+    if (i >= count) do
+      woken
+    else
+      let data = OsPoller.event_data(events, i)
+
+      cond do
+        data == 0 ->
+          dispatched_events(scheduler, mine, events, i + 1, count, woken)
+
+        data == 1 ->
+          dispatched_events(scheduler, mine, events, i + 1, count, woken + ring_drained(scheduler, mine, 0))
+
+        (data &&& 7) == 2 ->
+          let fired = fd_event(mine, data, OsPoller.event_reads?(events, i), OsPoller.event_writes?(events, i))
+
+          dispatched_events(scheduler, mine, events, i + 1, count, woken + fired)
+
+        true ->
+          let record = address_pointer(data)
+          let slots: Pointer(Pointer(Int)) = record
+          let token: Pointer(Int) = record + 8
+          let enqueued_one = completed_quietly(slots[0], token, mine)
+
+          dispatched_events(scheduler, mine, events, i + 1, count, if (enqueued_one), do: woken + 1, else: woken)
+      end
+    end
+  end
+
+  pub fn ring_attach(scheduler: Pointer(Int), ring: Ring) :: Bool do
+    if (sockets?(scheduler)) do
+      attached = ring
+      ring_watched(get(scheduler, 22), ring, 0)
+      true
+    else
+      false
+    end
+  end
+
+  fn ring_watched(table: Pointer(Int), ring: Ring, i: Int) :: :ok do
+    if (i < 63) do
+      let block = slot_at(table, i)
+
+      if (not null?(block)) do
+        if (same?(leader_of(block), block)) do
+          let _ = OsPoller.watch_shared(block[slot_gpoller()] - 1, ring.fd, 1)
+        end
+        ring_watched(table, ring, i + 1)
+      end
+    end
+    :ok
+  end
+
+  pub fn ring_detach() :: Ring? do
+    let ring = attached
+
+    attached = nil
+    ring
+  end
+
+  pub fn ring_op(op: Int, fd: Int, buffer: Pointer(UInt8), count: Int, deadline: Int, signal: Pointer(Int)) :: Int? do
+    let task = CpuTls.task_current()
+
+    case attached do
+      nil ->
+        nil
+
+      ring ->
+        if (null?(task)) do
+          nil
+        else
+          ring_parked(ring, task, op, fd, buffer, count, deadline, signal)
+        end
+    end
+  end
+
+  fn ring_parked(
+    ring: Ring,
+    task: Pointer(Int),
+    op: Int,
+    fd: Int,
+    buffer: Pointer(UInt8),
+    count: Int,
+    deadline: Int,
+    signal: Pointer(Int)
+  ) :: Int? do
+    let left = if (deadline == 0), do: 0, else: deadline - now_ms()
+
+    if (deadline != 0 and left <= 0) do
+      deadline_passed(fd, deadline)
+      -125
+    else
+      ring_queued(ring, task, op, fd, buffer, count, deadline, left, signal)
+    end
+  end
+
+  fn ring_queued(
+    ring: Ring,
+    task: Pointer(Int),
+    op: Int,
+    fd: Int,
+    buffer: Pointer(UInt8),
+    count: Int,
+    deadline: Int,
+    left: Int,
+    signal: Pointer(Int)
+  ) :: Int? do
+    let raw = Memory.allocate(40)
+    let record: Pointer(Pointer(Int)) = raw
+
+    record[0] = task
+    let numbers: Pointer(Int) = raw
+
+    numbers[1] = ring_cancellable()
+    numbers[2] = 0
+    numbers[3] = left / 1000
+    numbers[4] = (left - left / 1000 * 1000) * 1000000
+    let at: Int = raw
+    let word = static_word_address(ring_lock)
+
+    while (atomic_compare_exchange(word, 0, 1) != 0) do
+      OsThreads.relax()
+    end
+    let needed = if (deadline == 0), do: 1, else: 2
+    let queued = IoUring.room(ring) >= needed
+
+    if (queued) do
+      if (deadline == 0) do
+        IoUring.prepare(ring, op, fd, buffer, count, at)
+      else
+        IoUring.prepare_linked(ring, op, fd, buffer, count, at)
+        IoUring.link_timeout(ring, raw + 24)
+      end
+      let _ = IoUring.submit(ring, IoUring.pending(ring), 0)
+    end
+    atomic_exchange(word, 0)
+    if (queued) do
+      let token: Pointer(Int) = raw + 8
+
+      if (ProcessIo.closing?(fd)) do
+        ring_cancelled(token)
+      end
+      CpuTls.task_set(nil)
+      parked_unless_signalled(task, token, ring_cancellable(), signal)
+      CpuTls.task_set(task)
+      let result = numbers[2]
+
+      Memory.release(raw, 40)
+      if (deadline != 0 and result == -125) do
+        deadline_passed(fd, deadline)
+      end
+      result
+    else
+      Memory.release(raw, 40)
+      nil
+    end
+  end
+
+  fn ring_drained(scheduler: Pointer(Int), mine: Pointer(Int), woken: Int) :: Int do
+    let word = static_word_address(ring_lock)
+
+    if (atomic_compare_exchange(word, 0, 1) == 0) do
+      let {taken, result, flags, position} = ring_taken()
+
+      atomic_exchange(word, 0)
+      if (taken == 0) do
+        woken
+      else
+        let record: Pointer(Int) = address_pointer(taken)
+        let kind = record[0]
+        let enqueued_one = cond do
+          kind == RingBatch.batch_mark() ->
+            ring_woken(scheduler, RingBatch.arrived(record, position, result, flags), record, mine)
+
+          kind == RingBatch.timer_mark() ->
+            let owner = RingBatch.timer_owner(record)
+
+            ring_woken(scheduler, RingBatch.timer_done(record, result), owner, mine)
+
+          true ->
+            let slots: Pointer(Pointer(Int)) = record
+
+            ring_woken(scheduler, slots[0], record, mine)
+        end
+
+        ring_drained(scheduler, mine, if (enqueued_one), do: woken + 1, else: woken)
+      end
+    else
+      woken
+    end
+  end
+
+  # The ring is shared. A task of another scheduler goes to its own queue, or its scheduler would never see it end.
+  fn ring_woken(scheduler: Pointer(Int), task: Pointer(Int), record: Pointer(Int), mine: Pointer(Int)) :: Bool do
+    if (null?(task) or null?(record)) do
+      false
+    else
+      let none: Pointer(Int) = address_pointer(0)
+
+      completed_quietly(task, record + 1, if (same?(get(task, 8), scheduler)), do: mine, else: none)
+    end
+  end
+
+  fn ring_taken() :: {Int, Int, Int, Int} do
+    case attached do
+      nil ->
+        {0, 0, 0, 0}
+
+      ring ->
+        case IoUring.peek_flagged(ring) do
+          nil ->
+            {0, 0, 0, 0}
+
+          {_, 0, _} ->
+            ring_taken()
+
+          {result, data, flags} ->
+            let numbers: Pointer(Int) = address_pointer(data)
+            let kind = numbers[0]
+
+            if (kind != RingBatch.batch_mark() and kind != RingBatch.timer_mark()) do
+              numbers[2] = result
+            end
+            {data, result, flags, if (kind == RingBatch.batch_mark()), do: RingBatch.reserved(numbers), else: 0}
+        end
+    end
+  end
+
+  pub fn ring_reaped() :: :ok do
+    let none: Pointer(Int) = address_pointer(0)
+    let _ = ring_drained(none, none, 0)
+
+    :ok
+  end
+
+  pub fn ring_submitted(head: Int, offset: Int, address: Int, length: Int, data: Int, group: Int) :: Bool do
+    case attached do
+      nil ->
+        false
+
+      ring ->
+        let word = static_word_address(ring_lock)
+
+        while (atomic_compare_exchange(word, 0, 1) != 0) do
+          OsThreads.relax()
+        end
+        let queued = IoUring.room(ring) > 0
+
+        if (queued) do
+          IoUring.prepare_words(ring, head, offset, address, length, data, group)
+          let _ = IoUring.submit(ring, IoUring.pending(ring), 0)
+        end
+        atomic_exchange(word, 0)
+        queued
+    end
+  end
+
+  pub fn ring_registered(op: Int, argument: Pointer(UInt8), count: Int) :: Int do
+    case attached do
+      nil -> -38
+      ring -> IoUring.register(ring, op, argument, count)
+    end
+  end
+
+  # Events of a descriptor so far. Read it before trying, so that `poll_ready` notices those that came in between.
+  pub fn events_heard(fd: Int) :: Int do
+    let scheduler = poll_owner
+
+    if (null?(scheduler) or not FdTable.has?(fd)), do: 0, else: atomic_load(heard_word(get(scheduler, 19) + fd * 4))
+  end
+
+  # Low 16 bits: generation of the descriptor. The rest: event count.
+  fn heard_word(described: Pointer(Int)) :: Pointer(Int), do: described + 3
+
+  fn one_event() :: Int, do: 65536
+
+  pub fn poll_ready(fd: Int, writing: Bool, deadline: Int, heard: Int, signal: Pointer(Int)) :: Int do
+    let task = CpuTls.task_current()
+
+    if (null?(task)) do
+      0
+    else
+      let scheduler = get(task, 8)
+      let mine = get(get(task, 9), worker_slot())
+
+      if (null?(mine) or not sockets?(scheduler)) do
+        0
+      else
+        parked_on(scheduler, mine, group_fd(mine), task, fd, writing, deadline, heard, signal)
+      end
+    end
+  end
+
+  fn parked_on(
+    scheduler: Pointer(Int),
+    mine: Pointer(Int),
+    made: Int,
+    task: Pointer(Int),
+    fd: Int,
+    writing: Bool,
+    deadline: Int,
+    heard: Int,
+    signal: Pointer(Int)
+  ) :: Int do
+    if (FdTable.has?(fd) and registered?(scheduler, mine, made, fd)) do
+      let described = get(scheduler, 19) + fd * 4
+
+      slot_waited(mine, made, task, fd, writing, deadline, described + (if (writing), do: 2, else: 1), heard, signal)
+    else
+      parked_apart(made, task, fd, writing, deadline)
+    end
+  end
+
+  fn registered?(scheduler: Pointer(Int), mine: Pointer(Int), made: Int, fd: Int) :: Bool do
+    let described = get(scheduler, 19) + fd * 4
+    let state = atomic_load(described)
+
+    cond do
+      state == 2 ->
+        true
+
+      state == 3 ->
+        false
+
+      state == 0 and atomic_compare_exchange(described, 0, 1) == 0 ->
+        let armed = OsPoller.watch_edge(made, fd, registered_data(described))
+
+        atomic_exchange(described, if (armed >= 0), do: 2, else: 3)
+        if (armed >= 0) do
+          let _ = added(leader_of(mine) + slot_watched(), 1)
+        end
+        armed >= 0
+
+      true ->
+        OsThreads.relax()
+        registered?(scheduler, mine, made, fd)
+    end
+  end
+
+  fn slot_waited(
+    mine: Pointer(Int),
+    made: Int,
+    task: Pointer(Int),
+    fd: Int,
+    writing: Bool,
+    deadline: Int,
+    slot: Pointer(Int),
+    heard: Int,
+    signal: Pointer(Int)
+  ) :: Int do
+    let told = heard_word(slot - (if (writing), do: 2, else: 1))
+    let seen = atomic_load(slot)
+
+    cond do
+      atomic_load(told) != heard ->
+        1
+
+      deadline != 0 and deadline <= now_ms() ->
+        deadline_passed(fd, deadline)
+        -1
+
+      seen == 0 ->
+        let raw = Memory.allocate(40)
+        let record: Pointer(Pointer(Int)) = raw
+
+        record[0] = task
+        let numbers: Pointer(Int) = raw
+
+        numbers[1] = cancellable()
+        let slot_at: Int = slot
+
+        numbers[2] = slot_at
+        numbers[3] = 0
+        numbers[4] = deadline
+        let at: Int = raw
+
+        if (atomic_compare_exchange(slot, 0, at) == 0) do
+          cond do
+            ProcessIo.closing?(fd) and atomic_compare_exchange(slot, at, 0) == at ->
+              Memory.release(raw, 40)
+              1
+
+            # Nobody would report the room, so the caller must wait in another way.
+            writing and not writing_watched?(made, fd, slot) and atomic_compare_exchange(slot, at, 0) == at ->
+              Memory.release(raw, 40)
+              0
+
+            # An event came before the record was in place. Later ones will wake it.
+            atomic_load(told) != heard and atomic_compare_exchange(slot, at, 0) == at ->
+              Memory.release(raw, 40)
+              1
+
+            true ->
+              if (deadline != 0) do
+                timer_armed(leader_of(mine), fd, deadline)
+              end
+              slot_slept(task, raw, signal)
+          end
+        else
+          Memory.release(raw, 40)
+          slot_waited(mine, made, task, fd, writing, deadline, slot, heard, signal)
+        end
+
+      true ->
+        parked_apart(made, task, fd, writing, deadline)
+    end
+  end
+
+  fn slot_slept(task: Pointer(Int), raw: Pointer(UInt8), signal: Pointer(Int)) :: Int do
+    let numbers: Pointer(Int) = raw
+    let token: Pointer(Int) = raw + 8
+
+    CpuTls.task_set(nil)
+    parked_unless_signalled(task, token, cancellable(), signal)
+    CpuTls.task_set(task)
+    let outcome = numbers[3]
+
+    Memory.release(raw, 40)
+    if (outcome == 0), do: 1, else: -1
+  end
+
+  # Asks only once the waiter is in its slot. The poller checks the socket then, so earlier room is not missed.
+  fn writing_watched?(made: Int, fd: Int, slot: Pointer(Int)) :: Bool do
+    OsPoller.watch_writing(made, fd, registered_data(slot - 2)) >= 0
+  end
+
+  fn slot_fired(slot: Pointer(Int), mine: Pointer(Int)) :: Int do
+    let seen = atomic_load(slot)
+
+    cond do
+      seen == 0 ->
+        0
+
+      atomic_compare_exchange(slot, seen, 0) == seen ->
+        let record = address_pointer(seen)
+        let slots: Pointer(Pointer(Int)) = record
+        let token: Pointer(Int) = record + 8
+
+        if (completed_quietly(slots[0], token, mine)), do: 1, else: 0
+
+      true ->
+        slot_fired(slot, mine)
+    end
+  end
+
+  fn registered_data(described: Pointer(Int)) :: Int do
+    let at: Int = described
+
+    ((atomic_load(described + 3) &&& 32767) <<< 48) ||| (at + 2)
+  end
+
+  fn fd_event(mine: Pointer(Int), data: Int, reads: Bool, writes: Bool) :: Int do
+    let low = data &&& 281474976710655
+    let described: Pointer(Int) = address_pointer(low - 2)
+
+    if ((data >>> 48) != (atomic_load(described + 3) &&& 32767)) do
+      0
+    else
+      # Count before looking at the slots: whoever registers later sees the new count.
+      let _ = added(heard_word(described), one_event())
+      let reading = if (reads), do: slot_fired(described + 1, mine), else: 0
+      let writing = if (writes), do: slot_fired(described + 2, mine), else: 0
+
+      reading + writing
+    end
+  end
+
+  # An event of the previous socket with this number may be taken as one of the current socket.
+  pub fn stale_event_heard?(fd: Int) :: Bool do
+    let scheduler = poll_owner
+
+    if (null?(scheduler) or not FdTable.has?(fd)) do
+      false
+    else
+      let described = get(scheduler, 19) + fd * 4
+      let at: Int = described
+      let heard = events_heard(fd)
+      let older = ((heard + 32767) &&& 32767) <<< 48
+      let _ = fd_event(nil, older ||| (at + 2), true, true)
+
+      events_heard(fd) != heard
+    end
+  end
+
+  pub fn fd_closing(fd: Int) :: :ok do
+    let scheduler = poll_owner
+
+    if (not null?(scheduler) and FdTable.has?(fd)) do
+      let described = get(scheduler, 19) + fd * 4
+      let woken = slot_cleared(described + 1) + slot_cleared(described + 2)
+
+      if (woken > 0) do
+        notify(scheduler)
+      end
+    end
+    ring_fd_cancelled(fd)
+  end
+
+  fn ring_fd_cancelled(fd: Int) :: :ok do
+    case attached do
+      nil ->
+        :ok
+
+      ring ->
+        let word = static_word_address(ring_lock)
+
+        while (atomic_compare_exchange(word, 0, 1) != 0) do
+          OsThreads.relax()
+        end
+        if (IoUring.room(ring) > 0) do
+          IoUring.cancel_fd(ring, fd)
+          let _ = IoUring.submit(ring, IoUring.pending(ring), 0)
+        end
+        atomic_exchange(word, 0)
+        :ok
+    end
+  end
+
+  pub fn fd_closed(fd: Int) :: :ok do
+    ProcessIo.fd_closing(fd)
+    if (FdTable.has?(fd) and deadline_known?()) do
+      let words = deadline_words(fd)
+
+      atomic_exchange(words, 0)
+      atomic_exchange(words + 1, 0)
+      atomic_exchange(words + 3, 0)
+      record_locked(words + 2)
+      timer_clear(words + 4)
+      record_unlocked(words + 2)
+    end
+    let scheduler = poll_owner
+
+    if (not null?(scheduler) and FdTable.has?(fd)) do
+      let described = get(scheduler, 19) + fd * 4
+      let _ = added(described + 3, 1)
+
+      if (atomic_load(described) != 0) do
+        let woken = slot_cleared(described + 1) + slot_cleared(described + 2)
+
+        atomic_exchange(described, 0)
+        if (woken > 0) do
+          notify(scheduler)
+        end
+      end
+    end
+    :ok
+  end
+
+  fn slot_cleared(slot: Pointer(Int)) :: Int do
+    let seen = atomic_exchange(slot, 0)
+
+    if (seen == 0) do
+      0
+    else
+      let record = address_pointer(seen)
+      let slots: Pointer(Pointer(Int)) = record
+      let token: Pointer(Int) = record + 8
+
+      if (completed_quietly(slots[0], token, nil)), do: 1, else: 0
+    end
+  end
+
+  fn parked_apart(made: Int, task: Pointer(Int), fd: Int, writing: Bool, deadline: Int) :: Int do
+    let target = if (deadline != 0), do: -1, else: OsPoller.duplicate(fd)
+
+    if (target < 0) do
+      0
+    else
+      let raw = Memory.allocate(16)
+      let record: Pointer(Pointer(Int)) = raw
+
+      record[0] = task
+      let numbers: Pointer(Int) = raw
+
+      numbers[1] = 0
+      let at: Int = raw
+      let armed = OsPoller.watch_once(made, target, writing, at)
+
+      if (armed >= 0) do
+        let token: Pointer(Int) = raw + 8
+
+        CpuTls.task_set(nil)
+        park_io(task, token, 0)
+        CpuTls.task_set(task)
+      end
+      OsPoller.unwatch(made, target)
+      OsPoller.close(target)
+      Memory.release(raw, 16)
+      if (armed >= 0), do: 1, else: 0
+    end
+  end
+
+  fn ring_made(capacity: Int) :: Pointer(Int) do
+    let bytes = OsMemory.allocate(128 + capacity * 16)
+    let ring: Pointer(Int) = bytes
+
+    if (not null?(ring)) do
+      Intrinsics.fill_volatile(bytes, 0, 128)
+      ring[2] = capacity - 1
+      sequenced(ring, 0, capacity)
+    end
+    ring
+  end
+
+  fn sequenced(ring: Pointer(Int), i: Int, capacity: Int) :: :ok do
+    if (i < capacity) do
+      ring[16 + i * 2] = i
+      ring[17 + i * 2] = 0
+      sequenced(ring, i + 1, capacity)
+    end
+    :ok
+  end
+
+  fn ring_put(ring: Pointer(Int), value: Pointer(Int)) :: Bool do
+    let position = atomic_load(ring)
+    let cell = ring + 16 + (position &&& ring[2]) * 2
+    let sequence = atomic_load(cell)
+
+    cond do
+      sequence == position ->
+        if (atomic_compare_exchange(ring, position, position + 1) == position) do
+          let stored: Int = value
+
+          cell[1] = stored
+          atomic_exchange(cell, position + 1)
+          true
+        else
+          ring_put(ring, value)
+        end
+
+      sequence < position -> false
+
+      true -> ring_put(ring, value)
+    end
+  end
+
+  fn ring_take(ring: Pointer(Int)) :: Pointer(Int) do
+    let position = atomic_load(ring + 8)
+    let cell = ring + 16 + (position &&& ring[2]) * 2
+    let sequence = atomic_load(cell)
+
+    cond do
+      sequence == position + 1 ->
+        if (atomic_compare_exchange(ring + 8, position, position + 1) == position) do
+          let value = get(cell, 1)
+
+          atomic_exchange(cell, position + ring[2] + 1)
+          value
+        else
+          ring_take(ring)
+        end
+
+      sequence < position + 1 -> nil
+
+      true -> ring_take(ring)
+    end
+  end
+
+  fn ring_busy?(ring: Pointer(Int)) :: Bool, do: atomic_load(ring) != atomic_load(ring + 8)
+
+  fn ring_released(ring: Pointer(Int)) :: :ok do
+    let bytes: Pointer(UInt8) = ring
+
+    OsMemory.release(bytes)
+  end
+
+  pub fn create() :: Pointer(Int) do
+    let bytes = OsMemory.allocate(192)
+    let scheduler: Pointer(Int) = bytes
+
+    if (not null?(scheduler)) do
+      Intrinsics.fill_volatile(bytes, 0, 192)
+      let ready = ring_made(16384)
+      let stacks = ring_made(1024)
+      let table_bytes = OsMemory.allocate(512)
+      let table: Pointer(Int) = table_bytes
+
+      if (null?(ready) or null?(stacks) or null?(table)) do
+        if (not null?(ready)), do: ring_released(ready)
+        if (not null?(stacks)), do: ring_released(stacks)
+        if (not null?(table)), do: OsMemory.release(table_bytes)
+        OsMemory.release(bytes)
+        nil
+      else
+        Intrinsics.fill_volatile(table_bytes, 0, 512)
+        put(scheduler, 14, ready)
+        put(scheduler, 15, stacks)
+        put(scheduler, 22, table)
+        scheduler
+      end
+    else
+      scheduler
+    end
+  end
+
+  fn enqueued(scheduler: Pointer(Int), task: Pointer(Int)) :: :ok do
+    if (not ring_put(get(scheduler, 14), task)) do
+      lock(scheduler)
+      push(scheduler + 2, task)
+      unlock(scheduler)
+    end
+    :ok
+  end
+
+  fn dequeued(scheduler: Pointer(Int)) :: Pointer(Int) do
+    let task = ring_take(get(scheduler, 14))
+
+    if (null?(task) and atomic_load(scheduler + 2) != 0) do
+      lock(scheduler)
+      let spilled = pop(scheduler + 2)
+
+      unlock(scheduler)
+      spilled
+    else
+      task
+    end
+  end
+
+  fn work_ready?(scheduler: Pointer(Int)) :: Bool do
+    ring_busy?(get(scheduler, 14)) or atomic_load(scheduler + 2) != 0 or locals_busy?(get(scheduler, 22), 0)
+  end
+
+  fn locals_busy?(table: Pointer(Int), i: Int) :: Bool do
+    if (null?(table) or i >= 63) do
+      false
+    else
+      let block = slot_at(table, i)
+
+      cond do
+        null?(block) -> false
+        atomic_load(block + 2) != atomic_load(block + 1) -> true
+        true -> locals_busy?(table, i + 1)
+      end
+    end
+  end
+
+  pub fn claim_worker_slot(scheduler: Pointer(Int)) :: Pointer(Int), do: claimed_slot(scheduler, 0)
+
+  pub fn any_worker?(scheduler: Pointer(Int)) :: Bool, do: atomic_load(scheduler + 23) > 0
+
+  fn claimed_slot(scheduler: Pointer(Int), i: Int) :: Pointer(Int) do
+    let table = get(scheduler, 22)
+
+    if (null?(table) or i >= 63) do
+      nil
+    else
+      let block = slot_at(table, i)
+
+      cond do
+        null?(block) ->
+          fresh_slot(scheduler, table, i)
+
+        atomic_compare_exchange(block, 0, 1) == 0 ->
+          added(scheduler + 21, 1)
+          block
+
+        true ->
+          claimed_slot(scheduler, i + 1)
+      end
+    end
+  end
+
+  fn fresh_slot(scheduler: Pointer(Int), table: Pointer(Int), i: Int) :: Pointer(Int) do
+    let bytes = OsMemory.allocate_apart(slot_bytes())
+    let block: Pointer(Int) = bytes
+
+    if (null?(block)) do
+      Runtime.out_of_memory()
+    else
+      Intrinsics.fill_volatile(bytes, 0, slot_bytes())
+      block[0] = 1
+      block[slot_index()] = i
+      if (slot_wired?(table, block, i)) do
+        let at: Int = block
+
+        if (atomic_compare_exchange(table + i, 0, at) == 0) do
+          added(scheduler + 23, 1)
+          added(scheduler + 21, 1)
+          block
+        else
+          slot_unwired(block)
+          OsMemory.release_apart(bytes)
+          claimed_slot(scheduler, i)
+        end
+      else
+        slot_unwired(block)
+        OsMemory.release_apart(bytes)
+        nil
+      end
+    end
+  end
+
+  fn slot_wired?(table: Pointer(Int), block: Pointer(Int), i: Int) :: Bool do
+    let made = OsPoller.create()
+    let wake = if (made >= 0), do: OsPoller.signal_create(), else: -1
+    let events = OsMemory.allocate_apart(OsPoller.events_bytes())
+
+    block[slot_poller()] = made + 1
+    block[slot_signal()] = wake
+    block[slot_gsignal()] = -1
+    if (null_bytes?(events)), do: Runtime.out_of_memory()
+    let kept: Pointer(Int) = events
+
+    put(block, slot_events(), kept)
+    let own = made >= 0 and wake >= 0 and OsPoller.signal_watch(made, wake) >= 0
+    let count = if (poller_groups > 0), do: poller_groups, else: 64
+    let first = if (i < count), do: nil, else: slot_at(table, i - i / count * count)
+
+    if (not own) do
+      false
+    else
+      if (null?(first)) do
+        put(block, slot_leader(), block)
+        group_wired?(block)
+      else
+        put(block, slot_leader(), first)
+        true
+      end
+    end
+  end
+
+  fn group_wired?(block: Pointer(Int)) :: Bool do
+    let made = OsPoller.create()
+    let wake = if (made >= 0), do: OsPoller.signal_create(), else: -1
+
+    block[slot_gpoller()] = made + 1
+    block[slot_gsignal()] = wake
+    let watched = made >= 0 and wake >= 0 and OsPoller.signal_watch(made, wake) >= 0
+
+    if (watched) do
+      case attached do
+        nil -> 0
+        ring -> OsPoller.watch_shared(made, ring.fd, 1)
+      end
+    end
+    watched
+  end
+
+  fn slot_unwired(block: Pointer(Int)) :: :ok do
+    let made = block[slot_poller()] - 1
+
+    if (made >= 0) do
+      if (block[slot_signal()] >= 0) do
+        OsPoller.signal_close(block[slot_signal()])
+      end
+      OsPoller.close(made)
+    end
+    let group = block[slot_gpoller()] - 1
+
+    if (group >= 0) do
+      if (block[slot_gsignal()] >= 0) do
+        OsPoller.signal_close(block[slot_gsignal()])
+      end
+      OsPoller.close(group)
+    end
+    let events: Pointer(UInt8) = get(block, slot_events())
+
+    if (not null_bytes?(events)) do
+      OsMemory.release_apart(events)
+    end
+    TimerWheel.emptied(block + slot_wheel())
+    block[slot_earliest()] = 0
+    :ok
+  end
+
+  pub fn release_worker_slot(scheduler: Pointer(Int), block: Pointer(Int)) :: :ok, do: released_slot(scheduler, block)
+
+  fn released_slot(scheduler: Pointer(Int), block: Pointer(Int)) :: :ok do
+    if (not null?(block)) do
+      search_dropped(scheduler, block)
+      let moved = spilled_all(scheduler, block, 0)
+
+      atomic_exchange(block, 0)
+      added(scheduler + 21, -1)
+      if (moved > 0) do
+        notify(scheduler)
+      end
+    end
+    :ok
+  end
+
+  fn spilled_all(scheduler: Pointer(Int), block: Pointer(Int), moved: Int) :: Int do
+    let task = local_take(block)
+
+    if (null?(task)) do
+      moved
+    else
+      enqueued(scheduler, task)
+      spilled_all(scheduler, block, moved + 1)
+    end
+  end
+
+  fn slots_released(table: Pointer(Int), i: Int) :: :ok do
+    if (not null?(table) and i < 63) do
+      let block = slot_at(table, i)
+
+      if (not null?(block)) do
+        slot_unwired(block)
+        list_released(block + slot_ended())
+        list_released(block + slot_lendable())
+        let bytes: Pointer(UInt8) = block
+
+        OsMemory.release_apart(bytes)
+        slots_released(table, i + 1)
+      end
+    end
+    :ok
+  end
+
+  fn local_put(scheduler: Pointer(Int), block: Pointer(Int), task: Pointer(Int)) :: :ok do
+    let head = atomic_load(block + 1)
+    let tail = block[2]
+
+    if (tail - head < 256) do
+      let stored: Int = task
+
+      block[4 + (tail &&& 255)] = stored
+      atomic_exchange(block + 2, tail + 1)
+      :ok
+    else
+      if (atomic_compare_exchange(block + 1, head, head + 128) == head) do
+        moved_out(scheduler, block, head, 128)
+        enqueued(scheduler, task)
+      else
+        local_put(scheduler, block, task)
+      end
+    end
+  end
+
+  fn moved_out(scheduler: Pointer(Int), block: Pointer(Int), start: Int, count: Int) :: :ok do
+    if (count > 0) do
+      let task: Pointer(Int) = address_pointer(block[4 + (start &&& 255)])
+
+      enqueued(scheduler, task)
+      moved_out(scheduler, block, start + 1, count - 1)
+    end
+    :ok
+  end
+
+  fn local_take(block: Pointer(Int)) :: Pointer(Int) do
+    let head = atomic_load(block + 1)
+    let tail = atomic_load(block + 2)
+
+    if (tail == head) do
+      nil
+    else
+      let value = block[4 + (head &&& 255)]
+
+      if (atomic_compare_exchange(block + 1, head, head + 1) == head) do
+        let task: Pointer(Int) = address_pointer(value)
+
+        task
+      else
+        local_take(block)
+      end
+    end
+  end
+
+  fn grabbed(mine: Pointer(Int), victim: Pointer(Int), tries: Int) :: Pointer(Int) do
+    let head = atomic_load(victim + 1)
+    let tail = atomic_load(victim + 2)
+    let available = tail - head
+    let count = available - available / 2
+
+    cond do
+      count <= 0 or tries <= 0 ->
+        nil
+
+      count > 128 ->
+        grabbed(mine, victim, tries - 1)
+
+      true ->
+        let base = mine[2]
+
+        copied_cells(mine, victim, base, head, count)
+        if (atomic_compare_exchange(victim + 1, head, head + count) == head) do
+          let last: Pointer(Int) = address_pointer(mine[4 + ((base + count - 1) &&& 255)])
+
+          if (count > 1) do
+            atomic_exchange(mine + 2, base + count - 1)
+          end
+          last
+        else
+          grabbed(mine, victim, tries - 1)
+        end
+    end
+  end
+
+  fn copied_cells(mine: Pointer(Int), victim: Pointer(Int), base: Int, head: Int, count: Int) :: :ok do
+    if (count > 0) do
+      mine[4 + (base &&& 255)] = victim[4 + (head &&& 255)]
+      copied_cells(mine, victim, base + 1, head + 1, count - 1)
+    end
+    :ok
+  end
+
+  fn stolen(scheduler: Pointer(Int), mine: Pointer(Int), start: Int) :: Pointer(Int) do
+    let count = atomic_load(scheduler + 23)
+
+    if (count <= 1) do
+      nil
+    else
+      let offset = start - start / count * count
+      let got = stolen_from(get(scheduler, 22), mine, 0, offset, count)
+
+      if (null?(got)), do: next_stolen(scheduler, mine), else: got
+    end
+  end
+
+  fn stolen_from(table: Pointer(Int), mine: Pointer(Int), i: Int, offset: Int, count: Int) :: Pointer(Int) do
+    if (i >= count) do
+      nil
+    else
+      let candidate = offset + i
+      let index = if (candidate >= count), do: candidate - count, else: candidate
+      let victim = slot_at(table, index)
+
+      if (null?(victim) or same?(victim, mine)) do
+        stolen_from(table, mine, i + 1, offset, count)
+      else
+        let got = grabbed(mine, victim, 4)
+
+        Counters.stole(not null?(got))
+        if (null?(got)), do: stolen_from(table, mine, i + 1, offset, count), else: got
+      end
+    end
+  end
+
+  fn queued(scheduler: Pointer(Int), task: Pointer(Int)) :: :ok do
+    let current = CpuTls.task_current()
+    let mine = if (null?(current) or not same?(get(current, 8), scheduler)) do
+      nil
+    else
+      get(get(current, 9), worker_slot())
+    end
+
+    if (null?(mine)), do: enqueued(scheduler, task), else: local_put(scheduler, mine, task)
+  end
+
+  fn found(scheduler: Pointer(Int), mine: Pointer(Int)) :: Pointer(Int) do
+    if (null?(mine)) do
+      dequeued(scheduler)
+    else
+      let tick = mine[3] + 1
+
+      mine[3] = tick
+      let _ = if ((tick &&& 63) == 0), do: looked(scheduler, mine), else: 0
+      let first = if ((tick &&& 63) == 0), do: dequeued(scheduler), else: nil
+
+      if (not null?(first)) do
+        first
+      else
+        let local = local_take(mine)
+
+        if (not null?(local)) do
+          local
+        else
+          if (over_limit?(scheduler)) do
+            nil
+          else
+            let global = dequeued(scheduler)
+
+            if (not null?(global)) do
+              batched(scheduler, mine, 15)
+              chained(scheduler)
+              global
+            else
+              let polled_count = harvested(scheduler, mine)
+              let ready = if (polled_count > 0), do: local_take(mine), else: nil
+              let injected = if (polled_count > 0 and null?(ready)), do: dequeued(scheduler), else: nil
+              let got = cond do
+                not null?(ready) -> ready
+                not null?(injected) -> injected
+                true -> stolen(scheduler, mine, tick)
+              end
+
+              if (not null?(got)) do
+                chained(scheduler)
+              end
+              got
+            end
+          end
+        end
+      end
+    end
+  end
+
+  fn chained(scheduler: Pointer(Int)) :: :ok do
+    if (atomic_load(scheduler + 13) == 0 and atomic_load(scheduler + 18) != 0 and work_ready?(scheduler)) do
+      notify(scheduler)
+    end
+    :ok
+  end
+
+  fn batched(scheduler: Pointer(Int), mine: Pointer(Int), remaining: Int) :: :ok do
+    if (remaining > 0) do
+      let task = dequeued(scheduler)
+
+      if (not null?(task)) do
+        local_put(scheduler, mine, task)
+        batched(scheduler, mine, remaining - 1)
+      end
+    end
+    :ok
+  end
+
+  # For workers that never run out of tasks: checks deadlines, and polls sockets not polled for 10 ms. More often would
+  # be worse, because ready tasks push older ones to the shared queue, which is rarely served.
+  fn looked(scheduler: Pointer(Int), mine: Pointer(Int)) :: Int do
+    let leader = leader_of(mine)
+
+    if (sockets?(scheduler) and now_ms() - atomic_load(leader + slot_looked()) >= 10) do
+      quick_polled(scheduler, leader, mine)
+    else
+      timers_expired(scheduler, leader, mine)
+    end
+  end
+
+  fn harvested(scheduler: Pointer(Int), mine: Pointer(Int)) :: Int do
+    if (not sockets?(scheduler)) do
+      0
+    else
+      let own = quick_polled(scheduler, leader_of(mine), mine)
+
+      if (own > 0), do: own, else: borrowed(scheduler, mine)
+    end
+  end
+
+  fn quick_polled(scheduler: Pointer(Int), leader: Pointer(Int), mine: Pointer(Int)) :: Int do
+    if (atomic_compare_exchange(leader + slot_guard(), 0, 1) == 0) do
+      let _ = atomic_store_release(leader + slot_looked(), now_ms())
+      let polled = polled_fd(scheduler, leader[slot_gpoller()] - 1, mine, 0)
+      let woken = polled + timers_expired(scheduler, leader, mine)
+
+      atomic_exchange(leader + slot_guard(), 0)
+      woken
+    else
+      timers_expired(scheduler, leader, mine)
+    end
+  end
+
+  fn watch_interval() :: Int, do: 5
+
+  fn borrowed_from(scheduler: Pointer(Int), mine: Pointer(Int), i: Int, woken: Int) :: Int do
+    let count = atomic_load(scheduler + 23)
+
+    if (i >= count) do
+      woken
+    else
+      let victim = slot_at(get(scheduler, 22), i)
+      let other = not null?(victim) and same?(leader_of(victim), victim) and not same?(victim, leader_of(mine))
+
+      let got = cond do
+        not other -> 0
+        atomic_load(victim + slot_watched()) > 0 -> quick_polled(scheduler, victim, mine)
+        true -> timers_expired(scheduler, victim, mine)
+      end
+
+      borrowed_from(scheduler, mine, i + 1, woken + got)
+    end
+  end
+
+  fn borrowed(scheduler: Pointer(Int), mine: Pointer(Int)) :: Int do
+    let count = atomic_load(scheduler + 23)
+
+    if (count <= 1) do
+      0
+    else
+      let tick = mine[3]
+      let victim = slot_at(get(scheduler, 22), tick - tick / count * count)
+      let other = not null?(victim) and same?(leader_of(victim), victim) and not same?(victim, leader_of(mine)) and
+        atomic_load(victim + slot_watched()) > 0
+
+      if (other), do: quick_polled(scheduler, victim, mine), else: 0
+    end
+  end
+
+  fn task_stack(scheduler: Pointer(Int), mine: Pointer(Int), wanted: Int) :: Pointer(Int) do
+    let large = wanted != CpuContext.task_bytes()
+    let cached = if (large), do: nil, else: usual_taken(scheduler, mine)
+    let made = if (large) do
+      OsThreads.large_stack(wanted, CpuContext.task_bytes())
+    else
+      if (null?(cached)) do
+        OsThreads.stack(wanted)
+      else
+        let bytes: Pointer(UInt8) = cached
+
+        Intrinsics.fill(bytes, 0, wanted)
+        cached
+      end
+    end
+
+    if (not null?(made)) do
+      made[task_large()] = if (large), do: wanted, else: 0
+      made[15] = if (large), do: OsThreads.large_stack_limit(made, wanted), else: OsThreads.stack_limit(made, wanted)
+      fiber_set(made, ThreadSanitizer.created())
+      if (sanitizing_address?()) do
+        put(made, task_asan_fake(), nil)
+        let bottom = made[15] - OsThreads.margin_bytes()
+        let at: Int = made
+
+        made[task_asan_bottom()] = bottom
+        made[task_asan_size()] = at - bottom
+      end
+    end
+    made
+  end
+
+  fn usual_taken(scheduler: Pointer(Int), mine: Pointer(Int)) :: Pointer(Int) do
+    let near = if (null?(mine)), do: nil, else: list_taken(mine + slot_ended())
+
+    if (null?(near)), do: ring_take(get(scheduler, 15)), else: near
+  end
+
+  fn retired_stack(scheduler: Pointer(Int), mine: Pointer(Int), task: Pointer(Int)) :: :ok do
+    ThreadSanitizer.destroyed(fiber_of(task))
+    fiber_set(task, nil)
+    StackSegments.released(task)
+    let large = task[task_large()]
+
+    # Recomputed: the end of a process may have cleared the limit in the task.
+    let limit = if (large > 0) do
+      OsThreads.large_stack_limit(task, large)
+    else
+      OsThreads.stack_limit(task, CpuContext.task_bytes())
+    end
+
+    StackSegments.taken_back(task, limit - OsThreads.margin_bytes())
+
+    if (large > 0) do
+      OsThreads.release_large_stack(task, large, CpuContext.task_bytes())
+    else
+      if (null?(mine) or not list_put(mine + slot_ended(), task, ended_most())), do: shared(scheduler, task)
+    end
+    :ok
+  end
+
+  fn shared(scheduler: Pointer(Int), stack: Pointer(Int)) :: :ok do
+    if (ring_held(get(scheduler, 15)) >= kept_whole()) do
+      OsThreads.trim_stack(stack, CpuContext.task_bytes())
+    end
+    if (StackGuards.scarce?() or not ring_put(get(scheduler, 15), stack)) do
+      OsThreads.release_stack(stack, CpuContext.task_bytes())
+    end
+    :ok
+  end
+
+  fn ended_most() :: Int, do: 8
+
+  fn list_put(list: Pointer(Int), stack: Pointer(Int), most: Int) :: Bool do
+    if (list[1] >= most) do
+      false
+    else
+      put(stack, 0, get(list, 0))
+      put(list, 0, stack)
+      list[1] = list[1] + 1
+      true
+    end
+  end
+
+  fn list_taken(list: Pointer(Int)) :: Pointer(Int) do
+    let first = get(list, 0)
+
+    if (not null?(first)) do
+      put(list, 0, get(first, 0))
+      list[1] = list[1] - 1
+    end
+    first
+  end
+
+  fn list_released(list: Pointer(Int)) :: :ok do
+    let stack = list_taken(list)
+
+    if (not null?(stack)) do
+      OsThreads.release_stack(stack, CpuContext.task_bytes())
+      list_released(list)
+    end
+    :ok
+  end
+
+  # Lends the stack used last, warm in cache. nil when `lent_most` are out or the system refuses. Kept apart from
+  # process stacks, so that a long-lived process does not inherit touched pages. Word 4: the lender.
+  pub fn stack_lent(task: Pointer(Int)) :: Pointer(Int) do
+    let mine = get(get(task, 9), worker_slot())
+
+    if (null?(mine) or atomic_load(mine + slot_lent()) >= lent_most()) do
+      nil
+    else
+      let kept = list_taken(mine + slot_lendable())
+      let stack = if (null?(kept)), do: OsThreads.stack(CpuContext.task_bytes()), else: kept
+
+      if (not null?(stack)) do
+        let _ = added(mine + slot_lent(), 1)
+
+        put(stack, 3, mine)
+      end
+      stack
+    end
+  end
+
+  # Beyond this many, work runs on the stack of its own process. Also how many a worker keeps.
+  fn lent_most() :: Int, do: 64
+
+  pub fn lent_ended(stack: Pointer(Int)) :: :ok do
+    let _ = added(get(stack, 3) + slot_lent(), -1)
+
+    put(stack, 3, nil)
+  end
+
+  pub fn lendable(task: Pointer(Int), stack: Pointer(Int)) :: :ok do
+    let mine = get(get(task, 9), worker_slot())
+
+    if (null?(mine) or not list_put(mine + slot_lendable(), stack, lent_most())) do
+      OsThreads.release_stack(stack, CpuContext.task_bytes())
+    end
+    :ok
+  end
+
+  # Shared stacks kept with their pages. Beyond this many, a returned stack gives back its deep pages.
+  fn kept_whole() :: Int, do: 64
+
+  fn ring_held(ring: Pointer(Int)) :: Int, do: atomic_load(ring) - atomic_load(ring + 8)
+
+  fn cached_released(ring: Pointer(Int)) :: :ok do
+    let task = ring_take(ring)
+
+    if (not null?(task)) do
+      OsThreads.release_stack(task, CpuContext.task_bytes())
+      cached_released(ring)
+    end
+    :ok
+  end
+
+  fn finished_one(scheduler: Pointer(Int)) :: :ok do
+    if (added(scheduler + 6, -1) == 0 and atomic_load(scheduler + 17) > 0) do
+      notify_all(scheduler)
+    end
+    :ok
+  end
+
+  pub fn destroy(scheduler: Pointer(Int)) :: Bool do
+    let empty = atomic_load(scheduler + 4) == 0 and atomic_load(scheduler + 6) == 0 and atomic_load(scheduler + 7) == 0
+
+    if (empty) do
+      let pool = get(scheduler, 8)
+
+      if (not null?(pool)) do
+        Blocking.close_pool(pool)
+      end
+      poller_closed(scheduler)
+      cached_released(get(scheduler, 15))
+      ring_released(get(scheduler, 15))
+      ring_released(get(scheduler, 14))
+      let table = get(scheduler, 22)
+
+      slots_released(table, 0)
+      let table_bytes: Pointer(UInt8) = table
+
+      OsMemory.release(table_bytes)
+      let bytes: Pointer(UInt8) = scheduler
+
+      OsMemory.release(bytes)
+    end
+    empty
+  end
+
+  pub fn submit(scheduler: Pointer(Int), callback: Pointer(Int), argument: Pointer(Int)) :: Bool do
+    let task = task_stack(scheduler, nil, CpuContext.task_bytes())
+
+    if (null?(task)) do
+      false
+    else
+      put(task, 8, scheduler)
+      put(task, 10, callback)
+      put(task, 11, argument)
+      CpuContext.seed_task(task)
+      added(scheduler + 6, 1)
+      made_next(scheduler, task)
+      notify(scheduler)
+      true
+    end
+  end
+
+  fn submitted(
+    scheduler: Pointer(Int),
+    callback: Pointer(Int),
+    argument: Pointer(Int),
+    bytes: Pointer(UInt8),
+    kind: Int,
+    stack: Int
+  ) :: Bool do
+    let task: Pointer(Int) = bytes
+
+    if (null?(task)) do
+      false
+    else
+      Intrinsics.fill(bytes, 0, 128)
+      put(task, 8, scheduler)
+      put(task, 10, callback)
+      put(task, 11, argument)
+      task[13] = kind
+      task[7] = stack
+      added(scheduler + 6, 1)
+      made_next(scheduler, task)
+      notify(scheduler)
+      true
+    end
+  end
+
+  pub fn discard_unstarted(scheduler: Pointer(Int)) :: :ok do
+    let task = dequeued(scheduler)
+
+    if (null?(task)) do
+      :ok
+    else
+      cond do
+        task[13] == 2 ->
+          let bytes: Pointer(UInt8) = task
+
+          Memory.release(bytes, 128)
+
+        task[13] == 3 ->
+          :ok
+
+        true ->
+          retired_stack(scheduler, nil, task)
+      end
+      added(scheduler + 6, -1)
+      discard_unstarted(scheduler)
+    end
+  end
+
+  fn started(scheduler: Pointer(Int), mine: Pointer(Int), pending: Pointer(Int)) :: Pointer(Int) do
+    let wanted = if (pending[7] > 0), do: pending[7], else: CpuContext.task_bytes()
+    let released = pending[13] == 2
+    let task = task_stack(scheduler, mine, wanted)
+
+    if (null?(task)) do
+      refused(scheduler, get(pending, 11))
+    else
+      put(task, 8, scheduler)
+      put(task, 10, get(pending, 10))
+      put(task, 11, get(pending, 11))
+      CpuContext.seed_task(task)
+    end
+    if (released) do
+      let bytes: Pointer(UInt8) = pending
+
+      Memory.release(bytes, 128)
+    end
+    task
+  end
+
+  fn refused(scheduler: Pointer(Int), argument: Pointer(Int)) :: :ok do
+    let cell = refusal_cell
+
+    if (null?(cell)) do
+      Runtime.out_of_memory()
+    else
+      let hooks: Pointer(ExitHook) = cell
+      let hook = hooks[0]
+
+      hook(argument)
+    end
+    finished_one(scheduler)
+  end
+
+  fn enter_task(task: Pointer(Int)) :: :ok as "zy_enter_task" do
+    if (sanitizing_address?()) do
+      finish_switch_fiber(get(task, task_asan_fake()), nil, nil)
+      CpuTls.sanitizer_bounds_set(task[task_asan_bottom()], task[task_asan_size()])
+    end
+    CpuContext.call_task_function(get(task, 10), task, get(task, 11))
+    finished_switch(task)
+  end
+
+  pub fn note_exit(task: Pointer(Int), word: Pointer(Int)) :: :ok do
+    let raw: Int = word
+
+    atomic_store_release(task + 14, raw)
+  end
+
+  pub fn exit_task(task: Pointer(Int)) :: :ok do
+    CpuTls.task_set(nil)
+    finished_switch(task)
+  end
+
+  fn finished_switch(task: Pointer(Int)) :: :ok do
+    let worker = get(task, 9)
+
+    put(worker, worker_held(), nil)
+    task[13] = 1
+    if (sanitizing_threads?()), do: switch_to_fiber(get(worker, worker_fiber()), 0)
+    if (sanitizing_address?()) do
+      let bottom: Pointer(UInt8) = address_pointer(worker[worker_asan_bottom()])
+
+      handle_no_return()
+      start_switch_fiber(nil, bottom, worker[worker_asan_size()])
+    end
+    CpuContext.switch(CpuContext.task_frame(task), worker)
+    Intrinsics.trap()
+  end
+
+  fn parked_switch(task: Pointer(Int), held: Pointer(Int)) :: :ok do
+    let worker = get(task, 9)
+
+    put(worker, worker_held(), held)
+    if (sanitizing_threads?()), do: switch_to_fiber(get(worker, worker_fiber()), 0)
+    if (sanitizing_address?()) do
+      let bottom: Pointer(UInt8) = address_pointer(worker[worker_asan_bottom()])
+
+      start_switch_fiber(task + task_asan_fake(), bottom, worker[worker_asan_size()])
+    end
+    CpuContext.switch(CpuContext.task_frame(task), worker)
+    if (sanitizing_address?()) do
+      finish_switch_fiber(get(task, task_asan_fake()), nil, nil)
+      CpuTls.sanitizer_bounds_set(task[task_asan_bottom()], task[task_asan_size()])
+    end
+    :ok
+  end
+
+  fn requeued_switch(task: Pointer(Int)) :: :ok do
+    let worker = get(task, 9)
+
+    put(worker, worker_held(), nil)
+    put(worker, worker_again(), task)
+    if (sanitizing_threads?()), do: switch_to_fiber(get(worker, worker_fiber()), 0)
+    if (sanitizing_address?()) do
+      let bottom: Pointer(UInt8) = address_pointer(worker[worker_asan_bottom()])
+
+      start_switch_fiber(task + task_asan_fake(), bottom, worker[worker_asan_size()])
+    end
+    CpuContext.switch(CpuContext.task_frame(task), worker)
+    if (sanitizing_address?()) do
+      finish_switch_fiber(get(task, task_asan_fake()), nil, nil)
+      CpuTls.sanitizer_bounds_set(task[task_asan_bottom()], task[task_asan_size()])
+    end
+    :ok
+  end
+
+  fn run(
+    scheduler: Pointer(Int),
+    blocking: Bool,
+    worker: Pointer(Int),
+    slot: Pointer(Int)
+  ) :: Int32 as "zy_scheduler_run_impl" do
+    put(worker, worker_next(), nil)
+    put(worker, worker_held(), nil)
+    put(worker, worker_again(), nil)
+    let mine = if (null?(slot)), do: claimed_slot(scheduler, 0), else: slot
+
+    put(worker, worker_slot(), mine)
+    put(worker, worker_fiber(), ThreadSanitizer.current())
+    if (sanitizing_address?()) do
+      put(worker, worker_asan_fake(), nil)
+      worker[worker_asan_bottom()] = CpuTls.sanitizer_bottom()
+      worker[worker_asan_size()] = CpuTls.sanitizer_size()
+    end
+    added(scheduler + 4, 1)
+    let result = drive(scheduler, blocking, worker, false)
+
+    if (null?(slot)), do: released_slot(scheduler, mine)
+    added(scheduler + 4, -1)
+    result
+  end
+
+  # Tasks that wake each other could run forever, so one turn in `next_turns` goes to the queues, timers and sockets.
+  fn drive(scheduler: Pointer(Int), blocking: Bool, worker: Pointer(Int), needs_trim: Bool) :: Int32 do
+    let mine = get(worker, worker_slot())
+    let next = next_in_turn(scheduler, mine, next_taken(worker))
+
+    if (null?(next)) do
+      let task = found(scheduler, mine)
+
+      if (null?(task)) do
+        idle(scheduler, blocking, worker, needs_trim)
+      else
+        search_ended(scheduler, mine)
+        ran(scheduler, blocking, worker, task)
+      end
+    else
+      ran(scheduler, blocking, worker, next)
+    end
+  end
+
+  fn next_turns() :: Int, do: 32
+
+  fn next_in_turn(scheduler: Pointer(Int), mine: Pointer(Int), next: Pointer(Int)) :: Pointer(Int) do
+    if (null?(next) or null?(mine)) do
+      next
+    else
+      let tick = mine[3] + 1
+
+      if ((tick &&& (next_turns() - 1)) == 0) do
+        local_put(scheduler, mine, next)
+        nil
+      else
+        mine[3] = tick
+        next
+      end
+    end
+  end
+
+  fn next_taken(worker: Pointer(Int)) :: Pointer(Int) do
+    let mine = get(worker, worker_slot())
+
+    if (null?(mine)) do
+      let next = get(worker, worker_next())
+
+      put(worker, worker_next(), nil)
+      next
+    else
+      let seen = atomic_load_acquire(mine + slot_next())
+      let next: Pointer(Int) = address_pointer(if (seen == 0), do: 0, else: atomic_exchange(mine + slot_next(), 0))
+
+      next
+    end
+  end
+
+  fn next_swapped(worker: Pointer(Int), task: Pointer(Int)) :: Pointer(Int) do
+    let mine = get(worker, worker_slot())
+
+    if (null?(mine)) do
+      let previous = get(worker, worker_next())
+
+      put(worker, worker_next(), task)
+      previous
+    else
+      let _ = atomic_store_release(mine + slot_handoffs(), atomic_load_relaxed(mine + slot_handoffs()) + 1)
+      let stored: Int = task
+      let seen = atomic_load_acquire(mine + slot_next())
+
+      if (seen == 0) do
+        let _ = atomic_store_release(mine + slot_next(), stored)
+
+        nil
+      else
+        let previous: Pointer(Int) = address_pointer(atomic_exchange(mine + slot_next(), stored))
+
+        previous
+      end
+    end
+  end
+
+  # A new task runs next here: its data is in cache. Others steal it if its creator runs for long (`next_stolen`).
+  fn made_next(scheduler: Pointer(Int), task: Pointer(Int)) :: :ok do
+    let current = CpuTls.task_current()
+
+    if (null?(current) or not same?(get(current, 8), scheduler) or null?(get(get(current, 9), worker_slot()))) do
+      queued(scheduler, task)
+    else
+      let previous = next_swapped(get(current, 9), task)
+
+      if (not null?(previous)), do: queued(scheduler, previous)
+    end
+    :ok
+  end
+
+  fn next_patience_ns() :: Int, do: 20000
+
+  fn next_stolen(scheduler: Pointer(Int), mine: Pointer(Int)) :: Pointer(Int) do
+    let table = get(scheduler, 22)
+
+    if (null?(table)), do: nil, else: next_stolen_from(table, mine, 0, atomic_load(scheduler + 23))
+  end
+
+  fn next_stolen_from(table: Pointer(Int), mine: Pointer(Int), i: Int, count: Int) :: Pointer(Int) do
+    if (i >= count) do
+      nil
+    else
+      let victim = slot_at(table, i)
+      let seen = if (null?(victim) or same?(victim, mine)), do: 0, else: atomic_load_acquire(victim + slot_next())
+      let got = if (seen == 0) do
+        nil
+      else
+        next_waited(victim, seen, atomic_load_acquire(victim + slot_handoffs()), OsClock.monotonic_ns())
+      end
+
+      if (null?(got)), do: next_stolen_from(table, mine, i + 1, count), else: got
+    end
+  end
+
+  fn next_waited(victim: Pointer(Int), seen: Int, handoffs: Int, since: Int) :: Pointer(Int) do
+    let same = atomic_load_acquire(victim + slot_next()) == seen and
+      atomic_load_acquire(victim + slot_handoffs()) == handoffs
+
+    cond do
+      not same ->
+        nil
+
+      OsClock.monotonic_ns() - since < next_patience_ns() ->
+        OsThreads.relax()
+        next_waited(victim, seen, handoffs, since)
+
+      atomic_compare_exchange(victim + slot_next(), seen, 0) == seen ->
+        Counters.stole(true)
+        let task: Pointer(Int) = address_pointer(seen)
+
+        task
+
+      true ->
+        nil
+    end
+  end
+
+  # One worker polls for all. If it leaves to run a task nobody would poll, so it wakes another to take its place.
+  fn watch_left(scheduler: Pointer(Int), mine: Pointer(Int)) :: :ok do
+    if (not null?(mine) and mine[slot_rose()] != 0) do
+      mine[slot_rose()] = 0
+      let wanted = sockets?(scheduler) or atomic_load(static_word_address(limits_run)) != 0
+
+      if (wanted and atomic_load(scheduler + 1) == 0), do: watcher_called(scheduler, 64), else: :ok
+    end
+    :ok
+  end
+
+  var limits_run: Int = 0
+
+  # A running task has a deadline, so some worker must keep turning the wheel. Once set, it stays on.
+  pub fn limit_runs() :: :ok do
+    let place: Pointer(Int) = static_word_address(limits_run)
+
+    if (atomic_load(place) == 0) do
+      let _ = atomic_exchange(place, 1)
+
+      watcher_called(get(CpuTls.task_current(), 8), 64)
+    end
+    :ok
+  end
+
+  fn watcher_called(scheduler: Pointer(Int), tries: Int) :: :ok do
+    let slot = if (tries > 0), do: idle_taken(scheduler), else: nil
+
+    if (not null?(slot)) do
+      atomic_exchange(slot + slot_called(), 1)
+      if (not woken?(slot)), do: watcher_called(scheduler, tries - 1), else: :ok
+    end
+    :ok
+  end
+
+  fn ran(scheduler: Pointer(Int), blocking: Bool, worker: Pointer(Int), given: Pointer(Int)) :: Int32 do
+    let task = if (given[13] >= 2), do: started(scheduler, get(worker, worker_slot()), given), else: given
+
+    cond do
+      null?(task) ->
+        drive(scheduler, blocking, worker, true)
+
+      task[task_large()] == unguarded() and not StackGuards.again?(page_under(task), OsMemory.page_size()) ->
+        enqueued(scheduler, task)
+        OsThreads.relax()
+        drive(scheduler, blocking, worker, true)
+
+      true ->
+        switched(scheduler, blocking, worker, task)
+    end
+  end
+
+  fn unguarded() :: Int, do: -1
+
+  fn page_under(task: Pointer(Int)) :: Pointer(UInt8) do
+    address_pointer(
+      OsThreads.stack_limit(task, CpuContext.task_bytes()) - OsThreads.margin_bytes() - OsMemory.page_size()
+    )
+  end
+
+  # The task is waiting, and nobody can take it before its lock is released.
+  fn page_given(task: Pointer(Int)) :: :ok do
+    if (task[task_large()] == 0 and StackGuards.given?(page_under(task), OsMemory.page_size())) do
+      task[task_large()] = unguarded()
+    end
+    :ok
+  end
+
+  fn switched(scheduler: Pointer(Int), blocking: Bool, worker: Pointer(Int), task: Pointer(Int)) :: Int32 do
+    watch_left(scheduler, get(worker, worker_slot()))
+    put(task, 9, worker)
+    if (task[task_large()] < 0) do
+      task[task_large()] = 0
+    end
+    if (sanitizing_threads?()), do: switch_to_fiber(fiber_of(task), 0)
+    if (sanitizing_address?()) do
+      let bottom: Pointer(UInt8) = address_pointer(task[task_asan_bottom()])
+
+      start_switch_fiber(worker + worker_asan_fake(), bottom, task[task_asan_size()])
+    end
+    CpuContext.switch(worker, CpuContext.task_frame(task))
+    if (sanitizing_address?()) do
+      finish_switch_fiber(get(worker, worker_asan_fake()), nil, nil)
+      CpuTls.sanitizer_bounds_set(worker[worker_asan_bottom()], worker[worker_asan_size()])
+    end
+    let finished = task[13] != 0
+    let held = get(worker, worker_held())
+
+    if (not null?(held)) do
+      put(worker, worker_held(), nil)
+      if (StackGuards.wanted?(StackSegments.asleep?(task))), do: page_given(task)
+      unlock(held)
+    end
+    let again = get(worker, worker_again())
+
+    if (not null?(again)) do
+      put(worker, worker_again(), nil)
+      enqueued(scheduler, again)
+      notify(scheduler)
+    end
+    if (finished) do
+      let note: Pointer(Int) = address_pointer(atomic_load_acquire(task + 14))
+
+      atomic_store_release(task + 14, 0)
+      retired_stack(scheduler, get(worker, worker_slot()), task)
+      finished_one(scheduler)
+      if (not null?(note)) do
+        let cell = exit_cell
+
+        if (null?(cell)) do
+          let _ = atomic_exchange(note, 1)
+
+          :ok
+        else
+          let hooks: Pointer(ExitHook) = cell
+          let hook = hooks[0]
+
+          hook(note)
+        end
+      end
+    end
+    drive(scheduler, blocking, worker, true)
+  end
+
+  fn idle(scheduler: Pointer(Int), blocking: Bool, worker: Pointer(Int), needs_trim: Bool) :: Int32 do
+    if (atomic_load(scheduler + 6) != 0) do
+      let mine = get(worker, worker_slot())
+      let spun = if (not over_limit?(scheduler) and search_begun?(scheduler, mine)) do
+        spinning_found(scheduler, mine, 16)
+      else
+        nil
+      end
+
+      cond do
+        not null?(spun) -> ran(scheduler, blocking, worker, spun)
+        true -> settled_idle(scheduler, blocking, worker, needs_trim)
+      end
+    else
+      settled_idle(scheduler, blocking, worker, needs_trim)
+    end
+  end
+
+  # Yields, and returns whether another program used the processor.
+  fn long_turn?() :: Bool do
+    let before = OsClock.monotonic_ns()
+
+    OsThreads.relax()
+    OsClock.monotonic_ns() - before > next_patience_ns()
+  end
+
+  # Yields each round. When other programs are running, the turn comes back ms later and the sockets may have news.
+  fn spinning_found(scheduler: Pointer(Int), mine: Pointer(Int), rounds: Int) :: Pointer(Int) do
+    let task = quietly_found(scheduler, mine)
+
+    cond do
+      not null?(task) ->
+        search_ended(scheduler, mine)
+        task
+
+      rounds > 1 ->
+        let ready = if (long_turn?() and harvested(scheduler, mine) > 0), do: local_take(mine), else: nil
+
+        if (null?(ready)) do
+          spinning_found(scheduler, mine, rounds - 1)
+        else
+          search_ended(scheduler, mine)
+          ready
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  fn quietly_found(scheduler: Pointer(Int), mine: Pointer(Int)) :: Pointer(Int) do
+    let global = dequeued(scheduler)
+
+    cond do
+      not null?(global) ->
+        if (not null?(mine)) do
+          batched(scheduler, mine, 15)
+        end
+        global
+
+      null?(mine) -> nil
+
+      true -> stolen(scheduler, mine, mine[3])
+    end
+  end
+
+  fn settled_idle(scheduler: Pointer(Int), blocking: Bool, worker: Pointer(Int), needs_trim: Bool) :: Int32 do
+    if (blocking and atomic_load(scheduler + 6) != 0) do
+      if (needs_trim) do
+        Memory.trim_worker()
+        Counters.trimmed()
+      end
+      let mine = get(worker, worker_slot())
+
+      if (null?(mine)) do
+        Intrinsics.trap()
+      end
+      Counters.slept()
+      park(scheduler, mine, false)
+      drive(scheduler, blocking, worker, false)
+    else
+      if (atomic_load(scheduler + 6) == 0), do: 0, else: 1
+    end
+  end
+
+  pub fn run_ready(scheduler: Pointer(Int)) :: Int32 do
+    let previous = CpuTls.task_current()
+    let result = CpuContext.drive(scheduler, 0, nil)
+
+    CpuTls.task_set(previous)
+    result
+  end
+
+  pub fn run_ready_slot(scheduler: Pointer(Int), slot: Pointer(Int)) :: Int32 do
+    let previous = CpuTls.task_current()
+    let result = CpuContext.drive(scheduler, 0, slot)
+
+    CpuTls.task_set(previous)
+    result
+  end
+
+  pub fn close_idle(scheduler: Pointer(Int)) :: :ok do
+    atomic_exchange(scheduler + 11, 1)
+    notify_all(scheduler)
+  end
+
+  pub fn run_to_end(scheduler: Pointer(Int)) :: Int32 do
+    let previous = CpuTls.task_current()
+    let result = CpuContext.drive(scheduler, 1, nil)
+
+    CpuTls.task_set(previous)
+    result
+  end
+
+  pub fn spawn_task_in(scheduler: Pointer(Int), slot: Pointer(UInt8), room: Pointer(UInt8), stack: Int) :: Bool do
+    let argument: Pointer(Int) = slot
+    let wanted = if (stack <= 0), do: 0, else: (stack + 65535) &&& ~~~65535
+
+    submitted(scheduler, CpuContext.task_entry(), argument, room, 3, wanted)
+  end
+
+  pub fn spawn_task(scheduler: Pointer(Int), slot: Pointer(UInt8)) :: Bool do
+    let argument: Pointer(Int) = slot
+
+    submit(scheduler, CpuContext.task_entry(), argument)
+  end
+
+  pub fn suspend(task: Pointer(Int)) :: :ok, do: requeued_switch(task)
+
+  # Printing never waits, so after 128 prints in a turn the task goes to the end of the queue.
+  pub fn printed(task: Pointer(Int)) :: :ok do
+    let mine = get(get(task, 9), worker_slot())
+
+    if (not null?(mine)) do
+      let same_turn = mine[slot_printed()] == mine[3]
+      let count = if (same_turn), do: mine[slot_prints()] + 1, else: 1
+
+      mine[slot_printed()] = mine[3]
+      mine[slot_prints()] = count
+      if (count >= 128) do
+        mine[slot_prints()] = 0
+        CpuTls.task_set(nil)
+        requeued_switch(task)
+        CpuTls.task_set(task)
+      end
+    end
+    :ok
+  end
+
+  pub fn workers_of(task: Pointer(Int)) :: Int, do: atomic_load(get(task, 8) + 23)
+
+  pub fn io_pool(task: Pointer(Int), given: Pointer(Int)) :: Pointer(Int) do
+    let scheduler = get(task, 8)
+
+    lock(scheduler + 12)
+    if (null?(get(scheduler, 8))) do
+      put(scheduler, 8, given)
+    end
+    let pool = get(scheduler, 8)
+
+    unlock(scheduler + 12)
+    pool
+  end
+
+  pub fn nested_io(scheduler: Pointer(Int), parent: Pointer(Int)) :: Pointer(Int) do
+    put(scheduler, 9, parent)
+    scheduler + 10
+  end
+
+  pub fn park_io(task: Pointer(Int), token: Pointer(Int), observed: Int) :: :ok do
+    parked_unless_signalled(task, token, observed, nil)
+  end
+
+  pub fn park_io_signalled(task: Pointer(Int), token: Pointer(Int), observed: Int, signal: Pointer(Int)) :: :ok do
+    parked_unless_signalled(task, token, observed, signal)
+  end
+
+  fn parked_unless_signalled(task: Pointer(Int), token: Pointer(Int), observed: Int, signal: Pointer(Int)) :: :ok do
+    let scheduler = get(task, 8)
+
+    lock(scheduler + 12)
+    if (atomic_load(token) == observed) do
+      let signalled = not null?(signal) and atomic_load(signal) != 0
+
+      if (signalled and observed == cancellable() and unslotted?(token)) do
+        atomic_exchange(token, 1)
+        unlock(scheduler + 12)
+      else
+        if (signalled and observed == ring_cancellable()) do
+          ring_cancelled(token)
+        end
+        let token_value: Int = token
+
+        atomic_store_release(task + 14, token_value)
+        parked_switch(task, scheduler + 12)
+      end
+    else
+      unlock(scheduler + 12)
+    end
+  end
+
+  fn cancellable() :: Int, do: 4
+
+  fn ring_cancellable() :: Int, do: 5
+
+  pub fn io_cancel(task: Pointer(Int)) :: :ok do
+    let scheduler = get(task, 8)
+
+    if (not null?(scheduler)) do
+      lock(scheduler + 12)
+      let token: Pointer(Int) = address_pointer(atomic_load_acquire(task + 14))
+      let mine = not null?(token) and atomic_load(token) == cancellable() and unslotted?(token)
+
+      if (mine) do
+        atomic_exchange(token, 1)
+        atomic_store_release(task + 14, 0)
+        enqueued(scheduler, task)
+      end
+      if (not null?(token) and atomic_load(token) == ring_cancellable()) do
+        ring_cancelled(token)
+      end
+      forward_io(scheduler)
+      if (mine) do
+        notify(scheduler)
+      end
+    end
+    :ok
+  end
+
+  fn ring_cancelled(token: Pointer(Int)) :: :ok do
+    case attached do
+      nil ->
+        :ok
+
+      ring ->
+        let record: Int = token - 1
+        let word = static_word_address(ring_lock)
+
+        while (atomic_compare_exchange(word, 0, 1) != 0) do
+          OsThreads.relax()
+        end
+        if (IoUring.room(ring) > 0) do
+          IoUring.cancel(ring, record)
+          let _ = IoUring.submit(ring, IoUring.pending(ring), 0)
+        end
+        atomic_exchange(word, 0)
+        :ok
+    end
+  end
+
+  fn unslotted?(token: Pointer(Int)) :: Bool do
+    let record = token - 1
+    let slot: Pointer(Int) = address_pointer(record[2])
+    let at: Int = record
+
+    atomic_compare_exchange(slot, at, 0) == at
+  end
+
+  pub fn complete_io(task: Pointer(Int), token: Pointer(Int)) :: :ok do
+    let scheduler = get(task, 8)
+
+    lock(scheduler + 12)
+    atomic_exchange(token, 1)
+    resume_io(scheduler, task, token)
+    forward_io(scheduler)
+  end
+
+  fn completed_quietly(task: Pointer(Int), token: Pointer(Int), mine: Pointer(Int)) :: Bool do
+    let scheduler = get(task, 8)
+
+    lock(scheduler + 12)
+    atomic_exchange(token, 1)
+    let waiting: Int = atomic_load_acquire(task + 14)
+    let completed: Int = token
+    let resumed = waiting == completed
+
+    if (resumed) do
+      atomic_store_release(task + 14, 0)
+      if (null?(mine)), do: queued(scheduler, task), else: local_put(scheduler, mine, task)
+    end
+    forward_io(scheduler)
+    resumed
+  end
+
+  fn forward_io(scheduler: Pointer(Int)) :: :ok do
+    let parent = get(scheduler, 9)
+
+    if (null?(parent)) do
+      unlock(scheduler + 12)
+    else
+      let progress = scheduler + 10
+      let generation = atomic_load(progress)
+
+      atomic_exchange(progress, if (generation == 9223372036854775807), do: 0, else: generation + 1)
+      unlock(scheduler + 12)
+      let owner = get(parent, 8)
+
+      lock(owner + 12)
+      resume_io(owner, parent, progress)
+      forward_io(owner)
+    end
+  end
+
+  fn resume_io(scheduler: Pointer(Int), task: Pointer(Int), token: Pointer(Int)) :: :ok do
+    let waiting: Int = atomic_load_acquire(task + 14)
+    let completed: Int = token
+
+    if (waiting == completed) do
+      atomic_store_release(task + 14, 0)
+      queued(scheduler, task)
+      notify(scheduler)
+    end
+    :ok
+  end
+
+  pub fn event_create(scheduler: Pointer(Int)) :: Pointer(Int) do
+    let bytes = Memory.allocate(40)
+    let event: Pointer(Int) = bytes
+
+    if (not null?(event)) do
+      Intrinsics.fill_volatile(bytes, 0, 40)
+      put(event, 0, scheduler)
+      added(scheduler + 7, 1)
+    end
+    event
+  end
+
+  pub fn event_destroy(event: Pointer(Int)) :: Bool do
+    let scheduler = get(event, 0)
+
+    lock(event + 4)
+    let empty = null?(get(event, 2))
+
+    unlock(event + 4)
+    if (empty) do
+      added(scheduler + 7, -1)
+      let bytes: Pointer(UInt8) = event
+
+      Memory.release(bytes, 40)
+    end
+    empty
+  end
+
+  pub fn event_observe(event: Pointer(Int)) :: Int, do: atomic_load(event + 1)
+
+  fn advanced(event: Pointer(Int)) :: :ok do
+    let generation = event[1]
+    let next = if (generation == 9223372036854775807), do: 0, else: generation + 1
+    let _ = atomic_exchange(event + 1, next)
+
+    :ok
+  end
+
+  pub fn event_wait(task: Pointer(Int), event: Pointer(Int), observed: Int) :: :ok do
+    hot()
+    let scheduler = get(task, 8)
+    let owner: Int = get(event, 0)
+    let current: Int = scheduler
+
+    if (owner != current) do
+      Intrinsics.trap()
+    end
+    lock(event + 4)
+    if (event[1] == observed) do
+      push(event + 2, task)
+      let event_value: Int = event
+
+      atomic_store_release(task + 14, event_value)
+      parked_switch(task, event + 4)
+      atomic_store_release(task + 14, 0)
+    else
+      unlock(event + 4)
+    end
+  end
+
+  pub fn event_handoff(event: Pointer(Int)) :: Bool do
+    let scheduler = get(event, 0)
+    let current = CpuTls.task_current()
+
+    if (null?(current) or not same?(get(current, 8), scheduler)) do
+      event_notify(event)
+      false
+    else
+      lock(event + 4)
+      advanced(event)
+      let first = get(event, 2)
+
+      if (null?(first)) do
+        unlock(event + 4)
+        true
+      else
+        let rest = get(first, 12)
+
+        put(event, 2, nil)
+        put(event, 3, nil)
+        put(first, 12, nil)
+        unlock(event + 4)
+        let worker = get(current, 9)
+        let previous = next_swapped(worker, first)
+        let quiet = null?(previous) and null?(rest)
+
+        if (not null?(previous)) do
+          queued(scheduler, previous)
+        end
+        if (not quiet) do
+          appended(scheduler, rest)
+          notify(scheduler)
+        else
+          if (atomic_load_acquire(scheduler + 1) == 0) do
+            notify(scheduler)
+          end
+        end
+        quiet
+      end
+    end
+  end
+
+  fn same?(first: Pointer(Int), second: Pointer(Int)) :: Bool do
+    let a: Int = first
+    let b: Int = second
+
+    a == b
+  end
+
+  fn appended(scheduler: Pointer(Int), first: Pointer(Int)) :: :ok do
+    if (not null?(first)) do
+      let next = get(first, 12)
+
+      put(first, 12, nil)
+      queued(scheduler, first)
+      appended(scheduler, next)
+    end
+    :ok
+  end
+
+  pub fn event_notify(event: Pointer(Int)) :: :ok do
+    let scheduler = get(event, 0)
+
+    lock(event + 4)
+    advanced(event)
+    let waiting = get(event, 2)
+
+    put(event, 2, nil)
+    put(event, 3, nil)
+    unlock(event + 4)
+    if (not null?(waiting)) do
+      appended(scheduler, waiting)
+      notify(scheduler)
+    end
+    :ok
+  end
+end

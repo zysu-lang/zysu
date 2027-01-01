@@ -1,0 +1,66 @@
+mod Definition do
+  pub struct
+    owner: String,
+    symbol: String,
+    header: String,
+    text: String,
+    native: Bool,
+    places: [String]
+
+  # `given` are the comment lines before the function. Its location stays out of the text, so that moving it does not
+  # change the part.
+  pub fn of(given: [String], header: String, code: String, lines: Bool) :: Definition do
+    let {written, others} = List.partition(given, fn line -> String.starts_with?(line, DebugLines.at_note()) end)
+    let places = List.map(written, fn line -> String.replace(line, DebugLines.at_note(), "") end)
+    let notes = List.filter(others, fn line -> not String.starts_with?(line, DebugLines.anonymous_note()) end)
+    let symbol = Symbols.first(header)
+    let assembly = List.find(notes, fn line -> String.starts_with?(line, "; zysu.asm ") end)
+    let owner = case assembly do
+      nil -> owner(symbol)
+      marker -> "asm." <> assembly_module(marker)
+    end
+    let placed = if (lines and assembly == nil), do: DebugLines.placed(symbol, given, code), else: code
+    let text = if (notes == []), do: placed, else: String.join(notes ++ [placed], "\n")
+
+    %Definition{owner: owner, symbol: symbol, header: header, text: text, native: assembly != nil, places: places}
+  end
+
+  pub fn helper?(definition: Definition) :: Bool do
+    let symbol = definition.symbol
+
+    not definition.native and (String.starts_with?(symbol, "zy.") or String.starts_with?(symbol, "zy_d_"))
+  end
+
+  fn assembly_module(marker: String) :: String do
+    let {place, _} = split(marker, "\t")
+    let name = String.replace(place, "; zysu.asm ", "")
+
+    case String.last_index_of(name, ".") do
+      nil -> name
+      at -> String.slice(name, 0, at)
+    end
+  end
+
+  fn owner(symbol: String) :: String do
+    case String.strip_prefix(symbol, "zy_f_") do
+      nil ->
+        "entry"
+
+      name ->
+        let {module, function} = split(name, ".")
+
+        cond do
+          function == "" -> "entry"
+          String.contains?(function, ".i.") -> module <> ".i"
+          true -> module
+        end
+    end
+  end
+
+  fn split(text: String, separator: String) :: {String, String} do
+    case String.split_once(text, separator) do
+      nil -> {text, ""}
+      halves -> halves
+    end
+  end
+end

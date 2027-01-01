@@ -1,0 +1,142 @@
+from compiler.syntax import { Token }
+from std.collections import { Slice }
+from compiler.syntax.parser import { ProcessWord }
+from compiler.syntax.lexer import { Lexer, Reading, WordName }
+
+# Splits a source into lines of pieces, with the spacing already decided by the formatter.
+
+mod SourceLines do
+  struct
+    source: String,
+    done: [Line] = [],
+    pieces: [Piece] = [],
+    before: [Piece] = [],
+    importing: Bool = false,
+    indent: Int = 0,
+    at: Int = 0
+
+  pub fn of(source: String) :: Lexer.Checked([Line]) do
+    let lexer = %Lexer{
+      text: source,
+      size: String.byte_size(source),
+      keywords: Token.keywords(),
+      symbols: Token.symbols()
+    }
+
+    with {:ok, scanned} <- Lexer.scan(lexer, Reading.new()) do
+      let tokens = WordName.settled(scanned)
+
+      {:ok, List.reverse(all(tokens, 0, %SourceLines{source: source}).done)}
+    end
+  end
+
+  fn all(tokens: Array(Token.T), i: Int, sink found: SourceLines) :: SourceLines do
+    let token = Array.at(tokens, i)
+    let start = Token.off(token)
+
+    case token do
+      {:eof, _} -> broken(gap(found, String.byte_size(found.source)))
+
+      {:nl, _} -> all(tokens, i + 1, found)
+
+      {:str_start, _} ->
+        let last = string_end(tokens, i + 1, 1)
+
+        all(tokens, last + 1, with_piece(gap(found, start), token, Token.off(Array.at(tokens, last)) + 1))
+
+      {:asm_line, _, text} ->
+        all(tokens, i + 1, with_piece(gap(found, start), token, start + String.byte_size(text)))
+
+      _ ->
+        let stop = code_end(found.source, tokens, i)
+
+        all(tokens, i + 1, with_piece(gap(found, start), token, stop, argument?(tokens, i)))
+    end
+  end
+
+  # Whether this parenthesis starts the first argument of a call without parentheses: `send (a), b`.
+  fn argument?(tokens: Array(Token.T), i: Int) :: Bool do
+    case Array.at(tokens, i) do
+      {:sym, _, :lparen} when i > 0 -> ProcessWord.bare?(Slice.view(tokens, i - 1, Array.length(tokens) - i + 1))
+      _ -> false
+    end
+  end
+
+  # Strings may be nested through interpolation.
+  fn string_end(tokens: Array(Token.T), i: Int, open: Int) :: Int do
+    case Array.at(tokens, i) do
+      {:str_start, _} -> string_end(tokens, i + 1, open + 1)
+      {:str_end, _} -> if (open == 1), do: i, else: string_end(tokens, i + 1, open - 1)
+      _ -> string_end(tokens, i + 1, open)
+    end
+  end
+
+  # Only spaces and a comment can follow, up to the next token.
+  fn code_end(source: String, tokens: Array(Token.T), i: Int) :: Int do
+    let start = Token.off(Array.at(tokens, i))
+    let written = String.slice(source, start, Token.off(Array.at(tokens, i + 1)) - start)
+    let code = case String.index_of(written, "#") do
+      nil -> written
+      at -> String.slice(written, 0, at)
+    end
+
+    start + String.byte_size(String.trim_end(code))
+  end
+
+  fn with_piece(sink found: SourceLines, token: Token.T?, stop: Int) :: SourceLines do
+    with_piece(found, token, stop, false)
+  end
+
+  fn with_piece(sink found: SourceLines, token: Token.T?, stop: Int, apart: Bool) :: SourceLines do
+    let start = found.at
+    let written = Piece.of(token, String.slice(found.source, start, stop - start))
+    let near = if (found.pieces == [] and Piece.parted?(List.first(found.before), written)), do: [], else: found.before
+    let importing = Piece.is?(written, :from) or (found.importing and near != [] and not closed_import?(near))
+    let piece = %Piece{written | spaced: apart or Spacing.before?(written, near, importing)}
+    let before = if (Piece.comment?(piece)), do: found.before, else: [piece | List.take(near, 8)]
+    let indent = if (found.pieces == []), do: column(found.source, start, 0), else: found.indent
+    let pieces = [piece | found.pieces]
+
+    %SourceLines{found | pieces: pieces, before: before, importing: importing, indent: indent, at: stop}
+  end
+
+  fn column(source: String, at: Int, found: Int) :: Int do
+    if (at == 0 or String.byte_at(source, at - 1) == 10), do: found, else: column(source, at - 1, found + 1)
+  end
+
+  fn closed_import?(before: [Piece]) :: Bool do
+    case before do
+      [last | _] -> Piece.is?(last, :rbrace)
+      [] -> false
+    end
+  end
+
+  fn gap(sink found: SourceLines, stop: Int) :: SourceLines do
+    if (found.at >= stop) do
+      found
+    else
+      case String.byte_at(found.source, found.at) do
+        10 -> gap(broken(found), stop)
+
+        35 ->
+          let last = comment_end(found.source, found.at, stop)
+          let text = String.trim_end(String.slice(found.source, found.at, last - found.at))
+          let size = String.byte_size(text)
+
+          gap(%SourceLines{with_piece(found, nil, found.at + size) | at: last}, stop)
+
+        _ -> gap(%SourceLines{found | at: found.at + 1}, stop)
+      end
+    end
+  end
+
+  fn comment_end(source: String, at: Int, stop: Int) :: Int do
+    if (at >= stop or String.byte_at(source, at) == 10), do: at, else: comment_end(source, at + 1, stop)
+  end
+
+  fn broken(sink found: SourceLines) :: SourceLines do
+    let line = %Line{indent: found.indent, pieces: List.reverse(found.pieces)}
+
+    %SourceLines{found | done: [line | found.done], pieces: [], indent: 0, at: found.at + 1}
+  end
+end

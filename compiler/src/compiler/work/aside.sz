@@ -1,0 +1,20 @@
+from std.os import { Task }
+
+# Runs work in a task, with one answer. When ZYSU_COMPILER_JOBS limits the processors it runs at once instead.
+mod Aside do
+  pub type Work(t) = {:running, Task.Task(t)} | {:done, t}
+
+  # `stack` in bytes, when the usual one is not enough.
+  pub fn started(work: () -> t, stack: Int = 0) :: Work(t) do
+    let running = Task.async(work, stack: stack)
+
+    if (Parallel.beside?()), do: {:running, running}, else: {:done, Task.await(running, -1)}
+  end
+
+  pub fn finished(work: Work(t)) :: t do
+    case work do
+      {:running, running} -> Task.await(copy running, -1)
+      {:done, answer} -> copy answer
+    end
+  end
+end

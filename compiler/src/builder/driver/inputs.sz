@@ -1,0 +1,219 @@
+from std.os import { Process }
+from compiler.text import { Text }
+from std.io import { File, FileInfo }
+from builder.versions import { Version }
+from compiler.pipeline import { Compile }
+from compiler.work import { Aside, Parallel }
+from builder.toolchain import { Glibc, Sdk, Toolchain }
+from builder.project import { Dependencies, Discover, Options }
+from builder.system import { Blake3, ContentHash, Environment, Folder, Native, Path, Target }
+
+# Everything that a build reads, and also what it would read if it existed: all the files of the project and library
+# folders, imported or not, the links between folders, and the folders that are not packages.
+mod Inputs do
+  pub type Files = %{String => String}
+
+  pub struct
+    options: Options,
+    target: Target,
+    std: [Compile.Source],
+    files: Files,
+    texts: String,
+    front: String,
+    back: String?,
+    tools: Aside.Work(String)
+
+  # Nil when something cannot be read; the build then reports it.
+  pub fn read(o: Options, target: Target) :: Inputs? do
+    let libraries = Dependencies.roots(o.dependencies)
+    let own = List.filter(o.roots, fn root -> not List.member?(libraries, root) end)
+    let tools = Aside.started(fn -> tools(o, target) end)
+
+    let library = Discover.library_for(o.home <> "/std", Target.tags(target))
+
+    case {Discover.every_file(own), Discover.every_file(libraries), library} do
+      {{:ok, {mine, shape}}, {:ok, {theirs, other_shape}}, {:ok, std}} ->
+        let files = mine ++ theirs
+        let folders = List.map(shape ++ other_shape, fn line -> line <> "\n" end)
+        let texts = Blake3.hex(String.concat(Parallel.map(files ++ std, 32, &hashed/1) ++ folders))
+
+        %Inputs{
+          options: o,
+          target: target,
+          std: std,
+          files: Map.from_pairs(files),
+          texts: texts,
+          front: front(o, target, texts),
+          back: nil,
+          tools: tools
+        }
+
+      _ ->
+        nil
+    end
+  end
+
+  fn hashed(source: Compile.Source) :: String do
+    let {path, text} = source
+
+    "#{path}\t#{Blake3.hex(text)}\n"
+  end
+
+  # `back`, what LLVM and the linker read, is slow to get: it is only waited for when `front` is the same.
+  fn front(o: Options, target: Target, texts: String) :: String do
+    Blake3.hex("#{texts}\n#{String.join(settings(o, target) ++ files(o), "\n")}")
+  end
+
+  pub fn with_back(i: Inputs) :: Inputs do
+    if (i.back != nil) do
+      i
+    else
+      # The type is needed by the older zysu that builds this one, which infers `String?`.
+      let back: String = Aside.finished(i.tools)
+
+      %Inputs{i | back: back}
+    end
+  end
+
+  pub fn still?(i: Inputs) :: Bool, do: front(i.options, i.target, i.texts) == i.front
+
+  pub fn hold?(i: Inputs, loaded: Compile.Loaded) :: Bool do
+    let {sources, _} = loaded
+
+    List.all?(sources, fn source ->
+      let {path, text} = source
+
+      Map.get(i.files, path) == text or by_another_name?(i, path, text)
+    end)
+  end
+
+  # An import may reach a folder through a link; here it is known by its real path.
+  fn by_another_name?(i: Inputs, path: String, text: String) :: Bool do
+    let real = Folder.place(path)
+
+    List.any?(Map.pairs(i.files), fn file ->
+      let {other, same} = file
+
+      same == text and Path.base_name(other) == Path.base_name(path) and Folder.place(other) == real
+    end)
+  end
+
+  fn settings(o: Options, target: Target) :: [String] do
+    let libraries = List.map(o.dependencies.libraries, fn library ->
+      String.join([library.name, library.version, library.origin, library.folder, library.root], "\t")
+    end)
+    let chosen = [
+      o.home,
+      o.entry,
+      o.function,
+      o.emit,
+      o.profile,
+      o.name,
+      "#{o.output == :counted} #{o.whole}",
+      "#{o.roots}",
+      "#{o.dependencies.needs}"
+    ]
+
+    ["zysu last build 1", Version.of_zysu(), Process.cwd(), "#{target}"] ++ chosen ++ libraries ++ environment()
+  end
+
+  fn environment() :: [String] do
+    let names = [
+      "ZYSU_LANG",
+      "ZYSU_LTO",
+      "ZYSU_SANITIZE",
+      "ZYSU_SYSROOT",
+      "ZYSU_BY_ADDRESS",
+      "ZYSU_LARGE_FRAME",
+      "ZYSU_TOOLCHAIN",
+      "ZYSU_TOOLCHAIN_LIBRARY",
+      "MACOSX_DEPLOYMENT_TARGET",
+      "DEVELOPER_DIR",
+      "SDKROOT"
+    ]
+
+    List.map(names, fn name -> "#{name}=#{Text.or_empty(Environment.value(name))}" end)
+  end
+
+  fn files(o: Options) :: [String] do
+    let folders = List.map(o.dependencies.libraries, fn library -> library.folder <> "/zysu.toml" end)
+
+    List.map(["zysu.toml", "zysu.lock" | folders], fn path ->
+      case File.read(path) do
+        {:ok, text} -> "#{path}\t#{Blake3.hex(text)}"
+        {:error, _} -> path <> "\tabsent"
+      end
+    end)
+  end
+
+  # The compiler is known by its content: packages keep file times, so another version can have the same size and time.
+  # Read at the start, so a compiler installed during the build does not sign this result.
+  fn tools(o: Options, target: Target) :: String do
+    let folders = [Path.parent(Toolchain.library(o.home)), "#{o.home}/lib/#{Target.name(target)}"]
+    let compiler = ContentHash.of(Text.or_empty(Native.executable()))
+
+    # Loading LLVM takes as long as all the rest.
+    let processor = Aside.started(fn -> processor(o, target) end, stack: 67108864)
+    let machine = case target.system do
+      :macos -> sdk(target)
+      :linux -> []
+      :linux_gnu -> List.map(Glibc.read(target), &seen/1)
+    end
+
+    let files = List.flat_map(folders, &read_in/1)
+
+    Blake3.hex(String.join([compiler, Aside.finished(processor) | files ++ machine], "\n"))
+  end
+
+  # Small files by content; the LLVM libraries are too large for that.
+  fn read_in(folder: String) :: [String] do
+    let most_bytes = 8388608
+
+    List.map(names_in(folder), fn name ->
+      let path = "#{folder}/#{name}"
+
+      case File.info(path) do
+        {:ok, %FileInfo{kind: :file, size: size}} when size <= most_bytes -> "#{path}\t#{ContentHash.of(path)}"
+        _ -> seen(path)
+      end
+    end)
+  end
+
+  fn sdk(target: Target) :: [String] do
+    case Sdk.of(target) do
+      {:error, why} -> [why]
+      {:ok, sdk} -> [sdk.version, sdk.minimum, seen(sdk.path <> "/SDKSettings.json") | seen_in(sdk.path <> "/usr/lib")]
+    end
+  end
+
+  # The CPU that LLVM reports. It is the same from any core of a machine with two kinds of them.
+  fn processor(o: Options, target: Target) :: String do
+    if (target.cpu != :native) do
+      ""
+    else
+      case Toolchain.opened(o.home) do
+        {:ok, tools} -> "#{tools.cpu} #{tools.features}"
+        {:error, why} -> why
+      end
+    end
+  end
+
+  fn seen_in(folder: String) :: [String] do
+    List.map(names_in(folder), fn name -> seen("#{folder}/#{name}") end)
+  end
+
+  fn names_in(folder: String) :: [String] do
+    case File.ls(folder) do
+      {:ok, names} -> List.sort(names, &String.before?/2)
+      {:error, _} -> []
+    end
+  end
+
+  # A file that is not read is known by its size and time.
+  fn seen(path: String) :: String do
+    case File.info(path) do
+      {:ok, info} -> "#{path}\t#{info.size}\t#{info.modified_ns}"
+      {:error, _} -> path <> "\tabsent"
+    end
+  end
+end

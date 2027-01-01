@@ -1,0 +1,134 @@
+from compiler.types import { Type }
+from compiler.program import { Fun, Named, Program, TypeVariables }
+
+mod Need do
+  pub type T =
+    | {:instance, Fun, Unify.Env}
+    | {:show, Type.T}
+    | {:inspect, Type.T}
+    | {:inspect_deep, Type.T}
+    | {:items, Type.T}
+    | {:pairs, Type.T}
+    | {:eq, Type.T}
+    | {:eq_chain, Type.T}
+    | {:eq_deep, Type.T}
+  pub type Made = {Typed.E, [T]}
+
+  # A chain of any length could overflow the stack, so its comparison is a need of its own.
+  pub fn equality(program: Program, t: Type.T) :: T do
+    if (TypeCycle.any?(program, t)), do: {:eq_chain, t}, else: {:eq, t}
+  end
+
+  pub fn symbol(n: T) :: String do
+    case n do
+      {:instance, f, _} -> f.symbol
+      {:show, t} -> Mangled.onto("zy_d_show.", Type.key(t))
+      {:inspect, t} -> Mangled.onto("zy_d_inspect.", Type.key(t))
+      {:inspect_deep, t} -> Mangled.onto("zy_d_inspect_deep.", Type.key(t))
+      {:items, t} -> Mangled.onto("zy_d_items.", Type.key(t))
+      {:pairs, t} -> Mangled.onto("zy_d_pairs.", Type.key(t))
+      {:eq, t} -> Mangled.onto("zy_d_eq.", Type.key(t))
+      {:eq_chain, t} -> Mangled.onto("zy_d_eq_chain.", Type.key(t))
+      {:eq_deep, t} -> Mangled.onto("zy_d_eq_deep.", Type.key(t))
+    end
+  end
+
+  pub fn shown(n: T) :: String do
+    case n do
+      {:instance, f, _} -> f.name
+      {:show, t} -> "the text of " <> Type.show(t)
+      {:inspect, t} -> "the text of " <> Type.show(t)
+      {:inspect_deep, t} -> "the text of " <> Type.show(t)
+      {:items, t} -> "the text of " <> Type.show({:list, t})
+      {:pairs, t} -> "the text of " <> Type.show({:map, t})
+      {:eq, t} -> "the == of " <> Type.show(t)
+      {:eq_chain, t} -> "the == of " <> Type.show(t)
+      {:eq_deep, t} -> "the == of " <> Type.show(t)
+    end
+  end
+
+  pub fn library(program: Program, module: String, name: String, ret: Type.T, args: [Typed.E]) :: Made do
+    let functions = case Program.get(program, module) do
+      nil -> []
+      m -> List.filter(m.funs, fn f -> f.name == name and List.length(f.params) == List.length(args) end)
+    end
+    let plain = {Typed.new(ret, {:call, module <> "." <> name, args}), []}
+
+    case functions do
+      [] -> plain
+      [f | _] -> if (f.decl == nil), do: plain, else: called(program, f, ret, args, plain)
+    end
+  end
+
+  fn called(program: Program, f: Fun, ret: Type.T, args: [Typed.E], plain: Made) :: Made do
+    if (f.generic) do
+      case Unify.all(program, f.params, List.map(args, &Typed.type_of/1), []) do
+        nil -> plain
+
+        given ->
+          let env = completed(f, Unify.answering(program, {f.params, f.ret}, ret, given))
+          let made = instance(f, env)
+
+          {Typed.new(ret, {:call, made.symbol, args}), [{:instance, made, env}]}
+      end
+    else
+      {Typed.new(ret, {:call, f.symbol, args}), []}
+    end
+  end
+
+  pub fn completed(f: Fun, env: Unify.Env) :: Unify.Env do
+    List.fold(TypeVariables.vars_of(signature(f), type_names(f)), env, fn name, acc ->
+      if (Named.has?(acc, name)), do: acc, else: acc ++ [{name, :never}]
+    end)
+  end
+
+  fn type_names(f: Fun) :: [String] do
+    let {_, names} = List.unzip(Fun.type_places(f))
+
+    names
+  end
+
+  pub fn instance(f: Fun, env: Unify.Env) :: Fun do
+    let params = List.map(f.params, fn t -> Unify.subst(t, env) end)
+    let ret = Unify.subst(f.ret, env)
+    let inbox = case f.inbox do
+      nil -> nil
+      found -> Unify.subst(found, env)
+    end
+    let inbox_key = case inbox do
+      nil -> ""
+      found -> ";" <> Type.key(found)
+    end
+    let key = keys(params) <> "->" <> Type.key(ret) <> inbox_key <> unseen_key(f, env)
+
+    %Fun{f | params: params, ret: ret, inbox: inbox, generic: false, symbol: Mangled.onto(f.symbol <> ".i.", key)}
+  end
+
+  # Instances differ if any variable differs, even those that are not in the signature: a `type t`, or the `t` of `impl
+  # Named, for: [t]` with `type self`.
+  fn unseen_key(f: Fun, env: Unify.Env) :: String do
+    let seen = TypeVariables.vars_of(signature(f), [])
+    let unseen = List.filter(env, fn bound ->
+      let {name, t} = bound
+
+      # `t.note` is determined by `t`.
+      t != :never and not List.member?(seen, name) and not String.contains?(name, ".")
+    end)
+    let keys = List.map(unseen, fn bound ->
+      let {name, t} = bound
+
+      ";" <> name <> "=" <> Type.key(t)
+    end)
+
+    String.join(List.sort(keys, &String.before?/2), "")
+  end
+
+  fn signature(f: Fun) :: [Type.T] do
+    case f.inbox do
+      nil -> [f.ret | f.params]
+      message -> [message, f.ret | f.params]
+    end
+  end
+
+  fn keys(types: [Type.T]) :: String, do: String.join(List.map(types, fn t -> Type.key(t) end), ",")
+end

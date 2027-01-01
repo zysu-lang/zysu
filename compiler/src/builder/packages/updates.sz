@@ -1,0 +1,36 @@
+from compiler.messages import { Msg }
+from builder.versions import { Catalog, Version }
+
+mod Updates do
+  pub fn lines(store: LibraryStore, entries: [Lock]) :: [String] do
+    let catalog = %LibraryCatalog{store: store, locked: []}
+    let with_versions = List.filter(entries, fn entry -> entry.source != :commit end)
+
+    List.flat_map(with_versions, fn entry -> line(catalog, entry) end)
+  end
+
+  fn line(catalog: LibraryCatalog, entry: Lock) :: [String] do
+    case newer(catalog, entry) do
+      nil -> []
+      version -> [Msg.text(:version_newer, [entry.name, entry.version, Version.show(version)])]
+    end
+  end
+
+  fn newer(catalog: LibraryCatalog, entry: Lock) :: Version? do
+    with {:ok, versions} <- Catalog.versions(catalog, LibraryKey.text(LibraryKey.of(entry))) do
+      versions
+      |> List.filter(fn version -> version.suffix == "" and after?(version, entry.version) end)
+      |> List.sort(&Version.before?/2)
+      |> List.last()
+    else
+      {:error, _} -> nil
+    end
+  end
+
+  fn after?(version: Version, locked: String) :: Bool do
+    case Version.full(locked) do
+      nil -> false
+      mine -> Version.before?(mine, version)
+    end
+  end
+end

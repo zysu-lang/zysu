@@ -1,0 +1,119 @@
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program, Substitution, Try }
+
+mod Contract do
+  # The protocol function that an implementation function fulfills.
+  pub struct
+    source: Mod,
+    decl: Decl,
+    target: Ast.Type,
+    held: [Ast.Constraint]
+
+  pub fn of(p: Program, m: Mod, d: Decl) :: Contract? do
+    case m.role do
+      {:impl, _, protocol_name, target, held} -> of(Program.get(p, protocol_name), d, target, held)
+      _ -> nil
+    end
+  end
+
+  fn of(source: Mod?, d: Decl, target: Ast.Type, held: [Ast.Constraint]) :: Contract? do
+    case source do
+      nil -> nil
+
+      required ->
+        case in_protocol(required, d) do
+          nil -> nil
+          found -> %Contract{source: required, decl: found, target: target, held: held}
+        end
+    end
+  end
+
+  pub fn in_protocol(required: Mod, d: Decl) :: Decl? do
+    List.find(Ast.functions(required.items), fn found -> same_function?(found, d) end)
+  end
+
+  pub fn same_function?(first: Decl, second: Decl) :: Bool do
+    first.name == second.name and List.length(first.params) == List.length(second.params) and
+      List.length(first.types) == List.length(second.types)
+  end
+
+  # Fills in omitted types and replaces `self` with the type of the implementation.
+  pub fn fulfilled(d: Decl, contract: Contract?) :: Decl do
+    case contract do
+      nil -> d
+
+      c ->
+        let params = List.map(List.zip(d.params, c.decl.params), fn pair -> param(pair, c.target) end)
+
+        %Decl{d | params: params, ret: written(d.ret, c.decl.ret, c.target)}
+    end
+  end
+
+  fn param(pair: {Ast.Param, Ast.Param}, target: Ast.Type) :: Ast.Param do
+    let {{:param, at, name, mode, own}, {:param, _, _, _, wanted}} = pair
+
+    {:param, at, name, mode, written(own, wanted, target)}
+  end
+
+  fn written(own: Ast.Type?, wanted: Ast.Type?, target: Ast.Type) :: Ast.Type? do
+    case if (own == nil), do: wanted, else: own do
+      nil -> nil
+      t -> with_self(t, target)
+    end
+  end
+
+  fn with_self(t: Ast.Type, target: Ast.Type) :: Ast.Type do
+    case t do
+      {:t_var, _, "self"} -> target
+      _ -> Ast.map_type(t, fn inner -> with_self(inner, target) end)
+    end
+  end
+
+  pub fn returned(p: Program, m: Mod, c: Contract, d: Decl) :: Try.T(Type.T) do
+    type_in(p, m, c, d.ret, c.decl.ret)
+  end
+
+  pub fn params(p: Program, m: Mod, c: Contract, d: Decl) :: Try.T([Type.T]) do
+    Try.all(List.map(List.zip(d.params, c.decl.params), fn pair ->
+      let {{:param, at, name, mode, own}, {:param, _, _, wanted_mode, wanted}} = pair
+      let t = type_in(p, m, c, own, wanted)
+      let mode_fault = Msg.faults(at, Msg.of(:impl_mode, [d.name, name, mode_text(wanted_mode)]))
+
+      if (mode == wanted_mode), do: t, else: Msg.joined(mode_fault ++ Try.faults(t))
+    end))
+  end
+
+  # Omitted types are resolved in the module of the protocol, where their names are visible.
+  fn type_in(p: Program, m: Mod, c: Contract, own: Ast.Type?, wanted: Ast.Type?) :: Try.T(Type.T) do
+    case own do
+      nil ->
+        case wanted do
+          nil -> {:error, 0, Msg.of(:type_is_missing, [])}
+          t -> inherited(p, m, c, t)
+        end
+
+      t -> TypeReference.open(p, m, with_self(t, c.target))
+    end
+  end
+
+  fn inherited(p: Program, m: Mod, c: Contract, wanted: Ast.Type) :: Try.T(Type.T) do
+    with {:ok, target} <- TypeReference.open(p, m, c.target), {:ok, t} <- TypeReference.open(p, c.source, wanted) do
+      let {slots, types} = List.unzip(AnnotationSlot.known(p, m, c.source.slots))
+
+      {:ok, Substitution.replace(t, ["self" | slots], [target | types])}
+    end
+  end
+
+  fn mode_text(mode: Ast.Mode) :: String do
+    case mode do
+      :borrow -> Msg.text(:mode_borrow, [])
+      :sink -> "sink"
+      :inout -> "inout"
+      :shared -> "shared"
+      :const -> "const"
+      :type -> "type"
+    end
+  end
+end

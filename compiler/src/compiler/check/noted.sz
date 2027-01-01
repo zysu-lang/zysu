@@ -1,0 +1,15 @@
+mod Noted do
+  pub struct
+    owner: String,
+    place: String,
+    member: String,
+    index: Int,
+    at: Int,
+    annotation: String,
+    value: Typed.E
+
+  pub fn at?(noted: Noted, site: AnnotationSite, annotation: String) :: Bool do
+    noted.owner == site.owner and noted.place == site.place and noted.member == site.member and
+      noted.index == site.index and noted.annotation == annotation
+  end
+end

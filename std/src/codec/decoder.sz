@@ -1,0 +1,36 @@
+from std.compile.annotations import { FieldInfo, VariantInfo, PayloadShape }
+
+protocol Decoder do
+  annotations struct_note, type_note, field_note, variant_note
+  compile fn field_key(record: struct_note, field: FieldInfo, note: field_note) :: String?
+  compile fn variant_key(union: type_note, variant: VariantInfo, note: variant_note) :: String
+  fn null?(inout d: self) :: Bool
+  fn bool(inout d: self) :: Result(Bool, DecodeError)
+  fn int(inout d: self) :: Result(Int, DecodeError)
+  fn uint64(inout d: self) :: Result(UInt64, DecodeError)
+  fn float(inout d: self) :: Result(Float, DecodeError)
+  fn string(inout d: self) :: Result(String, DecodeError)
+  fn binary(inout d: self) :: Result(Binary, DecodeError)
+  fn begin_list(inout d: self) :: Result(Int?, DecodeError)
+  fn next_element(inout d: self) :: Result(Bool, DecodeError)
+  fn begin_map(inout d: self) :: Result(Int?, DecodeError)
+  fn next_key(inout d: self) :: Result(String?, DecodeError)
+  fn begin_record(inout d: self, name: String, note: struct_note) :: Result(:ok, DecodeError)
+  fn next_field(inout d: self) :: Result(Bool, DecodeError)
+  fn key_length(d: self) :: Int
+  fn key_equals?(d: self, key: String) :: Bool
+  fn key_text(d: self) :: String
+  fn skip_value(inout d: self) :: Result(:ok, DecodeError)
+  fn end_record(inout d: self) :: Result(:ok, DecodeError)
+  fn begin_variant(inout d: self, union: String, note: type_note) :: Result(:ok, DecodeError)
+  fn payload(inout d: self, shape: PayloadShape, payloads: Int, note: type_note) :: Result(:ok, DecodeError)
+  fn end_variant(inout d: self, shape: PayloadShape, note: type_note) :: Result(:ok, DecodeError)
+  fn begin_enum(inout d: self, union: String, note: type_note) :: Result(:ok, DecodeError)
+  fn kind(d: self) :: Codec.ValueKind
+  fn number_text(inout d: self) :: Result(String, DecodeError)
+
+  # Whether to accept what not every program knows: infinity, NaN and the years BC.
+  fn uncommon?(d: self) :: Bool
+  fn error(d: self, message: String) :: DecodeError
+  fn error_for(d: self, reason: DecodeError.Reason) :: DecodeError
+end

@@ -1,0 +1,220 @@
+# A hierarchical timer wheel, in ms. Records are four words stored by their owner, and must not move: next record,
+# pointer to the link that points here, time (0 when in no wheel) and a word for the owner of the wheel. So inserting
+# and removing never allocate, and take constant time.
+#
+# There are seven rings of 32 slots. A slot of the first ring is 1 ms, and a slot of each other ring is as long as the
+# whole ring before it. When the wheel reaches a slot of a further ring, its records move to nearer rings. A record
+# moves six times at most, and always expires at its exact ms.
+#
+# Callers must hold the lock of the wheel.
+mod TimerWheel do
+  pub fn words() :: Int, do: 233
+
+  fn rings() :: Int, do: 7
+
+  # Words: first ms not passed yet, record count, one bitmap of used slots per ring, and the slot heads.
+  fn turned_word() :: Int, do: 0
+
+  fn count_word() :: Int, do: 1
+
+  fn marks_word() :: Int, do: 2
+
+  fn heads_word() :: Int, do: 9
+
+  fn null?(address: Pointer(Int)) :: Bool do
+    let value: Int = address
+
+    value == 0
+  end
+
+  fn linked(base: Pointer(Int), index: Int) :: Pointer(Int) do
+    let words: Pointer(Pointer(Int)) = base
+
+    words[index]
+  end
+
+  fn link(base: Pointer(Int), index: Int, value: Pointer(Int)) :: :ok do
+    let words: Pointer(Pointer(Int)) = base
+
+    words[index] = value
+  end
+
+  pub fn count(wheel: Pointer(Int)) :: Int, do: wheel[count_word()]
+
+  # Can be read without the lock, to see whether the record is in a wheel.
+  pub fn time(record: Pointer(Int)) :: Int, do: atomic_load(record + 2)
+
+  # The record must be in no wheel. First advances the wheel as far as it can, so that records land in nearer rings.
+  pub fn put(wheel: Pointer(Int), record: Pointer(Int), deadline: Int, now: Int) :: :ok do
+    let first = next(wheel)
+    let reached = if (first == 0 or first > now), do: now, else: first
+
+    if (reached > wheel[turned_word()]) do
+      wheel[turned_word()] = reached
+    end
+    placed(wheel, record, if (deadline < 1), do: 1, else: deadline)
+    wheel[count_word()] = wheel[count_word()] + 1
+    :ok
+  end
+
+  pub fn out(wheel: Pointer(Int), record: Pointer(Int)) :: :ok do
+    let following = linked(record, 0)
+    let back = linked(record, 1)
+
+    link(back, 0, following)
+    if (null?(following)) do
+      unmarked(wheel, back)
+    else
+      link(following, 1, back)
+    end
+    link(record, 0, nil)
+    link(record, 1, nil)
+    atomic_exchange(record + 2, 0)
+    wheel[count_word()] = wheel[count_word()] - 1
+    :ok
+  end
+
+  # When the wheel next has work, or 0 when empty. It may be earlier than the next record, but never later.
+  pub fn next(wheel: Pointer(Int)) :: Int do
+    if (wheel[count_word()] == 0), do: 0, else: soonest(wheel, 0, 0)
+  end
+
+  # Takes out the next expired record, or nil. Opens the slots that start at that time first.
+  pub fn due(wheel: Pointer(Int), now: Int) :: Pointer(Int) do
+    let first = next(wheel)
+
+    if (first == 0 or first > now) do
+      nil
+    else
+      if (first > wheel[turned_word()]) do
+        wheel[turned_word()] = first
+      end
+      opened(wheel, first, rings() - 1)
+      let record = linked(wheel, heads_word() + (first &&& 31))
+
+      if (null?(record)) do
+        due(wheel, now)
+      else
+        out(wheel, record)
+        record
+      end
+    end
+  end
+
+  pub fn emptied(wheel: Pointer(Int)) :: :ok do
+    var place = 0
+
+    while (place < rings() * 32) do
+      let head = wheel + heads_word() + place
+      var record = linked(head, 0)
+
+      link(head, 0, nil)
+      while (not null?(record)) do
+        let following = linked(record, 0)
+
+        link(record, 0, nil)
+        link(record, 1, nil)
+        atomic_exchange(record + 2, 0)
+        record = following
+      end
+      place = place + 1
+    end
+    let bytes: Pointer(UInt8) = wheel
+
+    Intrinsics.fill_volatile(bytes, 0, heads_word() * 8)
+    :ok
+  end
+
+  # The slot comes from the bits of the time for its ring. Times past the last ring wait in its last slot.
+  fn placed(wheel: Pointer(Int), record: Pointer(Int), deadline: Int) :: :ok do
+    let turned = wheel[turned_word()]
+    let ahead = deadline - turned
+    let place = cond do
+      ahead < 0 -> turned &&& 31
+      ahead < 32 -> deadline &&& 31
+      ahead < 1024 -> 32 + ((deadline >>> 5) &&& 31)
+      ahead < 32768 -> 64 + ((deadline >>> 10) &&& 31)
+      ahead < 1048576 -> 96 + ((deadline >>> 15) &&& 31)
+      ahead < 33554432 -> 128 + ((deadline >>> 20) &&& 31)
+      ahead < 1073741824 -> 160 + ((deadline >>> 25) &&& 31)
+      ahead < 34359738368 -> 192 + ((deadline >>> 30) &&& 31)
+      true -> 192 + (((turned + 34359738367) >>> 30) &&& 31)
+    end
+    let head = wheel + heads_word() + place
+    let first = linked(head, 0)
+
+    link(record, 0, first)
+    link(record, 1, head)
+    if (not null?(first)) do
+      link(first, 1, record)
+    end
+    link(head, 0, record)
+    atomic_exchange(record + 2, deadline)
+    let marks = wheel + marks_word() + (place >>> 5)
+
+    marks[0] = marks[0] ||| (1 <<< (place &&& 31))
+    :ok
+  end
+
+  fn unmarked(wheel: Pointer(Int), back: Pointer(Int)) :: :ok do
+    let at: Int = back
+    let heads: Int = wheel + heads_word()
+
+    if (at >= heads and at < heads + rings() * 256) do
+      let place = (at - heads) / 8
+      let marks = wheel + marks_word() + (place >>> 5)
+
+      marks[0] = marks[0] &&& ~~~(1 <<< (place &&& 31))
+    end
+    :ok
+  end
+
+  # Counts from the first slot that can still open. In a further ring the current slot was opened on arrival, and
+  # anything in it now is for 32 slots later, unless the wheel stands exactly at its start.
+  fn soonest(wheel: Pointer(Int), ring: Int, best: Int) :: Int do
+    if (ring >= rings()) do
+      best
+    else
+      let marks = wheel[marks_word() + ring]
+
+      if (marks == 0) do
+        soonest(wheel, ring + 1, best)
+      else
+        let turned = wheel[turned_word()]
+        let shift = ring * 5
+        let at = turned >>> shift
+        let start = (turned &&& ((1 <<< shift) - 1)) == 0
+        let nearest = if (start), do: at &&& 31, else: (at + 1) &&& 31
+        let later = marks &&& ~~~((1 <<< nearest) - 1)
+        let slot = Intrinsics.trailing_zeros_nonzero(if (later != 0), do: later, else: marks)
+        let far = ((slot - nearest) &&& 31) + (if (start), do: 0, else: 1)
+        let time = (at + far) <<< shift
+
+        soonest(wheel, ring + 1, if (best == 0 or time < best), do: time, else: best)
+      end
+    end
+  end
+
+  # From the furthest ring down, so that records can move more than one ring.
+  fn opened(wheel: Pointer(Int), time: Int, ring: Int) :: :ok do
+    if (ring >= 1) do
+      let shift = ring * 5
+
+      if ((time &&& ((1 <<< shift) - 1)) == 0) do
+        let head = wheel + heads_word() + ring * 32 + ((time >>> shift) &&& 31)
+        var record = linked(head, 0)
+
+        link(head, 0, nil)
+        unmarked(wheel, head)
+        while (not null?(record)) do
+          let following = linked(record, 0)
+
+          placed(wheel, record, record[2])
+          record = following
+        end
+      end
+      opened(wheel, time, ring - 1)
+    end
+    :ok
+  end
+end

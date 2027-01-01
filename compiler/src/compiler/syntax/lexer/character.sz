@@ -1,0 +1,103 @@
+mod Character do
+  pub type Class =
+    | :zero | :one | :oct | :dec | :b | :e | :n | :o | :r | :t | :u | :x | :hexl | :lower | :big_e | :hexu | :upper
+    | :underscore | :space | :newline | :quote | :hash | :backslash | :colon | :semicolon | :question | :bang | :equals
+    | :lt | :gt | :minus | :plus | :pipe | :amp | :dot | :apostrophe | :comma | :lparen | :rparen | :lbracket
+    | :rbracket | :lbrace | :rbrace | :star | :slash | :percent | :at | :caret | :tilde | :other | :eof
+
+  pub fn class_of(byte: Int) :: Class do
+    cond do
+      byte == 32 or byte == 9 or byte == 13 -> :space
+      byte >= 97 and byte <= 122 -> lower_class(byte)
+      byte >= 65 and byte <= 90 -> upper_class(byte)
+      byte >= 48 and byte <= 57 -> digit_class(byte)
+      true -> mark_class(byte)
+    end
+  end
+
+  fn lower_class(byte: Int) :: Class do
+    case byte do
+      98 -> :b
+      101 -> :e
+      110 -> :n
+      111 -> :o
+      114 -> :r
+      116 -> :t
+      117 -> :u
+      120 -> :x
+      _ -> if (byte <= 102), do: :hexl, else: :lower
+    end
+  end
+
+  fn upper_class(byte: Int) :: Class do
+    cond do
+      byte == 69 -> :big_e
+      byte <= 70 -> :hexu
+      true -> :upper
+    end
+  end
+
+  fn digit_class(byte: Int) :: Class do
+    cond do
+      byte == 48 -> :zero
+      byte == 49 -> :one
+      byte <= 55 -> :oct
+      true -> :dec
+    end
+  end
+
+  fn mark_class(byte: Int) :: Class do
+    case byte do
+      10 -> :newline
+      33 -> :bang
+      34 -> :quote
+      35 -> :hash
+      37 -> :percent
+      38 -> :amp
+      39 -> :apostrophe
+      40 -> :lparen
+      41 -> :rparen
+      42 -> :star
+      43 -> :plus
+      44 -> :comma
+      45 -> :minus
+      46 -> :dot
+      47 -> :slash
+      58 -> :colon
+      59 -> :semicolon
+      60 -> :lt
+      61 -> :equals
+      62 -> :gt
+      63 -> :question
+      64 -> :at
+      91 -> :lbracket
+      92 -> :backslash
+      93 -> :rbracket
+      94 -> :caret
+      95 -> :underscore
+      123 -> :lbrace
+      124 -> :pipe
+      125 -> :rbrace
+      126 -> :tilde
+      _ -> :other
+    end
+  end
+
+  pub fn digit?(c: Class) :: Bool, do: c == :dec or octal?(c)
+
+  pub fn octal?(c: Class) :: Bool, do: c == :oct or binary?(c)
+
+  pub fn binary?(c: Class) :: Bool, do: c == :zero or c == :one
+
+  pub fn hex?(c: Class) :: Bool do
+    digit?(c) or c == :hexl or c == :b or c == :e or c == :hexu or c == :big_e
+  end
+
+  pub fn lower?(c: Class) :: Bool do
+    c == :lower or c == :hexl or c == :b or c == :e or c == :n or c == :o or c == :r or c == :t or c == :u or c == :x
+  end
+
+  pub fn upper?(c: Class) :: Bool, do: c == :upper or c == :hexu or c == :big_e
+
+  pub fn word?(c: Class) :: Bool, do: lower?(c) or upper?(c) or digit?(c) or c == :underscore
+end

@@ -1,0 +1,129 @@
+from compiler.syntax import { Ast }
+from compiler.types import { Type, TypeParts }
+from compiler.program import { Assignable, Mod, Overlap, Program, Types }
+
+# Whether a type may have values that a pattern matches. Used both by the checker and by the code generator, which must
+# agree: a shape excluded here is never tested at run time.
+mod PatternFit do
+  pub type Form =
+    | :anything
+    | :number
+    | :some_record
+    | {:constant, Type.T}
+    | {:name, Type.T}
+    | {:tuple, [Form]}
+    | {:list, [Form], Form}
+    | {:record, String}
+
+  pub fn written(program: Program, source: Mod, pattern: Ast.Pat) :: Form do
+    case pattern do
+      {:p_name, _, _} -> :anything
+      {:p_int, _, _, _} -> :number
+      {:p_text, _, _} -> {:constant, :string}
+      {:p_prefix, _, _, _} -> {:constant, :string}
+      {:p_bool, _, _} -> {:constant, :bool}
+      {:p_nothing, _} -> {:constant, :nothing}
+      {:p_atom, _, name} -> {:constant, {:atom, name}}
+      {:p_tuple, _, items} -> {:tuple, all_written(program, source, items)}
+      {:p_list, _, items, rest} -> {:list, all_written(program, source, items), rest_written(program, source, rest)}
+      {:p_record, _, "_", _} -> :some_record
+      {:p_record, _, name, _} -> record(program, source, name)
+    end
+  end
+
+  pub fn checked(pattern: Typed.Pat) :: Form do
+    case pattern do
+      {:any} -> :anything
+      {:bind, _, t} -> {:name, t}
+      {:word, literal} -> {:constant, Typed.type_of(literal)}
+      {:text_is, _} -> {:constant, :string}
+      {:text_starts, _, _} -> {:constant, :string}
+      {:tuple, _, _, parts} -> {:tuple, List.map(parts, fn part -> checked_part(part) end)}
+      {:list, items, rest} -> {:list, List.map(items, fn item -> checked(item) end), rest_checked(rest)}
+      {:record, _, t, _} -> {:constant, t}
+      {:alternative, t} -> {:constant, t}
+    end
+  end
+
+  # False only when no value of the type can match.
+  pub fn takes?(program: Program, form: Form, t: Type.T) :: Bool, do: takes?(program, form, t, 0)
+
+  fn takes?(program: Program, form: Form, t: Type.T, depth: Int) :: Bool do
+    case form do
+      _ when TypeParts.too_deep?(depth) -> true
+      :anything -> true
+      {:constant, wanted} -> Overlap.overlaps?(program, wanted, t)
+      {:name, wanted} -> t == wanted or Assignable.assignable?(program, t, wanted)
+      _ -> opened_takes?(program, form, t, depth + 1)
+    end
+  end
+
+  fn opened_takes?(program: Program, form: Form, t: Type.T, depth: Int) :: Bool do
+    case {form, Types.resolve(program, t)} do
+      {_, {:var, _}} -> true
+      {_, {:union, alternatives}} -> List.any?(alternatives, fn one -> takes?(program, form, one, depth) end)
+      {_, {:opt, inner}} -> takes?(program, form, inner, depth)
+      {:number, :int} -> true
+      {:number, {:sized, _, _}} -> true
+      {{:tuple, parts}, {:tuple, types}} -> each_takes?(program, parts, types, depth)
+      {{:list, items, rest}, found} -> list_takes?(program, {items, rest}, t, found, depth)
+      {{:record, name}, {:record, found, _}} -> found == name
+      {:some_record, {:record, _, _}} -> true
+      _ -> false
+    end
+  end
+
+  fn each_takes?(program: Program, parts: [Form], types: [Type.T], depth: Int) :: Bool do
+    case {parts, types} do
+      {[], []} -> true
+      {[part | rest], [t | more]} -> takes?(program, part, t, depth) and each_takes?(program, rest, more, depth)
+      _ -> false
+    end
+  end
+
+  fn list_takes?(program: Program, parts: {[Form], Form}, t: Type.T, found: Type.T, depth: Int) :: Bool do
+    let {items, rest} = parts
+    let item = case found do
+      {:list, inside} -> inside
+      _ -> Types.slice_item(program, t)
+    end
+
+    case item do
+      nil -> false
+
+      inside ->
+        List.all?(items, fn one -> takes?(program, one, inside, depth) end) and takes?(program, rest, t, depth)
+    end
+  end
+
+  fn all_written(program: Program, source: Mod, items: [Ast.Pat]) :: [Form] do
+    List.map(items, fn item -> written(program, source, item) end)
+  end
+
+  fn rest_written(program: Program, source: Mod, rest: Ast.Pat?) :: Form do
+    case rest do
+      nil -> :anything
+      pattern -> written(program, source, pattern)
+    end
+  end
+
+  fn rest_checked(rest: Typed.Pat?) :: Form do
+    case rest do
+      nil -> :anything
+      pattern -> checked(pattern)
+    end
+  end
+
+  fn checked_part(part: Typed.PatPlaced) :: Form do
+    let {_, pattern} = part
+
+    checked(pattern)
+  end
+
+  fn record(program: Program, source: Mod, name: String) :: Form do
+    case RecordFields.of(program, source, name) do
+      nil -> :anything
+      {owner, _} -> {:record, owner.name}
+    end
+  end
+end

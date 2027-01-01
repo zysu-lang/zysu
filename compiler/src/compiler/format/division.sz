@@ -1,0 +1,32 @@
+# Splits the pieces at marks outside any bracket or block. Each part keeps its mark at the end.
+
+mod Division do
+  pub fn of(pieces: [Piece], mark?: ([Piece]) -> Bool) :: [[Piece]], do: divided(pieces, 0, [], [], mark?)
+
+  # The arguments of a call or items of a list. `, do:` and `, else:` do not split.
+  pub fn values(pieces: [Piece]) :: [[Piece]] do
+    of(pieces, fn rest ->
+      Pieces.starts?(rest, :comma) and not Pieces.answers?(rest, "do") and not Pieces.answers?(rest, "else")
+    end)
+  end
+
+  pub fn by(pieces: [Piece], mark?: (Piece) -> Bool) :: [[Piece]] do
+    of(pieces, fn rest ->
+      case rest do
+        [first | _] -> mark?(first)
+        [] -> false
+      end
+    end)
+  end
+
+  fn divided(pieces: [Piece], depth: Int, part: [Piece], sink done: [[Piece]], mark?: ([Piece]) -> Bool) :: [[Piece]] do
+    case pieces do
+      [] -> List.reverse([List.reverse(part) | done])
+
+      [piece | rest] when depth == 0 and mark?(pieces) ->
+        divided(rest, 0, [], [List.reverse([piece | part]) | done], mark?)
+
+      [piece | rest] -> divided(rest, depth + Piece.block_depth(piece), [piece | part], done, mark?)
+    end
+  end
+end

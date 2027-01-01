@@ -1,0 +1,359 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Mod, Program, StandardLibrary }
+
+mod Imports do
+  pub type Entry = {String, Int}
+
+  pub fn completion(p: Program, src: String, line: Int, col: Int) :: [CompletionItem] do
+    let text = before_cursor(src, line, col)
+    let trimmed = String.trim_start(text)
+    let entries = cond do
+      String.starts_with?(trimmed, "from ") and String.contains?(trimmed, " import {") and not closed?(trimmed) ->
+        members(p, path_of_from(trimmed), true)
+
+      String.starts_with?(trimmed, "import ") ->
+        let typed = String.slice(trimmed, 7, String.byte_size(trimmed) - 7)
+
+        case String.last_index_of(typed, ".") do
+          nil -> roots(p)
+          dot -> members(p, String.slice(typed, 0, dot), false)
+        end
+
+      true ->
+        []
+    end
+
+    items(entries)
+  end
+
+  pub fn items(entries: [Entry]) :: [CompletionItem] do
+    List.map(entries, fn e ->
+      let {label, kind} = e
+
+      %CompletionItem{label: label, kind: kind}
+    end)
+  end
+
+  fn closed?(text: String) :: Bool do
+    case String.index_of(text, "{") do
+      nil -> false
+      open -> String.contains?(String.slice(text, open, String.byte_size(text) - open), "}")
+    end
+  end
+
+  fn path_of_from(text: String) :: String do
+    case String.index_of(text, " import") do
+      nil -> ""
+      stop -> String.trim(String.slice(text, 5, stop - 5))
+    end
+  end
+
+  fn before_cursor(src: String, line: Int, col: Int) :: String do
+    case line_at(String.split(src, "\n"), line) do
+      nil -> ""
+      text -> String.slice(text, 0, if (col > String.byte_size(text)), do: String.byte_size(text), else: col)
+    end
+  end
+
+  fn line_at(lines: [String], n: Int) :: String? do
+    case lines do
+      [] -> nil
+      [first | rest] -> if (n == 0), do: first, else: line_at(rest, n - 1)
+    end
+  end
+
+  pub fn members(p: Program, path: String, with_functions: Bool) :: [Entry] do
+    case Program.get(p, path) do
+      nil ->
+        sorted(List.uniq(List.fold(p.names, [], fn name, acc -> package_member(p, name, path, acc) end)))
+
+      m ->
+        if (with_functions and m.scope == m.name), do: sorted(List.uniq(module_members(m))), else: []
+    end
+  end
+
+  fn package_member(p: Program, name: String, path: String, acc: [Entry]) :: [Entry] do
+    case Program.get(p, name) do
+      nil ->
+        acc
+
+      m ->
+        cond do
+          StandardLibrary.internal?(m.package) -> acc
+
+          m.package == path and m.scope == m.name and not String.contains?(m.short, ".") -> [{m.short, 9} | acc]
+
+          String.starts_with?(m.package, path <> ".") ->
+            [
+              {
+                first_part(
+                  String.slice(
+                    m.package,
+                    String.byte_size(path) + 1,
+                    String.byte_size(m.package) - String.byte_size(path) - 1
+                  )
+                ),
+                9
+              } | acc
+            ]
+
+          true -> acc
+        end
+    end
+  end
+
+  fn module_members(m: Mod) :: [Entry] do
+    let {funs, consts} = offered(m)
+
+    List.uniq(List.map(funs, fn name -> {name, 3} end)) ++ List.map(consts, fn name -> {name, 21} end) ++
+      public_types(m.items, [])
+  end
+
+  fn offered(m: Mod) :: {[String], [String]} do
+    let funs = List.filter(Ast.functions(m.items), fn d -> not d.private end)
+    let consts = List.filter(Ast.consts(m.items), fn c -> not c.private end)
+
+    {List.map(funs, fn d -> d.name end), List.map(consts, fn c -> c.name end)}
+  end
+
+  fn offers?(m: Mod, name: String) :: Bool do
+    let {funs, consts} = offered(m)
+
+    List.member?(funs, name) or List.member?(consts, name)
+  end
+
+  fn public_types(items: [Ast.Item], sink acc: [Entry]) :: [Entry] do
+    case items do
+      [] -> acc
+      [{:type, _, private, name, _, _, _} | rest] -> public_types(rest, if (private), do: acc, else: [{name, 7} | acc])
+      [_ | rest] -> public_types(rest, acc)
+    end
+  end
+
+  fn roots(p: Program) :: [Entry] do
+    sorted(List.uniq(List.fold(p.names, [], fn name, acc ->
+      case Program.get(p, name) do
+        nil -> acc
+
+        m ->
+          if (m.package == "") do
+            (if (m.scope == m.name), do: [{m.short, 9} | acc], else: acc)
+          else
+            [{first_part(m.package), 9} | acc]
+          end
+      end
+    end)))
+  end
+
+  fn first_part(package: String) :: String do
+    case String.index_of(package, ".") do
+      nil -> package
+      dot -> String.slice(package, 0, dot)
+    end
+  end
+
+  fn sorted(entries: [Entry]) :: [Entry] do
+    List.sort(entries, fn a, b ->
+      let {x, _} = a
+      let {y, _} = b
+
+      String.before?(x, y)
+    end)
+  end
+
+  pub fn actions(p: Program, package: String, uri: String, src: String, line: Int, col: Int) :: [CodeAction] do
+    let lines = String.split(src, "\n")
+    let word = case line_at(lines, line) do
+      nil -> ""
+      text -> word_at(text, col)
+    end
+    let targets = if (word == "" or known?(p, lines, word)), do: [], else: targets_for(p, package, word)
+
+    List.map(targets, fn t -> action(uri, lines, t) end)
+  end
+
+  fn word_at(text: String, col: Int) :: String do
+    let size = String.byte_size(text)
+    let at = if (col > size), do: size, else: col
+    let start = word_start(text, at)
+    let stop = word_end(text, at, size)
+
+    String.slice(text, start, stop - start)
+  end
+
+  fn word_start(text: String, i: Int) :: Int do
+    if (i > 0 and word_byte?(String.byte_at(text, i - 1))), do: word_start(text, i - 1), else: i
+  end
+
+  fn word_end(text: String, i: Int, size: Int) :: Int do
+    if (i < size and word_byte?(String.byte_at(text, i))), do: word_end(text, i + 1, size), else: i
+  end
+
+  fn word_byte?(b: Int) :: Bool do
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 63
+  end
+
+  fn capital?(word: String) :: Bool do
+    let b = String.byte_at(word, 0)
+
+    b >= 65 and b <= 90
+  end
+
+  fn known?(p: Program, lines: [String], word: String) :: Bool do
+    Map.get(p.prelude, word) != nil or List.any?(lines, fn text -> brings?(String.trim(text), word) end)
+  end
+
+  fn brings?(text: String, word: String) :: Bool do
+    cond do
+      String.starts_with?(text, "from ") -> List.member?(picks_of(text), word)
+
+      String.starts_with?(text, "import ") ->
+        List.member?(
+          String.split(String.replace(String.slice(text, 7, String.byte_size(text) - 7), " as ", "."), "."),
+          word
+        )
+
+      String.starts_with?(text, "mod ") ->
+        String.trim(String.replace(String.slice(text, 4, String.byte_size(text) - 4), " do", "")) == word
+
+      true -> false
+    end
+  end
+
+  fn picks_of(text: String) :: [String] do
+    case String.index_of(text, "{") do
+      nil -> []
+
+      open ->
+        case String.index_of(text, "}") do
+          nil -> []
+
+          close ->
+            List.map(String.split(String.slice(text, open + 1, close - open - 1), ","), fn part ->
+              case String.split(String.trim(part), " as ") do
+                [_, local] -> String.trim(local)
+                _ -> String.trim(part)
+              end
+            end)
+        end
+    end
+  end
+
+  fn targets_for(p: Program, package: String, word: String) :: [{String, String}] do
+    if (capital?(word)) do
+      sorted_targets(List.fold(p.names, [], fn name, acc ->
+        case Program.get(p, name) do
+          nil -> acc
+
+          m ->
+            if (
+              m.short == word and
+              m.scope == m.name and
+              m.package != package and
+              not StandardLibrary.internal?(m.package)
+            ) do
+              [{m.package, word} | acc]
+            else
+              acc
+            end
+        end
+      end))
+    else
+      let owners = List.fold(p.names, [], fn name, acc ->
+        case Program.get(p, name) do
+          nil -> acc
+
+          m ->
+            if (
+              m.scope == m.name and
+              m.package != package and
+              not StandardLibrary.internal?(m.package) and
+              offers?(m, word)
+            ) do
+              [{m.name, word} | acc]
+            else
+              acc
+            end
+        end
+      end)
+
+      if (List.length(owners) == 1), do: owners, else: []
+    end
+  end
+
+  fn sorted_targets(targets: [{String, String}]) :: [{String, String}] do
+    List.sort(List.uniq(targets), fn a, b ->
+      let {x, _} = a
+      let {y, _} = b
+
+      String.before?(x, y)
+    end)
+  end
+
+  fn action(uri: String, lines: [String], target: {String, String}) :: CodeAction do
+    let {path, name} = target
+    let head = "from #{path} import {"
+    let change = case existing(lines, head, 0) do
+      nil ->
+        case last_import(lines, 0, -1) do
+          -1 -> edit_range(0, 0, 0, "from #{path} import { #{name} }\n\n")
+          last -> edit_range(last + 1, 0, 0, "from #{path} import { #{name} }\n")
+        end
+
+      {n, text} ->
+        let names = List.sort(
+          List.uniq(
+            [
+              name | List.map(
+                String.split(
+                  String.slice(text, String.byte_size(head), String.byte_size(text) - String.byte_size(head) - 1),
+                  ","
+                ),
+                fn part -> String.trim(part) end
+              )
+            ]
+          ),
+          fn a, b -> String.before?(a, b) end
+        )
+
+        edit_range(n, 0, String.byte_size(text), "#{head} #{String.join(names, ", ")} }")
+    end
+    let changes: %{String => [TextEdit]} = Map.put(Map.new(), uri, [change])
+
+    %CodeAction{title: "Import #{name} from #{path}", kind: "quickfix", edit: %WorkspaceEdit{changes: changes}}
+  end
+
+  fn existing(lines: [String], head: String, n: Int) :: {Int, String}? do
+    case lines do
+      [] -> nil
+
+      [text | rest] ->
+        let t = String.trim_end(text)
+
+        if (String.starts_with?(t, head) and String.ends_with?(t, "}")), do: {n, t}, else: existing(rest, head, n + 1)
+    end
+  end
+
+  fn last_import(lines: [String], n: Int, last: Int) :: Int do
+    case lines do
+      [] -> last
+
+      [text | rest] ->
+        if (String.starts_with?(text, "import ") or String.starts_with?(text, "from ")) do
+          last_import(rest, n + 1, n)
+        else
+          last_import(rest, n + 1, last)
+        end
+    end
+  end
+
+  fn edit_range(line: Int, start: Int, stop: Int, text: String) :: TextEdit do
+    %TextEdit{
+      range: %Protocol.Range{
+        start: %Position{line: line, character: start},
+        stop: %Position{line: line, character: stop}
+      },
+      newText: text
+    }
+  end
+end

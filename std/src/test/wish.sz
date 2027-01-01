@@ -1,0 +1,42 @@
+mod Wish do
+  pub struct
+    paper: Paper,
+    names: Bool = false,
+    word: String? = nil,
+    tag: String? = nil,
+    # FILE, or FILE:LINE.
+    places: [String] = []
+
+  pub fn of(args: [String]) :: Wish do
+    read(List.delete(args, "--terminal"), %Wish{paper: Paper.new(List.member?(args, "--terminal"))})
+  end
+
+  fn read(args: [String], sink wish: Wish) :: Wish do
+    case args do
+      [] -> wish
+      ["-v" | rest] -> read(rest, %Wish{wish | names: true})
+      ["-k", word | rest] -> read(rest, %Wish{wish | word: word})
+      ["--only", tag | rest] -> read(rest, %Wish{wish | tag: tag})
+      [place | rest] -> read(rest, %Wish{wish | places: [place | wish.places]})
+    end
+  end
+
+  pub fn wants?(wish: Wish, name: String, file: String, line: Int, tags: [String]) :: Bool do
+    let tagged = case wish.tag do
+      nil -> true
+      tag -> List.member?(tags, tag)
+    end
+    let named = case wish.word do
+      nil -> true
+      word -> String.contains?(name, word)
+    end
+
+    tagged and named and (wish.places == [] or List.any?(wish.places, fn place -> at?(place, file, line) end))
+  end
+
+  fn at?(place: String, file: String, line: Int) :: Bool do
+    place == file or place == "#{file}:#{line}" or String.starts_with?(file, folder(place))
+  end
+
+  fn folder(place: String) :: String, do: if (String.ends_with?(place, "/")), do: copy place, else: place <> "/"
+end

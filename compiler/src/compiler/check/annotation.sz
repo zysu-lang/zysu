@@ -1,0 +1,130 @@
+from compiler.text import { Text }
+from compiler.syntax import { Ast }
+from compiler.types import { Type }
+from compiler.messages import { Msg }
+from compiler.program import { Impls, Mod, Named, Program, Try, Types }
+
+mod Annotation do
+  pub fn places() :: [String], do: type_places() ++ ["fn", "param"]
+
+  pub fn type_places() :: [String], do: ["mod", "struct", "type", "field", "variant"]
+
+  pub fn all(program: Program) :: [Mod] do
+    List.filter(Program.modules(program, program.names), fn m -> m.annotation != nil end)
+  end
+
+  pub fn key(m: Mod) :: String? do
+    case m.annotation do
+      nil -> nil
+      {_, key, _, _} -> key
+    end
+  end
+
+  pub fn places(m: Mod) :: [String] do
+    case m.annotation do
+      nil -> []
+
+      {_, _, written, _} ->
+        let {_, names} = List.unzip(written)
+
+        names
+    end
+  end
+
+  pub fn place_text(place: String) :: String do
+    case place do
+      "mod" -> Msg.text(:note_place_mod, [])
+      "struct" -> Msg.text(:note_place_struct, [])
+      "type" -> Msg.text(:note_place_type, [])
+      "field" -> Msg.text(:note_place_field, [])
+      "fn" -> Msg.text(:note_place_fn, [])
+      "param" -> Msg.text(:note_place_param, [])
+      _ -> Msg.text(:note_place_variant, [])
+    end
+  end
+
+  pub fn places_text(m: Mod) :: String, do: String.join(List.map(places(m), fn place -> place_text(place) end), ", ")
+
+  pub fn written(program: Program, at: Int, site: AnnotationSite, fills: Impls.Env, bound: Type.T) :: Try.T(Ast.Expr) do
+    let slot = site.place <> "_note"
+    let filled = case Named.find(fills, slot) do
+      nil -> {:record, "", []}
+      t -> t
+    end
+
+    case Types.canonical(program, filled) do
+      {:record, name, _} ->
+        case Program.get(program, name) do
+          nil -> {:error, at, Msg.of(:derive_key_missing, [Type.show(bound), slot])}
+          annotation -> filled_in(program, at, site, annotation, Type.show(bound))
+        end
+
+      _ -> {:ok, {:record, at, Type.show(filled), nil, []}}
+    end
+  end
+
+  fn filled_in(program: Program, at: Int, site: AnnotationSite, annotation: Mod, bound: String) :: Try.T(Ast.Expr) do
+    with {:ok, fields} <- options(program, site, annotation) do
+      case Declaration.unset(annotation, fields) do
+        [] -> {:ok, {:record, at, annotation.name, nil, fields}}
+
+        [name | _] ->
+          let {where, required, args} = missing(program, at, site, annotation, {name, bound})
+
+          {:error, where, Msg.of(required, args)}
+      end
+    end
+  end
+
+  fn options(program: Program, site: AnnotationSite, annotation: Mod) :: Try.T([Ast.Field]) do
+    case Program.get(program, site.owner) do
+      nil -> {:ok, []}
+
+      owner ->
+        case List.find(AnnotationSite.written(owner, site), fn note -> written_key(note) == key(annotation) end) do
+          nil -> {:ok, []}
+
+          {:note, _, _, _, given} ->
+            AnnotationOption.fields(%AnnotationOption{program: program, module: owner, annotation: annotation}, given)
+        end
+    end
+  end
+
+  fn written_key(note: Ast.Note) :: String? do
+    let {:note, _, _, key, _} = note
+
+    key
+  end
+
+  pub fn unfilled(program: Program, at: Int, site: AnnotationSite, name: String) :: Msg.T? do
+    case Program.get(program, name) do
+      nil -> nil
+
+      annotation ->
+        case Declaration.unset(annotation, []) do
+          [] -> nil
+          [field | _] -> {:silent, [], [missing(program, at, site, annotation, {field, annotation.scope})]}
+        end
+    end
+  end
+
+  fn missing(program: Program, at: Int, site: AnnotationSite, annotation: Mod, field: {String, String}) :: Msg.Fault do
+    let {name, needed_by} = field
+    let args = [site_text(program, site), Text.or_empty(key(annotation)), name, needed_by]
+
+    {AnnotationSite.position(program, site, at), :note_required, args}
+  end
+
+  fn site_text(program: Program, site: AnnotationSite) :: String do
+    case Program.get(program, site.owner) do
+      nil -> if (site.place == "variant"), do: site.member <> " #{site.index}", else: site.owner
+
+      owner ->
+        case {site.place, List.at(Declaration.fields(owner), site.index)} do
+          {"variant", _} -> site.member <> " #{site.index}"
+          {"field", {name, _}} -> owner.short <> "." <> name
+          _ -> owner.short
+        end
+    end
+  end
+end

@@ -1,0 +1,194 @@
+from compiler.messages import { Msg }
+from compiler.syntax import { Ast, Decl }
+from compiler.program import { Mod, Program }
+from compiler.program.collect import { Collect, Problem }
+
+# Annotations with `fills:`. In `pub annotation OnException, key: :on_exception, on: :fn, fills: on_exception, through:
+# excepted`, the annotated function becomes the option `on_exception` of the program annotation in the same module. The
+# library function `excepted` adapts it and gives the type of the option.
+mod FilledOption do
+  struct
+    library: String,
+    short: String,
+    key: String,
+    option: String,
+    through: Decl,
+    builders: [String]
+
+  pub fn all(files: Collect.Files) :: {Collect.Files, [Problem]} do
+    let known = List.flat_map(files, fn file ->
+      let {_, package, items} = file
+
+      List.flat_map(items, fn item ->
+        case item do
+          {:module, _, name, inner, _} -> declared(Mod.full(package, name), name, inner)
+          _ -> []
+        end
+      end)
+    end)
+
+    if (known == []) do
+      {files, []}
+    else
+      let {changed, problems} = List.unzip(List.map(files, fn file -> in_file(file, known) end))
+
+      {changed, List.flatten(problems)}
+    end
+  end
+
+  fn declared(library: String, short: String, items: [Ast.Item]) :: [FilledOption] do
+    let builders = List.flat_map(items, fn item ->
+      case item do
+        {:annotation, _, _, _, _, key, _, words, _, _} when key != nil and word(words, "builds") -> [key]
+        _ -> []
+      end
+    end)
+
+    List.flat_map(items, fn item ->
+      case item do
+        {:annotation, _, _, _, _, key, _, words, _, _} when key != nil ->
+          case {
+            named(words, "fills"),
+            List.find(Ast.functions(items), fn d -> d.name == named(words, "through") end)
+          } do
+            {option, through} when option != nil and through != nil ->
+              [
+                %FilledOption{
+                  library: library,
+                  short: short,
+                  key: key,
+                  option: option,
+                  through: through,
+                  builders: builders
+                }
+              ]
+
+            _ -> []
+          end
+
+        _ -> []
+      end
+    end)
+  end
+
+  fn word(words: [Ast.Option], wanted: String) :: Bool do
+    List.any?(words, fn option ->
+      let {_, name, _} = option
+
+      name == wanted
+    end)
+  end
+
+  fn named(words: [Ast.Option], wanted: String) :: String? do
+    let found = List.find(words, fn option ->
+      let {_, name, _} = option
+
+      name == wanted
+    end)
+
+    case found do
+      {_, _, {:name, _, name}} -> name
+      _ -> nil
+    end
+  end
+
+  fn in_file(file: {String, String, [Ast.Item]}, known: [FilledOption]) :: {{String, String, [Ast.Item]}, [Problem]} do
+    let {path, package, items} = file
+    let {changed, problems} = List.unzip(List.map(items, fn item ->
+      case item do
+        {:module, at, name, inner, notes} -> in_module(path, {at, name, inner, notes}, Mod.full(package, name), known)
+        _ -> {item, []}
+      end
+    end))
+
+    {{path, package, changed}, List.flatten(problems)}
+  end
+
+  fn in_module(
+    path: String,
+    written: {Int, String, [Ast.Item], [Ast.Note]},
+    full: String,
+    known: [FilledOption]
+  ) :: {Ast.Item, [Problem]} do
+    let {at, name, items, notes} = written
+    let found = List.flat_map(Ast.functions(items), fn d ->
+      List.flat_map(d.notes, fn note ->
+        let {:note, place, owner, key, _} = note
+
+        List.flat_map(known, fn one -> if (one.key == key and owner == one.short), do: [{one, d, place}], else: [] end)
+      end)
+    end)
+
+    let wrong = List.flat_map(List.with_index(found), fn pair ->
+      let {{one, _, place}, index} = pair
+
+      cond do
+        List.any?(List.take(found, index), fn other -> same?(other, one) end) ->
+          Problem.at(path, place, Msg.of(:option_twice, [one.short, one.key]))
+
+        not List.any?(notes, fn note -> builds?(note, one) end) ->
+          Problem.at(path, place, Msg.of(:option_without_program, [one.short, one.key]))
+
+        true -> []
+      end
+    end)
+
+    if (found == [] or wrong != []) do
+      {{:module, at, name, items, notes}, wrong}
+    else
+      let own = List.map(found, fn pair ->
+        let {one, d, _} = pair
+        let made: Ast.Item = {:function, wrapper(one, d)}
+
+        made
+      end)
+      let changed = List.map(notes, fn note ->
+        List.reduce(found, note, fn pair, done ->
+          let {one, _, place} = pair
+
+          if (builds?(done, one)), do: filled(done, one, full, place), else: done
+        end)
+      end)
+
+      {{:module, at, name, items ++ own, changed}, []}
+    end
+  end
+
+  fn same?(other: {FilledOption, Decl, Int}, one: FilledOption) :: Bool do
+    let {before, _, _} = other
+
+    before.library == one.library and before.key == one.key
+  end
+
+  fn builds?(note: Ast.Note, one: FilledOption) :: Bool do
+    let {:note, _, owner, key, _} = note
+
+    owner == one.short and List.member?(one.builders, key)
+  end
+
+  fn filled(note: Ast.Note, one: FilledOption, full: String, place: Int) :: Ast.Note do
+    let {:note, at, owner, key, options} = note
+    let value: Ast.Expr = {:capture, place, Program.reference(full), wrapper_name(one), ""}
+
+    {:note, at, owner, key, options ++ [{place, one.option, value}]}
+  end
+
+  fn wrapper_name(one: FilledOption) :: String, do: "#{one.option}@filled"
+
+  fn wrapper(one: FilledOption, d: Decl) :: Decl do
+    let given = List.map(d.params, fn param ->
+      let {:param, at, name, _, _} = param
+
+      {:name, at, name}
+    end)
+    let own: Ast.Expr = {:call, d.at, {:name, d.at, d.name}, given}
+
+    %Decl{
+      at: d.at,
+      name: wrapper_name(one),
+      params: d.params,
+      ret: one.through.ret,
+      body: {:remote, d.at, Program.reference(one.library), one.through.name, [own]}
+    }
+  end
+end

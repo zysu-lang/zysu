@@ -1,0 +1,166 @@
+from compiler.text import { Text }
+from compiler.types import { Type }
+from compiler.syntax import { Ast, DerivePlace }
+from compiler.program import { Impls, Mod, Named, Program, Types }
+
+mod FormatTarget do
+  pub struct
+    owner: String,
+    member: String,
+    format: String
+
+  pub fn all(program: Program, noted: [Noted]) :: [FormatTarget] do
+    List.uniq(List.flat_map(noted, fn note -> of(program, note) end))
+  end
+
+  fn of(program: Program, noted: Noted) :: [FormatTarget] do
+    case Program.get(program, noted.annotation) do
+      nil -> []
+
+      annotation ->
+        let types = case noted.place do
+          "struct" -> [""]
+          "field" -> [""]
+          "type" -> [noted.member]
+          "variant" -> [noted.member]
+          "fn" -> []
+          "param" -> []
+          _ -> type_names(program, noted.owner)
+        end
+
+        List.map(types, fn name -> %FormatTarget{owner: noted.owner, member: name, format: annotation.scope} end)
+    end
+  end
+
+  fn type_names(program: Program, owner: String) :: [String] do
+    case Program.get(program, owner) do
+      nil -> []
+
+      m ->
+        List.flat_map(m.items, fn item ->
+          case item do
+            {:struct, _, _, _, _, _} -> [""]
+            {:type, _, _, name, _, _, _} -> [name]
+            _ -> []
+          end
+        end)
+    end
+  end
+
+  pub fn derives?(program: Program, owner: String) :: Bool do
+    case Program.get(program, owner) do
+      nil -> false
+
+      m ->
+        List.any?(m.items, fn item ->
+          case item do
+            {:derive, _, _} -> true
+            _ -> false
+          end
+        end)
+    end
+  end
+
+  pub fn of(program: Program, instance: Need.T) :: [FormatTarget] do
+    case instance do
+      {:instance, f, env} ->
+        case Program.get(program, f.module) do
+          nil -> []
+          m -> in_implementation(program, m, env)
+        end
+
+      _ -> []
+    end
+  end
+
+  fn in_implementation(program: Program, m: Mod, env: Impls.Env) :: [FormatTarget] do
+    case m.role do
+      {:impl, _, protocol_name, {:t_named, _, written, _}, _} ->
+        case Program.get(program, protocol_name) do
+          nil -> []
+
+          contract ->
+            List.flat_map(derived_type(program, m, written), fn found -> chosen(program, contract, found, env) end)
+        end
+
+      _ -> []
+    end
+  end
+
+  fn derived_type(program: Program, m: Mod, written: String) :: [{Mod, String}] do
+    case {Program.record_module(program, m, written), Text.last_dot(written)} do
+      {owner, _} when owner != nil ->
+        let name = if (owner.fields == nil), do: Mod.short_of(owner.short), else: ""
+
+        if (derives?(program, owner.name)), do: [{owner, name}], else: []
+
+      {_, dot} when dot != nil ->
+        let name = Mod.short_of(written)
+
+        case Program.find(program, m, String.slice(written, 0, dot)) do
+          nil -> []
+
+          owner ->
+            if (DerivePlace.protocols(Mod.short_of(owner.short), owner.items, name) != []) do
+              [{owner, name}]
+            else
+              []
+            end
+        end
+
+      _ -> []
+    end
+  end
+
+  fn chosen(program: Program, contract: Mod, found: {Mod, String}, env: Impls.Env) :: [FormatTarget] do
+    let {owner, member} = found
+
+    case Named.find(fills(program, contract, env), if (member == ""), do: "struct_note", else: "type_note") do
+      nil -> []
+
+      filled ->
+        case Types.canonical(program, filled) do
+          {:record, name, _} -> in_format(program, name, owner, member)
+          _ -> []
+        end
+    end
+  end
+
+  fn in_format(program: Program, annotation: String, owner: Mod, member: String) :: [FormatTarget] do
+    case Program.get(program, annotation) do
+      nil -> []
+      found -> [%FormatTarget{owner: owner.name, member: member, format: found.scope}]
+    end
+  end
+
+  fn fills(program: Program, contract: Mod, env: Impls.Env) :: Impls.Env do
+    case List.first(List.flat_map(contract.items, fn item -> constraints(item) end)) do
+      nil -> []
+
+      {variable, helper} ->
+        case Named.find(env, variable) do
+          nil -> []
+          bound -> implemented(program, Program.protocol_named(program, contract, helper), bound)
+        end
+    end
+  end
+
+  fn constraints(item: Ast.Item) :: [Ast.Constraint] do
+    case item do
+      {:function, decl} -> decl.constraints
+      _ -> []
+    end
+  end
+
+  fn implemented(program: Program, contract: Mod?, t: Type.T) :: Impls.Env do
+    case contract do
+      nil -> []
+
+      found ->
+        case Impls.find(program, {found.name, t}, []) do
+          nil -> []
+          {implementation, _} -> implementation.fills
+        end
+    end
+  end
+end

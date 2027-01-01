@@ -1,0 +1,27 @@
+from std.net.http import { HttpSender, HttpTransport }
+
+mod H2Client do
+  pub struct
+    origin: String,
+    transport: HttpTransport,
+    enc: HpackTable,
+    dec: HpackTable,
+    table_change: Int,
+    next_id: Int,
+    peer_window: Int,
+    peer_frame: Int,
+    peer_streams: Int,
+    conn_send: Int,
+    credit: Int,
+    buffer: Binary,
+    at: Int,
+    last_allowed: Int,
+    dead: Bool,
+    used: Int,
+    cont: Int,
+    cont_flags: Int,
+    cont_block: [Binary],
+    out: [String],
+    # Writes what the socket did not take at once, until these calls are answered.
+    sender: HttpSender? = nil
+end

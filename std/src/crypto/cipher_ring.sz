@@ -1,0 +1,86 @@
+from std.internal.crypto import { CipherCrypto }
+from std.internal.runtime import { Descriptors, Runtime }
+
+# Several numbered `Cipher` keys, to rotate keys and still open old data. It seals with `current` and opens with the key
+# whose number is in the data.
+#
+# The output is that of `Cipher` after a 5-byte prefix: 1, then the key number in 4 bytes, big-endian. Tink uses the
+# same format for XAES-256-GCM. Numbers go from 0 to 4294967295; another one, or a repeated one, raises.
+mod CipherRing do
+  pub struct
+    current: Int,
+    keys: [{Int, CipherKey}]
+
+  pub fn new(number: Int, key: CipherKey) :: CipherRing do
+    %CipherRing{current: checked(number), keys: [{number, key}]}
+  end
+
+  pub fn also_opens(ring: CipherRing, number: Int, key: CipherKey) :: CipherRing do
+    if (key_of(ring.keys, checked(number)) != nil) do
+      Runtime.bad_argument()
+    else
+      %CipherRing{current: ring.current, keys: [{number, key} | ring.keys]}
+    end
+  end
+
+  pub fn seal(ring: CipherRing, data: Binary, context: Binary? = nil) :: Binary do
+    case key_of(ring.keys, ring.current) do
+      nil -> Runtime.no_match()
+      key -> CipherCrypto.long_sealed(Descriptors.value(key.held), head(ring.current), data, context)
+    end
+  end
+
+  # As `Cipher.open`. An unknown key number is also `:refused`.
+  pub fn open(ring: CipherRing, sealed: Binary, context: Binary? = nil) :: {:ok, Binary} | {:error, :refused} do
+    case opened(ring, sealed, context) do
+      nil -> {:error, :refused}
+      data -> {:ok, data}
+    end
+  end
+
+  # false when the data should be sealed again with the current key. It only reads the prefix, which `open` checks.
+  pub fn current?(ring: CipherRing, sealed: Binary) :: Bool, do: number_in(sealed) == ring.current
+
+  fn opened(ring: CipherRing, sealed: Binary, context: Binary?) :: Binary? do
+    case key_of(ring.keys, number_in(sealed)) do
+      nil -> nil
+      key -> CipherCrypto.long_opened(Descriptors.value(key.held), sealed, head_size(), context)
+    end
+  end
+
+  fn key_of(keys: [{Int, CipherKey}], number: Int) :: CipherKey? do
+    case keys do
+      [] -> nil
+      [{found, key} | rest] -> if (found == number), do: key, else: key_of(rest, number)
+    end
+  end
+
+  fn checked(number: Int) :: Int do
+    if (number < 0 or number > 4294967295), do: Runtime.bad_argument(), else: number
+  end
+
+  fn head_size() :: Int, do: 5
+
+  fn head(number: Int) :: Binary do
+    let made = Binary.new(head_size())
+    let bytes = made.bytes
+
+    bytes[0] = 1
+    bytes[1] = UInt8.wrap(number >>> 24)
+    bytes[2] = UInt8.wrap(number >>> 16)
+    bytes[3] = UInt8.wrap(number >>> 8)
+    bytes[4] = UInt8.wrap(number)
+    made
+  end
+
+  # -1, which is no key number, when the prefix is not ours.
+  fn number_in(sealed: Binary) :: Int do
+    if (sealed.size < head_size() or octet(sealed, 0) != 1) do
+      -1
+    else
+      (octet(sealed, 1) <<< 24) ||| (octet(sealed, 2) <<< 16) ||| (octet(sealed, 3) <<< 8) ||| octet(sealed, 4)
+    end
+  end
+
+  fn octet(sealed: Binary, at: Int) :: Int, do: UInt8.to_int(Binary.at(sealed, at))
+end

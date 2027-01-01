@@ -1,0 +1,19 @@
+mod OsCpus do
+  extern "C" do
+    fn sysconf(name: Int32) :: Int
+  end
+
+  fn online() :: Int do
+    let seen = sysconf(58)
+
+    if (seen < 1) do 1 else seen end
+  end
+
+  pub fn available() :: Int, do: online()
+
+  pub fn host() :: Int, do: online()
+
+  pub fn current() :: Int, do: 0
+
+  pub fn quota() :: Int, do: 0
+end
