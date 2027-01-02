@@ -18,7 +18,14 @@ mod Collect do
   end
 
   pub fn run_homed(files: Files, texts: %{String => String}, homes: %{String => String}) :: Result do
-    let {p1, typed} = typed(files, %Program{Program.empty() | texts: texts, homes: homes})
+    let {p, found} = imported(files, %Program{Program.empty() | texts: texts, homes: homes})
+
+    declared(p, found)
+  end
+
+  # The rest of `run`, for the program that `imports` gives.
+  pub fn declared(sink p: Program, found: [Problem]) :: Result do
+    let {p1, typed} = each_module(p, p.names, fn p, m -> DeclaredType.all(p, m) end, found)
     let {p2, checked} = each_module(
       p1,
       p1.names,
@@ -26,7 +33,7 @@ mod Collect do
       typed
     )
     let {p3, implemented} = ImplTable.filled(p2, checked)
-    let {p4, declared} = with_functions(p3, implemented)
+    let {p4, declared} = with_functions(p3, p3.names, implemented)
     let {p5, linked} = each_module(p4, p4.names, fn p, m -> {m, ImportLink.unoffered(p, m)} end, declared)
 
     {Program.indexed(p5), linked}
@@ -35,12 +42,23 @@ mod Collect do
   pub fn imports(files: Files) :: Result, do: imported(files, Program.empty())
 
   fn imported(files: Files, sink start: Program) :: Result do
-    let {p1, registered} = ModuleRegistry.all(files, start, [])
-    let {p2, _} = each_module(p1, p1.names, fn p, m -> {ImportForm.settled(p, m), []} end, [])
-    let p3 = %Program{p2 | prelude: Prelude.modules(p2)}
-    let {p4, linked} = each_module(p3, p3.names, fn p, m -> ImportLink.linked(p, m) end, registered)
+    let {p, registered} = ModuleRegistry.all(files, start, [])
+    let settled = settled(p, p.names)
+    let known = %Program{settled | prelude: Prelude.modules(settled)}
 
-    each_module(p4, p4.names, fn p, m -> ImplBinding.bound(p, m) end, linked)
+    linked(known, known.names, registered)
+  end
+
+  fn settled(sink p: Program, names: [String]) :: Program do
+    let {done, _} = each_module(p, names, fn p, m -> {ImportForm.settled(p, m), []} end, [])
+
+    done
+  end
+
+  fn linked(sink p: Program, names: [String], found: [Problem]) :: Result do
+    let {next, linked} = each_module(p, names, fn p, m -> ImportLink.linked(p, m) end, found)
+
+    each_module(next, names, fn p, m -> ImplBinding.bound(p, m) end, linked)
   end
 
   fn typed(files: Files, sink start: Program) :: Result do
@@ -49,9 +67,28 @@ mod Collect do
     each_module(p, p.names, fn p, m -> DeclaredType.all(p, m) end, imported)
   end
 
+  # For `CollectAgain`: each step only for these modules, and without the problems.
+  pub fn linked_only(p: Program, names: [String]) :: Program do
+    let {done, _} = linked(settled(copy p, names), names, [])
+
+    done
+  end
+
+  pub fn typed_only(p: Program, names: [String]) :: Program do
+    let {done, _} = each_module(copy p, names, fn p, m -> DeclaredType.all(p, m) end, [])
+
+    done
+  end
+
+  pub fn functions_only(p: Program, names: [String]) :: Program do
+    let {done, _} = with_functions(copy p, names, [])
+
+    done
+  end
+
   # Functions do not depend on other modules, so this runs in parallel.
-  fn with_functions(sink p: Program, found: [Problem]) :: Result do
-    let modules = Parallel.map(Program.modules(p, p.names), 24, fn m -> DeclaredFunction.all(p, m) end)
+  fn with_functions(sink p: Program, names: [String], found: [Problem]) :: Result do
+    let modules = Parallel.map(Program.modules(p, names), 24, fn m -> DeclaredFunction.all(p, m) end)
     let problems = List.flat_map(modules, fn marked ->
       let {m, faults} = marked
 

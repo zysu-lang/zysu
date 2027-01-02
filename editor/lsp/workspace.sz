@@ -26,61 +26,32 @@ end
 
 mod Workspace do
   pub type Found = {String, String, Decl}
+  pub type Unused = {String, Int, String}
   pub type Faults = [{String, [Diagnostic]}]
 
-  pub fn resolve(
-    docs: %{String => String},
-    uri: String,
-    items: [Ast.Item],
-    at: Int,
-    module: String?,
-    name: String,
-    arity: Int
-  ) :: Found? do
-    case load(docs, uri) do
+  pub fn resolve(file: Reading, at: Int, module: String?, name: String, arity: Int) :: Found? do
+    let p = file.program
+
+    case in_file(Program.get(p, Mod.full(file.package, owner(file.items, at, "Main"))), file.path) do
       nil -> nil
 
-      loaded ->
-        let {p, _} = Collect.imports(loaded.files)
-        let sources = all(loaded)
+      source ->
+        case selected(p, source, module, name, arity) do
+          [{target, d}] ->
+            let text = Map.get(p.texts, target)
 
-        case Program.get(p, Mod.full(loaded.package, owner(items, at, "Main"))) do
-          nil -> nil
+            if (text == nil), do: nil, else: {uri_of(target), text, d}
 
-          source ->
-            if (source.file == loaded.path) do
-              case selected(p, source, module, name, arity) do
-                [{file, d}] -> destination(sources, file, d)
-                _ -> nil
-              end
-            else
-              nil
-            end
+          _ -> nil
         end
     end
   end
 
-  pub fn view(
-    docs: %{String => String},
-    uri: String,
-    items: [Ast.Item],
-    at: Int
-  ) :: {Program, Mod, %{String => String}}? do
-    case load(docs, uri) do
-      nil -> nil
-
-      loaded ->
-        let {p, _} = Collect.imports(loaded.files)
-
-        case in_file(Program.get(p, Mod.full(loaded.package, owner(items, at, "Main"))), loaded.path) do
-          nil ->
-            case any_in_file(p, p.names, loaded.path) do
-              nil -> nil
-              m -> {p, m, texts(loaded)}
-            end
-
-          m -> {p, m, texts(loaded)}
-        end
+  # The module around this place of the file.
+  pub fn module_at(p: Program, path: String, package: String, items: [Ast.Item], at: Int) :: Mod? do
+    case in_file(Program.get(p, Mod.full(package, owner(items, at, "Main"))), path) do
+      nil -> any_in_file(p, p.names, path)
+      m -> m
     end
   end
 
@@ -109,47 +80,33 @@ mod Workspace do
     List.reverse(declarations(items, file, name, -1, private, []))
   end
 
-  pub fn program(docs: %{String => String}, uri: String) :: {Program, String}? do
-    case load(docs, uri) do
-      nil -> nil
+  # Entries that no program of this view uses: file, position, text. `p` has the types.
+  pub fn forgotten(view: View, p: Program) :: [Unused] do
+    if (Entries.any?(view.files)) do
+      let project = view.place.project
+      let scope = %Forgotten{
+        own: fn m -> project != nil and View.own?(view, m.file) end,
+        elsewhere: fn -> Discover.unread(List.take(view.place.own, 1), Map.keys(view.known)) end
+      }
+      let outside = List.uniq(List.flat_map(view.files, fn file ->
+        let {path, package, _} = file
 
-      loaded ->
-        let {p, _} = Collect.imports(loaded.files)
+        if (View.own?(view, path)), do: [], else: [Package.head(package)]
+      end))
+      let listed = PackageLists.opened(p, view.files, outside)
 
-        {p, loaded.package}
+      List.map(Entries.expand(listed.program, listed.files, scope).forgotten, fn problem ->
+        let {file, fault} = problem
+        let {at, _, _} = fault
+
+        {file, at, Msg.shown(fault)}
+      end)
+    else
+      []
     end
   end
 
-  # Entries that no program uses, in all the loaded files: file, position, text.
-  pub fn forgotten(docs: %{String => String}, uri: String) :: [{String, Int, String}] do
-    case load(docs, uri) do
-      nil -> []
-
-      loaded ->
-        if (Entries.any?(loaded.files)) do
-          let project = project_dir(parent(loaded.path))
-          let {read, _} = List.unzip(all(loaded))
-          let scope = %Forgotten{
-            own: fn m -> project != nil and project_dir(parent(m.file)) == project end,
-            elsewhere: fn -> Discover.unread(own_root(project, loaded.path), read) end
-          }
-
-          let types = Collect.types(loaded.files, texts(loaded))
-          let listed = PackageLists.opened(types, loaded.files, outside(loaded))
-
-          List.map(Entries.expand(listed.program, listed.files, scope).forgotten, fn problem ->
-            let {file, fault} = problem
-            let {at, _, _} = fault
-
-            {file, at, Msg.shown(fault)}
-          end)
-        else
-          []
-        end
-    end
-  end
-
-  pub fn of_file(found: [{String, Int, String}], uri: String) :: [{Int, String}] do
+  pub fn of_file(found: [Unused], uri: String) :: [{Int, String}] do
     List.flat_map(found, fn one ->
       let {file, at, text} = one
 
@@ -194,20 +151,13 @@ mod Workspace do
     if (project == nil), do: [], else: List.take(source_roots(project, parent(path), path), 1)
   end
 
-  pub fn hints(docs: %{String => String}, uri: String) :: [Scope.Hint] do
-    case load(docs, uri) do
-      nil -> []
-
-      loaded ->
-        let {p, _} = Collect.run(loaded.files, texts(loaded))
-
-        List.fold(p.names, [], fn name, found ->
-          case Program.get(p, name) do
-            nil -> found
-            m -> if (m.file == loaded.path), do: function_hints(p, m, m.funs, found), else: found
-          end
-        end)
-    end
+  pub fn hints_in(p: Program, path: String) :: [Scope.Hint] do
+    List.fold(p.names, [], fn name, found ->
+      case Program.get(p, name) do
+        nil -> found
+        m -> if (m.file == path), do: function_hints(p, m, m.funs, found), else: found
+      end
+    end)
   end
 
   fn function_hints(p: Program, m: Mod, funs: [Fun], acc: [Scope.Hint]) :: [Scope.Hint] do
@@ -227,7 +177,7 @@ mod Workspace do
   pub fn check(docs: %{String => String}, uri: String, kept: Kept) :: {Faults, Kept} do
     case untold(uri) do
       nil ->
-        case loaded(docs, uri, true) do
+        case loaded(docs, uri) do
           nil -> {[], Kept.unread(kept)}
           loaded -> checked_once(loaded, kept)
         end
@@ -396,21 +346,19 @@ mod Workspace do
     end
   end
 
-  fn load(docs: %{String => String}, uri: String) :: Loaded?, do: loaded(docs, uri, false)
-
-  fn loaded(docs: %{String => String}, uri: String, started: Bool) :: Loaded? do
+  fn loaded(docs: %{String => String}, uri: String) :: Loaded? do
     case path_of(uri) do
       nil -> nil
 
       path ->
-        let overlay = List.fold(Map.pairs(docs), Map.new(), fn entry, acc -> add_open(entry, acc) end)
+        let overlay = overlay(docs)
         let folder = parent(path)
         let project = project_dir(folder)
         let roots = source_roots(project, folder, path)
         let library_root = std_root(project)
         let in_library = library_root != "" and String.starts_with?(path, library_root <> "/")
         let package = if (in_library), do: Package.std_at(path, library_root), else: Package.among(path, roots)
-        let first = if (started), do: List.uniq([package | start_package(project)]), else: [package]
+        let first = List.uniq([package | start_package(project)])
         let initial = if (in_library), do: {:ok, {{[], []}, []}}, else: Discover.from_packages(roots, first, overlay)
 
         case initial do
@@ -436,8 +384,26 @@ mod Workspace do
     end
   end
 
+  # The text of each open file, by path.
+  pub fn overlay(docs: %{String => String}) :: %{String => String} do
+    List.fold(Map.pairs(docs), Map.new(), fn entry, acc -> add_open(entry, acc) end)
+  end
+
+  pub fn place(path: String) :: View.Place do
+    let folder = parent(path)
+    let project = project_dir(folder)
+    let std = std_root(project)
+    let {own, libraries} = roots_of(project, folder, path)
+
+    if (std != "" and String.starts_with?(path, std <> "/")) do
+      %View.Place{project: project, own: [], libraries: [], std: std, in_std: true}
+    else
+      %View.Place{project: project, own: own, libraries: libraries, std: std, in_std: false}
+    end
+  end
+
   # The package of the project's entry, so that code it reaches is checked too.
-  fn start_package(project: String?) :: [String] do
+  pub fn start_package(project: String?) :: [String] do
     case project do
       nil -> []
 
@@ -450,13 +416,6 @@ mod Workspace do
   end
 
   fn all(loaded: Loaded) :: [Compile.Source], do: loaded.given ++ loaded.library
-
-  fn destination(sources: [Compile.Source], file: String, d: Decl) :: Found? do
-    case sources do
-      [] -> nil
-      [{path, text} | rest] -> if (path == file), do: {uri_of(file), text, d}, else: destination(rest, file, d)
-    end
-  end
 
   fn owner(items: [Ast.Item], at: Int, current: String) :: String do
     case items do
@@ -543,7 +502,7 @@ mod Workspace do
     end
   end
 
-  fn registered(parsed: [Compile.Parsed], roots: [String], library: String, acc: Collect.Files) :: Collect.Files do
+  pub fn registered(parsed: [Compile.Parsed], roots: [String], library: String, acc: Collect.Files) :: Collect.Files do
     case parsed do
       [] -> acc
 
@@ -557,18 +516,25 @@ mod Workspace do
   end
 
   fn source_roots(project: String?, folder: String, path: String) :: [String] do
+    let {own, libraries} = roots_of(project, folder, path)
+
+    own ++ libraries
+  end
+
+  # Those of the project, and those of its libraries.
+  fn roots_of(project: String?, folder: String, path: String) :: {[String], [String]} do
     case project do
-      nil -> [folder]
+      nil -> {[folder], []}
 
       root ->
         case Project.read_at(root) do
-          {:error, _} -> [folder]
+          {:error, _} -> {[folder], []}
 
           {:ok, config} ->
             let src = if (config.root == "." or config.root == ""), do: root, else: absolute(root, config.root)
             let own = if (String.starts_with?(path, src <> "/")), do: [src], else: [src, folder]
 
-            own ++ Project.library_roots(config, root)
+            {own, Project.library_roots(config, root)}
         end
     end
   end
@@ -594,7 +560,7 @@ mod Workspace do
     end
   end
 
-  fn std_sources(root: String, overlay: %{String => String}) :: [Compile.Source] do
+  pub fn std_sources(root: String, overlay: %{String => String}) :: [Compile.Source] do
     case Discover.library_for(root, Target.tags(Target.host())) do
       {:ok, sources} ->
         List.map(sources, fn source ->

@@ -1,15 +1,22 @@
 from std.io import { File }
 from compiler.syntax import { Ast }
 from std.text.Json import { Value }
+from compiler.check import { Scope }
 from compiler.messages import { Msg }
+from compiler.program import { Program }
 from compiler.pipeline import { DeepStack }
 from compiler.syntax.lexer import { Lexer }
 from std.os import { Clock, Mailbox, Process }
 from std.io.Console import { read, read_line, write }
 
 mod State do
-  # `:checked` has the project folder, its errors, and what to keep for the next check.
-  pub type Event = {:wire, String} | :closed | {:checked, String, Workspace.Faults, Kept}
+  # `:checked` has the project folder, its errors, and what to keep for the next check. `:looked` comes after it, with
+  # the entries that no program uses, the views, and the `edits` it saw.
+  pub type Event =
+    | {:wire, String}
+    | :closed
+    | {:checked, String, Workspace.Faults, Kept}
+    | {:looked, String, [Workspace.Unused], [View], Int}
 
   pub struct
     docs: %{String => String},
@@ -31,6 +38,12 @@ mod State do
     targets: %{String => String},
     told: %{String => Workspace.Faults},
     kept: %{String => Kept},
+    # What the requests read, the last one first.
+    views: [View] = [],
+    # For each project, the entries that no program uses. As the errors, they stay until the next check.
+    forgotten: %{String => [Workspace.Unused]},
+    # Counts what may change the answers.
+    edits: Int = 0,
     watches: Bool = false,
     own: OwnProgram?,
     old: Bool = false
@@ -56,6 +69,7 @@ mod Server do
       targets: Map.new(),
       told: Map.new(),
       kept: Map.new(),
+      forgotten: Map.new(),
       own: OwnProgram.now()
     }
 
@@ -164,7 +178,12 @@ mod Server do
         let kept = Map.get_or(state.kept, project, Kept.none())
         let pid = Mailbox.pid(box)
         let noticed = List.member?(state.moved, project)
-        let _ = spawn fn -> checked_elsewhere(pid, project, {docs, uri, noticed}, kept) end
+        let views = state.views
+        let edits = state.edits
+        let _ = spawn fn ->
+          checked_elsewhere(pid, project, {docs, uri, noticed}, kept)
+          looked_elsewhere(pid, project, {docs, uri, edits}, views)
+        end
 
         let first = if (others == []), do: nil, else: state.noticed
 
@@ -200,6 +219,30 @@ mod Server do
 
     send pid, {:checked, project, found, next}
     :ok
+  end
+
+  # Reads what the next requests need, so that not even the first one has to wait for it.
+  fn looked_elsewhere(pid: Pid(State.Event), project: String, asked: {Docs, String, Int}, views: [View]) :: :ok do
+    let {docs, uri, edits} = asked
+    let {found, next} = case DeepStack.run(fn -> looked(docs, uri, views) end) do
+      {:ok, all} -> all
+      {:error, _} -> {[], []}
+    end
+
+    send pid, {:looked, project, found, next, edits}
+    :ok
+  end
+
+  fn looked(docs: Docs, uri: String, views: [View]) :: {[Workspace.Unused], [View]} do
+    let {view, next} = View.of(views, docs, uri)
+
+    if (view == nil or not List.any?(Map.values(docs), &annotated?/1)) do
+      {[], next}
+    else
+      let {found, done} = View.forgotten(view)
+
+      {found, [done | List.drop(next, 1)]}
+    end
   end
 
   fn wait_ms(state: State) :: Int do
@@ -239,13 +282,29 @@ mod Server do
         let same = Map.get(state.told, project) == found
         let calm = if (same), do: state.calm + 1, else: 0
         let free = %State{state | running: nil, calm: calm, kept: Map.put(copy state.kept, project, kept)}
-        let uri = Map.get_or(state.targets, project, "")
-        let idle = if (kept.news and Map.has?(state.docs, uri)), do: reported(free, uri), else: free
         let shown = same and kept.same
 
         # If the project changed meanwhile, these errors are stale; it is already waiting again.
-        if (state.stale or state.old or shown), do: loop(box, idle), else: loop(box, published(idle, project, found))
+        if (state.stale or state.old or shown), do: loop(box, free), else: loop(box, published(free, project, found))
+
+      {:looked, project, found, views, edits} ->
+        if (edits != state.edits), do: loop(box, state), else: loop(box, told_unused(state, project, found, views))
     end
+  end
+
+  fn told_unused(given: State, project: String, found: [Workspace.Unused], views: [View]) :: State do
+    let state = %State{given | views: views, forgotten: Map.put(copy given.forgotten, project, found)}
+    let open = List.filter(Map.keys(state.docs), fn uri -> Workspace.project_of(uri) == project end)
+
+    List.fold(open, state, fn uri, all ->
+      let next = with_fast(all, uri)
+
+      # With the errors of the check, which are already shown.
+      if (Map.get(next.fast, uri) != Map.get(all.fast, uri)) do
+        publish(uri, final_list(next, uri))
+      end
+      next
+    end)
   end
 
   fn deferred(state: State) :: State do
@@ -286,7 +345,8 @@ mod Server do
 
   # Any project may depend on any file, through a path dependency or a link. Only reading the project again can tell,
   # and the check stops there when nothing is new.
-  fn moved(state: State, uris: [String]) :: State do
+  fn moved(given: State, uris: [String]) :: State do
+    let state = %State{given | views: View.doubted(given.views, uris), edits: given.edits + 1}
     let projects = List.uniq(Map.keys(state.told) ++ List.map(Map.keys(state.docs), &Workspace.project_of/1))
 
     List.fold(projects, state, fn project, all ->
@@ -385,17 +445,17 @@ mod Server do
 
       {:semanticTokens, m} -> asked(state, colors(state.docs, m.id, m.params))
 
-      {:inlayHint, m} -> asked(state, inlay_hints(state.docs, m.id, m.params))
+      {:inlayHint, m} -> inlay_hints(state, m.id, m.params)
 
-      {:definition, m} -> asked(state, navigation(state.docs, m.id, m.params, :definition))
+      {:definition, m} -> navigation(state, m.id, m.params, :definition)
 
-      {:hover, m} -> asked(state, navigation(state.docs, m.id, m.params, :hover))
+      {:hover, m} -> navigation(state, m.id, m.params, :hover)
 
-      {:completion, m} -> asked(state, completion(state.docs, m.id, m.params))
+      {:completion, m} -> completion(state, m.id, m.params)
 
-      {:codeAction, m} -> asked(state, code_actions(state.docs, m.id, m.params))
+      {:codeAction, m} -> code_actions(state, m.id, m.params)
 
-      {:references, m} -> asked(state, references(state.docs, m.id, m.params))
+      {:references, m} -> references(state, m.id, m.params)
 
       {:formatting, m} -> asked(state, formatting(state.docs, m.id, m.params))
 
@@ -436,124 +496,152 @@ mod Server do
     end
   end
 
-  fn inlay_hints(docs: Docs, id: Value, params: InlayHintParams) :: :ok do
-    case Inlays.requested(params.range) do
-      nil -> refused(id, -32602, "Invalid text document range")
-      range -> inlay_in(docs, id, params.textDocument.uri, range)
-    end
+  # The view of this file, kept for the next requests.
+  fn viewed(state: State, uri: String) :: {View?, State} do
+    let {view, views} = View.of(state.views, state.docs, uri)
+
+    {view, %State{state | views: views}}
   end
 
-  fn inlay_in(docs: Docs, id: Value, uri: String, range: Inlays.Window) :: :ok do
-    case Map.get(docs, uri) do
-      nil -> send_text(Protocol.respond(id, {:inlays, []}))
-      src -> inlay_src(docs, id, uri, src, range)
-    end
-  end
+  fn hinted(state: State, view: View?, uri: String) :: {[Scope.Hint], State} do
+    let path = Workspace.path_of(uri)
 
-  fn inlay_src(docs: Docs, id: Value, uri: String, src: String, range: Inlays.Window) :: :ok do
-    case Lexer.run(src) do
-      {:error, _, _} ->
-        send_text(Protocol.respond(id, {:inlays, []}))
-
-      {:ok, toks} ->
-        let found = Inlays.render(src, toks, Workspace.hints(docs, uri), range)
-
-        send_text(Protocol.respond(id, {:inlays, found}))
-    end
-  end
-
-  fn navigation(docs: Docs, id: Value, params: PositionParams, action: Document.Navigation) :: :ok do
-    let position = params.position
-
-    if (position.line < 0 or position.character < 0) do
-      refused(id, -32602, "Invalid text document position")
+    if (view == nil or path == nil) do
+      {[], state}
     else
-      let uri = params.textDocument.uri
+      let {hints, next} = View.hints(view, path)
 
-      case Map.get(docs, uri) do
-        nil ->
-          send_text(Protocol.respond(id, :nothing))
+      {hints, %State{state | views: [next | List.drop(state.views, 1)]}}
+    end
+  end
 
-        src ->
-          case Document.parse(src) do
-            {:errors, _} ->
-              send_text(Protocol.respond(id, :nothing))
+  fn inlay_hints(state: State, id: Value, params: InlayHintParams) :: State do
+    let uri = params.textDocument.uri
+    let range = Inlays.requested(params.range)
+    let src = Map.get(state.docs, uri)
 
-            {:ok, items, toks} ->
-              let found = Document.navigate(docs, src, uri, items, toks, position.line, position.character, action)
+    cond do
+      range == nil -> asked(state, refused(id, -32602, "Invalid text document range"))
 
-              send_text(Protocol.respond(id, found))
-          end
+      src == nil -> answered(state, id, {:inlays, []})
+
+      true ->
+        case Lexer.run(src) do
+          {:error, _, _} -> answered(state, id, {:inlays, []})
+
+          {:ok, toks} ->
+            let {view, next} = viewed(state, uri)
+            let {hints, done} = hinted(next, view, uri)
+
+            answered(done, id, {:inlays, Inlays.render(src, toks, hints, range)})
+        end
+    end
+  end
+
+  # The file where a request points, when it is open and right.
+  fn pointed(state: State, uri: String) :: {{View, Reading}?, State} do
+    let src = Map.get(state.docs, uri)
+    let path = Workspace.path_of(uri)
+
+    if (src == nil or path == nil) do
+      {nil, state}
+    else
+      case Document.parse(src) do
+        {:errors, _} -> {nil, state}
+
+        {:ok, items, toks} ->
+          let {view, next} = viewed(state, uri)
+          let file = %Reading{
+            program: if (view == nil), do: Program.empty(), else: view.program,
+            package: if (view == nil), do: "", else: View.package(view, path),
+            path: path,
+            text: src,
+            items: items,
+            toks: toks
+          }
+
+          {if (view == nil), do: nil, else: {view, file}, next}
       end
     end
   end
 
-  fn references(docs: Docs, id: Value, params: ReferencesParams) :: :ok do
+  fn navigation(state: State, id: Value, params: PositionParams, action: Document.Navigation) :: State do
+    let position = params.position
+    let uri = params.textDocument.uri
+
+    if (position.line < 0 or position.character < 0) do
+      asked(state, refused(id, -32602, "Invalid text document position"))
+    else
+      let {found, next} = pointed(state, uri)
+
+      case found do
+        nil -> answered(next, id, :nothing)
+
+        {view, file} ->
+          let {hints, done} = if (action == :hover and Document.value?(file, position.line, position.character)) do
+            hinted(next, view, uri)
+          else
+            {[], next}
+          end
+
+          answered(done, id, Document.navigate(file, hints, position.line, position.character, action))
+      end
+    end
+  end
+
+  fn references(state: State, id: Value, params: ReferencesParams) :: State do
     let include = case params.context do
       nil -> false
       context -> context.includeDeclaration
     end
     let position = params.position
-    let uri = params.textDocument.uri
 
     if (position.line < 0 or position.character < 0) do
-      refused(id, -32602, "Invalid text document position")
+      asked(state, refused(id, -32602, "Invalid text document position"))
     else
-      case Map.get(docs, uri) do
-        nil ->
-          send_text(Protocol.respond(id, :nothing))
+      let {found, next} = pointed(state, params.textDocument.uri)
 
-        src ->
-          case Document.parse(src) do
-            {:errors, _} ->
-              send_text(Protocol.respond(id, :nothing))
-
-            {:ok, items, toks} ->
-              let found = Document.navigate(
-                docs,
-                src,
-                uri,
-                items,
-                toks,
-                position.line,
-                position.character,
-                {:references, include}
-              )
-
-              send_text(Protocol.respond(id, found))
-          end
+      case found do
+        nil -> answered(next, id, :nothing)
+        {_, file} -> answered(next, id, {:locations, References.of(file, position.line, position.character, include)})
       end
     end
   end
 
-  fn completion(docs: Docs, id: Value, params: PositionParams) :: :ok do
+  fn completion(state: State, id: Value, params: PositionParams) :: State do
     let position = params.position
+    let uri = params.textDocument.uri
+    let src = Map.get(state.docs, uri)
+    let path = Workspace.path_of(uri)
 
-    if (position.line < 0 or position.character < 0) do
-      refused(id, -32602, "Invalid text document position")
-    else
-      let uri = params.textDocument.uri
+    cond do
+      position.line < 0 or position.character < 0 ->
+        asked(state, refused(id, -32602, "Invalid text document position"))
 
-      case Map.get(docs, uri) do
-        nil ->
-          send_text(Protocol.respond(id, {:completion, []}))
+      src == nil or path == nil -> answered(state, id, {:completion, []})
 
-        src ->
-          case Workspace.program(docs, uri) do
-            nil ->
-              send_text(Protocol.respond(id, {:completion, []}))
+      true ->
+        let {view, next} = viewed(state, uri)
 
-            {p, _} ->
-              let at = Place.offset(src, Place.start(), position.line, position.character)
-              let found = case Imports.completion(p, src, position.line, position.character) do
-                [] -> Imports.items(OptionModules.completion(docs, uri, src, at))
-                names -> names
-              end
-
-              send_text(Protocol.respond(id, {:completion, found}))
+        if (view == nil) do
+          answered(next, id, {:completion, []})
+        else
+          let at = Place.offset(src, Place.start(), position.line, position.character)
+          let found = case Imports.completion(view.program, src, position.line, position.character) do
+            [] -> Imports.items(OptionModules.completion(src, at, fn text -> written(next, uri, text) end, path))
+            names -> names
           end
-      end
+
+          answered(next, id, {:completion, found})
+        end
     end
+  end
+
+  # The view if this file had another text.
+  fn written(state: State, uri: String, text: String) :: View? do
+    let {view, _} = View.of(state.views, Map.put(copy state.docs, uri, text), uri)
+
+    view
   end
 
   fn document_symbols(docs: Docs, id: Value, params: OutlineParams) :: :ok do
@@ -576,37 +664,29 @@ mod Server do
     end
   end
 
-  fn code_actions(docs: Docs, id: Value, params: CodeActionParams) :: :ok do
-    case params.range do
-      nil ->
-        refused(id, -32602, "Invalid text document position")
+  fn code_actions(state: State, id: Value, params: CodeActionParams) :: State do
+    let uri = params.textDocument.uri
+    let src = Map.get(state.docs, uri)
+    let path = Workspace.path_of(uri)
+    let range = params.range
 
-      range ->
-        action_in(docs, id, params.textDocument.uri, range)
-    end
-  end
+    cond do
+      range == nil or range.start.line < 0 or range.start.character < 0 ->
+        asked(state, refused(id, -32602, "Invalid text document position"))
 
-  fn action_in(docs: Docs, id: Value, uri: String, range: Protocol.Range) :: :ok do
-    let position = range.start
+      src == nil or path == nil -> answered(state, id, {:actions, []})
 
-    if (position.line < 0 or position.character < 0) do
-      refused(id, -32602, "Invalid text document position")
-    else
-      case Map.get(docs, uri) do
-        nil ->
-          send_text(Protocol.respond(id, {:actions, []}))
+      true ->
+        let {view, next} = viewed(state, uri)
+        let found = if (view == nil) do
+          []
+        else
+          let package = View.package(view, path)
 
-        src ->
-          case Workspace.program(docs, uri) do
-            nil ->
-              send_text(Protocol.respond(id, {:actions, []}))
+          Imports.actions(view.program, package, uri, src, range.start.line, range.start.character)
+        end
 
-            {p, package} ->
-              let found = Imports.actions(p, package, uri, src, position.line, position.character)
-
-              send_text(Protocol.respond(id, {:actions, found}))
-          end
-      end
+        answered(next, id, {:actions, found})
     end
   end
 
@@ -625,7 +705,7 @@ mod Server do
   end
 
   fn reset(state: State, uri: String, src: String, delay: Int) :: State do
-    let next = %State{state | docs: Map.put(copy state.docs, uri, src)}
+    let next = %State{state | docs: Map.put(copy state.docs, uri, src), edits: state.edits + 1}
 
     reported(changed_in(next, Workspace.project_of(uri), uri, delay, true), uri)
   end
@@ -643,7 +723,13 @@ mod Server do
       _ ->
         let given = if (text == nil), do: "", else: text
 
-        changed_in(%State{state | docs: Map.put(copy state.docs, uri, given)}, project, uri, 0, true)
+        changed_in(
+          %State{state | docs: Map.put(copy state.docs, uri, given), edits: state.edits + 1},
+          project,
+          uri,
+          0,
+          true
+        )
     end
   end
 
@@ -653,6 +739,7 @@ mod Server do
     let shown = flagged or Map.get_or(state.fast, uri, []) != []
     let next = %State{
       state | docs: Map.delete(copy state.docs, uri),
+      edits: state.edits + 1,
       fast: Map.delete(copy state.fast, uri),
       told: Map.map_values(state.told, fn found -> List.filter(found, fn pair -> pair_uri(pair) != uri end) end)
     }
@@ -666,35 +753,27 @@ mod Server do
     send_text(Protocol.published(uri, found))
   end
 
-  # Also the open files in the same folder: naming a module here can make the functions of another file used.
   fn reported(state: State, uri: String) :: State do
-    if (state.old), do: state, else: reported_now(state, uri)
+    let next = with_fast(state, uri)
+    let found = Map.get(next.fast, uri)
+
+    # Errors from the last full check stay until the next one, or they would blink at each key.
+    if (found != nil and Map.get(state.fast, uri) != found) do
+      publish(uri, found)
+    end
+    next
   end
 
-  fn reported_now(state: State, uri: String) :: State do
-    let docs = state.docs
-    let beside = List.filter(Map.pairs(docs), fn doc ->
-      let {other, src} = doc
+  fn with_fast(state: State, uri: String) :: State do
+    let src = Map.get(state.docs, uri)
 
-      other == uri or (Workspace.folder(other) == Workspace.folder(uri) and annotated?(src))
-    end)
-    let asked = List.any?(beside, fn doc ->
-      let {_, src} = doc
+    if (state.old or src == nil) do
+      state
+    else
+      let forgotten = Map.get_or(state.forgotten, Workspace.project_of(uri), [])
 
-      annotated?(src)
-    end)
-    let forgotten = if (asked), do: Workspace.forgotten(docs, uri), else: []
-
-    List.fold(beside, state, fn doc, acc ->
-      let {other, src} = doc
-      let found = fast_list(src, Workspace.of_file(forgotten, other))
-
-      # Errors from the last full check stay until the next one, or they would blink at each key.
-      if (Map.get(acc.fast, other) != found) do
-        publish(other, found)
-      end
-      %State{acc | fast: Map.put(copy acc.fast, other, found)}
-    end)
+      %State{state | fast: Map.put(copy state.fast, uri, fast_list(src, Workspace.of_file(forgotten, uri)))}
+    end
   end
 
   fn fast_list(src: String, forgotten: [{Int, String}]) :: [Diagnostic] do

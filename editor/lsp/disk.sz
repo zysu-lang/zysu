@@ -1,0 +1,83 @@
+from std.os import { Clock }
+from std.io import { File, FileInfo }
+from builder.system import { Folder, Path }
+
+# Tells whether something on the disk changed without reading it again.
+mod Disk do
+  # The size and the time of the last change. Nil when it is missing, or changed so recently that another change could
+  # have the same time.
+  pub type Stamp = {Int, Int}?
+
+  # What a folder had: only the names that can add or take away a package.
+  pub type Listing = {String, Stamp, [String]}
+
+  # Take it before reading the file: a change in between is then seen the next time.
+  pub fn stamp(path: String) :: Stamp do
+    case File.info(path) do
+      {:ok, %FileInfo{size: size, modified_ns: changed}} ->
+        if (Clock.now_ms() - changed / 1000000 < settled_ms()), do: nil, else: {size, changed}
+
+      {:error, _} -> nil
+    end
+  end
+
+  # File systems keep the time in steps of some milliseconds.
+  fn settled_ms() :: Int, do: 50
+
+  pub fn listing(folder: String) :: Listing do
+    # Before the names, as with files.
+    let taken = stamp(folder)
+
+    {folder, taken, relevant(folder)}
+  end
+
+  # The listing of now, or nil when its names are others.
+  pub fn same(before: Listing) :: Listing? do
+    let {folder, taken, names} = before
+    let now = stamp(folder)
+
+    cond do
+      now != nil and now == taken -> before
+      relevant(folder) == names -> {folder, now, names}
+      true -> nil
+    end
+  end
+
+  fn relevant(folder: String) :: [String] do
+    case File.ls(folder) do
+      {:ok, names} -> List.filter(names, fn name -> name == "zysu.toml" or source?(name) or inner?(name) end)
+      {:error, _} -> []
+    end
+  end
+
+  pub fn source?(name: String) :: Bool, do: String.ends_with?(name, ".sz")
+
+  fn inner?(name: String) :: Bool, do: not String.contains?(name, ".")
+
+  # The listings of these folders and of all below them, without the folders of other projects.
+  pub fn tree(roots: [String]) :: [Listing], do: walked(roots, Map.new(), [])
+
+  fn walked(waiting: [String], seen: %{String => Bool}, found: [Listing]) :: [Listing] do
+    case waiting do
+      [] -> List.reverse(found)
+
+      [folder | rest] ->
+        let real = Folder.place(folder)
+
+        if (Map.has?(seen, real)) do
+          walked(rest, seen, found)
+        else
+          let here = listing(folder)
+          let {_, _, names} = here
+          let inner = List.filter(names, fn name -> inner?(name) and name != "build" end)
+          let below = List.filter(List.map(inner, fn name -> folder <> "/" <> name end), fn path ->
+            File.dir?(path) and not File.exists?(path <> "/zysu.toml")
+          end)
+
+          walked(below ++ rest, Map.put(copy seen, real, true), [here | found])
+        end
+    end
+  end
+
+  pub fn parent(path: String) :: String, do: Path.parent(path)
+end

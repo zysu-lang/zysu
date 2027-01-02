@@ -1,4 +1,5 @@
 from compiler.types import { Type }
+from compiler.check import { Scope }
 from compiler.messages import { Msg }
 import std.collections.Slice as slices
 from compiler.syntax import { Ast, Lines }
@@ -8,7 +9,7 @@ from compiler.syntax.show import { DeclarationText }
 from compiler.pipeline import { RepeatedNames, UnusedNames }
 
 mod Document do
-  pub type Navigation = :definition | :hover | {:references, Bool}
+  pub type Navigation = :definition | :hover
   pub type Parsed = {:ok, [Ast.Item], Lexer.Tokens} | {:errors, [Msg.Fault]}
 
   pub fn parse(src: String) :: Parsed do
@@ -54,71 +55,60 @@ mod Document do
     end)
   end
 
-  pub fn navigate(
-    docs: %{String => String},
-    src: String,
-    uri: String,
-    items: [Ast.Item],
-    toks: Lexer.Tokens,
-    line: Int,
-    col: Int,
-    action: Navigation
-  ) :: Protocol.Answer do
-    let typed = if (action == :hover), do: value_type(docs, src, uri, line, col), else: nil
+  # `hints` are only needed to hover a variable.
+  pub fn navigate(file: Reading, hints: [Scope.Hint], line: Int, col: Int, action: Navigation) :: Protocol.Answer do
+    let typed = if (action == :hover), do: value_type(file, hints, line, col), else: nil
     let found = case typed do
-      nil -> marked(docs, src, uri, items, toks, line, col, action)
+      nil -> marked(file, line, col, action)
       shown -> {:hover, hover(shown)}
     end
 
     case found do
       :nothing ->
-        case action do
-          {:references, _} -> found
-
-          _ ->
-            case Symbols.at(toks, Place.offset(src, Place.start(), line, col)) do
-              nil -> found
-              word -> of_word(docs, uri, items, word, action)
-            end
+        case word_at(file, line, col) do
+          nil -> found
+          word -> of_word(file, word, action)
         end
 
       _ -> found
     end
   end
 
-  fn of_word(
-    docs: %{String => String},
-    uri: String,
-    items: [Ast.Item],
-    word: Symbols.Word,
-    action: Navigation
-  ) :: Protocol.Answer do
-    let {_, _, _, at, _} = word
-    let package = case Workspace.view(docs, uri, items, at) do
-      nil -> nil
+  fn word_at(file: Reading, line: Int, col: Int) :: Symbols.Word? do
+    Symbols.at(file.toks, Place.offset(file.text, Place.start(), line, col))
+  end
 
-      {p, source, texts} ->
-        case OptionModules.brought(p, source, items, word) do
-          nil -> nil
-          {name, modules} -> {name, modules, texts}
-        end
+  # Whether the name here can be a variable, whose type only a check can tell.
+  pub fn value?(file: Reading, line: Int, col: Int) :: Bool do
+    case word_at(file, line, col) do
+      {:name, "", name, _, _} -> not Symbols.capital?(name)
+      _ -> false
+    end
+  end
+
+  fn of_word(file: Reading, word: Symbols.Word, action: Navigation) :: Protocol.Answer do
+    let {_, _, _, at, _} = word
+    let p = file.program
+    let package = case Reading.module_at(file, at) do
+      nil -> nil
+      source -> OptionModules.brought(p, source, file.items, word)
     end
 
     case package do
-      nil -> placed(Symbols.sites(docs, uri, items, word), action)
+      nil -> placed(Symbols.sites(file, word), action)
 
-      {name, modules, _} when action == :hover ->
+      {name, modules} when action == :hover ->
         {:hover, hover(String.join(["package " <> name | List.map(modules, fn m -> "  " <> m.name end)], "\n"))}
 
-      {_, modules, texts} ->
-        {:locations, List.map(List.flat_map(modules, fn m -> Symbols.module_site(m, texts) end), &site_location/1)}
+      {_, modules} ->
+        {:locations, List.map(List.flat_map(modules, fn m -> Symbols.module_site(m, p.texts) end), &site_location/1)}
     end
   end
 
   # The type at this place: after a test against nil it has no `?`.
-  fn value_type(docs: %{String => String}, src: String, uri: String, line: Int, col: Int) :: String? do
-    let place = Place.offset(src, Place.start(), line, col)
-    let used = List.find(Workspace.hints(docs, uri), fn hint ->
+  fn value_type(file: Reading, hints: [Scope.Hint], line: Int, col: Int) :: String? do
+    let place = Place.offset(file.text, Place.start(), line, col)
+    let used = List.find(hints, fn hint ->
       case hint do
         {:use, at, name, _} -> at <= place and place < at + String.byte_size(name)
         _ -> false
@@ -195,55 +185,33 @@ mod Document do
     end
   end
 
-  fn marked(
-    docs: %{String => String},
-    src: String,
-    uri: String,
-    items: [Ast.Item],
-    toks: Lexer.Tokens,
-    line: Int,
-    col: Int,
-    action: Navigation
-  ) :: Protocol.Answer do
-    let marks = Names.run(items)
+  fn marked(file: Reading, line: Int, col: Int, action: Navigation) :: Protocol.Answer do
+    let src = file.text
+    let uri = Workspace.uri_of(file.path)
 
-    case symbol_at(src, toks, marks, Place.start(), line, col) do
+    case symbol_at(src, file.toks, Names.run(file.items), Place.start(), line, col) do
       nil -> :nothing
 
       {_, _, _, nil} -> :nothing
 
       {at, _, _, {:call, module, name, arity}} ->
-        case action do
-          {:references, _} ->
+        case Workspace.resolve(file, at, module, name, arity) do
+          nil ->
             :nothing
 
-          _ ->
-            case Workspace.resolve(docs, uri, items, at, module, name, arity) do
-              nil ->
-                :nothing
-
-              {target_uri, text, d} ->
-                if (action == :definition) do
-                  {:location, location(text, target_uri, d.at, String.byte_size(d.name))}
-                else
-                  {:hover, hover(DeclarationText.signature(d))}
-                end
+          {target_uri, text, d} ->
+            if (action == :definition) do
+              {:location, location(text, target_uri, d.at, String.byte_size(d.name))}
+            else
+              {:hover, hover(DeclarationText.signature(d))}
             end
         end
 
       {_, _, _, {at, size, label}} ->
-        case action do
-          :definition ->
-            {:location, location(src, uri, at, size)}
-
-          :hover ->
-            case label do
-              nil -> :nothing
-              text -> {:hover, hover(text)}
-            end
-
-          {:references, include} ->
-            {:locations, references(src, uri, marks, Place.start(), at, include, [])}
+        cond do
+          action == :definition -> {:location, location(src, uri, at, size)}
+          label == nil -> :nothing
+          true -> {:hover, hover(label)}
         end
     end
   end
@@ -319,30 +287,6 @@ mod Document do
 
   fn location(src: String, uri: String, at: Int, size: Int) :: Location do
     %Location{uri: uri, range: Place.span(src, at, at + size)}
-  end
-
-  fn references(
-    src: String,
-    uri: String,
-    marks: [Names.Mark],
-    source: Place.T,
-    target: Int,
-    include: Bool,
-    acc: [Location]
-  ) :: [Location] do
-    case marks do
-      [] ->
-        List.reverse(acc)
-
-      [{at, size, _, {origin, _, _}} | rest] when origin == target and (include or at != target) ->
-        let place = Place.move(src, source, at)
-        let found = location(src, uri, at, size)
-
-        references(src, uri, rest, place, target, include, [found | acc])
-
-      [_ | rest] ->
-        references(src, uri, rest, source, target, include, acc)
-    end
   end
 
   fn kind(k: Names.Kind) :: Int do

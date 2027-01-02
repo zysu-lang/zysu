@@ -17,6 +17,15 @@ mod Symbols do
     end
   end
 
+  pub fn at_index(toks: Lexer.Tokens, i: Int) :: Word? do
+    case slices.at(toks, i) do
+      {:name, at, name} -> word(toks, i, at, name, at)
+      {:module, at, name} -> word(toks, i, at, name, at)
+      {:key, at, name} -> option(toks, i, at, name)
+      _ -> nil
+    end
+  end
+
   fn touching(toks: Lexer.Tokens, offset: Int) :: Word? do
     let i = Place.token_index(toks, offset + 1, 0, slices.length(toks)) - 1
 
@@ -82,13 +91,16 @@ mod Symbols do
     if (owner == "" or name == ""), do: owner <> name, else: owner <> "." <> name
   end
 
-  pub fn sites(docs: %{String => String}, uri: String, items: [Ast.Item], found: Word) :: [Site] do
+  # Where the name of this word is declared. Nothing for a name that belongs to a value, as a field.
+  pub fn sites(file: Reading, found: Word) :: [Site] do
     let {kind, owner, name, at, _} = found
+    let p = file.program
+    let texts = p.texts
 
-    case Workspace.view(docs, uri, items, at) do
+    case Reading.module_at(file, at) do
       nil -> []
 
-      {p, source, texts} ->
+      source ->
         case kind do
           {:annotation, use} ->
             List.flat_map(Annotations.declared(p, source, use), fn m -> module_site(m, texts) end)
@@ -117,7 +129,7 @@ mod Symbols do
     end
   end
 
-  fn capital?(name: String) :: Bool do
+  pub fn capital?(name: String) :: Bool do
     let b = String.byte_at(name, 0)
 
     b >= 65 and b <= 90

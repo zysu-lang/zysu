@@ -1,0 +1,68 @@
+# Each use of a name in its own file.
+mod References do
+  pub fn of(file: Reading, line: Int, col: Int, include: Bool) :: [Location] do
+    let offset = Place.offset(file.text, Place.start(), line, col)
+    let marks = marks(file)
+    let here = List.find(marks, fn mark ->
+      let {at, size, _, origin} = mark
+      let born = case origin do
+        {:call, _, _, _} -> false
+        _ -> true
+      end
+
+      born and at <= offset and offset < at + size
+    end)
+
+    case here do
+      {_, _, _, {origin, _, _}} -> inside(file, marks, origin, include)
+      _ -> []
+    end
+  end
+
+  fn marks(file: Reading) :: [Names.Mark] do
+    List.filter(Names.run(file.items), fn mark ->
+      let {_, _, _, origin} = mark
+
+      origin != nil
+    end)
+  end
+
+  fn inside(file: Reading, marks: [Names.Mark], origin: Int, include: Bool) :: [Location] do
+    let uses = List.filter(marks, fn mark ->
+      let {at, _, _, found} = mark
+
+      (include or at != origin) and case found do
+        {born, _, _} -> born == origin
+        _ -> false
+      end
+    end)
+
+    located(file, List.map(uses, fn mark ->
+      let {at, size, _, _} = mark
+
+      {at, size}
+    end))
+  end
+
+  # `places` in the order of the file.
+  fn located(file: Reading, places: [{Int, Int}]) :: [Location] do
+    let uri = Workspace.uri_of(file.path)
+    let {_, found} = List.fold(places, {Place.start(), []}, fn one, acc ->
+      let {at, size} = one
+      let {before, found} = acc
+      let start = Place.move(file.text, before, at)
+      let stop = Place.move(file.text, start, at + size)
+      let here = %Location{uri: uri, range: %Protocol.Range{start: position(start), stop: position(stop)}}
+
+      {start, [here | found]}
+    end)
+
+    List.reverse(found)
+  end
+
+  fn position(place: Place.T) :: Position do
+    let {_, line, col} = place
+
+    %Position{line: line, character: col}
+  end
+end

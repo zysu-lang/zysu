@@ -1,0 +1,388 @@
+from std.io import { File }
+from compiler.syntax import { Ast }
+from compiler.check import { Scope }
+from builder.project import { Discover, PackageFolders }
+from compiler.program import { Program, WrittenPackage }
+from compiler.program.collect import { Collect, CollectAgain }
+from compiler.pipeline import { Compile, Package, ParsedSources }
+
+# All the files that a file of the project can name, read and linked once, and kept from one request to the next. Each
+# request first looks for what changed, in the editor and on the disk, so no answer comes from an old text.
+mod View do
+  pub struct
+    place: Place,
+    files: Collect.Files,
+    known: %{String => Known},
+    listings: [Disk.Listing],
+    # The packages that were looked for, and with ".*" those read with all that is below them.
+    packages: %{String => Bool},
+    # Open files that are not of this place.
+    apart: [String],
+    library: [Compile.Source],
+    # Only the imports are read. `program.texts` has the text of each file in it.
+    program: Program,
+    # With the types and the functions too. Made when somebody asks for a type.
+    typed: Program? = nil,
+    # Files that stopped having their modules because of an error. The program keeps the modules, but not the text.
+    broken: [String] = [],
+    # What `forgotten` found, until a file changes.
+    unused: [Workspace.Unused]? = nil
+
+  # Where the files come from. Views of the same place are the same.
+  pub struct Place do
+    project: String?
+    own: [String]
+    libraries: [String]
+    std: String
+    in_std: Bool
+  end
+
+  # `stamp` is nil for an open file.
+  pub struct Known do
+    text: String
+    stamp: Disk.Stamp
+  end
+
+  # The view of this file, and those to keep.
+  pub fn of(views: [View], docs: %{String => String}, uri: String) :: {View?, [View]} do
+    case Workspace.path_of(uri) do
+      nil -> {nil, views}
+
+      path ->
+        let place = Workspace.place(path)
+        let open = Workspace.overlay(docs)
+        let {same, others} = List.partition(views, fn view -> view.place == place end)
+        let found = case same do
+          [view | _] -> renewed(view, open, path, others)
+          [] -> read(place, open, path, others)
+        end
+
+        {found, if (found == nil), do: others, else: [found | List.take(others, 1)]}
+    end
+  end
+
+  # After a notice of these files: their stamps are no longer trusted.
+  pub fn doubted(views: [View], uris: [String]) :: [View] do
+    let paths = List.map(uris, &Workspace.path_of/1)
+
+    List.map(views, fn view ->
+      let known = List.fold(paths, copy view.known, fn path, all ->
+        let before = if (path == nil), do: nil, else: Map.get(all, path)
+
+        if (before == nil or path == nil), do: all, else: Map.put(all, path, %Known{before | stamp: nil})
+      end)
+
+      %View{view | known: known}
+    end)
+  end
+
+  pub fn package(view: View, path: String) :: String do
+    let place = view.place
+
+    if (place.in_std), do: Package.std_at(path, place.std), else: Package.among(path, place.own ++ place.libraries)
+  end
+
+  # Files of the project itself, and not of a library.
+  pub fn own?(view: View, path: String) :: Bool do
+    let place = view.place
+
+    if (place.in_std) do
+      String.starts_with?(path, place.std <> "/")
+    else
+      let holding = List.filter(place.own ++ place.libraries, fn root -> String.starts_with?(path, root <> "/") end)
+
+      List.member?(place.own, List.max_by(holding, fn root -> String.byte_size(root) end))
+    end
+  end
+
+  pub fn hints(view: View, path: String) :: {[Scope.Hint], View} do
+    if (view.broken != []) do
+      {[], view}
+    else
+      let {p, next} = whole(view)
+
+      {Workspace.hints_in(p, path), next}
+    end
+  end
+
+  # Warnings of the whole project: see `Workspace.forgotten`.
+  pub fn forgotten(view: View) :: {[Workspace.Unused], View} do
+    let known = view.unused
+
+    cond do
+      known != nil -> {known, view}
+
+      view.broken != [] -> {Workspace.forgotten(view, Collect.types(view.files, view.program.texts)), view}
+
+      true ->
+        let {p, next} = whole(view)
+        let found = Workspace.forgotten(view, p)
+
+        {found, %View{next | unused: found}}
+    end
+  end
+
+  fn whole(view: View) :: {Program, View} do
+    let p = if (view.typed != nil), do: view.typed, else: typed(view.program)
+
+    {p, %View{view | typed: p}}
+  end
+
+  fn typed(p: Program) :: Program do
+    let {whole, _} = Collect.declared(copy p, [])
+
+    whole
+  end
+
+  fn renewed(view: View, open: %{String => String}, path: String, others: [View]) :: View? do
+    let listings = List.map(view.listings, &Disk.same/1)
+    let fixed = List.flat_map(listings, fn one -> if (one == nil), do: [], else: [one] end)
+    let other = List.any?(Map.keys(open), fn file ->
+      not Map.has?(view.known, file) and not List.member?(view.apart, file) and (file == path or near?(view, file))
+    end)
+
+    if (other or List.length(fixed) != List.length(listings)) do
+      read(view.place, open, path, [view | others])
+    else
+      let changed = List.filter(Map.pairs(view.known), fn pair -> changed?(pair, open) end)
+      let {paths, _} = List.unzip(changed)
+      let next = if (List.length(paths) > 30), do: nil, else: each(%View{view | listings: fixed}, paths, open)
+
+      if (next == nil), do: read(view.place, open, path, [view | others]), else: next
+    end
+  end
+
+  fn near?(view: View, file: String) :: Bool do
+    let place = view.place
+
+    List.any?([place.std | place.own ++ place.libraries], fn root -> String.starts_with?(file, root <> "/") end)
+  end
+
+  fn changed?(pair: {String, Known}, open: %{String => String}) :: Bool do
+    let {path, before} = pair
+
+    case Map.get(open, path) do
+      nil -> before.stamp == nil or Disk.stamp(path) != before.stamp
+      text -> text != before.text
+    end
+  end
+
+  # Nil when everything has to be read again.
+  fn each(view: View, paths: [String], open: %{String => String}) :: View? do
+    case paths do
+      [] -> view
+
+      [path | rest] ->
+        case one(view, path, open) do
+          nil -> nil
+          next -> each(next, rest, open)
+        end
+    end
+  end
+
+  fn one(view: View, path: String, open: %{String => String}) :: View? do
+    let {stamp, text} = case Map.get(open, path) do
+      nil -> {Disk.stamp(path), written(path)}
+      text -> {nil, text}
+    end
+    let before = Map.get(view.known, path)
+
+    if (text == nil or before == nil) do
+      nil
+    else
+      let next = %View{view | known: Map.put(copy view.known, path, %Known{text: text, stamp: stamp})}
+
+      if (text == before.text), do: next, else: edited(next, path, text)
+    end
+  end
+
+  fn written(path: String) :: String? do
+    case File.read(path) do
+      {:ok, text} -> text
+      {:error, _} -> nil
+    end
+  end
+
+  fn edited(view: View, path: String, text: String) :: View? do
+    let {items, wrong} = case ParsedSources.all([{path, text}]) do
+      [{_, {:ok, found, faults}}] -> {found, faults != []}
+      _ -> {[], true}
+    end
+
+    if (List.any?(asked(items), fn name -> not Map.has?(view.packages, name) and not in_std?(name) end)) do
+      nil
+    else
+      let file: {String, String, [Ast.Item]} = {path, package(view, path), items}
+      let others = List.filter(view.broken, fn one -> one != path end)
+      let files = replaced(view.files, file)
+      let next = %View{view | files: files, broken: others, unused: nil}
+
+      case CollectAgain.linked(view.program, file) do
+        nil when wrong -> withheld(next, path)
+        nil -> all_linked(next, path, text)
+        linked -> relinked(next, with_text(linked, path, text), path)
+      end
+    end
+  end
+
+  fn relinked(view: View, p: Program, path: String) :: View do
+    let typed = if (view.typed == nil), do: nil, else: CollectAgain.declared(view.typed, p, path)
+
+    %View{view | program: p, typed: typed}
+  end
+
+  fn all_linked(view: View, path: String, text: String) :: View do
+    let {p, _} = Collect.imports(view.files)
+    let texts = List.fold(view.broken, with_text(view.program, path, text).texts, fn file, all ->
+      Map.delete(copy all, file)
+    end)
+
+    %View{view | program: %Program{p | texts: texts}, typed: nil}
+  end
+
+  fn with_text(p: Program, path: String, text: String) :: Program do
+    %Program{copy p | texts: Map.put(copy p.texts, path, text)}
+  end
+
+  # Nobody can go to a place of this file until it is right again.
+  fn withheld(view: View, path: String) :: View do
+    let p = view.program
+
+    %View{view | program: %Program{copy p | texts: Map.delete(copy p.texts, path)}, broken: [path | view.broken]}
+  end
+
+  fn replaced(files: Collect.Files, file: {String, String, [Ast.Item]}) :: Collect.Files do
+    let {path, _, _} = file
+    let here? = fn one: {String, String, [Ast.Item]} ->
+      let {other, _, _} = one
+
+      other == path
+    end
+
+    if (List.any?(files, here?)) do
+      List.map(files, fn one -> if (here?(one)), do: file, else: one end)
+    else
+      [file | files]
+    end
+  end
+
+  fn in_std?(package: String) :: Bool, do: package == "std" or String.starts_with?(package, "std.")
+
+  # The packages that this file needs.
+  fn asked(items: [Ast.Item]) :: [String] do
+    let named = List.map(WrittenPackage.all(items), fn one ->
+      let {_, package} = one
+
+      package <> ".*"
+    end)
+
+    named ++ List.flat_map(items, fn item ->
+      case item do
+        {:load, _, package, _, _} -> [package]
+        {:pick, _, package, _, _} -> [package]
+        _ -> []
+      end
+    end)
+  end
+
+  fn read(place: Place, open: %{String => String}, path: String, others: [View]) :: View? do
+    let roots = place.own ++ place.libraries
+    let trees = if (place.project == nil), do: [], else: Disk.tree(roots)
+    let std = if (place.std == ""), do: [], else: Disk.tree([place.std])
+    let found = if (place.in_std) do
+      {:ok, {{[], []}, []}}
+    else
+      let near = [Package.among(path, roots) | Workspace.start_package(place.project)]
+
+      case Discover.from_packages(roots, List.uniq(own_packages(place) ++ near), open) do
+        {:ok, all} -> {:ok, all}
+
+        # One folder that cannot be read must not take away the answers in the others.
+        {:error, _} -> Discover.from_packages(roots, List.uniq(near), open)
+      end
+    end
+
+    case found do
+      {:error, _} -> nil
+      {:ok, {{sources, parsed}, _}} -> made(place, {sources, parsed}, open, trees ++ std, others)
+    end
+  end
+
+  fn own_packages(place: Place) :: [String] do
+    if (place.project == nil) do
+      [""]
+    else
+      List.flat_map(List.take(place.own, 1), fn root ->
+        case PackageFolders.of(root, "") do
+          {:ok, found} -> ["" | found.packages]
+          {:error, _} -> [""]
+        end
+      end)
+    end
+  end
+
+  fn made(
+    place: Place,
+    own: Compile.Loaded,
+    open: %{String => String},
+    listings: [Disk.Listing],
+    others: [View]
+  ) :: View do
+    let {sources, parsed} = own
+    let library = Workspace.std_sources(place.std, open)
+    let known = List.find(others, fn view -> view.library == library end)
+    let below = if (known != nil) do
+      List.filter(known.files, fn file ->
+        let {path, _, _} = file
+
+        String.starts_with?(path, place.std <> "/")
+      end)
+    else
+      Workspace.registered(ParsedSources.all(library), [], place.std, [])
+    end
+    let files = below ++ Workspace.registered(parsed, place.own ++ place.libraries, "", [])
+    let {p, _} = Collect.imports(files)
+    let texts = Map.from_pairs(sources ++ library)
+    let asked = List.flat_map(files, fn file ->
+      let {_, package, items} = file
+
+      [package | asked(items)]
+    end)
+    let packages = List.fold(asked, Map.new(), fn name, all -> Map.put(all, name, true) end)
+
+    %View{
+      place: place,
+      files: files,
+      known: Map.from_pairs(List.map(sources ++ library, fn source -> stamped(source, open) end)),
+      listings: listings ++ loose(place, listings, Map.keys(packages)),
+      packages: packages,
+      apart: List.filter(Map.keys(open), fn file -> not Map.has?(texts, file) end),
+      library: library,
+      program: %Program{p | texts: texts}
+    }
+  end
+
+  # Without a project nobody looks below its folder, only in the packages that are imported.
+  fn loose(place: Place, _listings: [Disk.Listing], packages: [String]) :: [Disk.Listing] do
+    if (place.project != nil or place.in_std) do
+      []
+    else
+      let named = List.filter(packages, fn package -> not in_std?(package) and not String.ends_with?(package, "*") end)
+
+      List.flat_map(place.own, fn root ->
+        List.map(named, fn package ->
+          Disk.listing(if (package == ""), do: root, else: root <> "/" <> String.replace(package, ".", "/"))
+        end)
+      end)
+    end
+  end
+
+  # The file was read before its stamp, so it is read again: another text means that it changed in between.
+  fn stamped(source: Compile.Source, open: %{String => String}) :: {String, Known} do
+    let {path, text} = source
+    let stamp = if (Map.has?(open, path)), do: nil, else: Disk.stamp(path)
+    let fixed = stamp != nil and written(path) == text
+
+    {path, %Known{text: text, stamp: if (fixed), do: stamp, else: nil}}
+  end
+end

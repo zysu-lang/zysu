@@ -1,0 +1,19 @@
+from compiler.syntax import { Ast }
+from compiler.syntax.lexer import { Lexer }
+from compiler.program import { Mod, Program }
+
+# One file with what is needed to tell what its names are.
+mod Reading do
+  pub struct
+    program: Program,
+    package: String,
+    path: String,
+    text: String,
+    items: [Ast.Item],
+    toks: Lexer.Tokens
+
+  # The module around this place.
+  pub fn module_at(file: Reading, at: Int) :: Mod? do
+    Workspace.module_at(file.program, file.path, file.package, file.items, at)
+  end
+end

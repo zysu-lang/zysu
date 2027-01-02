@@ -1,0 +1,98 @@
+from compiler.syntax import { Ast }
+from compiler.program import { Const, Fun, Mod, Program, TypeDef }
+
+# Changes a program of `Collect` without reading it all again, for who keeps one while its files are edited.
+mod CollectAgain do
+  # What other modules see of one, besides its name.
+  type Outline = {[String], [{String, TypeDef}], [Mod.Field]?, [{String, Bool}], Bool}
+
+  # The program of `Collect.imports` with more files, which no other file imports.
+  pub fn added(p: Program, files: Collect.Files) :: Program do
+    let before = List.length(p.names)
+    let {next, _} = ModuleRegistry.all(files, copy p, [])
+
+    Collect.linked_only(next, List.drop(next.names, before))
+  end
+
+  # The program of `Collect.imports` after this file changed. Nil if the links of other modules may have changed too.
+  pub fn linked(p: Program, file: {String, String, [Ast.Item]}) :: Program? do
+    let {path, _, _} = file
+    let before = in_file(p, path)
+    let made = added(without(p, before), [file])
+    let later = in_file(made, path)
+    let fixed = List.map(before, &place/1) == List.map(later, &place/1)
+
+    if (fixed and not List.any?(before ++ later, &Mod.protocol?/1)), do: %Program{made | names: p.names}, else: nil
+  end
+
+  # The program of `Collect.declared` after this file changed, where `p` is the one of `linked`. Nil if the types or
+  # the functions of other modules may have changed too.
+  pub fn declared(whole: Program, p: Program, path: String) :: Program? do
+    let before = in_file(whole, path)
+    let fresh = in_file(p, path)
+    let {names, _} = List.unzip(List.map(fresh, &place/1))
+
+    if (List.any?(before ++ fresh, &wide?/1)) do
+      nil
+    else
+      let start = List.fold(fresh, %Program{copy whole | texts: p.texts}, fn m, all -> Program.put(all, m) end)
+      let typed = Collect.typed_only(start, names)
+      let later = in_file(typed, path)
+
+      if (List.map(before, &outline/1) == List.map(later, &outline/1)) do
+        reindexed(Collect.functions_only(typed, names), before, names)
+      else
+        nil
+      end
+    end
+  end
+
+  fn in_file(p: Program, path: String) :: [Mod] do
+    List.filter(Program.modules(p, p.names), fn m -> m.file == path end)
+  end
+
+  fn without(p: Program, gone: [Mod]) :: Program do
+    let names = List.map(gone, fn m -> m.name end)
+
+    %Program{
+      copy p | mods: List.fold(names, copy p.mods, fn name, all -> Map.delete(all, name) end),
+      names: List.filter(p.names, fn name -> not List.member?(names, name) end)
+    }
+  end
+
+  fn place(m: Mod) :: {String, String}, do: {m.name, m.scope}
+
+  # An implementation or an annotation is looked for in all the program.
+  fn wide?(m: Mod) :: Bool do
+    m.annotation != nil or case m.role do
+      :plain -> false
+      _ -> true
+    end
+  end
+
+  fn outline(m: Mod) :: Outline do
+    let types = List.flat_map(m.items, fn item ->
+      case item do
+        {:type, _, private, name, _, _, _} -> [{name, private}]
+        _ -> []
+      end
+    end)
+
+    {m.vars, Map.pairs(m.types), m.fields, types, Mod.private_record?(m)}
+  end
+
+  fn reindexed(p: Program, gone: [Mod], names: [String]) :: Program do
+    let fresh = Program.modules(p, names)
+    let old: [Fun] = List.flat_map(gone, fn m -> m.funs end)
+    let old_consts: [Const] = List.flat_map(gone, fn m -> m.consts end)
+    let functions = List.fold(old, copy p.functions, fn f, all -> Map.delete(all, f.symbol) end)
+    let consts = List.fold(old_consts, copy p.consts, fn c, all -> Map.delete(all, c.symbol) end)
+
+    %Program{
+      copy p | functions: List.fold(List.flat_map(fresh, fn m -> m.funs end), functions, fn f, all ->
+        Map.put(all, f.symbol, f)
+      end),
+      consts: List.fold(List.flat_map(fresh, fn m -> m.consts end), consts, fn c, all -> Map.put(all, c.symbol, c) end)
+    }
+  end
+end

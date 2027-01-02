@@ -6,7 +6,6 @@ from compiler.check import { Annotation, AnnotationWord, Declaration, LibraryMod
 
 # Lists of modules in annotations, as `routers: [commands]`: what a package there contains, and what can be completed.
 mod OptionModules do
-  pub type Docs = %{String => String}
   pub type Brought = {String, [Mod]}
   type Noted = {String, Ast.Note}
 
@@ -73,7 +72,8 @@ mod OptionModules do
     end
   end
 
-  pub fn completion(docs: Docs, uri: String, src: String, at: Int) :: [Imports.Entry] do
+  # `read` gives the program where the text of this file is another.
+  pub fn completion(src: String, at: Int, read: (String) -> View?, path: String) :: [Imports.Entry] do
     # Adds a name at the cursor so that `[commands.]` parses.
     let named = with_text(src, at, "zy")
 
@@ -82,12 +82,30 @@ mod OptionModules do
         # A package's subpackages are only loaded when a list names it, so name them all.
         let whole = with_text(src, at, String.join(["zy" | packages(items)], ", "))
 
-        case {listed(toks, at), around(items, at), Workspace.view(Map.put(copy docs, uri, whole), uri, items, at)} do
-          {{use, option, owner}, {module, _}, {p, source, _}} -> fitting(place(p, source, module, use), option, owner)
+        case {listed(toks, at), around(items, at)} do
+          {{use, option, owner}, {module, _}} ->
+            case in_view(read(whole), path, items, at) do
+              nil -> []
+              {p, source} -> fitting(place(p, source, module, use), option, owner)
+            end
+
           _ -> []
         end
 
       _ -> []
+    end
+  end
+
+  fn in_view(view: View?, path: String, items: [Ast.Item], at: Int) :: {Program, Mod}? do
+    if (view == nil) do
+      nil
+    else
+      let p = view.program
+
+      case Workspace.module_at(p, path, View.package(view, path), items, at) do
+        nil -> nil
+        source -> {p, source}
+      end
     end
   end
 
