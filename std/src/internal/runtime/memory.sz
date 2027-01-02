@@ -18,7 +18,16 @@ mod Memory do
   var segment_next: Int = 64
   var spare_pages: Pointer(UInt8) = nil
   var spare_spans: Pointer(UInt8) = nil
+
+  # Single empty pages whose memory went back to the system. Their word 15 is 1.
+  var away_pages: Pointer(UInt8) = nil
   var empty_segments: Int = 0
+
+  # The pages in `spare_pages`, the fewest since `warm_since`, in ms, and how many of them are left to give back.
+  var pages_warm: Int = 0
+  var warm_least: Int = 0
+  var warm_since: Int = 0
+  var pages_cooling: Int = 0
   var pages_busy: Int = 0
   var pages_peak: Int = 0
   var live_bytes: Int = 0
@@ -482,14 +491,13 @@ mod Memory do
     words[62] = 0
     atomic_exchange(words + 61, 0)
     trim_worker()
-    if (surplus_returned()) do
-      words[62] = 1
-      words[63] = now + 100
-      100
-    else
-      words[63] = now + 1000
-      -1
-    end
+    let falling = surplus_returned()
+    let cooling = warm_returned(now)
+    let wait = if (falling), do: 100, else: cooling
+
+    words[62] = if (wait > 0), do: 1, else: 0
+    words[63] = now + (if (wait > 0), do: wait, else: 1000)
+    wait
   end
 
   fn page_noted(h: Pointer(Pointer(UInt8))) :: :ok do
@@ -504,7 +512,8 @@ mod Memory do
     HeapSync.enter(false)
     pages_peak = pages_busy + (pages_peak - pages_busy) * 7 / 8
     if (empty_segments > pages_peak / 126 + 1) do
-      let chain = empties_chained(spare_spans, empties_chained(spare_pages, nil))
+      let singles = empties_chained(away_pages, empties_chained(spare_pages, nil))
+      let chain = empties_chained(spare_spans, singles)
 
       segments_dropped(chain, 32)
     end
@@ -512,6 +521,86 @@ mod Memory do
 
     HeapSync.leave(false)
     more
+  end
+
+  fn warm_kept() :: Int, do: 256
+
+  # A page that is wanted again costs more than one that stayed, so a pause of a few seconds gives nothing back.
+  fn warm_ms() :: Int, do: 5000
+
+  # Most empty pages share their segment with one in use, so it cannot be unmapped. This gives back the memory of those
+  # that nobody needed in the last `warm_ms`, and keeps their addresses. Result: ms until the next time, or -1.
+  fn warm_returned(now: Int) :: Int do
+    HeapSync.enter(false)
+    if (now - warm_since >= warm_ms()) do
+      pages_cooling = Int.max(0, warm_least - warm_kept())
+      warm_least = pages_warm
+      warm_since = now
+    end
+    HeapSync.leave(false)
+    warm_cooled(8)
+    HeapSync.enter(false)
+    let wait = cond do
+      pages_cooling > 0 -> 20
+      pages_warm > warm_kept() -> Int.max(20, warm_since + warm_ms() - now)
+      true -> -1
+    end
+
+    HeapSync.leave(false)
+    wait
+  end
+
+  # The lock is free during the system calls, so nobody waits for them. Meanwhile these pages count as in use.
+  fn warm_cooled(batches: Int) :: :ok do
+    HeapSync.enter(false)
+    let batch = warm_taken(nil, 32)
+
+    HeapSync.leave(false)
+    if (not none?(batch)) do
+      put_away(batch)
+      HeapSync.enter(false)
+      away_kept(batch)
+      HeapSync.leave(false)
+      if (batches > 1), do: warm_cooled(batches - 1)
+    end
+    :ok
+  end
+
+  fn warm_taken(batch: Pointer(UInt8), most: Int) :: Pointer(UInt8) do
+    if (most == 0 or pages_cooling <= 0 or none?(spare_pages)) do
+      batch
+    else
+      let d = page_found(spare_pages, 1)
+      let slots: Pointer(Pointer(UInt8)) = d
+
+      pages_busy = pages_busy + 1
+      pages_cooling = pages_cooling - 1
+      slots[7] = batch
+      warm_taken(d, most - 1)
+    end
+  end
+
+  fn put_away(d: Pointer(UInt8)) :: :ok do
+    if (not none?(d)) do
+      let slots: Pointer(Pointer(UInt8)) = d
+
+      OsMemory.put_away(slots[11], 65536)
+      put_away(slots[7])
+    end
+    :ok
+  end
+
+  fn away_kept(d: Pointer(UInt8)) :: :ok do
+    if (not none?(d)) do
+      let ints: Pointer(Int) = d
+      let slots: Pointer(Pointer(UInt8)) = d
+      let next = slots[7]
+
+      ints[15] = 1
+      retired(d)
+      away_kept(next)
+    end
+    :ok
   end
 
   fn empties_chained(d: Pointer(UInt8), chain: Pointer(UInt8)) :: Pointer(UInt8) do
@@ -1371,7 +1460,11 @@ mod Memory do
   end
 
   fn pages_taken(pages: Int) :: Pointer(UInt8) do
-    let spare = if (pages == 1), do: spare_pages, else: spare_spans
+    let spare = cond do
+      pages != 1 -> spare_spans
+      none?(spare_pages) -> away_pages
+      true -> spare_pages
+    end
 
     if (none?(spare) and not segment_open?(pages)) do
       nil
@@ -1395,6 +1488,14 @@ mod Memory do
         empty_segments = empty_segments - 1
       end
       counts[0] = counts[0] - pages
+      let ints: Pointer(Int) = spare
+
+      if (pages == 1 and ints[15] == 1) do
+        let slots: Pointer(Pointer(UInt8)) = spare
+
+        ints[15] = 0
+        OsMemory.wanted_again(slots[11], 65536)
+      end
       spare
     end
   end
@@ -1406,9 +1507,37 @@ mod Memory do
     counts
   end
 
+  fn spare_first(pages: Int, away: Int) :: Pointer(UInt8) do
+    cond do
+      pages != 1 -> spare_spans
+      away == 1 -> away_pages
+      true -> spare_pages
+    end
+  end
+
+  fn spare_first_set(d: Pointer(UInt8), pages: Int, away: Int) :: :ok do
+    cond do
+      pages != 1 -> spare_spans = d
+      away == 1 -> away_pages = d
+      true -> spare_pages = d
+    end
+    :ok
+  end
+
+  fn warm_counted(pages: Int, away: Int, more: Int) :: :ok do
+    if (pages == 1 and away == 0) do
+      pages_warm = pages_warm + more
+      if (pages_warm < warm_least) do
+        warm_least = pages_warm
+      end
+    end
+    :ok
+  end
+
   fn spare_pushed(d: Pointer(UInt8), pages: Int) :: :ok do
+    let ints: Pointer(Int) = d
     let slots: Pointer(Pointer(UInt8)) = d
-    let first = if (pages == 1), do: spare_pages, else: spare_spans
+    let first = spare_first(pages, ints[15])
 
     slots[7] = first
     slots[8] = nil
@@ -1417,25 +1546,19 @@ mod Memory do
 
       others[8] = d
     end
-    if (pages == 1) do
-      spare_pages = d
-    else
-      spare_spans = d
-    end
-    :ok
+    warm_counted(pages, ints[15], 1)
+    spare_first_set(d, pages, ints[15])
   end
 
   fn spare_removed(d: Pointer(UInt8), pages: Int) :: :ok do
+    let ints: Pointer(Int) = d
     let slots: Pointer(Pointer(UInt8)) = d
     let before = slots[8]
     let behind = slots[7]
 
+    warm_counted(pages, ints[15], -1)
     if (none?(before)) do
-      if (pages == 1) do
-        spare_pages = behind
-      else
-        spare_spans = behind
-      end
+      spare_first_set(behind, pages, ints[15])
     else
       let links: Pointer(Pointer(UInt8)) = before
 
