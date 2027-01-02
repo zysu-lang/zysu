@@ -5,7 +5,7 @@ import std.collections.Slice as slices
 from compiler.syntax.lexer import { Lexer }
 from compiler.program import { Mod, Program }
 from compiler.pipeline import { ParsedSources }
-from compiler.program.collect import { CollectAgain }
+from compiler.program.collect import { Collect, CollectAgain }
 
 # Each use of a name in the project. A use is a word whose definition is the same place, so the two always agree.
 mod References do
@@ -236,7 +236,7 @@ mod References do
       let text = Map.get(p.texts, path)
 
       if (text != nil and named?(text, names) and View.own?(view, path)) do
-        [{p, package, path, text, items}]
+        [{if (hidden?(p, file)), do: alone(p, file), else: p, package, path, text, items}]
       else
         []
       end
@@ -365,20 +365,89 @@ mod References do
       []
     else
       let files = Workspace.registered(ParsedSources.all(sources), [folder], "", [])
-      let p = CollectAgain.added(view.program, files)
-      let texts = List.fold(sources, copy p.texts, fn source, all ->
+      let texts = List.fold(sources, copy view.program.texts, fn source, all ->
         let {path, text} = source
 
         Map.put(all, path, text)
       end)
-      let whole = %Program{p | texts: texts}
+      let wanted = List.filter(files, fn file ->
+        let {path, _, _} = file
 
-      List.flat_map(files, fn file ->
-        let {path, package, items} = file
-        let text = Map.get_or(texts, path, "")
-
-        if (named?(text, names)), do: [{whole, package, path, text, items}], else: []
+        named?(Map.get_or(texts, path, ""), names)
       end)
+
+      List.flat_map(programs(files, wanted), fn one ->
+        let {all, mine} = one
+        let p = CollectAgain.added(apart(view.program, all), all)
+        let whole = %Program{p | texts: texts}
+
+        List.map(mine, fn file ->
+          let {path, package, items} = file
+
+          {whole, package, path, Map.get_or(texts, path, ""), items}
+        end)
+      end)
+    end
+  end
+
+  # The files of each program, and the ones of them that matter. Two tests with a module of the same name, as `Main`,
+  # are two programs.
+  fn programs(files: Collect.Files, wanted: Collect.Files) :: [{Collect.Files, Collect.Files}] do
+    let all = List.flat_map(files, &modules/1)
+
+    if (List.length(List.uniq(all)) == List.length(all)) do
+      [{files, wanted}]
+    else
+      List.map(wanted, fn file ->
+        let own = modules(file)
+        let beside = List.filter(files, fn other ->
+          not List.any?(modules(other), fn name -> List.member?(own, name) end)
+        end)
+
+        {[file | beside], [file]}
+      end)
+    end
+  end
+
+  fn modules(file: {String, String, [Ast.Item]}) :: [String] do
+    let {_, package, items} = file
+    let written = List.flat_map(items, fn item ->
+      case item do
+        {:module, _, name, _, _} -> [Mod.full(package, name)]
+        _ -> []
+      end
+    end)
+
+    if (Ast.functions(items) == []), do: written, else: [Mod.full(package, "Main") | written]
+  end
+
+  # Another file of the program has a module of the same name, and is the one that the program knows.
+  fn hidden?(p: Program, file: {String, String, [Ast.Item]}) :: Bool do
+    let {path, _, _} = file
+
+    List.any?(modules(file), fn name ->
+      case Program.get(p, name) do
+        nil -> true
+        m -> m.file != path
+      end
+    end)
+  end
+
+  fn alone(p: Program, file: {String, String, [Ast.Item]}) :: Program do
+    %Program{CollectAgain.added(apart(p, [file]), [file]) | texts: p.texts}
+  end
+
+  # The program without the modules that these files have too: a test has its own `Main`.
+  fn apart(p: Program, files: Collect.Files) :: Program do
+    let gone = List.filter(List.flat_map(files, &modules/1), fn name -> Program.get(p, name) != nil end)
+
+    if (gone == []) do
+      p
+    else
+      %Program{
+        copy p | mods: List.fold(gone, copy p.mods, fn name, all -> Map.delete(all, name) end),
+        names: List.filter(p.names, fn name -> not List.member?(gone, name) end)
+      }
     end
   end
 
