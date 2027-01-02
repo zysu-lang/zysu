@@ -28,6 +28,9 @@ mod Memory do
   var warm_least: Int = 0
   var warm_since: Int = 0
   var pages_cooling: Int = 0
+
+  # How many more times of `warm_ms` with nothing to give back before the workers stop waking up for it.
+  var warm_tries: Int = 0
   var pages_busy: Int = 0
   var pages_peak: Int = 0
   var live_bytes: Int = 0
@@ -458,7 +461,8 @@ mod Memory do
   end
 
   # Returns empty pages, once per second at most: they are often needed again. Result: ms until the next time, or -1.
-  pub fn unused_returned(now: Int) :: Int do
+  # A worker that only woke up to come here also takes a page and leaves it, and that is no news: see `page_noted`.
+  pub fn unused_returned(now: Int, worked: Bool) :: Int do
     let h = if (threads_possible() and quick), do: HeapSync.current(), else: nil
 
     if (missing?(h)) do
@@ -467,6 +471,9 @@ mod Memory do
       let words: Pointer(Int) = h
       let left = words[63] - now
 
+      if (worked and words[62] == 1) do
+        words[62] = 3
+      end
       cond do
         words[62] == 0 and atomic_load(words + 61) == 0 -> -1
         left > 0 -> left
@@ -488,22 +495,27 @@ mod Memory do
   end
 
   fn returned_now(words: Pointer(Int), now: Int) :: Int do
+    let news = atomic_exchange(words + 61, 0) != 0 or words[62] == 3
+
     words[62] = 0
-    atomic_exchange(words + 61, 0)
     trim_worker()
     let falling = surplus_returned()
-    let cooling = warm_returned(now)
+    let cooling = warm_returned(now, news)
     let wait = if (falling), do: 100, else: cooling
 
-    words[62] = if (wait > 0), do: 1, else: 0
+    words[62] = if (wait > 0), do: 2, else: 0
     words[63] = now + (if (wait > 0), do: wait, else: 1000)
     wait
   end
 
+  # Word 62 says why this worker should look for empty pages. 0: no reason, 1: it used pages, 2: it has to come back,
+  # 3: a task used pages.
   fn page_noted(h: Pointer(Pointer(UInt8))) :: :ok do
     let words: Pointer(Int) = h
 
-    words[62] = 1
+    if (words[62] != 3) do
+      words[62] = 1
+    end
     :ok
   end
 
@@ -530,19 +542,27 @@ mod Memory do
 
   # Most empty pages share their segment with one in use, so it cannot be unmapped. This gives back the memory of those
   # that nobody needed in the last `warm_ms`, and keeps their addresses. Result: ms until the next time, or -1.
-  fn warm_returned(now: Int) :: Int do
+  # After the last news the first `warm_ms` may still have some use in it, but the second has none. With nothing to give
+  # back then, there is no next time until a task lets go of memory again.
+  fn warm_returned(now: Int, news: Bool) :: Int do
     HeapSync.enter(false)
+    if (news) do
+      warm_tries = 2
+    end
     if (now - warm_since >= warm_ms()) do
       pages_cooling = Int.max(0, warm_least - warm_kept())
       warm_least = pages_warm
       warm_since = now
+      if (pages_cooling == 0) do
+        warm_tries = Int.max(0, warm_tries - 1)
+      end
     end
     HeapSync.leave(false)
     warm_cooled(8)
     HeapSync.enter(false)
     let wait = cond do
       pages_cooling > 0 -> 20
-      pages_warm > warm_kept() -> Int.max(20, warm_since + warm_ms() - now)
+      warm_tries > 0 and pages_warm > warm_kept() -> Int.max(20, warm_since + warm_ms() - now)
       true -> -1
     end
 

@@ -791,7 +791,7 @@ mod SchedulerCore do
 
   # Sleeps until there is work, or while it has empty memory to return, until the next time.
   pub fn rested(scheduler: Pointer(Int), mine: Pointer(Int)) :: :ok do
-    let more = Memory.unused_returned(now_ms())
+    let more = Memory.unused_returned(now_ms(), mine[slot_rose()] == 0)
 
     let heap: Int = Memory.heap_here()
 
