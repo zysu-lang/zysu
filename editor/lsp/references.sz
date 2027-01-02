@@ -1,22 +1,53 @@
-# Each use of a name in its own file.
+from std.io import { File }
+from compiler.syntax import { Ast }
+from compiler.work import { Parallel }
+import std.collections.Slice as slices
+from compiler.syntax.lexer import { Lexer }
+from compiler.program import { Mod, Program }
+from compiler.pipeline import { ParsedSources }
+from compiler.program.collect import { CollectAgain }
+
+# Each use of a name in the project. A use is a word whose definition is the same place, so the two always agree.
 mod References do
-  pub fn of(file: Reading, line: Int, col: Int, include: Bool) :: [Location] do
+  # Where something is declared: uri and offset.
+  type Target = {String, Int}
+
+  pub fn of(view: View, file: Reading, open: %{String => String}, line: Int, col: Int, include: Bool) :: [Location] do
     let offset = Place.offset(file.text, Place.start(), line, col)
     let marks = marks(file)
-    let here = List.find(marks, fn mark ->
-      let {at, size, _, origin} = mark
-      let born = case origin do
-        {:call, _, _, _} -> false
-        _ -> true
-      end
 
-      born and at <= offset and offset < at + size
-    end)
+    case index_at(file.toks, offset) do
+      nil -> []
 
-    case here do
-      {_, _, _, {origin, _, _}} -> inside(file, marks, origin, include)
-      _ -> []
+      i ->
+        case {local(file, marks, i), word_at(file, marks, i)} do
+          {nil, nil} -> []
+
+          {nil, word} ->
+            let {_, _, name, _, _} = word
+            let sites = sites(file, marks, i, word)
+            let targets = List.map(sites, &target/1)
+
+            # An annotation is written with its key, and declared with its name.
+            let names = List.uniq([name | List.map(sites, &declared/1)])
+
+            if (targets == []), do: [], else: everywhere(view, names, targets, open, include)
+
+          {origin, _} -> inside(file, marks, origin, include)
+        end
     end
+  end
+
+  fn declared(site: Symbols.Site) :: String do
+    let {_, text, at, size} = site
+
+    String.slice(text, at, size)
+  end
+
+  fn target(site: Symbols.Site) :: Target do
+    let {uri, _, at, _} = site
+
+    {uri, at}
   end
 
   fn marks(file: Reading) :: [Names.Mark] do
@@ -24,6 +55,63 @@ mod References do
       let {_, _, _, origin} = mark
 
       origin != nil
+    end)
+  end
+
+  # The index of the name that touches this offset.
+  fn index_at(toks: Lexer.Tokens, offset: Int) :: Int? do
+    let i = Place.token_index(toks, offset + 1, 0, slices.length(toks)) - 1
+
+    cond do
+      touched?(toks, i, offset) -> i
+      touched?(toks, i - 1, offset) -> i - 1
+      true -> nil
+    end
+  end
+
+  fn touched?(toks: Lexer.Tokens, i: Int, offset: Int) :: Bool do
+    case if (i < 0), do: nil, else: slices.at(toks, i) do
+      {:name, at, name} -> offset <= at + String.byte_size(name)
+      {:module, at, name} -> offset <= at + String.byte_size(name)
+      {:key, at, name} -> offset <= at + String.byte_size(name)
+      _ -> false
+    end
+  end
+
+  # In `const limit: Int` the name is read as a key.
+  fn word_at(file: Reading, marks: [Names.Mark], i: Int) :: Symbols.Word? do
+    case slices.at(file.toks, i) do
+      {:key, at, name} when of_mark(marks, at) != nil -> {:name, "", name, at, String.byte_size(name)}
+      _ -> Symbols.at_index(file.toks, i)
+    end
+  end
+
+  # Where the variable or the parameter here is born. Nobody can name it in another file.
+  fn local(file: Reading, marks: [Names.Mark], i: Int) :: Int? do
+    case of_mark(marks, offset(file.toks, i)) do
+      {_, _, kind, {at, _, _}} when kind != :function -> if (constant?(file.items, at)), do: nil, else: at
+      _ -> nil
+    end
+  end
+
+  fn of_mark(marks: [Names.Mark], at: Int) :: Names.Mark? do
+    List.find(marks, fn mark ->
+      let {place, _, _, origin} = mark
+
+      place == at and case origin do
+        {:call, _, _, _} -> false
+        _ -> true
+      end
+    end)
+  end
+
+  fn constant?(items: [Ast.Item], at: Int) :: Bool do
+    List.any?(items, fn item ->
+      case item do
+        {:const, c} -> c.at == at
+        {:module, _, _, inner, _} -> constant?(inner, at)
+        _ -> false
+      end
     end)
   end
 
@@ -64,5 +152,236 @@ mod References do
     let {_, line, col} = place
 
     %Position{line: line, character: col}
+  end
+
+  fn offset(toks: Lexer.Tokens, i: Int) :: Int do
+    case slices.at(toks, i) do
+      {:name, at, _} -> at
+      {:module, at, _} -> at
+      {:key, at, _} -> at
+      _ -> -1
+    end
+  end
+
+  # As `Document` finds a definition.
+  fn sites(file: Reading, marks: [Names.Mark], i: Int, word: Symbols.Word) :: [Symbols.Site] do
+    let {kind, owner, name, at, size} = word
+    let found = case of_mark(marks, at) do
+      {_, _, _, {born, width, _}} -> [{Workspace.uri_of(file.path), file.text, born, width}]
+      _ -> []
+    end
+
+    cond do
+      kind != :name -> Symbols.sites(file, word)
+
+      found != [] -> found
+
+      Symbols.capital?(name) -> Symbols.sites(file, word)
+
+      true ->
+        let start = at_start(file.toks, i, owner)
+        let arity = arity(file.toks, marks, i, start, name)
+        let module = if (owner == ""), do: nil, else: owner
+
+        case if (arity == nil), do: nil, else: Workspace.resolve(file, start, module, name, arity) do
+          nil -> Symbols.sites(file, word)
+          {uri, text, d} -> [{uri, text, d.at, size}]
+        end
+    end
+  end
+
+  # Where the path of this name starts.
+  fn at_start(toks: Lexer.Tokens, i: Int, owner: String) :: Int do
+    offset(toks, if (owner == ""), do: i, else: i - 2 * List.length(String.split(owner, ".")))
+  end
+
+  # Of a call, or of `&name/2`.
+  fn arity(toks: Lexer.Tokens, marks: [Names.Mark], i: Int, start: Int, name: String) :: Int? do
+    let called = List.find(marks, fn mark ->
+      case mark do
+        {at, _, _, {:call, _, found, _}} -> at == start and found == name
+        _ -> false
+      end
+    end)
+
+    case {called, if (i + 2 < slices.length(toks)), do: {slices.at(toks, i + 1), slices.at(toks, i + 2)}, else: nil} do
+      {{_, _, _, {:call, _, _, count}}, _} -> count
+      {_, {{:sym, _, :slash}, {:int, _, count}}} when captured?(toks, start) -> String.to_int(count)
+      _ -> nil
+    end
+  end
+
+  fn captured?(toks: Lexer.Tokens, start: Int) :: Bool do
+    let first = Place.token_index(toks, start, 0, slices.length(toks))
+
+    case if (first < 1), do: nil, else: slices.at(toks, first - 1) do
+      {:sym, _, :amp} -> true
+      _ -> false
+    end
+  end
+
+  fn everywhere(
+    view: View,
+    names: [String],
+    targets: [Target],
+    open: %{String => String},
+    include: Bool
+  ) :: [Location] do
+    let p = view.program
+    let files = List.flat_map(view.files, fn file ->
+      let {path, package, items} = file
+      let text = Map.get(p.texts, path)
+
+      if (text != nil and named?(text, names) and View.own?(view, path)) do
+        [{p, package, path, text, items}]
+      else
+        []
+      end
+    end)
+    let tests = tests(view, names, open)
+    let found = Parallel.map(files ++ tests, 4, fn file -> in_file(file, names, targets, include) end)
+
+    List.flatten(List.map(List.sort(found, &before?/2), fn one ->
+      let {_, places} = one
+
+      places
+    end))
+  end
+
+  fn before?(a: {String, [Location]}, b: {String, [Location]}) :: Bool do
+    let {{x, _}, {y, _}} = {a, b}
+
+    String.before?(x, y)
+  end
+
+  fn named?(text: String, names: [String]) :: Bool, do: List.any?(names, fn name -> String.contains?(text, name) end)
+
+  fn in_file(
+    given: {Program, String, String, String, [Ast.Item]},
+    names: [String],
+    targets: [Target],
+    include: Bool
+  ) :: {String, [Location]} do
+    let {p, package, path, text, items} = given
+
+    case Lexer.run(text) do
+      {:error, _, _} -> {path, []}
+
+      {:ok, toks} ->
+        let file = %Reading{program: p, package: package, path: path, text: text, items: items, toks: toks}
+        let marks = marks(file)
+        let locals = names ++ renamed(items, names)
+        let uri = Workspace.uri_of(path)
+        let uses = List.flat_map(List.range(0, slices.length(toks)), fn i ->
+          case if (one_of?(toks, i, locals)), do: word_at(file, marks, i), else: nil do
+            nil -> []
+
+            word ->
+              let {_, _, _, at, size} = word
+              let found = List.map(sites(file, marks, i, word), &target/1)
+              let same = List.any?(found, fn one -> List.member?(targets, one) end)
+
+              if (same and (include or not List.member?(targets, {uri, at}))), do: [{at, size}], else: []
+          end
+        end)
+
+        {path, located(file, uses)}
+    end
+  end
+
+  fn one_of?(toks: Lexer.Tokens, i: Int, names: [String]) :: Bool do
+    case slices.at(toks, i) do
+      {:name, _, name} -> List.member?(names, name)
+      {:module, _, name} -> List.member?(names, name)
+      {:key, _, name} -> List.member?(names, name)
+      _ -> false
+    end
+  end
+
+  # The names that the imports of this file give to these.
+  fn renamed(items: [Ast.Item], names: [String]) :: [String] do
+    List.flat_map(items, fn item ->
+      case item do
+        {:load, _, package, module, local} when local != nil ->
+          let own = if (module == nil), do: Mod.short_of(package), else: module
+
+          if (List.member?(names, own)), do: [local], else: []
+
+        {:pick, _, _, _, picks} ->
+          List.flat_map(picks, fn pick ->
+            let {_, name, local} = pick
+
+            if (local != name and List.member?(names, name)), do: [local], else: []
+          end)
+
+        _ -> []
+      end
+    end)
+  end
+
+  # The tests are programs apart, and each folder has its own modules.
+  fn tests(view: View, names: [String], open: %{String => String}) :: [{Program, String, String, String, [Ast.Item]}] do
+    let place = view.place
+
+    if (place.project == nil or place.in_std) do
+      []
+    else
+      let folders = List.filter(Disk.tree([place.project <> "/tests"]), fn listing ->
+        let {folder, _, _} = listing
+
+        not List.member?(place.own, folder)
+      end)
+
+      List.flat_map(folders, fn listing -> of_tests(view, listing, names, open) end)
+    end
+  end
+
+  fn of_tests(
+    view: View,
+    listing: Disk.Listing,
+    names: [String],
+    open: %{String => String}
+  ) :: [{Program, String, String, String, [Ast.Item]}] do
+    let {folder, _, inside} = listing
+    let sources = List.flat_map(List.filter(inside, &Disk.source?/1), fn name ->
+      let path = folder <> "/" <> name
+      let text = case Map.get(open, path) do
+        nil ->
+          case File.read(path) do
+            {:ok, found} -> found
+            {:error, _} -> ""
+          end
+
+        found -> found
+      end
+
+      if (Map.has?(view.known, path)), do: [], else: [{path, text}]
+    end)
+
+    if (not List.any?(sources, fn source -> uses?(source, names) end)) do
+      []
+    else
+      let files = Workspace.registered(ParsedSources.all(sources), [folder], "", [])
+      let p = CollectAgain.added(view.program, files)
+      let texts = List.fold(sources, copy p.texts, fn source, all ->
+        let {path, text} = source
+
+        Map.put(all, path, text)
+      end)
+      let whole = %Program{p | texts: texts}
+
+      List.flat_map(files, fn file ->
+        let {path, package, items} = file
+        let text = Map.get_or(texts, path, "")
+
+        if (named?(text, names)), do: [{whole, package, path, text, items}], else: []
+      end)
+    end
+  end
+
+  fn uses?(source: {String, String}, names: [String]) :: Bool do
+    let {_, text} = source
+
+    named?(text, names)
   end
 end

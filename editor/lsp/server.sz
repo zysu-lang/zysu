@@ -603,7 +603,11 @@ mod Server do
 
       case found do
         nil -> answered(next, id, :nothing)
-        {_, file} -> answered(next, id, {:locations, References.of(file, position.line, position.character, include)})
+
+        {view, file} ->
+          let open = Workspace.overlay(state.docs)
+
+          answered(next, id, {:locations, References.of(view, file, open, position.line, position.character, include)})
       end
     end
   end
