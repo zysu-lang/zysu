@@ -165,7 +165,7 @@ mod References do
 
   # As `Document` finds a definition.
   fn sites(file: Reading, marks: [Names.Mark], i: Int, word: Symbols.Word) :: [Symbols.Site] do
-    let {kind, owner, name, at, size} = word
+    let {kind, owner, name, at, _} = word
     let found = case of_mark(marks, at) do
       {_, _, _, {born, width, _}} -> [{Workspace.uri_of(file.path), file.text, born, width}]
       _ -> []
@@ -174,7 +174,8 @@ mod References do
     cond do
       kind != :name -> Symbols.sites(file, word)
 
-      found != [] -> found
+      # `&name/1` says which of the functions with that name it is.
+      found != [] and not captured?(file.toks, at) -> found
 
       Symbols.capital?(name) -> Symbols.sites(file, word)
 
@@ -184,8 +185,10 @@ mod References do
         let module = if (owner == ""), do: nil, else: owner
 
         case if (arity == nil), do: nil, else: Workspace.resolve(file, start, module, name, arity) do
-          nil -> Symbols.sites(file, word)
-          {uri, text, d} -> [{uri, text, d.at, size}]
+          nil -> if (found != []), do: found, else: Symbols.sites(file, word)
+
+          # The name there, which may not be the one that the import gave.
+          {uri, text, d} -> [{uri, text, d.at, String.byte_size(d.name)}]
         end
     end
   end

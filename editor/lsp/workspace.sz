@@ -433,7 +433,11 @@ mod Workspace do
 
   fn selected(p: Program, source: Mod, module: String?, name: String, arity: Int) :: [{String, Decl}] do
     case module do
-      nil -> picked(p, source.picks, name, arity, [])
+      nil ->
+        case picked(p, source.picks, name, arity, []) do
+          [] -> declarations(source.items, source.file, name, arity, true, [])
+          found -> found
+        end
 
       alias_name ->
         case Program.find(p, source, alias_name) do
